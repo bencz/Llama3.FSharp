@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <Description>Paged KV cache bookkeeping: blocks, prefix hashing, copy-on-write, sequences, sessions and recurrent state slots.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="AssemblyInfo.fs" />
+    <Compile Include="Hashing/BlockHash.fs" />
+    <Compile Include="Blocks/BlockPool.fs" />
+    <Compile Include="State/StatePool.fs" />
+    <Compile Include="Sequences/Sequence.fs" />
+    <Compile Include="KvManager.fs" />
+  </ItemGroup>
+
+</Project>

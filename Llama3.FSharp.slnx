@@ -2,6 +2,7 @@
   <Folder Name="/src/" />
   <Folder Name="/src/Engine/">
     <Project Path="src/Engine/Llama3.Core/Llama3.Core.fsproj" />
+    <Project Path="src/Engine/Llama3.Kv/Llama3.Kv.fsproj" />
     <Project Path="src/Engine/Llama3.Runtime/Llama3.Runtime.fsproj" />
   </Folder>
   <Folder Name="/src/Backends/">
@@ -13,6 +14,7 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/CpuTests/Llama3.CpuTests.fsproj" />
+    <Project Path="tests/KvTests/Llama3.KvTests.fsproj" />
     <Project Path="tests/CudaTests/Llama3.CudaTests.fsproj" />
     <Project Path="tests/NumericalParityTests/Llama3.NumericalParityTests.fsproj" />
   </Folder>

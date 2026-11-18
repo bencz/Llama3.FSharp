@@ -75,6 +75,7 @@ Llama3.CLI --> Llama3.Runtime --> Llama3.Backend.CPU   -+
 | Project | Folders | Responsibility |
 |---|---|---|
 | **Llama3.Core** | `Numerics` `Storage` `Tensors` `Model` `Formats` `Tokenization` `Loading` `Sampling` `Compute` `Inference` | memory-mapped storage (`MappedFile`, `TensorStorage`), formats (GGUF incl. splits, llama2.c), dequantization, tokenizers (SentencePiece, byte-level BPE), chat templates, sampler, **device abstraction** (`IComputeBackend`, `IKvCache`, `ILayerSource`) and the **device-agnostic transformer** |
+| **Llama3.Kv** | `Hashing` `Blocks` `State` `Sequences` | paged KV bookkeeping, device independent: a block pool with metadata as struct-of-arrays, 128-bit chained prefix hashing with namespaces (a salt from a token offset keeps a private conversation apart from a shared system prompt) and exact content verification on lookup, copy-on-write forks, sequences with per-token provenance, sessions that keep a sequence's blocks between requests (resumed to the token under a new handle and extended through the shared prefix cache, budgeted on the blocks they pin, yielding blocks and state slots to equal-or-more urgent work, trimmed from their end), and recurrent state slots with checkpoints for hybrid models. Lookups verify content and the parent's registration (block id and generation) at every depth, so a hash collision is a miss; orphaned registrations give up their hash slot, and a chain whose registrations were evicted is registered again from the sequence's own blocks. It lists the block and state copies the device must replay. |
 | **Llama3.Backend.CPU** | `Platform` `Isa/{Contracts,Portable,X86,Arm}` `Kernels` | `ICpuKernels` per ISA (portable `Vector<T>`, AVX2, AVX-512 VNNI `vpdpbusd`, NEON + DotProd), all taking weight rows as spans (mapped or managed). `Autotune` measures the candidates per format on a DRAM-sized working set with the real thread count, using a deterministic 10% margin. `CpuWorkerPool` is a persistent fork-join pool (atomic chunk counter, spin-then-sleep, protocol safe on weakly ordered CPUs) that replaces `Parallel.For`. `CpuTopology` counts the **physical** cores the process may use (affinity/cpusets on Linux, `GetLogicalProcessorInformationEx` on Windows, `hw.physicalcpu` on macOS). |
 | **Llama3.Backend.CUDA** | `Kernels` `Memory` | ILGPU kernels (`MatVecKernels`, `AttentionKernels`, `ElementwiseKernels`, `DeviceMath`), padded device layouts (`GpuLayout`), buffers/KV, weight streaming |
 | **Llama3.Runtime** | `Configuration` `Devices` `Planning` `Execution` `Generation` | `DeviceManager` (discovery), `MemoryManager` (estimate per component), `Scheduler` (placement plan), `ExecutionEngine` (materializes the plan), generation/chat, public API `Llama3.load` |
@@ -119,7 +120,7 @@ Llama3.CLI --> Llama3.Runtime --> Llama3.Backend.CPU   -+
   lane reads whole `uint32` words. `x` is staged in shared memory once per block, and warps walk the rows with a
   grid-stride loop. Q4_K reads its 3 scale words into registers and extracts only the 2 scale/min pairs it needs.
 
-## Numerical validation (215 tests, `dotnet test --solution Llama3.FSharp.slnx`)
+## Numerical validation (277 tests, `dotnet test --solution Llama3.FSharp.slnx`)
 
 - **Placements:** synthetic dense and MoE models (Q8_0/Q4_K) are compared with an independent float64 reference forward pass
   (`tests/Shared/ReferenceModel.fs`) under 9 placements: CPU, GPU, attention-GPU/FFN-CPU, the reverse, alternating layers, KV on host,
@@ -128,6 +129,18 @@ Llama3.CLI --> Llama3.Runtime --> Llama3.Backend.CPU   -+
   Llama 3.1 (interleaved RoPE + `rope_freqs`), Qwen2 (QKV bias + tied classifier), and 5-layer models whose streamed layers wrap around
   the two slots. `LLAMA3_SLOW_TESTS=1` adds an end-to-end Qwen3-30B-A3B test, and `LLAMA3_REQUIRE_ALL=1` turns missing GPUs or models
   into failures instead of skips.
+- **KV bookkeeping:** a simulated device stores, in every KV slot and state slot, the identity of exactly what produced it
+  (the whole token prefix, its namespace and extra key). Thousands of random operations (open, prefix hits, single and
+  batched steps with one copy replay, sample, fork, truncate, park and resume sessions, release) on small pools under
+  constant pressure, attention-only and hybrid, check after each operation that every sequence reads exactly its own KV
+  and state, that reference counts match an independent recount, that registered blocks are never written and never hold
+  spliced tokens, that no block is shared across namespaces or extra keys, that sessions stay within budget, that a
+  Reserve never trims a more urgent session and changes nothing when it fails, and that an Open or Fork only fails when no
+  yielding session holds a state slot. Deliberate bugs (copy-on-write skipping registered blocks, a prefix hit covering the
+  last token, namespaces ignored, the priority rule inverted, the budget disabled, the parent identity ignored, chain repair,
+  orphan eviction, the trimming order and credit, checkpoint release under pressure, the failure memo) are each
+  caught. An independent re-plan checks that every Reserve succeeds exactly when trimming session tails (up to the first block
+  a live sequence shares) can cover it.
 - **Loader:** a GGUF writer (`tests/Shared/GgufWriter.fs`) serializes synthetic dense and MoE models, with tokenizer and ChatML
   template, as single files and as 3-way splits. Loading through mmap and through buffered reads must yield byte-identical
   payloads and the reference logits. Malformed files (huge strings/arrays, bad alignment, unknown types, truncation, data
@@ -186,10 +199,11 @@ Llama3.CLI --> Llama3.Runtime --> Llama3.Backend.CPU   -+
 ## Structure
 
 ```
-src/Engine/    Llama3.Core (formats, model, device abstraction, transformer), Llama3.Runtime (planning, execution, generation)
+src/Engine/    Llama3.Core (formats, model, device abstraction, transformer), Llama3.Kv (paged KV bookkeeping),
+               Llama3.Runtime (planning, execution, generation)
 src/Backends/  Llama3.Backend.CPU, Llama3.Backend.CUDA
 src/Hosts/     Llama3.CLI (and the upcoming OpenAI-compatible server)
-tests/      CpuTests, CudaTests, NumericalParityTests (+ data/ with the NumPy reference), Shared/
+tests/      CpuTests, CudaTests, KvTests, NumericalParityTests (+ data/ with the NumPy reference), Shared/
 tools/      reference/qwen3_reference.py, test-arm64.sh (CPU suite + golden on linux-arm64 via qemu)
 models/     stories15M.bin + tokenizer.bin (llama2.c checkpoint used by the golden; GGUF models in ~/models or $LLAMA3_MODELS_DIR)
 ```
