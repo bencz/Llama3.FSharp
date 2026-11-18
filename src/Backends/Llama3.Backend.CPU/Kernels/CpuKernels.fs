@@ -35,7 +35,6 @@ module CpuKernels =
         | _ -> false
 
     /// Exact path: decode 256 elements at a time into scratch and dot with float activations.
-    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
     let dotDecoded (k: ICpuKernels) (dtype: GgmlType) (row: ReadOnlySpan<byte>) (x: ReadOnlySpan<float32>) (scratch: Span<float32>) =
         let bs = GgmlTypes.blockSize dtype
         let ts = GgmlTypes.typeSize dtype
@@ -50,7 +49,6 @@ module CpuKernels =
         acc
 
     /// bfloat16 * float32: a bf16 is the upper half of a float32, so widening is a 16-bit shift.
-    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
     let dotBF16 (row: ReadOnlySpan<byte>) (x: ReadOnlySpan<float32>) : float32 =
         let halves = MemoryMarshal.Cast<byte, uint16> row
         let n = x.Length
@@ -73,7 +71,6 @@ module CpuKernels =
 
     /// One output row, dispatched on the storage format. <paramref name="xq"/> = ValueNone selects
     /// the exact float path for quantized formats.
-    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
     let dotRow (k: ICpuKernels) (weight: HostTensor) (row: int) (x: ReadOnlySpan<float32>) (xq: QuantizedActivations voption) (scratch: Span<float32>) : float32 =
         let bytes = weight.RowSpan row
         let cols = weight.Columns
@@ -87,12 +84,23 @@ module CpuKernels =
             | ValueSome q, GgmlType.Q6_K -> k.DotQ6_K(bytes, cols / 256, q)
             | _ -> dotDecoded k dtype bytes (x.Slice(0, cols)) scratch
 
+    /// Weight row <paramref name="row"/> against <paramref name="count"/> (1 .. RowsPerDot)
+    /// quantized activation rows xq[first ..], into results[0 .. count - 1]: one multi-row integer
+    /// dot (weights unpacked once), bit-identical to the single-row dots.
+    let dotRowsQuantized (k: ICpuKernels) (weight: HostTensor) (row: int) (xq: QuantizedActivations[]) (first: int) (count: int) (results: Span<float32>) =
+        let bytes = weight.RowSpan row
+        let cols = weight.Columns
+        match weight.Type with
+        | GgmlType.Q8_0 -> k.DotQ8_0Rows(bytes, cols / 32, xq, first, count, results)
+        | GgmlType.Q4_K -> k.DotQ4_KRows(bytes, cols / 256, xq, first, count, results)
+        | GgmlType.Q6_K -> k.DotQ6_KRows(bytes, cols / 256, xq, first, count, results)
+        | other -> invalidArg (nameof weight) $"%A{other} has no integer multi-row dot"
+
     // ------------------------------------------------------------------------------------------
     // Element-wise / normalisation / positional kernels
     // ------------------------------------------------------------------------------------------
 
     /// o = w * (x / sqrt(mean(x^2) + eps)), same evaluation order as llama3.cu.
-    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
     let rmsNorm (k: ICpuKernels) (o: Span<float32>) (x: ReadOnlySpan<float32>) (w: ReadOnlySpan<float32>) (eps: float32) =
         let ss = k.DotF32(x, x) / float32 x.Length + eps
         let inv = 1.0f / MathF.Sqrt ss
@@ -109,7 +117,6 @@ module CpuKernels =
             i <- i + 1
 
     /// target += other
-    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
     let add (target: Span<float32>) (other: ReadOnlySpan<float32>) =
         let width = Vector<float32>.Count
         let mutable i = 0
@@ -123,14 +130,12 @@ module CpuKernels =
             i <- i + 1
 
     /// gate = silu(gate) * up
-    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
     let swiGlu (gate: Span<float32>) (up: ReadOnlySpan<float32>) =
         for i in 0 .. gate.Length - 1 do
             let v = gate.[i]
             gate.[i] <- v * (1.0f / (1.0f + MathF.Exp(-v))) * up.[i]
 
     /// In-place numerically stable softmax (normalised by division, as in llama3.cu).
-    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
     let softmax (x: Span<float32>) =
         let mutable maxVal = x.[0]
         for i in 1 .. x.Length - 1 do
@@ -144,7 +149,6 @@ module CpuKernels =
             x.[i] <- x.[i] / sum
 
     /// Rotates every head of <paramref name="v"/> by precomputed (cos, sin) pairs.
-    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
     let applyRope (v: Span<float32>) (heads: int) (headDim: int) (mode: RopeMode) (cos: ReadOnlySpan<float32>) (sin: ReadOnlySpan<float32>) =
         let half = headDim / 2
         for h in 0 .. heads - 1 do

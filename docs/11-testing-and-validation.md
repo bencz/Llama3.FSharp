@@ -61,7 +61,9 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   truncation, data past the end) must be rejected.
 - **Tokenizer:** byte-level BPE ids identical to `llama-tokenize` (accents, CJK, emoji, digits,
   contractions, special tokens); special-token markup in user text is never a control token.
-- **CPU kernels:** every ISA available on the machine against exact references, BF16 rows, the
+- **CPU kernels:** every ISA available on the machine against exact references; multi-row
+  integer dots equal to the single-row dots bit for bit for every ISA, format, row count and
+  offset; matrix products split over activation rows equal to the single-row dots; BF16 rows, the
   worker pool (thousands of back-to-back jobs, failure propagation), MoE routing with NaN logits.
 - **CPU paths against each other** (NumericalParityTests): on Qwen3-0.6B Q8_0 the GPU matches the
   exact CPU path within 1e-3 relative error at every position, and the integer path stays within the

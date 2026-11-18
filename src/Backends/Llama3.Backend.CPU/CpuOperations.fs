@@ -100,6 +100,14 @@ type internal Scratch private () =
     [<ThreadStatic; DefaultValue>]
     static val mutable private scores: float32[]
 
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private results: float32[]
+
+    /// Results of one multi-row dot.
+    static member Results() =
+        if isNull Scratch.results then Scratch.results <- Array.zeroCreate KernelGuards.RowsPerDot
+        Scratch.results
+
     /// Attention scores of one (row, head), grown geometrically (powers of two, from 1024) to the
     /// longest context seen by this thread, so a growing decode reallocates O(log n) times.
     static member Scores(length: int) =
@@ -144,8 +152,8 @@ type CpuBackend(options: CpuOptions) =
     /// with the worker count, so the threshold scales with it.
     let parallelThreshold = 32_768L * int64 threads
 
-    /// Quantized activations of one input row (grown on demand, reused).
-    let quantRows = List<QuantizedActivations>()
+    /// Quantized activations, one per input row of the current job (grown on demand, reused).
+    let mutable quantRows = Array.empty<QuantizedActivations>
     let chunks = List<RowChunk>()
     let mutable batchInputs = Array.empty<CpuBuffer>
     let mutable batchOutputs = Array.empty<CpuBuffer>
@@ -213,6 +221,17 @@ type CpuBackend(options: CpuOptions) =
             batchRows <- Array.zeroCreate n
             batchQuant <- Array.zeroCreate n
 
+    /// Activation rows per tile: quantized rows (int8 quants plus scales and sums) filling half the
+    /// L1 data cache, a multiple of RowsPerDot.
+    let activationTile (width: int) =
+        let rowBytes = int64 width + int64 width / 4L
+        let rows = int (CpuTopology.dataCaches.Value.L1 / 2L / rowBytes)
+        max KernelGuards.RowsPerDot (rows / KernelGuards.RowsPerDot * KernelGuards.RowsPerDot)
+
+    /// Weight rows per tile: half the L2.
+    let weightTileRows (tensor: HostTensor) =
+        max 1 (int (CpuTopology.dataCaches.Value.L2 / 2L / int64 tensor.RowBytes))
+
     /// Activation rows [First, Last) of the product against weight rows [Start, End): each weight
     /// row is read once for all those rows (it stays in cache), and every output is the same dot
     /// product a single row computes.
@@ -226,11 +245,39 @@ type CpuBackend(options: CpuOptions) =
         let xd = x.Data
         let od = o.Data
         let scratch = Span<float32>(Scratch.Get())
-        for r in c.Start .. c.End - 1 do
-            let row = w.FirstRow + r
-            for t in c.First .. c.Last - 1 do
-                let xq = if q >= 0 then ValueSome quantRows.[q + t] else ValueNone
-                od.[t * oCols + r] <- CpuKernels.dotRow kernels w.Tensor row (ReadOnlySpan<float32>(xd, t * xCols, xCols)) xq scratch
+        if q >= 0 then
+            // Integer path, tiled: a tile of activation rows sized for half the L1 data cache is
+            // swept by a tile of weight rows sized for half the L2, so both are read from cache;
+            // within a tile, groups of up to RowsPerDot activation rows share each weight row's
+            // unpacking. Every output is still the same dot product.
+            let results = Span<float32>(Scratch.Results())
+            let rowTile = activationTile xCols
+            let weightTile = weightTileRows w.Tensor
+            let mutable r0 = c.Start
+            while r0 < c.End do
+                let r1 = min c.End (r0 + weightTile)
+                let mutable t0 = c.First
+                while t0 < c.Last do
+                    let t1 = min c.Last (t0 + rowTile)
+                    for r in r0 .. r1 - 1 do
+                        let row = w.FirstRow + r
+                        let mutable t = t0
+                        while t < t1 do
+                            let count = min KernelGuards.RowsPerDot (t1 - t)
+                            if count = 1 then
+                                od.[t * oCols + r] <- CpuKernels.dotRow kernels w.Tensor row (ReadOnlySpan<float32>(xd, t * xCols, xCols)) (ValueSome quantRows.[q + t]) scratch
+                            else
+                                CpuKernels.dotRowsQuantized kernels w.Tensor row quantRows (q + t) count results
+                                for k in 0 .. count - 1 do
+                                    od.[(t + k) * oCols + r] <- results.[k]
+                            t <- t + count
+                    t0 <- t1
+                r0 <- r1
+        else
+            for r in c.Start .. c.End - 1 do
+                let row = w.FirstRow + r
+                for t in c.First .. c.Last - 1 do
+                    od.[t * oCols + r] <- CpuKernels.dotRow kernels w.Tensor row (ReadOnlySpan<float32>(xd, t * xCols, xCols)) ValueNone scratch
 
     let matMulJob = { new IChunkJob with member _.Execute i = runChunk chunks.[i] }
 
@@ -267,10 +314,14 @@ type CpuBackend(options: CpuOptions) =
                     if obj.ReferenceEquals(batchInputs.[j], x) && batchRows.[j] = rows && batchQuant.[j] >= 0 then batchQuant.[i] <- batchQuant.[j]
                     j <- j + 1
                 if batchQuant.[i] < 0 then
+                    if quantRows.Length < used + rows then
+                        let grown = Array.zeroCreate<QuantizedActivations> (max (used + rows) (2 * quantRows.Length))
+                        Array.blit quantRows 0 grown 0 quantRows.Length
+                        quantRows <- grown
                     for t in 0 .. rows - 1 do
                         let slot = used + t
-                        if quantRows.Count <= slot then quantRows.Add(QuantizedActivations(max width 4096))
-                        elif quantRows.[slot].Quants.Length < width then quantRows.[slot] <- QuantizedActivations(width)
+                        if isNull (box quantRows.[slot]) || quantRows.[slot].Quants.Length < width then
+                            quantRows.[slot] <- QuantizedActivations(max width 4096)
                         quantRows.[slot].Quantize(ReadOnlySpan<float32>(x.Data, t * width, width))
                     batchQuant.[i] <- used
                     used <- used + rows

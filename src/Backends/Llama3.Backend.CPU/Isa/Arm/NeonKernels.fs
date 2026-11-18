@@ -41,7 +41,6 @@ type NeonKernels() =
     static let q6Step (acc: Vector128<float32>) (q: Vector128<byte>) (x: Vector128<sbyte>) (factor: float32) =
         AdvSimd.FusedMultiplyAdd(acc, AdvSimd.ConvertToSingle(dot16 Vector128<int>.Zero (q.AsSByte()) x), Vector128.Create factor)
 
-    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
     static member Dot(a: ReadOnlySpan<float32>, b: ReadOnlySpan<float32>) : float32 =
         let n = a.Length
         let mutable i = 0
@@ -64,26 +63,61 @@ type NeonKernels() =
             i <- i + 1
         result
 
-    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
-    static member Q8_0(row: ReadOnlySpan<byte>, blocks: int, xq: QuantizedActivations) =
-        KernelGuards.check row blocks 34 32 xq
-        let xs = xq.Quants
-        let xd = xq.Scales
-        let mutable acc = Vector128<float32>.Zero
+    /// Q8_0 against up to four activation rows: the block's weight vectors are loaded once, then
+    /// every row runs exactly the operations a single row runs.
+    static member inline private Q8Core
+        (row: ReadOnlySpan<byte>, blocks: int, x0: QuantizedActivations, x1: QuantizedActivations,
+         x2: QuantizedActivations, x3: QuantizedActivations, count: int) =
+        let xq0 = x0.Quants
+        let xq1 = x1.Quants
+        let xq2 = x2.Quants
+        let xq3 = x3.Quants
+        let xd0 = x0.Scales
+        let xd1 = x1.Scales
+        let xd2 = x2.Scales
+        let xd3 = x3.Scales
+        let mutable a0 = Vector128<float32>.Zero
+        let mutable a1 = Vector128<float32>.Zero
+        let mutable a2 = Vector128<float32>.Zero
+        let mutable a3 = Vector128<float32>.Zero
         for b in 0 .. blocks - 1 do
             let o = b * 34
-            let isum = dot16 (dot16 Vector128<int>.Zero ((load row (o + 2)).AsSByte()) (loadS xs (b * 32))) ((load row (o + 18)).AsSByte()) (loadS xs (b * 32 + 16))
-            acc <- AdvSimd.FusedMultiplyAdd(acc, AdvSimd.ConvertToSingle isum, Vector128.Create(half row o * xd.[b]))
-        Vector128.Sum acc
+            let w0 = (load row (o + 2)).AsSByte()
+            let w1 = (load row (o + 18)).AsSByte()
+            let dw = half row o
+            a0 <- AdvSimd.FusedMultiplyAdd(a0, AdvSimd.ConvertToSingle(dot16 (dot16 Vector128<int>.Zero w0 (loadS xq0 (b * 32))) w1 (loadS xq0 (b * 32 + 16))), Vector128.Create(dw * xd0.[b]))
+            if count > 1 then
+                a1 <- AdvSimd.FusedMultiplyAdd(a1, AdvSimd.ConvertToSingle(dot16 (dot16 Vector128<int>.Zero w0 (loadS xq1 (b * 32))) w1 (loadS xq1 (b * 32 + 16))), Vector128.Create(dw * xd1.[b]))
+            if count > 2 then
+                a2 <- AdvSimd.FusedMultiplyAdd(a2, AdvSimd.ConvertToSingle(dot16 (dot16 Vector128<int>.Zero w0 (loadS xq2 (b * 32))) w1 (loadS xq2 (b * 32 + 16))), Vector128.Create(dw * xd2.[b]))
+            if count > 3 then
+                a3 <- AdvSimd.FusedMultiplyAdd(a3, AdvSimd.ConvertToSingle(dot16 (dot16 Vector128<int>.Zero w0 (loadS xq3 (b * 32))) w1 (loadS xq3 (b * 32 + 16))), Vector128.Create(dw * xd3.[b]))
+        struct (Vector128.Sum a0, Vector128.Sum a1, Vector128.Sum a2, Vector128.Sum a3)
 
-    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
-    static member Q4_K(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations) =
-        KernelGuards.check row superBlocks 144 256 xq
-        let xs = xq.Quants
-        let xd = xq.Scales
-        let sums = xq.Sums16
-        let mutable acc = Vector128<float32>.Zero
-        let mutable minCorrection = 0.0f
+    /// Q4_K against up to four rows: scales, mins and nibble planes are unpacked once.
+    static member inline private Q4Core
+        (row: ReadOnlySpan<byte>, superBlocks: int, x0: QuantizedActivations, x1: QuantizedActivations,
+         x2: QuantizedActivations, x3: QuantizedActivations, count: int) =
+        let xq0 = x0.Quants
+        let xq1 = x1.Quants
+        let xq2 = x2.Quants
+        let xq3 = x3.Quants
+        let xd0 = x0.Scales
+        let xd1 = x1.Scales
+        let xd2 = x2.Scales
+        let xd3 = x3.Scales
+        let sm16x0 = x0.Sums16
+        let sm16x1 = x1.Sums16
+        let sm16x2 = x2.Sums16
+        let sm16x3 = x3.Sums16
+        let mutable a0 = Vector128<float32>.Zero
+        let mutable a1 = Vector128<float32>.Zero
+        let mutable a2 = Vector128<float32>.Zero
+        let mutable a3 = Vector128<float32>.Zero
+        let mutable c0 = 0.0f
+        let mutable c1 = 0.0f
+        let mutable c2 = 0.0f
+        let mutable c3 = 0.0f
         for sb in 0 .. superBlocks - 1 do
             let o = sb * 144
             let d = half row o
@@ -94,27 +128,66 @@ type NeonKernels() =
                 let struct (sc1, m1) = Dequantize.scaleMinK4 (2 * p + 1) scaleBytes
                 let e = sb * 256 + p * 64
                 let blk = e / 32
-                minCorrection <-
-                    minCorrection
-                    + dmin * (float32 m0 * xd.[blk] * float32 (sums.[2 * blk] + sums.[2 * blk + 1])
-                              + float32 m1 * xd.[blk + 1] * float32 (sums.[2 * blk + 2] + sums.[2 * blk + 3]))
                 let v0 = load row (o + 16 + p * 32)
                 let v1 = load row (o + 32 + p * 32)
-                let lo = dot16 (dot16 Vector128<int>.Zero (AdvSimd.And(v0, mask0F).AsSByte()) (loadS xs e)) (AdvSimd.And(v1, mask0F).AsSByte()) (loadS xs (e + 16))
-                let hi = dot16 (dot16 Vector128<int>.Zero (AdvSimd.ShiftRightLogical(v0, 4uy).AsSByte()) (loadS xs (e + 32))) (AdvSimd.ShiftRightLogical(v1, 4uy).AsSByte()) (loadS xs (e + 48))
-                acc <- AdvSimd.FusedMultiplyAdd(acc, AdvSimd.ConvertToSingle lo, Vector128.Create(d * float32 sc0 * xd.[blk]))
-                acc <- AdvSimd.FusedMultiplyAdd(acc, AdvSimd.ConvertToSingle hi, Vector128.Create(d * float32 sc1 * xd.[blk + 1]))
-        Vector128.Sum acc - minCorrection
+                let l0 = AdvSimd.And(v0, mask0F).AsSByte()
+                let l1 = AdvSimd.And(v1, mask0F).AsSByte()
+                let h0 = AdvSimd.ShiftRightLogical(v0, 4uy).AsSByte()
+                let h1 = AdvSimd.ShiftRightLogical(v1, 4uy).AsSByte()
+                c0 <-
+                    c0
+                    + dmin * (float32 m0 * xd0.[blk] * float32 (sm16x0.[2 * blk] + sm16x0.[2 * blk + 1])
+                              + float32 m1 * xd0.[blk + 1] * float32 (sm16x0.[2 * blk + 2] + sm16x0.[2 * blk + 3]))
+                a0 <- AdvSimd.FusedMultiplyAdd(a0, AdvSimd.ConvertToSingle(dot16 (dot16 Vector128<int>.Zero l0 (loadS xq0 e)) l1 (loadS xq0 (e + 16))), Vector128.Create(d * float32 sc0 * xd0.[blk]))
+                a0 <- AdvSimd.FusedMultiplyAdd(a0, AdvSimd.ConvertToSingle(dot16 (dot16 Vector128<int>.Zero h0 (loadS xq0 (e + 32))) h1 (loadS xq0 (e + 48))), Vector128.Create(d * float32 sc1 * xd0.[blk + 1]))
+                if count > 1 then
+                    c1 <-
+                        c1
+                        + dmin * (float32 m0 * xd1.[blk] * float32 (sm16x1.[2 * blk] + sm16x1.[2 * blk + 1])
+                                  + float32 m1 * xd1.[blk + 1] * float32 (sm16x1.[2 * blk + 2] + sm16x1.[2 * blk + 3]))
+                    a1 <- AdvSimd.FusedMultiplyAdd(a1, AdvSimd.ConvertToSingle(dot16 (dot16 Vector128<int>.Zero l0 (loadS xq1 e)) l1 (loadS xq1 (e + 16))), Vector128.Create(d * float32 sc0 * xd1.[blk]))
+                    a1 <- AdvSimd.FusedMultiplyAdd(a1, AdvSimd.ConvertToSingle(dot16 (dot16 Vector128<int>.Zero h0 (loadS xq1 (e + 32))) h1 (loadS xq1 (e + 48))), Vector128.Create(d * float32 sc1 * xd1.[blk + 1]))
+                if count > 2 then
+                    c2 <-
+                        c2
+                        + dmin * (float32 m0 * xd2.[blk] * float32 (sm16x2.[2 * blk] + sm16x2.[2 * blk + 1])
+                                  + float32 m1 * xd2.[blk + 1] * float32 (sm16x2.[2 * blk + 2] + sm16x2.[2 * blk + 3]))
+                    a2 <- AdvSimd.FusedMultiplyAdd(a2, AdvSimd.ConvertToSingle(dot16 (dot16 Vector128<int>.Zero l0 (loadS xq2 e)) l1 (loadS xq2 (e + 16))), Vector128.Create(d * float32 sc0 * xd2.[blk]))
+                    a2 <- AdvSimd.FusedMultiplyAdd(a2, AdvSimd.ConvertToSingle(dot16 (dot16 Vector128<int>.Zero h0 (loadS xq2 (e + 32))) h1 (loadS xq2 (e + 48))), Vector128.Create(d * float32 sc1 * xd2.[blk + 1]))
+                if count > 3 then
+                    c3 <-
+                        c3
+                        + dmin * (float32 m0 * xd3.[blk] * float32 (sm16x3.[2 * blk] + sm16x3.[2 * blk + 1])
+                                  + float32 m1 * xd3.[blk + 1] * float32 (sm16x3.[2 * blk + 2] + sm16x3.[2 * blk + 3]))
+                    a3 <- AdvSimd.FusedMultiplyAdd(a3, AdvSimd.ConvertToSingle(dot16 (dot16 Vector128<int>.Zero l0 (loadS xq3 e)) l1 (loadS xq3 (e + 16))), Vector128.Create(d * float32 sc0 * xd3.[blk]))
+                    a3 <- AdvSimd.FusedMultiplyAdd(a3, AdvSimd.ConvertToSingle(dot16 (dot16 Vector128<int>.Zero h0 (loadS xq3 (e + 32))) h1 (loadS xq3 (e + 48))), Vector128.Create(d * float32 sc1 * xd3.[blk + 1]))
+        struct (Vector128.Sum a0 - c0, Vector128.Sum a1 - c1, Vector128.Sum a2 - c2, Vector128.Sum a3 - c3)
 
-    /// Each 16-byte vector is exactly one Q6_K scale group, so scales apply as an int multiply-add.
-    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
-    static member Q6_K(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations) =
-        KernelGuards.check row superBlocks 210 256 xq
-        let xs = xq.Quants
-        let xd = xq.Scales
-        let sums = xq.Sums16
-        let mutable acc = Vector128<float32>.Zero
-        let mutable correction = 0.0f
+    /// Q6_K against up to four rows. Each 16-byte vector is exactly one Q6_K scale group, so scales
+    /// apply as an int multiply-add; planes are built once for all rows.
+    static member inline private Q6Core
+        (row: ReadOnlySpan<byte>, superBlocks: int, x0: QuantizedActivations, x1: QuantizedActivations,
+         x2: QuantizedActivations, x3: QuantizedActivations, count: int) =
+        let xq0 = x0.Quants
+        let xq1 = x1.Quants
+        let xq2 = x2.Quants
+        let xq3 = x3.Quants
+        let xd0 = x0.Scales
+        let xd1 = x1.Scales
+        let xd2 = x2.Scales
+        let xd3 = x3.Scales
+        let sm16x0 = x0.Sums16
+        let sm16x1 = x1.Sums16
+        let sm16x2 = x2.Sums16
+        let sm16x3 = x3.Sums16
+        let mutable a0 = Vector128<float32>.Zero
+        let mutable a1 = Vector128<float32>.Zero
+        let mutable a2 = Vector128<float32>.Zero
+        let mutable a3 = Vector128<float32>.Zero
+        let mutable c0 = 0.0f
+        let mutable c1 = 0.0f
+        let mutable c2 = 0.0f
+        let mutable c3 = 0.0f
         for sb in 0 .. superBlocks - 1 do
             let o = sb * 210
             let d = half row (o + 208)
@@ -132,21 +205,114 @@ type NeonKernels() =
                     let q1 = AdvSimd.Or(AdvSimd.And(ql1, mask0F), AdvSimd.And(AdvSimd.ShiftLeftLogical(qh, 2uy), mask30))
                     let q2 = AdvSimd.Or(AdvSimd.ShiftRightLogical(ql0, 4uy), AdvSimd.And(qh, mask30))
                     let q3 = AdvSimd.Or(AdvSimd.ShiftRightLogical(ql1, 4uy), AdvSimd.And(AdvSimd.ShiftRightLogical(qh, 2uy), mask30))
-                    // Unrolled by hand: a local helper would capture the row span (illegal) or allocate.
                     let e0 = eBase + h
-                    let f0 = d * xd.[e0 / 32] * float32 (int (sbyte row.[scOff + half16]))
-                    let f1 = d * xd.[(e0 + 32) / 32] * float32 (int (sbyte row.[scOff + 2 + half16]))
-                    let f2 = d * xd.[(e0 + 64) / 32] * float32 (int (sbyte row.[scOff + 4 + half16]))
-                    let f3 = d * xd.[(e0 + 96) / 32] * float32 (int (sbyte row.[scOff + 6 + half16]))
-                    acc <- q6Step acc q0 (loadS xs e0) f0
-                    acc <- q6Step acc q1 (loadS xs (e0 + 32)) f1
-                    acc <- q6Step acc q2 (loadS xs (e0 + 64)) f2
-                    acc <- q6Step acc q3 (loadS xs (e0 + 96)) f3
-                    correction <-
-                        correction
-                        + 32.0f * (f0 * float32 sums.[e0 / 16] + f1 * float32 sums.[(e0 + 32) / 16]
-                                   + f2 * float32 sums.[(e0 + 64) / 16] + f3 * float32 sums.[(e0 + 96) / 16])
-        Vector128.Sum acc - correction
+                    let s0 = float32 (int (sbyte row.[scOff + half16]))
+                    let s1 = float32 (int (sbyte row.[scOff + 2 + half16]))
+                    let s2 = float32 (int (sbyte row.[scOff + 4 + half16]))
+                    let s3 = float32 (int (sbyte row.[scOff + 6 + half16]))
+                    let f0 = d * xd0.[e0 / 32] * s0
+                    let f1 = d * xd0.[(e0 + 32) / 32] * s1
+                    let f2 = d * xd0.[(e0 + 64) / 32] * s2
+                    let f3 = d * xd0.[(e0 + 96) / 32] * s3
+                    a0 <- q6Step a0 q0 (loadS xq0 e0) f0
+                    a0 <- q6Step a0 q1 (loadS xq0 (e0 + 32)) f1
+                    a0 <- q6Step a0 q2 (loadS xq0 (e0 + 64)) f2
+                    a0 <- q6Step a0 q3 (loadS xq0 (e0 + 96)) f3
+                    c0 <-
+                        c0
+                        + 32.0f * (f0 * float32 sm16x0.[e0 / 16] + f1 * float32 sm16x0.[(e0 + 32) / 16]
+                                   + f2 * float32 sm16x0.[(e0 + 64) / 16] + f3 * float32 sm16x0.[(e0 + 96) / 16])
+                    if count > 1 then
+                        let f0 = d * xd1.[e0 / 32] * s0
+                        let f1 = d * xd1.[(e0 + 32) / 32] * s1
+                        let f2 = d * xd1.[(e0 + 64) / 32] * s2
+                        let f3 = d * xd1.[(e0 + 96) / 32] * s3
+                        a1 <- q6Step a1 q0 (loadS xq1 e0) f0
+                        a1 <- q6Step a1 q1 (loadS xq1 (e0 + 32)) f1
+                        a1 <- q6Step a1 q2 (loadS xq1 (e0 + 64)) f2
+                        a1 <- q6Step a1 q3 (loadS xq1 (e0 + 96)) f3
+                        c1 <-
+                            c1
+                            + 32.0f * (f0 * float32 sm16x1.[e0 / 16] + f1 * float32 sm16x1.[(e0 + 32) / 16]
+                                       + f2 * float32 sm16x1.[(e0 + 64) / 16] + f3 * float32 sm16x1.[(e0 + 96) / 16])
+                    if count > 2 then
+                        let f0 = d * xd2.[e0 / 32] * s0
+                        let f1 = d * xd2.[(e0 + 32) / 32] * s1
+                        let f2 = d * xd2.[(e0 + 64) / 32] * s2
+                        let f3 = d * xd2.[(e0 + 96) / 32] * s3
+                        a2 <- q6Step a2 q0 (loadS xq2 e0) f0
+                        a2 <- q6Step a2 q1 (loadS xq2 (e0 + 32)) f1
+                        a2 <- q6Step a2 q2 (loadS xq2 (e0 + 64)) f2
+                        a2 <- q6Step a2 q3 (loadS xq2 (e0 + 96)) f3
+                        c2 <-
+                            c2
+                            + 32.0f * (f0 * float32 sm16x2.[e0 / 16] + f1 * float32 sm16x2.[(e0 + 32) / 16]
+                                       + f2 * float32 sm16x2.[(e0 + 64) / 16] + f3 * float32 sm16x2.[(e0 + 96) / 16])
+                    if count > 3 then
+                        let f0 = d * xd3.[e0 / 32] * s0
+                        let f1 = d * xd3.[(e0 + 32) / 32] * s1
+                        let f2 = d * xd3.[(e0 + 64) / 32] * s2
+                        let f3 = d * xd3.[(e0 + 96) / 32] * s3
+                        a3 <- q6Step a3 q0 (loadS xq3 e0) f0
+                        a3 <- q6Step a3 q1 (loadS xq3 (e0 + 32)) f1
+                        a3 <- q6Step a3 q2 (loadS xq3 (e0 + 64)) f2
+                        a3 <- q6Step a3 q3 (loadS xq3 (e0 + 96)) f3
+                        c3 <-
+                            c3
+                            + 32.0f * (f0 * float32 sm16x3.[e0 / 16] + f1 * float32 sm16x3.[(e0 + 32) / 16]
+                                       + f2 * float32 sm16x3.[(e0 + 64) / 16] + f3 * float32 sm16x3.[(e0 + 96) / 16])
+        struct (Vector128.Sum a0 - c0, Vector128.Sum a1 - c1, Vector128.Sum a2 - c2, Vector128.Sum a3 - c3)
+
+    static member Q8_0(row: ReadOnlySpan<byte>, blocks: int, xq: QuantizedActivations) =
+        KernelGuards.check row blocks 34 32 xq
+        let struct (r, _, _, _) = NeonKernels.Q8Core(row, blocks, xq, xq, xq, xq, 1)
+        r
+
+    static member Q4_K(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations) =
+        KernelGuards.check row superBlocks 144 256 xq
+        let struct (r, _, _, _) = NeonKernels.Q4Core(row, superBlocks, xq, xq, xq, xq, 1)
+        r
+
+    static member Q6_K(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations) =
+        KernelGuards.check row superBlocks 210 256 xq
+        let struct (r, _, _, _) = NeonKernels.Q6Core(row, superBlocks, xq, xq, xq, xq, 1)
+        r
+
+    static member Q8_0Rows(row: ReadOnlySpan<byte>, blocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
+        let struct (x0, x1, x2, x3) = KernelGuards.rows row blocks 34 32 xq first count results
+        // One instance per row count: each is the shared body with a constant count, so no
+        // per-row branch remains in the hot loop.
+        let struct (r0, r1, r2, r3) =
+            match count with
+            | 4 -> NeonKernels.Q8Core(row, blocks, x0, x1, x2, x3, 4)
+            | 3 -> NeonKernels.Q8Core(row, blocks, x0, x1, x2, x3, 3)
+            | 2 -> NeonKernels.Q8Core(row, blocks, x0, x1, x2, x3, 2)
+            | _ -> NeonKernels.Q8Core(row, blocks, x0, x1, x2, x3, 1)
+        KernelGuards.store results count r0 r1 r2 r3
+
+    static member Q4_KRows(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
+        let struct (x0, x1, x2, x3) = KernelGuards.rows row superBlocks 144 256 xq first count results
+        // One instance per row count: each is the shared body with a constant count, so no
+        // per-row branch remains in the hot loop.
+        let struct (r0, r1, r2, r3) =
+            match count with
+            | 4 -> NeonKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 4)
+            | 3 -> NeonKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 3)
+            | 2 -> NeonKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 2)
+            | _ -> NeonKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 1)
+        KernelGuards.store results count r0 r1 r2 r3
+
+    static member Q6_KRows(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
+        let struct (x0, x1, x2, x3) = KernelGuards.rows row superBlocks 210 256 xq first count results
+        // One instance per row count: each is the shared body with a constant count, so no
+        // per-row branch remains in the hot loop.
+        let struct (r0, r1, r2, r3) =
+            match count with
+            | 4 -> NeonKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 4)
+            | 3 -> NeonKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 3)
+            | 2 -> NeonKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 2)
+            | _ -> NeonKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 1)
+        KernelGuards.store results count r0 r1 r2 r3
 
     interface ICpuKernels with
         member _.Isa = ArmNeon
@@ -156,3 +322,6 @@ type NeonKernels() =
         member _.DotQ8_0(row, blocks, xq) = NeonKernels.Q8_0(row, blocks, xq)
         member _.DotQ4_K(row, superBlocks, xq) = NeonKernels.Q4_K(row, superBlocks, xq)
         member _.DotQ6_K(row, superBlocks, xq) = NeonKernels.Q6_K(row, superBlocks, xq)
+        member _.DotQ8_0Rows(row, blocks, xq, first, count, results) = NeonKernels.Q8_0Rows(row, blocks, xq, first, count, results)
+        member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = NeonKernels.Q4_KRows(row, superBlocks, xq, first, count, results)
+        member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = NeonKernels.Q6_KRows(row, superBlocks, xq, first, count, results)

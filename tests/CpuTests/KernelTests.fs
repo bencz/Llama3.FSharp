@@ -173,11 +173,14 @@ let ``matrix products split over activation rows equal the single-row dots`` (qu
     let rng = Random 41
     use backend = new CpuBackend({ Threads = 4; QuantizedActivations = quantized; Isa = None })
     let b = backend :> IComputeBackend
-    let rows = 64
-    let narrow = randomTensor rng GgmlType.Q8_0 8 512
-    let wide = randomTensor rng GgmlType.Q8_0 1024 512
-    let x = randomVector rng (rows * 512)
-    use xb = b.Allocate(rows, 512)
+    // 63 rows: groups of 1 to 3 rows at tile ends. The wide product (16384 columns) gets weight
+    // tiles smaller than its chunks on any realistic L2, so the tile loops run too.
+    let rows = 63
+    let cols = 16384
+    let narrow = randomTensor rng GgmlType.Q8_0 8 cols
+    let wide = randomTensor rng GgmlType.Q8_0 256 cols
+    let x = randomVector rng (rows * cols)
+    use xb = b.Allocate(rows, cols)
     b.Upload(x, xb, rows)
     use narrowW = b.LoadWeight narrow
     use wideW = b.LoadWeight wide
@@ -187,10 +190,10 @@ let ``matrix products split over activation rows equal the single-row dots`` (qu
         Array.init (rows * w.Rows) (fun i ->
             let t = i / w.Rows
             let r = i % w.Rows
-            let row = ReadOnlySpan<float32>(x, t * 512, 512)
+            let row = ReadOnlySpan<float32>(x, t * cols, cols)
             let xq =
                 if quantized then
-                    let q = QuantizedActivations(512)
+                    let q = QuantizedActivations(cols)
                     q.Quantize row
                     ValueSome q
                 else ValueNone
@@ -201,11 +204,52 @@ let ``matrix products split over activation rows equal the single-row dots`` (qu
     b.Download(alone, aloneOut, rows)
     Assert.True((expected narrow = aloneOut), "narrow product alone")
     use n2 = b.Allocate(rows, 8)
-    use w2 = b.Allocate(rows, 1024)
+    use w2 = b.Allocate(rows, 256)
     b.MatMulBatch([| xb; xb |], [| n2; w2 |], [| rows; rows |], [| narrowW; wideW |])
     let narrowOut = Array.zeroCreate<float32> (rows * 8)
-    let wideOut = Array.zeroCreate<float32> (rows * 1024)
+    let wideOut = Array.zeroCreate<float32> (rows * 256)
     b.Download(n2, narrowOut, rows)
     b.Download(w2, wideOut, rows)
     Assert.True((expected narrow = narrowOut), "narrow product in a batch")
     Assert.True((expected wide = wideOut), "wide product in a batch")
+
+/// Every ISA, format and row count: a multi-row integer dot equals the single-row dot of each of
+/// its rows bit for bit (both are the same code), over rows with several blocks and super-blocks.
+[<Fact>]
+let ``multi-row integer dots equal the single-row dots on every ISA`` () =
+    let rng = Random 77
+    for k in CpuKernels.available () do
+        // Q8_0 with an odd block count (33) reaches the AVX-512 tail.
+        for dtype, cols in [ GgmlType.Q8_0, 1056; GgmlType.Q4_K, 1024; GgmlType.Q6_K, 1024 ] do
+            let xs =
+                Array.init KernelGuards.RowsPerDot (fun _ ->
+                    let q = QuantizedActivations(cols)
+                    q.Quantize(ReadOnlySpan(randomVector rng cols))
+                    q)
+            let w = randomTensor rng dtype 3 cols
+            for r in 0 .. w.Rows - 1 do
+                let row = w.RowSpan r
+                let expected = Array.zeroCreate<float32> xs.Length
+                for i in 0 .. xs.Length - 1 do
+                    expected.[i] <-
+                        match dtype with
+                        | GgmlType.Q8_0 -> k.DotQ8_0(row, cols / 32, xs.[i])
+                        | GgmlType.Q4_K -> k.DotQ4_K(row, cols / 256, xs.[i])
+                        | _ -> k.DotQ6_K(row, cols / 256, xs.[i])
+                for count in 1 .. KernelGuards.RowsPerDot do
+                    for first in 0 .. KernelGuards.RowsPerDot - count do
+                        let results = Array.zeroCreate<float32> count
+                        match dtype with
+                        | GgmlType.Q8_0 -> k.DotQ8_0Rows(row, cols / 32, xs, first, count, Span results)
+                        | GgmlType.Q4_K -> k.DotQ4_KRows(row, cols / 256, xs, first, count, Span results)
+                        | _ -> k.DotQ6_KRows(row, cols / 256, xs, first, count, Span results)
+                        Assert.True((results = expected.[first .. first + count - 1]), $"%A{k.Isa} %A{dtype} row %d{r}: %d{count} rows from %d{first}")
+
+[<Fact>]
+let ``CPU lists and cache sizes from sysfs parse, and the machine reports usable sizes`` () =
+    Assert.Equal<Set<int>>(set [ 0; 1; 2; 3; 8; 10; 11 ], CpuTopology.parseCpuList "0-3,8,10-11\n")
+    Assert.Equal(48L * 1024L, CpuTopology.parseCacheSize "48K\n")
+    Assert.Equal(2L * 1024L * 1024L, CpuTopology.parseCacheSize "2M")
+    Assert.Equal(4096L, CpuTopology.parseCacheSize "4096")
+    let caches = CpuTopology.dataCaches.Value
+    Assert.True(caches.L1 > 0L && caches.L2 >= caches.L1, $"L1 %d{caches.L1}, L2 %d{caches.L2}")

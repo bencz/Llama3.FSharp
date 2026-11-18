@@ -17,6 +17,9 @@ module CpuTopology =
         [<DllImport("libc", EntryPoint = "sysctlbyname", SetLastError = true)>]
         extern int sysctlbyname(string name, int& value, unativeint& size, nativeint newValue, unativeint newSize)
 
+        [<DllImport("libc", EntryPoint = "sysctlbyname", SetLastError = true)>]
+        extern int sysctlbyname64(string name, int64& value, unativeint& size, nativeint newValue, unativeint newSize)
+
     /// Parses a Linux CPU list such as "0-7,16-23".
     let parseCpuList (text: string) : Set<int> =
         text.Trim().Split(',', StringSplitOptions.RemoveEmptyEntries)
@@ -95,3 +98,89 @@ module CpuTopology =
                  | :? IOException | :? UnauthorizedAccessException | :? FormatException
                  | :? DllNotFoundException | :? EntryPointNotFoundException -> None
              max 1 (min logical (defaultArg physical logical)))
+
+    /// Per-core data cache sizes in bytes.
+    [<Struct>]
+    type DataCaches = { L1: int64; L2: int64 }
+
+    /// Sizes assumed when the OS does not report its caches (no larger than the caches of typical
+    /// current cores, so tiles built from them usually still fit).
+    let private fallbackCaches = { L1 = 32L * 1024L; L2 = 256L * 1024L }
+
+    /// Linux sysfs size strings: "48K", "1280K", "2M".
+    let parseCacheSize (text: string) =
+        let t = text.Trim()
+        if t.EndsWith 'K' then int64 (t.TrimEnd 'K') * 1024L
+        elif t.EndsWith 'M' then int64 (t.TrimEnd 'M') * 1024L * 1024L
+        else int64 t
+
+    /// Linux: the level 1 data and level 2 caches of CPU 0 (data or unified).
+    let private linuxCaches () =
+        let root = "/sys/devices/system/cpu/cpu0/cache"
+        if not (Directory.Exists root) then None
+        else
+            let caches =
+                Directory.EnumerateDirectories(root, "index*")
+                |> Seq.choose (fun d ->
+                    let read (f: string) =
+                        let path = Path.Combine(d, f)
+                        if File.Exists path then Some((File.ReadAllText path).Trim()) else None
+                    match read "level", read "type", read "size" with
+                    | Some level, Some kind, Some size when kind <> "Instruction" ->
+                        let bytes = parseCacheSize size
+                        if bytes > 0L then Some(int level, bytes) else None
+                    | _ -> None)
+                |> List.ofSeq
+            let level n = caches |> List.tryPick (fun (l, size) -> if l = n then Some size else None)
+            match level 1, level 2 with
+            | Some l1, Some l2 -> Some { L1 = l1; L2 = l2 }
+            | _ -> None
+
+    /// Windows: RelationCache records (level at offset 8, size at 12, type at 16: 1 = instruction).
+    let private windowsCaches () =
+        let mutable length = 0u
+        Native.GetLogicalProcessorInformationEx(2, null, &length) |> ignore
+        if length = 0u then None
+        else
+            let buffer = Array.zeroCreate<byte> (int length)
+            if not (Native.GetLogicalProcessorInformationEx(2, buffer, &length)) then None
+            else
+                let mutable offset = 0
+                let mutable l1 = 0L
+                let mutable l2 = 0L
+                while offset + 20 <= int length do
+                    let relationship = BitConverter.ToInt32(buffer, offset)
+                    let size = BitConverter.ToInt32(buffer, offset + 4)
+                    if relationship = 2 then
+                        let level = int buffer.[offset + 8]
+                        let bytes = int64 (BitConverter.ToUInt32(buffer, offset + 12))
+                        let kind = BitConverter.ToInt32(buffer, offset + 16)
+                        if kind <> 1 then
+                            if level = 1 && l1 = 0L then l1 <- bytes
+                            elif level = 2 && l2 = 0L then l2 <- bytes
+                    offset <- offset + max size 8
+                if l1 > 0L && l2 > 0L then Some { L1 = l1; L2 = l2 } else None
+
+    /// macOS: hw.l1dcachesize and hw.l2cachesize.
+    let private macCaches () =
+        let read (name: string) =
+            let mutable value = 0L
+            let mutable size = unativeint sizeof<int64>
+            if Native.sysctlbyname64 (name, &value, &size, 0n, 0un) = 0 && value > 0L then Some value else None
+        match read "hw.l1dcachesize", read "hw.l2cachesize" with
+        | Some l1, Some l2 -> Some { L1 = l1; L2 = l2 }
+        | _ -> None
+
+    /// The data caches of one core, as the OS reports them (conservative sizes otherwise).
+    let dataCaches =
+        lazy
+            (let reported =
+                try
+                    if OperatingSystem.IsLinux() then linuxCaches ()
+                    elif OperatingSystem.IsWindows() then windowsCaches ()
+                    elif OperatingSystem.IsMacOS() then macCaches ()
+                    else None
+                with
+                | :? IOException | :? UnauthorizedAccessException | :? FormatException | :? OverflowException
+                | :? DllNotFoundException | :? EntryPointNotFoundException -> None
+             defaultArg reported fallbackCaches)

@@ -25,7 +25,6 @@ type QuantizedActivations(capacity: int) =
     member _.ScaledSums16 = scaledSums16
     member _.Length = length
 
-    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
     member _.Quantize(x: ReadOnlySpan<float32>) =
         if x.Length % 32 <> 0 || x.Length > capacity then
             invalidArg (nameof x) $"Cannot quantize %d{x.Length} activations (capacity %d{capacity}, block 32)"
@@ -63,3 +62,28 @@ module KernelGuards =
     let check (row: ReadOnlySpan<byte>) (blocks: int) (blockBytes: int) (blockElements: int) (xq: QuantizedActivations) =
         if blocks < 0 || row.Length < blocks * blockBytes || xq.Length < blocks * blockElements then
             raise (ArgumentException $"Kernel arguments too short: %d{blocks} blocks need %d{blocks * blockBytes} weight bytes (got %d{row.Length}) and %d{blocks * blockElements} activations (got %d{xq.Length})")
+
+    /// Activation rows per multi-row dot (the kernels keep one accumulator set per row).
+    [<Literal>]
+    let RowsPerDot = 4
+
+    /// Validates a multi-row dot over rows xq[first .. first + count - 1] (count in 1 .. RowsPerDot)
+    /// and returns them; unused slots repeat the first row and are never read by the kernels.
+    let rows (row: ReadOnlySpan<byte>) (blocks: int) (blockBytes: int) (blockElements: int) (xq: QuantizedActivations[]) (first: int) (count: int) (results: Span<float32>) =
+        if count < 1 || count > RowsPerDot then raise (ArgumentOutOfRangeException(nameof count, count, $"A multi-row dot takes 1 to %d{RowsPerDot} rows"))
+        if first < 0 || first > xq.Length - count then raise (ArgumentOutOfRangeException(nameof first, first, "Rows outside the activation array"))
+        if results.Length < count then raise (ArgumentException "Fewer result slots than rows")
+        for k in 0 .. count - 1 do
+            check row blocks blockBytes blockElements xq.[first + k]
+        let x0 = xq.[first]
+        struct (x0,
+                (if count > 1 then xq.[first + 1] else x0),
+                (if count > 2 then xq.[first + 2] else x0),
+                (if count > 3 then xq.[first + 3] else x0))
+
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    let store (results: Span<float32>) (count: int) (r0: float32) (r1: float32) (r2: float32) (r3: float32) =
+        results.[0] <- r0
+        if count > 1 then results.[1] <- r1
+        if count > 2 then results.[2] <- r2
+        if count > 3 then results.[3] <- r3

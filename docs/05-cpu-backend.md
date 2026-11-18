@@ -22,10 +22,19 @@ anywhere), `X86Avx2` (AVX2 and FMA; AVX-512F widens the float path when present)
 `CpuFeatures.isSupported` checks each at run time; `CpuFeatures.describe` lists the detected
 features (AVX2, FMA, AVX-512 F/BW, VNNI variants, AVX10, NEON, DotProd).
 
-`ICpuKernels` holds only the hot loops: `DotF32`, `Axpy`, `DotQ8_0`, `DotQ4_K`, `DotQ6_K`. The
-quantized dots take one weight row as a span of raw ggml blocks (managed or memory-mapped) and
-validate the row and activation lengths before any unchecked vector load (`KernelGuards.check`).
+`ICpuKernels` holds only the hot loops: `DotF32`, `Axpy`, `DotQ8_0`, `DotQ4_K`, `DotQ6_K`, and
+the multi-row integer dots `DotQ8_0Rows`, `DotQ4_KRows`, `DotQ6_KRows`. The quantized dots take
+one weight row as a span of raw ggml blocks (managed or memory-mapped) and validate the row and
+activation lengths before any unchecked vector load (`KernelGuards.check`, `KernelGuards.rows`).
 Everything else in the backend is written once on top of this interface.
+
+A multi-row dot takes one weight row against up to `KernelGuards.RowsPerDot` (4) quantized
+activation rows: the weights are loaded and unpacked (nibbles, 6-bit planes, scales, mins) once,
+and each row keeps its own accumulators. Each format of each ISA has one `inline` core
+parameterized by the row count; the single-row dot is that core with the constant 1 and the
+multi-row dot dispatches to the instances with 2, 3 and 4, so a row computes the same bits alone
+or in a group, by construction. The autotuned kernels route a format's single-row and multi-row
+dots to the same implementation.
 
 ## 3. Quantized activations
 
@@ -77,6 +86,11 @@ gain nothing from SMT siblings, which share vector units. Linux counts distinct
 Windows counts `RelationProcessorCore` records; macOS reads `hw.physicalcpu`. The result never
 exceeds `Environment.ProcessorCount`.
 
+`CpuTopology.dataCaches` gives the per-core level 1 data and level 2 cache sizes that size the
+matrix tiles: Linux reads `/sys/devices/system/cpu/cpu0/cache` (data or unified caches), Windows
+the `RelationCache` records, macOS `hw.l1dcachesize` and `hw.l2cachesize`. When the OS reports
+none, 32 KiB and 256 KiB are assumed (no larger than typical current cores).
+
 ## 7. The backend (`CpuOperations.fs`)
 
 - `CpuOptions`: `Threads` (0 = physical cores), `QuantizedActivations` (default true), `Isa`
@@ -84,10 +98,13 @@ exceeds `Environment.ProcessorCount`.
 - Weights stay in the host tensor (zero copy, possibly memory-mapped); `CpuWeight` covers a row
   range, which is how MoE experts are sliced.
 - Activations are `CpuBuffer`s (rows x columns, row-major); index buffers are int arrays.
-- Matrix products over T rows: each chunk of weight rows is applied to every activation row of the
-  product before moving on, so a weight row is read from memory once per step and stays in cache
-  for the step's rows; every output is the same dot product a single row computes. Each distinct
-  input (by reference and row count) is quantized once per row. Jobs below a size threshold
+- Matrix products over T rows: a chunk of weight rows is applied to its activation rows in cache
+  tiles (activation rows filling half the L1 data cache, weight rows filling half the L2, both
+  from `CpuTopology.dataCaches`), and within a tile the integer path runs groups of up to four
+  activation rows per weight row through the multi-row dots. A weight row is therefore read from
+  memory once per step and unpacked once per group, and every output is the same dot product a
+  single row computes. Each distinct input (by reference and row count) is quantized once per
+  row. Jobs below a size threshold
   proportional to the thread count run on the calling thread; larger ones are split into about four
   chunks per thread, balanced across all products of a batch: over weight rows (never under 8 per
   chunk) and, for narrow weights that give fewer chunks than their share, over activation rows

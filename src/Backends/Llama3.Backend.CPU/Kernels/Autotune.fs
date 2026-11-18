@@ -20,6 +20,11 @@ type TunedKernels(f32: ICpuKernels, q8_0: ICpuKernels, q4_K: ICpuKernels, q6_K: 
         member _.DotQ8_0(row, blocks, xq) = q8_0.DotQ8_0(row, blocks, xq)
         member _.DotQ4_K(row, superBlocks, xq) = q4_K.DotQ4_K(row, superBlocks, xq)
         member _.DotQ6_K(row, superBlocks, xq) = q6_K.DotQ6_K(row, superBlocks, xq)
+        // Multi-row dots use the same implementation as the single-row dot of their format, so a
+        // row computes the same bits alone or in a batch.
+        member _.DotQ8_0Rows(row, blocks, xq, first, count, results) = q8_0.DotQ8_0Rows(row, blocks, xq, first, count, results)
+        member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = q4_K.DotQ4_KRows(row, superBlocks, xq, first, count, results)
+        member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = q6_K.DotQ6_KRows(row, superBlocks, xq, first, count, results)
 
 /// Per-machine kernel selection by measurement. Instruction-set availability does not imply speed
 /// (512-bit VNNI loses to AVX2 on some client cores and wins on server cores), so each candidate

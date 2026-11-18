@@ -64,8 +64,9 @@ AND POWERFUL TOOLS OF F# AND .NET, AND DO NOT BE AFRAID OF COMPLEX CODE WHEN IT 
   AdvSimd, DotProd) and `Vector<T>`; `Span`, `ReadOnlySpan`, `byref`, reinterpretation through
   `MemoryMarshal` and `Unsafe` over byrefs, including byrefs into memory-mapped files (no
   `NativePtr` or pointer types); struct-of-arrays layouts sized for cache lines; pooled and reused
-  buffers; `AggressiveOptimization` where the first call matters; tiered PGO; the newest stable F#
-  and .NET features (F# 11 direct delegates, `Task.parallelLimit`), not preview ones.
+  buffers; tiered compilation with dynamic PGO (F# does not emit `AggressiveOptimization`: warm
+  hot kernels instead); the newest stable F# and .NET features (F# 11 direct delegates,
+  `Task.parallelLimit`), not preview ones.
 - **Bit-level engineering.** Bit manipulation, packed encodings, branchless selection,
   population counts, leading/trailing zero counts, power-of-two masks and shifts instead of
   division, hashing over raw bytes, lock-free protocols with explicit memory ordering
