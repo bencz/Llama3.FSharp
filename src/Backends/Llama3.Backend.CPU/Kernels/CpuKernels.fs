@@ -69,6 +69,25 @@ module CpuKernels =
             i <- i + 1
         result
 
+    /// The outliers of <paramref name="xq"/> times their weights in row <paramref name="row"/>
+    /// (each weight decoded alone), to be added to the integer dot, which counts them as zero. 0
+    /// when the row has no outlier.
+    let outlierCorrection (weight: HostTensor) (row: int) (xq: QuantizedActivations) =
+        let mutable sum = 0.0f
+        if xq.OutlierCount > 0 then
+            let bytes = weight.RowSpan row
+            let indices = xq.OutlierIndices
+            let values = xq.OutlierValues
+            // One format dispatch per row, then a tight loop over the outliers.
+            match weight.Type with
+            | GgmlType.Q8_0 ->
+                for i in 0 .. xq.OutlierCount - 1 do sum <- sum + Dequantize.elementQ8_0 bytes indices.[i] * values.[i]
+            | GgmlType.Q4_K ->
+                for i in 0 .. xq.OutlierCount - 1 do sum <- sum + Dequantize.elementQ4_K bytes indices.[i] * values.[i]
+            | _ ->
+                for i in 0 .. xq.OutlierCount - 1 do sum <- sum + Dequantize.element weight.Type bytes indices.[i] * values.[i]
+        sum
+
     /// One output row, dispatched on the storage format. <paramref name="xq"/> = ValueNone selects
     /// the exact float path for quantized formats.
     let dotRow (k: ICpuKernels) (weight: HostTensor) (row: int) (x: ReadOnlySpan<float32>) (xq: QuantizedActivations voption) (scratch: Span<float32>) : float32 =
@@ -79,9 +98,9 @@ module CpuKernels =
         | GgmlType.BF16 -> dotBF16 bytes (x.Slice(0, cols))
         | dtype ->
             match xq, dtype with
-            | ValueSome q, GgmlType.Q8_0 -> k.DotQ8_0(bytes, cols / 32, q)
-            | ValueSome q, GgmlType.Q4_K -> k.DotQ4_K(bytes, cols / 256, q)
-            | ValueSome q, GgmlType.Q6_K -> k.DotQ6_K(bytes, cols / 256, q)
+            | ValueSome q, GgmlType.Q8_0 -> k.DotQ8_0(bytes, cols / 32, q) + outlierCorrection weight row q
+            | ValueSome q, GgmlType.Q4_K -> k.DotQ4_K(bytes, cols / 256, q) + outlierCorrection weight row q
+            | ValueSome q, GgmlType.Q6_K -> k.DotQ6_K(bytes, cols / 256, q) + outlierCorrection weight row q
             | _ -> dotDecoded k dtype bytes (x.Slice(0, cols)) scratch
 
     /// Weight row <paramref name="row"/> against <paramref name="count"/> (1 .. RowsPerDot)
@@ -95,6 +114,10 @@ module CpuKernels =
         | GgmlType.Q4_K -> k.DotQ4_KRows(bytes, cols / 256, xq, first, count, results)
         | GgmlType.Q6_K -> k.DotQ6_KRows(bytes, cols / 256, xq, first, count, results)
         | other -> invalidArg (nameof weight) $"%A{other} has no integer multi-row dot"
+        // Same addition as the single-row dot: integer dot + outlier correction.
+        for i in 0 .. count - 1 do
+            let x = xq.[first + i]
+            if x.OutlierCount > 0 then results.[i] <- results.[i] + outlierCorrection weight row x
 
     // ------------------------------------------------------------------------------------------
     // Element-wise / normalisation / positional kernels

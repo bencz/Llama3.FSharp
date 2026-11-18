@@ -112,7 +112,7 @@ let ``Qwen3-0.6B F32 matches the NumPy float64 reference`` (configuration: strin
             Assert.True(abs (actual - expected) < 2e-3, $"%s{configuration} pos %d{pos} top%d{k}: %g{actual} vs %g{expected}")
 
 [<Fact>]
-let ``Qwen3 Q8_0: integer CPU path, exact CPU path and GPU agree`` () =
+let ``Qwen3 Q8_0: the GPU and the exact CPU path agree`` () =
     let path = requireModel (qwen3Q8 ())
     requireGpu ()
     let r = reference.Value
@@ -120,21 +120,34 @@ let ``Qwen3 Q8_0: integer CPU path, exact CPU path and GPU agree`` () =
         use model = Llama3.load { options with ContextLength = Some 64 } path
         [| for pos in 0 .. r.Tokens.Length - 1 -> model.Forward(r.Tokens.[pos], pos) |]
     let exact = run cpuExact
-    let quantized = run { ModelOptions.Default with ExecutionMode = CpuOnly }
     let gpu = run { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false }
     for pos in 0 .. r.Tokens.Length - 1 do
         // Same weights, float activations: only summation order differs.
         Assert.True(relativeError gpu.[pos] exact.[pos] < 1e-3f, $"gpu vs exact @%d{pos}: %g{relativeError gpu.[pos] exact.[pos]}")
-        // int8 activations are approximate by design (as llama.cpp's Q8 activation path).
-        // Position 0 is excluded from the bound: Qwen3's attention sink drives ~8e3 "massive
-        // activations" into a few residual dims there, inflating the per-32 int8 scales right where
-        // the last FFN cancels them (measured: 23% max-logit deviation, ranking intact). Later
-        // positions attend to that sink, so they inherit a few percent (measured <= 6%).
-        if pos > 0 then
-            Assert.True(relativeError quantized.[pos] exact.[pos] < 1e-1f, $"int8 vs exact @%d{pos}: %g{relativeError quantized.[pos] exact.[pos]}")
-    Assert.Equal(argmax exact.[0], argmax quantized.[0])
+
+/// int8 activations are approximate by design (as llama.cpp's Q8 activation path). Qwen3's
+/// attention sink drives a few residual dimensions to thousands at position 0; without outlier
+/// handling they set block scales that round the rest of their blocks to zero, and position 0
+/// deviates by tens of percent. With the default outlier policy every position stays close.
+[<Fact>]
+let ``Qwen3 Q8_0: the integer CPU path stays close to the exact path at every position`` () =
+    let path = requireModel (qwen3Q8 ())
+    let r = reference.Value
+    let run options =
+        use model = Llama3.load { options with ContextLength = Some 64 } path
+        [| for pos in 0 .. r.Tokens.Length - 1 -> model.Forward(r.Tokens.[pos], pos) |]
+    let exact = run cpuExact
+    let quantized = run { ModelOptions.Default with ExecutionMode = CpuOnly }
+    let plain = run { ModelOptions.Default with ExecutionMode = CpuOnly; CpuOutliers = Llama3.Backend.Cpu.OutlierPolicy.Off }
+    let errors = Array.map2 relativeError quantized exact
+    let plainErrors = Array.map2 relativeError plain exact
+    let listing = String.Join(", ", Array.map2 (fun (a: float32) (b: float32) -> $"%.4f{a}/%.4f{b}") errors plainErrors)
+    Assert.True(Array.forall (fun e -> e < 7e-2f) errors, $"int8 vs exact per position (policy/off): %s{listing}")
+    let errPlain = relativeError plain.[0] exact.[0]
+    let errPolicy = relativeError quantized.[0] exact.[0]
+    Assert.True(errPlain > 4.0f * errPolicy, $"position 0: %g{errPlain} without outlier handling, %g{errPolicy} with it")
     let agreement = Array.map2 (fun a b -> if argmax a = argmax b then 1 else 0) quantized exact |> Array.sum
-    Assert.True(agreement >= r.Tokens.Length - 2, $"int8 top-1 agreement %d{agreement}/%d{r.Tokens.Length}")
+    Assert.True(agreement >= r.Tokens.Length - 1, $"int8 top-1 agreement %d{agreement}/%d{r.Tokens.Length}")
 
 // ------------------------------------------------------------------------------------------------
 // Chat sessions: incremental KV reuse must equal a full replay

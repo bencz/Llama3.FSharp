@@ -61,9 +61,12 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   truncation, data past the end) must be rejected.
 - **Tokenizer:** byte-level BPE ids identical to `llama-tokenize` (accents, CJK, emoji, digits,
   contractions, special tokens); special-token markup in user text is never a control token.
-- **CPU kernels:** every ISA available on the machine against exact references; multi-row
-  integer dots equal to the single-row dots bit for bit for every ISA, format, row count and
-  offset; matrix products split over activation rows equal to the single-row dots; BF16 rows, the
+- **CPU kernels:** every ISA available on the machine against exact references; single elements
+  decoded alone equal the full decoder; dominant outliers leave their block (two comparable
+  outliers in one block both leave) and the corrected integer dot follows the float dot on every ISA
+  and format; multi-row integer dots equal to the single-row dots bit for bit for every ISA, format,
+  row count and offset; matrix products split over activation rows, with outliers planted in some
+  rows, equal to the single-row dots; BF16 rows, the
   worker pool (thousands of back-to-back jobs, failure propagation), MoE routing with NaN logits.
 - **CPU paths against each other** (NumericalParityTests): on Qwen3-0.6B Q8_0 the GPU matches the
   exact CPU path within 1e-3 relative error at every position, and the integer path stays within the
@@ -115,13 +118,14 @@ golden with `--cpu-isa neon` and `--cpu-isa portable`, then the CPU suite (ISA t
 Portable and NEON). Requirements: qemu-user-static with binfmt registered; models are mounted from
 `$LLAMA3_MODELS_DIR` when present.
 
-## 7. Known deviation of the integer CPU path
+## 7. Deviation of the integer CPU path
 
-The int8 activation path deviates from exact float on activations with very large outliers: Qwen3's
-attention sink drives values around 8e3 into a few residual dimensions at position 0, which
-inflates the int8 scales there, and later positions inherit part of it through attention. The test
-on Qwen3-0.6B Q8_0 (autotuned kernels) asserts: the same top-1 token at position 0, a relative logit
-error below 10% at every later position, and top-1 agreement with the exact path at all but two
-positions. Greedy continuations can therefore differ from the exact path (and between ISAs) where
-the exact path itself is nearly tied; llama.cpp's Q8 activation path behaves the same way.
-`--exact-cpu` removes the deviation.
+The int8 activation path is approximate by design. Qwen3's attention sink drives a few residual
+dimensions to thousands at position 0; without outlier handling they set block scales that round
+the rest of their blocks to zero, and the logits at position 0 deviate by tens of percent. The test
+on Qwen3-0.6B Q8_0 (autotuned kernels, default outlier policy) asserts a relative logit error below
+7% at every position, position 0 included; that position 0 deviates more than four times as much
+with `OutlierPolicy.Off`; and top-1 agreement with the exact path at all but one position. The
+remaining error varies slightly with the ISA the autotune picks. Greedy continuations can differ
+from the exact path where the exact path itself is nearly tied; `--exact-cpu` removes the
+deviation.

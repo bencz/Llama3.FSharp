@@ -78,7 +78,7 @@ let ``every placement matches the float64 reference`` (placement: string, dtype:
                 skipUnavailable "No CUDA device available"
                 [||]
         else [| None; None |]
-    use cpu = new CpuBackend({ Threads = 4; QuantizedActivations = false; Isa = None })
+    use cpu = new CpuBackend({ CpuOptions.Default with Threads = 4; QuantizedActivations = false })
     try
         use engine = ExecutionEngine.Create(model, plan, cpu, gpus)
         for pos in 0 .. tokens.Length - 1 do
@@ -141,7 +141,7 @@ let ``architecture variants match the float64 reference on every placement`` (va
                 skipUnavailable "No CUDA device available"
                 [||]
         else [| None |]
-    use cpu = new CpuBackend({ Threads = 4; QuantizedActivations = false; Isa = None })
+    use cpu = new CpuBackend({ CpuOptions.Default with Threads = 4; QuantizedActivations = false })
     try
         use engine = ExecutionEngine.Create(model, plan, cpu, gpus)
         for pos in 0 .. tokens.Length - 1 do
@@ -159,7 +159,7 @@ let ``routing observer reports the experts each MoE layer selected`` () =
     let plan =
         { Mode = CpuOnly; Gpus = []; Capacity = 64; Layers = Array.init 3 (fun i -> layer i OnCpu OnCpu Resident OnCpu)
           Output = OnCpu; GpuBudgets = [||]; GpuBytes = [||]; StagingBytes = 0L; Notes = [] }
-    use cpu = new CpuBackend({ Threads = 2; QuantizedActivations = false; Isa = None })
+    use cpu = new CpuBackend({ CpuOptions.Default with Threads = 2; QuantizedActivations = false })
     use engine = ExecutionEngine.Create(model, plan, cpu, [||])
     let seen = ResizeArray<int * int * int[] * float32[]>()
     engine.Transformer.AddObserver
@@ -227,7 +227,7 @@ let ``a sequence computes the same logits alone and in a batch`` (placement: str
     let blockSize = 4
     let kv = { Blocks = 16; BlockSize = blockSize; KeySummaries = true }
     let limits = { MaxRows = 16; MaxTableEntries = 12; MaxSamples = 16 }
-    use cpu = new CpuBackend({ Threads = 4; QuantizedActivations = quantized; Isa = None })
+    use cpu = new CpuBackend({ CpuOptions.Default with Threads = 4; QuantizedActivations = quantized })
     try
         use engine = ExecutionEngine.Create(model, plan, cpu, gpus, kv, limits)
         let batch = StepBatch(limits)

@@ -58,6 +58,9 @@ type ModelOptions =
       StepTokens: int
       /// CPU integer dot products for quantized weights (faster, slightly less precise).
       QuantizedCpuActivations: bool
+      /// With quantized CPU activations, the outlier elements kept in float and multiplied by
+      /// their weights alone (<see cref="OutlierPolicy"/>; OutlierPolicy.Off disables it).
+      CpuOutliers: OutlierPolicy
       /// CPU kernel implementation; None = autotuned per format on this machine.
       CpuIsa: CpuIsa option
       /// Tokenizer for llama2.c checkpoints (default: tokenizer.bin next to the model).
@@ -82,6 +85,7 @@ type ModelOptions =
           KvBlockSize = 16
           StepTokens = 128
           QuantizedCpuActivations = true
+          CpuOutliers = OutlierPolicy.Default
           CpuIsa = None
           TokenizerPath = None
           UseMmap = true

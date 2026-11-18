@@ -24,6 +24,7 @@
 | `KvBlockSize` (16) | tokens per KV block (a power of two) |
 | `StepTokens` (128) | tokens per forward step: prompts are fed in steps of up to this many tokens |
 | `QuantizedCpuActivations` (true) | integer dot products on the CPU |
+| `CpuOutliers` (`OutlierPolicy.Default`) | activation outliers kept in float on the integer path (see [05](05-cpu-backend.md)) |
 | `CpuIsa` (None) | force CPU kernels; None means autotuned |
 | `TokenizerPath` (None) | llama2.c tokenizer (default: `tokenizer.bin` next to the model) |
 | `UseMmap` (true), `LoadConcurrency` (None) | loading (see [02](02-models-formats-and-loading.md)) |

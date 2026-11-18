@@ -171,7 +171,7 @@ let ``MoE routing ignores NaN logits and never yields NaN weights`` () =
 [<Theory; InlineData(false); InlineData(true)>]
 let ``matrix products split over activation rows equal the single-row dots`` (quantized: bool) =
     let rng = Random 41
-    use backend = new CpuBackend({ Threads = 4; QuantizedActivations = quantized; Isa = None })
+    use backend = new CpuBackend({ CpuOptions.Default with Threads = 4; QuantizedActivations = quantized })
     let b = backend :> IComputeBackend
     // 63 rows: groups of 1 to 3 rows at tile ends. The wide product (16384 columns) gets weight
     // tiles smaller than its chunks on any realistic L2, so the tile loops run too.
@@ -180,6 +180,12 @@ let ``matrix products split over activation rows equal the single-row dots`` (qu
     let narrow = randomTensor rng GgmlType.Q8_0 8 cols
     let wide = randomTensor rng GgmlType.Q8_0 256 cols
     let x = randomVector rng (rows * cols)
+    // Dominant outliers in some rows (the same channels, as an attention sink), so the outlier
+    // correction runs through the single-row and the multi-row paths alike.
+    for t in 0 .. rows - 1 do
+        if t % 3 = 0 then
+            x.[t * cols + 100] <- 500.0f
+            x.[t * cols + 7000] <- -350.0f
     use xb = b.Allocate(rows, cols)
     b.Upload(x, xb, rows)
     use narrowW = b.LoadWeight narrow
@@ -194,7 +200,7 @@ let ``matrix products split over activation rows equal the single-row dots`` (qu
             let xq =
                 if quantized then
                     let q = QuantizedActivations(cols)
-                    q.Quantize row
+                    q.Quantize(row, OutlierPolicy.Default)
                     ValueSome q
                 else ValueNone
             CpuKernels.dotRow k w r row xq (Span scratch))
@@ -253,3 +259,69 @@ let ``CPU lists and cache sizes from sysfs parse, and the machine reports usable
     Assert.Equal(4096L, CpuTopology.parseCacheSize "4096")
     let caches = CpuTopology.dataCaches.Value
     Assert.True(caches.L1 > 0L && caches.L2 >= caches.L1, $"L1 %d{caches.L1}, L2 %d{caches.L2}")
+
+/// Element decoding equals the full decoder at every index of random Q8_0, Q4_K and Q6_K rows.
+[<Fact>]
+let ``single elements decode like whole rows`` () =
+    let rng = Random 3
+    for dtype in [ GgmlType.Q8_0; GgmlType.Q4_K; GgmlType.Q6_K ] do
+        let w = randomTensor rng dtype 2 512
+        for r in 0 .. 1 do
+            let full = Array.zeroCreate<float32> 512
+            Dequantize.row w r (Span full)
+            for i in 0 .. 511 do
+                Assert.Equal(full.[i], Dequantize.element dtype (w.RowSpan r) i)
+
+/// The quantizer takes out only elements that exceed the row's RMS ratio and dominate their
+/// block; the integer dot plus the outlier correction then follows the float dot closely on every
+/// ISA, where the plain integer dot loses the rest of the outlier's block.
+[<Fact>]
+let ``dominant outliers leave their block and are added back in float`` () =
+    let rng = Random 9
+    let cols = 512
+    let x = Array.init cols (fun _ -> float32 (rng.NextDouble() * 0.2 - 0.1))
+    x.[37] <- 900.0f
+    x.[300] <- -0.35f
+    let xq = QuantizedActivations(cols)
+    xq.Quantize(ReadOnlySpan x, OutlierPolicy.Default)
+    Assert.Equal(1, xq.OutlierCount)
+    Assert.Equal(37, xq.OutlierIndices.[0])
+    Assert.Equal(900.0f, xq.OutlierValues.[0])
+    Assert.Equal(0y, xq.Quants.[37])
+    let plain = QuantizedActivations(cols)
+    plain.Quantize(ReadOnlySpan x, OutlierPolicy.Off)
+    Assert.Equal(0, plain.OutlierCount)
+    // Two comparable outliers in one block both leave it (each dominates the rest).
+    let pair = Array.init cols (fun _ -> float32 (rng.NextDouble() * 0.2 - 0.1))
+    pair.[3] <- 1000.0f
+    pair.[7] <- 900.0f
+    let pq = QuantizedActivations(cols)
+    pq.Quantize(ReadOnlySpan pair, OutlierPolicy.Default)
+    Assert.Equal<int[]>([| 3; 7 |], pq.OutlierIndices.[.. pq.OutlierCount - 1])
+    Assert.True(pq.Scales.[0] < 0.001f, $"the rest of the block keeps a fine scale, got %g{pq.Scales.[0]}")
+    // A moderate maximum that does not dominate its block stays in it.
+    let mild = Array.init cols (fun i -> if i % 32 = 5 then 0.3f else float32 (rng.NextDouble() * 0.2 - 0.1))
+    let mq = QuantizedActivations(cols)
+    mq.Quantize(ReadOnlySpan mild, OutlierPolicy.Default)
+    Assert.Equal(0, mq.OutlierCount)
+    // The outlier dominates each dot; compare the rest of its block, which plain int8 rounds away.
+    // With the policy each row is off by the ordinary int8 noise only, and in total the error is
+    // a small fraction of the plain path's.
+    for k in CpuKernels.available () do
+        for dtype in [ GgmlType.Q8_0; GgmlType.Q4_K; GgmlType.Q6_K ] do
+            let w = randomTensor rng dtype 8 cols
+            let scratch = Array.zeroCreate<float32> 256
+            let mutable policyError = 0.0
+            let mutable plainError = 0.0
+            for r in 0 .. 7 do
+                let weights = Array.zeroCreate<float32> cols
+                Dequantize.row w r (Span weights)
+                let mutable exact = 0.0
+                for i in 0 .. cols - 1 do exact <- exact + float weights.[i] * float x.[i]
+                let rest = exact - float weights.[37] * 900.0
+                let withPolicy = float (CpuKernels.dotRow k w r (ReadOnlySpan x) (ValueSome xq) (Span scratch)) - float weights.[37] * 900.0
+                let withoutPolicy = float (CpuKernels.dotRow k w r (ReadOnlySpan x) (ValueSome plain) (Span scratch)) - float weights.[37] * 900.0
+                Assert.True(abs (withPolicy - rest) < 0.03, $"%A{k.Isa} %A{dtype} row %d{r}: %g{withPolicy} vs %g{rest}")
+                policyError <- policyError + abs (withPolicy - rest)
+                plainError <- plainError + abs (withoutPolicy - rest)
+            Assert.True(policyError < 0.25 * plainError, $"%A{k.Isa} %A{dtype}: error %g{policyError} with the policy, %g{plainError} without")

@@ -48,11 +48,21 @@ int8 in blocks of 32 (`QuantizedActivations`: quants, per-block scales, the sum 
 - NEON: `SDOT` with DotProd, otherwise `SMULL/SMULL2` and `SADALP`.
 
 Q4_K minimums and Q6_K's -32 offset are corrected per group with one FMA on the precomputed sums.
-`MatMulBatch` quantizes each distinct input once even when several weights share it (Q, K, V).
-This path deviates slightly from exact float on activations with very large outliers (the attention
-sink of Qwen3); `QuantizedActivations = false` (`--exact-cpu`) selects the exact path, which
-decodes 256 elements at a time and uses `DotF32`. BF16 rows are widened with a 16-bit shift and use
-a vector float dot.
+`MatMulBatch` quantizes each distinct input once even when several weights share it (Q, K, V). A few
+huge activations (the attention sink of Qwen3 drives some dimensions to thousands) would set a block
+scale that rounds the rest of their block to zero. Under the `OutlierPolicy` (`CpuOptions.Outliers`,
+default ratio 4 and dominance 4) the quantizer takes out of its block every element whose magnitude
+exceeds the ratio times the row's root mean square (four fused multiply-add lanes combined in a
+fixed order, so the threshold has the same bits on every machine) and is at least the dominance
+times the largest element of the block at or below that threshold, however many such elements the
+block holds. The block is quantized on what remains, the integer dot counts the outliers as zero,
+and `CpuKernels.outlierCorrection` adds each outlier times its single weight in float, decoded alone
+by `Dequantize.element` (one specialized decoder per format). The single-row and multi-row dots add
+the correction in the same order, so a row gives the same bits alone or batched. The outlier arrays
+start small and grow only when a row needs more. The integer path then stays within a few percent of
+exact float; `OutlierPolicy.Off` disables it. `QuantizedActivations = false` (`--exact-cpu`) selects
+the exact path, which decodes 256 elements at a time and uses `DotF32`. BF16 rows are widened with a
+16-bit shift and use a vector float dot.
 
 ## 4. Kernel selection (`Kernels/Autotune.fs`)
 
@@ -94,7 +104,7 @@ none, 32 KiB and 256 KiB are assumed (no larger than typical current cores).
 ## 7. The backend (`CpuOperations.fs`)
 
 - `CpuOptions`: `Threads` (0 = physical cores), `QuantizedActivations` (default true), `Isa`
-  (None = autotuned).
+  (None = autotuned), `Outliers` (default `OutlierPolicy.Default`, see section 3).
 - Weights stay in the host tensor (zero copy, possibly memory-mapped); `CpuWeight` covers a row
   range, which is how MoE experts are sliced.
 - Activations are `CpuBuffer`s (rows x columns, row-major); index buffers are int arrays.

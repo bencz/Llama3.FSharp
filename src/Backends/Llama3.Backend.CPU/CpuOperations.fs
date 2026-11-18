@@ -13,9 +13,11 @@ type CpuOptions =
       /// products). Disable for bit-closer parity with float reference implementations.
       QuantizedActivations: bool
       /// Kernel implementation; None = measured per format on this machine (see <see cref="Autotune"/>).
-      Isa: CpuIsa option }
+      Isa: CpuIsa option
+      /// With quantized activations, the elements kept in float (see <see cref="OutlierPolicy"/>).
+      Outliers: OutlierPolicy }
 
-    static member Default = { Threads = 0; QuantizedActivations = true; Isa = None }
+    static member Default = { Threads = 0; QuantizedActivations = true; Isa = None; Outliers = OutlierPolicy.Default }
 
 /// Row-major rows x columns activations on the host.
 [<Sealed>]
@@ -322,7 +324,7 @@ type CpuBackend(options: CpuOptions) =
                         let slot = used + t
                         if isNull (box quantRows.[slot]) || quantRows.[slot].Quants.Length < width then
                             quantRows.[slot] <- QuantizedActivations(max width 4096)
-                        quantRows.[slot].Quantize(ReadOnlySpan<float32>(x.Data, t * width, width))
+                        quantRows.[slot].Quantize(ReadOnlySpan<float32>(x.Data, t * width, width), options.Outliers)
                     batchQuant.[i] <- used
                     used <- used + rows
         chunks.Clear()

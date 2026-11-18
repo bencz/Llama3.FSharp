@@ -69,7 +69,11 @@ type DeviceManager() =
         | kind, _ -> raise (NotSupportedException $"No GPU backend for %A{kind} device %d{device.Index}")
 
     member _.OpenCpu(options: ModelOptions) : CpuBackend =
-        new CpuBackend({ Threads = options.CpuThreads; QuantizedActivations = options.QuantizedCpuActivations; Isa = options.CpuIsa })
+        new CpuBackend(
+            { Threads = options.CpuThreads
+              QuantizedActivations = options.QuantizedCpuActivations
+              Isa = options.CpuIsa
+              Outliers = options.CpuOutliers })
 
     interface IDisposable with
         member _.Dispose() =

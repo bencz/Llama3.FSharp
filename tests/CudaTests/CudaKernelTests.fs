@@ -25,7 +25,7 @@ let private requireGpu (f: GpuFixture) =
         skipUnavailable "No CUDA device available"
         Unchecked.defaultof<_>
 
-let private cpu = new CpuBackend({ Threads = 1; QuantizedActivations = false; Isa = None }) :> IComputeBackend
+let private cpu = new CpuBackend({ CpuOptions.Default with Threads = 1; QuantizedActivations = false }) :> IComputeBackend
 
 /// A rows x columns buffer holding <paramref name="data"/> (row-major).
 let private upload (b: IComputeBackend) (rows: int) (data: float32[]) =

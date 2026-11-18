@@ -32,7 +32,7 @@ let private cpuLogits (model: HostModel) =
           GpuBytes = Array.empty
           StagingBytes = 0L
           Notes = [] }
-    use cpu = new CpuBackend({ Threads = 2; QuantizedActivations = false; Isa = None })
+    use cpu = new CpuBackend({ CpuOptions.Default with Threads = 2; QuantizedActivations = false })
     use engine = ExecutionEngine.Create(model, plan, cpu, Array.empty)
     tokens |> Array.mapi (fun pos t -> Array.copy (engine.Forward(t, pos, true)).Value)
 

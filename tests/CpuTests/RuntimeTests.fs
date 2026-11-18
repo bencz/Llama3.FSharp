@@ -280,7 +280,7 @@ let ``forward passes and sampling allocate nothing in steady state`` (quantized:
           GpuBytes = Array.empty
           StagingBytes = 0L
           Notes = [] }
-    use cpu = new CpuBackend({ Threads = 1; QuantizedActivations = quantized; Isa = None })
+    use cpu = new CpuBackend({ CpuOptions.Default with Threads = 1; QuantizedActivations = quantized })
     use engine = ExecutionEngine.Create(model, plan, cpu, Array.empty)
     let sampler = Sampler({ SamplingSettings.Chat with Seed = Some 7; RepetitionPenalty = 1.1f })
     let history = ResizeArray<int>(plan.Capacity)
@@ -317,7 +317,7 @@ let ``steps that could touch another sequence's KV are rejected`` () =
           GpuBytes = Array.empty
           StagingBytes = 0L
           Notes = [] }
-    use cpu = new CpuBackend({ Threads = 1; QuantizedActivations = false; Isa = None })
+    use cpu = new CpuBackend({ CpuOptions.Default with Threads = 1; QuantizedActivations = false })
     let limits = { MaxRows = 4; MaxTableEntries = 8; MaxSamples = 2 }
     use engine = ExecutionEngine.Create(model, plan, cpu, Array.empty, { Blocks = 8; BlockSize = 4; KeySummaries = false }, limits)
     let batch = StepBatch(limits)

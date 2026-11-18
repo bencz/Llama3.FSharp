@@ -64,6 +64,47 @@ module Dequantize =
                 y.[l + 64] <- d * float32 (sbyte sc.[is' + 4]) * float32 q3
                 y.[l + 96] <- d * float32 (sbyte sc.[is' + 6]) * float32 q4
 
+    /// Element <paramref name="index"/> of a Q8_0 row (the block decoder's arithmetic).
+    let elementQ8_0 (row: ReadOnlySpan<byte>) (index: int) : float32 =
+        let o = (index >>> 5) * 34
+        readHalf row o * float32 (sbyte row.[o + 2 + (index &&& 31)])
+
+    /// Element <paramref name="index"/> of a Q4_K row (the block decoder's arithmetic).
+    let elementQ4_K (row: ReadOnlySpan<byte>) (index: int) : float32 =
+        let o = (index >>> 8) * 144
+        let e = index &&& 255
+        let j = e >>> 5
+        let struct (sc, m) = scaleMinK4 j (row.Slice(o + 4, 12))
+        let q = row.[o + 16 + (j >>> 1) * 32 + (e &&& 31)]
+        let nibble = if j &&& 1 = 0 then q &&& 0xFuy else q >>> 4
+        readHalf row o * float32 sc * float32 nibble - readHalf row (o + 2) * float32 m
+
+    /// Element <paramref name="index"/> of a Q6_K row (the block decoder's arithmetic).
+    let elementQ6_K (row: ReadOnlySpan<byte>) (index: int) : float32 =
+        let o = (index >>> 8) * 210
+        let e = index &&& 255
+        let n = e >>> 7
+        let k = (e &&& 127) >>> 5
+        let l = e &&& 31
+        let ql = o + n * 64
+        let h = int row.[o + 128 + n * 32 + l]
+        let q =
+            match k with
+            | 0 -> (int (row.[ql + l] &&& 0xFuy) ||| ((h &&& 3) <<< 4)) - 32
+            | 1 -> (int (row.[ql + l + 32] &&& 0xFuy) ||| (((h >>> 2) &&& 3) <<< 4)) - 32
+            | 2 -> (int (row.[ql + l] >>> 4) ||| (((h >>> 4) &&& 3) <<< 4)) - 32
+            | _ -> (int (row.[ql + l + 32] >>> 4) ||| (((h >>> 6) &&& 3) <<< 4)) - 32
+        readHalf row (o + 208) * float32 (sbyte row.[o + 192 + n * 8 + (l >>> 4) + 2 * k]) * float32 q
+
+    /// Decodes element <paramref name="index"/> of a quantized row (Q8_0, Q4_K or Q6_K) with the
+    /// arithmetic of the block decoders, without decoding the rest of its block.
+    let element (dtype: GgmlType) (row: ReadOnlySpan<byte>) (index: int) : float32 =
+        match dtype with
+        | GgmlType.Q8_0 -> elementQ8_0 row index
+        | GgmlType.Q4_K -> elementQ4_K row index
+        | GgmlType.Q6_K -> elementQ6_K row index
+        | other -> raise (NotSupportedException $"Element decoding of %A{other} is not implemented")
+
     /// Decodes <paramref name="count"/> consecutive elements starting at a block boundary.
     let decode (dtype: GgmlType) (src: ReadOnlySpan<byte>) (dst: Span<float32>) =
         let count = dst.Length

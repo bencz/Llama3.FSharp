@@ -111,7 +111,8 @@ separate `tokenizer.bin` next to the checkpoint (or the path given). Stop token:
   types to F32 and rejects the rest (`NotSupportedException`). Vectors consumed element-wise (norms,
   biases, RoPE factors) are always F32.
 - `Dequantize` decodes every supported block format to float32 (K-quant scales follow ggml's
-  `get_scale_min_k4`).
+  `get_scale_min_k4`); `Dequantize.element` decodes a single element of a Q8_0, Q4_K or Q6_K row
+  with the same arithmetic as the block decoders.
 
 ## 6. Host model (`Model/HostModel.fs`)
 
