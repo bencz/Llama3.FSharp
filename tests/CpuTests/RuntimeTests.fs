@@ -6,6 +6,7 @@ open Xunit
 open Llama3
 open Llama3.Core
 open Llama3.Runtime
+open Llama3.Backend.Cpu
 
 // ------------------------------------------------------------------------------------------------
 // Sampler
@@ -248,3 +249,53 @@ let ``missing GPU without fallback is an error`` () =
     match Scheduler.plan options estimate 1024 [] staging with
     | Error _ -> ()
     | Ok p -> failwith $"expected an error, got %A{p}"
+
+// ------------------------------------------------------------------------------------------------
+// Steady state
+// ------------------------------------------------------------------------------------------------
+
+let allocationCases () =
+    let data = TheoryData<bool, bool>()
+    for quantized in [ false; true ] do
+        for moe in [ false; true ] do
+            data.Add(quantized, moe)
+    data
+
+/// One thread runs every chunk of the worker pool on the calling thread, so the per-thread
+/// allocation counter sees all the work of a forward pass and of sampling. The warm-up goes past
+/// the repetition window and past the position where attention first takes the pool path; then
+/// every window of 64 steps must allocate exactly nothing (growth that only reallocates when a
+/// capacity doubles would show in some window).
+[<Theory; MemberData(nameof allocationCases)>]
+let ``forward passes and sampling allocate nothing in steady state`` (quantized: bool, moe: bool) =
+    let model = ReferenceModel.synthetic 57 GgmlType.Q8_0 moe
+    let n = model.Config.NumLayers
+    let plan =
+        { Mode = CpuOnly
+          Gpus = []
+          Capacity = 512
+          Layers = Array.init n (fun i -> { Layer = i; Attention = OnCpu; Ffn = OnCpu; Weights = Resident; KvCache = OnCpu })
+          Output = OnCpu
+          GpuBudgets = Array.empty
+          GpuBytes = Array.empty
+          StagingBytes = 0L
+          Notes = [] }
+    use cpu = new CpuBackend({ Threads = 1; QuantizedActivations = quantized; Isa = None })
+    use engine = ExecutionEngine.Create(model, plan, cpu, Array.empty)
+    let sampler = Sampler({ SamplingSettings.Chat with Seed = Some 7; RepetitionPenalty = 1.1f })
+    let history = ResizeArray<int>(plan.Capacity)
+    let token = ref 1
+    let step (position: int) =
+        // Every fourth position is fed like a prompt token (no logits).
+        if position % 4 = 3 then engine.Forward(token.Value, position, false) |> ignore
+        else
+            let logits = (engine.Forward(token.Value, position, true)).Value
+            token.Value <- sampler.Sample(logits, history)
+        history.Add token.Value
+    for position in 0 .. 191 do step position
+    let windows =
+        [| for window in 0 .. 4 ->
+               let before = GC.GetAllocatedBytesForCurrentThread()
+               for position in 192 + 64 * window .. 255 + 64 * window do step position
+               GC.GetAllocatedBytesForCurrentThread() - before |]
+    Assert.True(Array.forall ((=) 0L) windows, $"bytes allocated per window of 64 steps: %A{windows}")

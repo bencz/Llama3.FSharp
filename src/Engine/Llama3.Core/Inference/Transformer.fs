@@ -149,15 +149,15 @@ type Transformer
             reraise ()
     let ropeSpecs = stages |> Array.map (fun s -> ropeSpec s.AttentionBackend)
 
-    /// Moves the residual stream from <paramref name="source"/> (None = host staging) to <paramref name="target"/>.
-    let transfer (source: Workspace option) (target: Workspace) =
+    /// Moves the residual stream from <paramref name="source"/> (ValueNone = host staging) to <paramref name="target"/>.
+    let transfer (source: Workspace voption) (target: Workspace) =
         match source with
-        | Some s when obj.ReferenceEquals(s, target) -> ()
-        | Some s ->
+        | ValueSome s when obj.ReferenceEquals(s, target) -> ()
+        | ValueSome s ->
             s.Backend.Download(s.X, staging.X)
             target.Backend.Upload(staging.X, target.X)
             lap ForwardPhase.Transfer target.Backend
-        | None -> target.Backend.Upload(staging.X, target.X)
+        | ValueNone -> target.Backend.Upload(staging.X, target.X)
 
     let runAttention (stage: LayerStage) (ws: Workspace) (position: int) (rope: RopeSpec) =
         let b = stage.AttentionBackend
@@ -188,9 +188,8 @@ type Transformer
         b.Download(m.RouterLogits, m.RouterHost)
         MoeRouting.select (ReadOnlySpan m.RouterHost) moeConfig.NormalizeTopK (Span m.Experts) (Span m.ExpertWeights)
         lap ForwardPhase.Routing b
-        if observers.Count > 0 then
-            for o in observers do
-                o.OnExpertRouting(stage.Layer, position, Array.copy m.Experts, Array.copy m.ExpertWeights)
+        for o in 0 .. observers.Count - 1 do
+            observers.[o].OnExpertRouting(stage.Layer, position, Array.copy m.Experts, Array.copy m.ExpertWeights)
         for i in 0 .. m.Experts.Length - 1 do
             let e = m.Experts.[i]
             m.GateUpWeights.[2 * i] <- moe.Gate.[e]
@@ -228,6 +227,7 @@ type Transformer
         with get () = profile
         and set (value: ForwardProfile option) = profile <- value
 
+    /// Adds an observer. Observers are not added or removed from inside their own callbacks.
     member _.AddObserver(o: IForwardObserver) = observers.Add o
     member _.RemoveObserver(o: IForwardObserver) = observers.Remove o |> ignore
 
@@ -241,14 +241,16 @@ type Transformer
             raise (ArgumentOutOfRangeException(nameof position, $"Position %d{position} outside KV cache capacity %d{cacheCapacity}"))
         mark <- Diagnostics.Stopwatch.GetTimestamp()
         Dequantize.row embedding token (Span staging.X)
-        profile |> Option.iter (fun p ->
+        match profile with
+        | Some p ->
             let now = Diagnostics.Stopwatch.GetTimestamp()
             p.Add(ForwardPhase.Embedding, "host", now - mark)
-            mark <- now)
+            mark <- now
+        | None -> ()
         let mutable captureHidden = false
-        for o in observers do
-            if o.CaptureHiddenStates then captureHidden <- true
-        let mutable current: Workspace option = None
+        for o in 0 .. observers.Count - 1 do
+            if observers.[o].CaptureHiddenStates then captureHidden <- true
+        let mutable current = ValueNone
         for i in 0 .. stages.Length - 1 do
             let stage = stages.[i]
             let attention = workspace stage.AttentionBackend
@@ -256,15 +258,15 @@ type Transformer
             runAttention stage attention position ropeSpecs.[i]
             lap ForwardPhase.Attention stage.AttentionBackend
             let ffn = workspace stage.FfnBackend
-            transfer (Some attention) ffn
+            transfer (ValueSome attention) ffn
             runFfn stage ffn position
             lap ForwardPhase.Ffn stage.FfnBackend
-            current <- Some ffn
+            current <- ValueSome ffn
             if captureHidden then
                 let hidden = Array.zeroCreate<float32> config.Dim
                 stage.FfnBackend.Download(ffn.X, hidden)
-                for o in observers do
-                    if o.CaptureHiddenStates then o.OnHiddenState(stage.Layer, position, hidden)
+                for o in 0 .. observers.Count - 1 do
+                    if observers.[o].CaptureHiddenStates then observers.[o].OnHiddenState(stage.Layer, position, hidden)
         if computeLogits then
             let ws = workspace output.Backend
             transfer current ws
@@ -273,12 +275,18 @@ type Transformer
             b.MatVec(ws.Logits, ws.Xb, output.Classifier)
             b.Download(ws.Logits, logits)
             lap ForwardPhase.Output b
-            profile |> Option.iter (fun p -> p.CountToken())
-            for o in observers do o.OnLogits(position, logits)
+            match profile with
+            | Some p -> p.CountToken()
+            | None -> ()
+            for o in 0 .. observers.Count - 1 do observers.[o].OnLogits(position, logits)
             ValueSome logits
         else
-            current |> Option.iter (fun ws -> ws.Backend.Synchronize())
-            profile |> Option.iter (fun p -> p.CountToken())
+            match current with
+            | ValueSome ws -> ws.Backend.Synchronize()
+            | ValueNone -> ()
+            match profile with
+            | Some p -> p.CountToken()
+            | None -> ()
             ValueNone
 
     interface IDisposable with

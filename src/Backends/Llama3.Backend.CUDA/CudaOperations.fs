@@ -178,6 +178,8 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
         | other -> raise (NotSupportedException $"CUDA matvec does not support %A{other} ('%s{w.Name}')")
 
     member _.Info = info
+    /// Built once: the profiler reads it at every phase boundary.
+    member val private DisplayName = $"CUDA:%d{info.Index} %s{info.Name} (%s{info.Architecture})"
 
     /// Frees the staging buffers used by LoadWeight (call once every resident weight is loaded).
     member _.ReleaseStaging() =
@@ -189,7 +191,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
         member _.CreateStreamedSource(layers) = new CudaStreamedLayerSource(accelerator, stream, layers) :> ILayerSource
 
     interface IComputeBackend with
-        member _.Name = $"CUDA:%d{info.Index} %s{info.Name} (%s{info.Architecture})"
+        member this.Name = this.DisplayName
         member _.Kind = Cuda
         member _.DeviceIndex = info.Index
         member _.MemoryInfo =

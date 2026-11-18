@@ -112,8 +112,9 @@ type CpuBackend(options: CpuOptions) =
     let mutable batchQuant = Array.empty<QuantizedActivations voption>
     let mutable busy = 0
 
-    /// Inverse RoPE frequencies per (theta, head_dim, factors), computed once.
-    let ropeTables = Dictionary<struct (float32 * int * IWeight voption), float32[]>()
+    /// Inverse RoPE frequencies per (theta, head_dim, factors weight), computed once. A model has one
+    /// or two such specs, so a linear scan by reference beats hashing (and allocates nothing).
+    let ropeTables = List<struct (float32 * int * IWeight voption * float32[])>()
     let mutable ropeCos = Array.empty<float32>
     let mutable ropeSin = Array.empty<float32>
 
@@ -145,11 +146,13 @@ type CpuBackend(options: CpuOptions) =
         | :? CpuKvCache as k -> k
         | other -> invalidArg (nameof c) $"Expected a CPU KV cache, got %s{other.GetType().Name}"
 
-    let exclusive (operation: unit -> unit) =
+    /// Claims the shared job state (batch arrays, attention fields) for one operation; paired with
+    /// <c>release</c> in a finally block at each call site, so no closure is allocated per call.
+    let claim () =
         if Interlocked.Exchange(&busy, 1) = 1 then
             invalidOp "CpuBackend is not reentrant: two forward passes are using it concurrently"
-        try operation ()
-        finally Volatile.Write(&busy, 0)
+
+    let release () = Volatile.Write(&busy, 0)
 
     let ensureBatchCapacity n =
         if batchInputs.Length < n then
@@ -243,10 +246,21 @@ type CpuBackend(options: CpuOptions) =
     let attentionJob = { new IChunkJob with member _.Execute h = attentionHead h }
 
     let inverseFrequencies (spec: RopeSpec) =
-        let key = struct (spec.Theta, spec.HeadDim, (match spec.FreqFactors with Some f -> ValueSome f | None -> ValueNone))
-        match ropeTables.TryGetValue key with
-        | true, table -> table
-        | _ ->
+        let sameFactors (stored: IWeight voption) =
+            match stored, spec.FreqFactors with
+            | ValueNone, None -> true
+            | ValueSome a, Some b -> obj.ReferenceEquals(a, b)
+            | _ -> false
+        let mutable found = -1
+        let mutable i = 0
+        while found < 0 && i < ropeTables.Count do
+            let struct (theta, headDim, factors, _) = ropeTables.[i]
+            if theta = spec.Theta && headDim = spec.HeadDim && sameFactors factors then found <- i
+            i <- i + 1
+        if found >= 0 then
+            let struct (_, _, _, table) = ropeTables.[found]
+            table
+        else
             let half = spec.HeadDim / 2
             let factors = spec.FreqFactors |> Option.map (fun f -> (singles f).ToArray())
             let table =
@@ -255,15 +269,17 @@ type CpuBackend(options: CpuOptions) =
                     match factors with
                     | Some f -> freq / f.[j]
                     | None -> freq)
-            ropeTables.[key] <- table
+            ropeTables.Add(struct (spec.Theta, spec.HeadDim, (match spec.FreqFactors with Some f -> ValueSome f | None -> ValueNone), table))
             table
 
     member _.Threads = threads
     member _.Kernels = kernels
     member _.Options = options
+    /// Built once: the profiler reads it at every phase boundary.
+    member val private DisplayName = $"CPU (%d{threads} threads, %s{kernels.Description})"
 
     interface IComputeBackend with
-        member _.Name = $"CPU (%d{threads} threads, %s{kernels.Description})"
+        member this.Name = this.DisplayName
         member _.Kind = Cpu
         member _.DeviceIndex = 0
         member _.MemoryInfo = HostMemory.read ()
@@ -302,23 +318,27 @@ type CpuBackend(options: CpuOptions) =
                 CpuKernels.rmsNorm kernels span (Span<float32>.op_Implicit span) w eps
 
         member _.MatVec(output, x, weight) =
-            exclusive (fun () ->
+            claim ()
+            try
                 ensureBatchCapacity 1
                 batchInputs.[0] <- data x
                 batchOutputs.[0] <- data output
                 batchWeights.[0] <- cpuWeight weight
-                matVecBatch 1)
+                matVecBatch 1
+            finally release ()
 
         member _.MatVecBatch(inputs, outputs, weights) =
             let n = weights.Length
             if inputs.Length <> n || outputs.Length <> n then invalidArg (nameof weights) "inputs, outputs and weights must have the same length"
-            exclusive (fun () ->
+            claim ()
+            try
                 ensureBatchCapacity n
                 for i in 0 .. n - 1 do
                     batchInputs.[i] <- data inputs.[i]
                     batchOutputs.[i] <- data outputs.[i]
                     batchWeights.[i] <- cpuWeight weights.[i]
-                matVecBatch n)
+                matVecBatch n
+            finally release ()
 
         member _.Add(target, other) = CpuKernels.add (Span(data target)) (ReadOnlySpan(data other))
 
@@ -349,7 +369,8 @@ type CpuBackend(options: CpuOptions) =
 
         member _.Attention(output, q, cache, position, spec, scratch) =
             let c = kv cache
-            exclusive (fun () ->
+            claim ()
+            try
                 attOutput <- data output
                 attQ <- data q
                 attKeys <- c.Keys
@@ -360,7 +381,8 @@ type CpuBackend(options: CpuOptions) =
                 attSpec <- spec
                 if int64 spec.NumHeads * int64 (position + 1) * int64 spec.HeadDim < parallelThreshold then
                     for h in 0 .. spec.NumHeads - 1 do attentionHead h
-                else pool.Run(attentionJob, spec.NumHeads))
+                else pool.Run(attentionJob, spec.NumHeads)
+            finally release ()
 
         member _.SwiGlu(gate, up) = CpuKernels.swiGlu (Span(data gate)) (ReadOnlySpan(data up))
         member _.Synchronize() = ()
