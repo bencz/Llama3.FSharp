@@ -41,6 +41,13 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
 
 ## 4. What is checked
 
+- **Batches:** three sequences (prompts of 5, 9 and 2 tokens, then 4 decoded tokens each) compute
+  the same logits alone (one token per step, their own block tables) and batched (every prompt in
+  one step, then one row per sequence per decode step, over other, shuffled blocks, with key
+  summaries), bit for bit on every placement (CPU with the exact and the integer paths, GPU, split
+  parts, KV on the host, two-GPU pipeline), dense and MoE; the key summaries of every block the
+  batch wrote match a recount of the pool's keys. Steps whose slots, lengths, tables or sampled
+  rows could touch another sequence's KV are rejected.
 - **Placements:** synthetic dense and MoE models (Q8_0 and Q4_K) against the float64 reference under
   nine placements: CPU, GPU, attention on the GPU with the FFN on the CPU and the reverse,
   alternating layers, KV on the host, streaming, a two-GPU pipeline, and attention and FFN of one
@@ -64,8 +71,13 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   chunk on the calling thread and, after a warm-up past the repetition window and the first
   attention on the worker pool, five consecutive windows of 64 steps must each allocate zero
   bytes.
-- **GPU kernels:** six storage formats including BF16, shapes with row tails, Q8_0 block tails and
-  rows beyond shared memory, norms, RoPE with and without factors, GQA at several positions.
+- **GPU kernels:** against float64 or the CPU backend, over several rows per call: six storage
+  formats including BF16, shapes with row tails, Q8_0 block tails and rows beyond shared memory;
+  norms, bias, RoPE at per-row positions with and without factors; paged attention over shuffled
+  block tables with rows of different lengths, from 1 to 13002 positions, head sizes 48 to 256
+  (whole and partial warps of lanes), a row alone equal bit for bit to the same row in a batch and
+  over a copied block; KV writes; key summaries against a host recount, and copied with their
+  block; gather, scatter and rank-ordered weighted rows.
 - **Sessions:** on a synthetic GGUF with greedy decoding: a turn cancelled before or during its
   prompt leaves the session as it was and the conversation then continues token for token like an
   uninterrupted one; interleaved sessions replay correctly; a sampled stop token is replaced by the

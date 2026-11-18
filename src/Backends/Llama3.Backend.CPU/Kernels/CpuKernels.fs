@@ -74,18 +74,18 @@ module CpuKernels =
     /// One output row, dispatched on the storage format. <paramref name="xq"/> = ValueNone selects
     /// the exact float path for quantized formats.
     [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
-    let dotRow (k: ICpuKernels) (weight: HostTensor) (row: int) (x: float32[]) (xq: QuantizedActivations voption) (scratch: Span<float32>) : float32 =
+    let dotRow (k: ICpuKernels) (weight: HostTensor) (row: int) (x: ReadOnlySpan<float32>) (xq: QuantizedActivations voption) (scratch: Span<float32>) : float32 =
         let bytes = weight.RowSpan row
         let cols = weight.Columns
         match weight.Type with
-        | GgmlType.F32 -> k.DotF32(MemoryMarshal.Cast<byte, float32> bytes, ReadOnlySpan<float32>(x, 0, cols))
-        | GgmlType.BF16 -> dotBF16 bytes (ReadOnlySpan<float32>(x, 0, cols))
+        | GgmlType.F32 -> k.DotF32(MemoryMarshal.Cast<byte, float32> bytes, x.Slice(0, cols))
+        | GgmlType.BF16 -> dotBF16 bytes (x.Slice(0, cols))
         | dtype ->
             match xq, dtype with
             | ValueSome q, GgmlType.Q8_0 -> k.DotQ8_0(bytes, cols / 32, q)
             | ValueSome q, GgmlType.Q4_K -> k.DotQ4_K(bytes, cols / 256, q)
             | ValueSome q, GgmlType.Q6_K -> k.DotQ6_K(bytes, cols / 256, q)
-            | _ -> dotDecoded k dtype bytes (ReadOnlySpan<float32>(x, 0, cols)) scratch
+            | _ -> dotDecoded k dtype bytes (x.Slice(0, cols)) scratch
 
     // ------------------------------------------------------------------------------------------
     // Element-wise / normalisation / positional kernels

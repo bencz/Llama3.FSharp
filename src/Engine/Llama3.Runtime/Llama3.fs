@@ -198,6 +198,9 @@ module Llama3 =
         let warnings = ResizeArray<string>()
         let mutable opened: (GpuDevice * IComputeBackend) list = []
         try
+            if options.KvBlockSize <= 0 || options.KvBlockSize &&& (options.KvBlockSize - 1) <> 0 then
+                raise (ArgumentOutOfRangeException("KvBlockSize", options.KvBlockSize, "must be a positive power of two"))
+            if options.StepTokens <= 0 then raise (ArgumentOutOfRangeException("StepTokens", options.StepTokens, "must be positive"))
             let cpuOnlyRequest = not options.Devices.IsEmpty && options.Devices |> List.forall ((=) CPU)
             let options = if cpuOnlyRequest then { options with ExecutionMode = CpuOnly } else options
             let requested =
@@ -221,7 +224,8 @@ module Llama3 =
                         warnings.Add $"could not open %s{d.Name}: %s{ex.Message}"
                         None)
             let capacity = Scheduler.capacityFor options model.Config.ContextLength
-            let estimate = MemoryManager.estimate Llama3.Backend.Cuda.GpuLayout.deviceBytes model capacity
+            let estimate =
+                MemoryManager.estimate Llama3.Backend.Cuda.GpuLayout.deviceBytes model capacity options.KvBlockSize options.StepTokens
             let gpuFree =
                 opened |> List.map (fun (d, b) -> d, b.MemoryInfo |> Option.map (fun m -> m.Free) |> Option.defaultValue 0L)
             let stagingBytes (layers: int[]) =
@@ -260,7 +264,10 @@ module Llama3 =
                 |> Array.ofList
             let cpu = devices.OpenCpu options :> IComputeBackend
             owned <- cpu :: owned
-            let engine = ExecutionEngine.Create(model, plan, cpu, gpus)
+            let blocks = Numerics.divUp plan.Capacity options.KvBlockSize
+            let kv = { Blocks = blocks; BlockSize = options.KvBlockSize; KeySummaries = false }
+            let limits = { MaxRows = options.StepTokens; MaxTableEntries = blocks; MaxSamples = 1 }
+            let engine = ExecutionEngine.Create(model, plan, cpu, gpus, kv, limits)
             // Upload staging is only needed while loading.
             for g in gpus do
                 match g with

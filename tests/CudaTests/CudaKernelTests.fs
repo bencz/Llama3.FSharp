@@ -5,6 +5,7 @@ open Xunit
 open Llama3.Core
 open Llama3.Backend.Cpu
 open Llama3.Backend.Cuda
+open ILGPU.Runtime
 open Llama3.Tests.TestSupport
 
 /// One CUDA backend for the whole test class (kernel JIT is expensive).
@@ -26,15 +27,21 @@ let private requireGpu (f: GpuFixture) =
 
 let private cpu = new CpuBackend({ Threads = 1; QuantizedActivations = false; Isa = None }) :> IComputeBackend
 
-let private upload (b: IComputeBackend) (data: float32[]) =
-    let buf = b.Allocate data.Length
-    b.Upload(data, buf)
+/// A rows x columns buffer holding <paramref name="data"/> (row-major).
+let private upload (b: IComputeBackend) (rows: int) (data: float32[]) =
+    let buf = b.Allocate(rows, data.Length / rows)
+    b.Upload(data, buf, rows)
     buf
 
 let private download (b: IComputeBackend) (buf: IBuffer) =
-    let result = Array.zeroCreate<float32> buf.Length
-    b.Download(buf, result)
+    let result = Array.zeroCreate<float32> (buf.Rows * buf.Columns)
+    b.Download(buf, result, buf.Rows)
     result
+
+let private uploadIndices (b: IComputeBackend) (data: int[]) =
+    let buf = b.AllocateIndices data.Length
+    b.UploadIndices(data, buf, data.Length)
+    buf
 
 type CudaKernelTests(fixture: GpuFixture) =
 
@@ -51,51 +58,56 @@ type CudaKernelTests(fixture: GpuFixture) =
         data.Add(GgmlType.BF16, 5, 290)
         data
 
+    /// Three activation rows: each output row must equal the single-row product of its input row.
     [<Theory; MemberData(nameof CudaKernelTests.MatVecCases)>]
-    member _.``matvec matches the float64 reference`` (dtype: GgmlType, rows: int, cols: int) =
+    member _.``matmul over several rows matches the float64 reference`` (dtype: GgmlType, rows: int, cols: int) =
         let gpu = requireGpu fixture
         let rng = Random(rows * 31 + cols + int dtype)
         let w = randomTensor rng dtype rows cols
-        let x = randomVector rng cols
-        let expected = referenceMatVec w x
+        let xs = Array.init 3 (fun _ -> randomVector rng cols)
         use weight = gpu.LoadWeight w
-        use xb = upload gpu x
-        use out = gpu.Allocate rows
-        gpu.MatVec(out, xb, weight)
+        use xb = upload gpu 3 (Array.concat xs)
+        use out = gpu.Allocate(3, rows)
+        gpu.MatMul(out, xb, 3, weight)
         let actual = download gpu out
-        let err = relativeError actual expected
-        Assert.True(err < 2e-5f, $"%A{dtype} %d{rows}x%d{cols}: relative error %g{err}")
+        for t in 0 .. 2 do
+            let expected = referenceMatVec w xs.[t]
+            let err = relativeError actual.[t * rows .. (t + 1) * rows - 1] expected
+            Assert.True(err < 2e-5f, $"%A{dtype} %d{rows}x%d{cols} row %d{t}: relative error %g{err}")
 
     [<Fact>]
-    member _.``rmsnorm, head rmsnorm, swiglu and add match the CPU backend`` () =
+    member _.``row-wise norms, swiglu, add and bias match the CPU backend`` () =
         let gpu = requireGpu fixture
         let rng = Random 7
+        let rows = 3
         let n = 1024
-        let x = randomVector rng n
+        let x = randomVector rng (rows * n)
         let w = HostTensor.OfSingles("w", [| int64 n |], ReadOnlySpan(randomVector rng n))
         let hw = HostTensor.OfSingles("hw", [| 128L |], ReadOnlySpan(randomVector rng 128))
         let run (b: IComputeBackend) =
-            use xb = upload b x
-            use o = b.Allocate n
+            use xb = upload b rows x
+            use o = b.Allocate(rows, n)
             use ww = b.LoadWeight w
             use hww = b.LoadWeight hw
-            b.RmsNorm(o, xb, ww, 1e-6f)
+            b.RmsNorm(o, xb, rows, ww, 1e-6f)
             let norm = download b o
-            b.HeadRmsNorm(xb, hww, 8, 128, 1e-6f)
+            b.HeadRmsNorm(xb, rows, hww, 8, 128, 1e-6f)
             let heads = download b xb
-            use up = upload b (Array.rev x)
-            b.SwiGlu(xb, up)
+            use up = upload b rows (Array.rev x)
+            b.SwiGlu(xb, up, rows)
             let glu = download b xb
-            b.Add(xb, o)
+            b.Add(xb, o, rows)
             let added = download b xb
-            norm, heads, glu, added
-        let (n1, h1, g1, a1) = run cpu
-        let (n2, h2, g2, a2) = run gpu
-        for name, c, g in [ "rmsnorm", n1, n2; "headnorm", h1, h2; "swiglu", g1, g2; "add", a1, a2 ] do
+            b.AddBias(xb, rows, ww)
+            let biased = download b xb
+            norm, heads, glu, added, biased
+        let (n1, h1, g1, a1, b1) = run cpu
+        let (n2, h2, g2, a2, b2) = run gpu
+        for name, c, g in [ "rmsnorm", n1, n2; "headnorm", h1, h2; "swiglu", g1, g2; "add", a1, a2; "bias", b1, b2 ] do
             Assert.True(relativeError g c < 1e-5f, $"%s{name}: %g{relativeError g c}")
 
     [<Theory; InlineData(true); InlineData(false)>]
-    member _.``rope matches the CPU backend`` (neox: bool) =
+    member _.``rope at per-row positions matches the CPU backend`` (neox: bool) =
         let gpu = requireGpu fixture
         let rng = Random 11
         let spec b factors =
@@ -105,39 +117,143 @@ type CudaKernelTests(fixture: GpuFixture) =
               NumHeads = 4
               NumKvHeads = 2
               FreqFactors = factors |> Option.map (fun t -> (b: IComputeBackend).LoadWeight t) }
-        let q = randomVector rng 512
-        let k = randomVector rng 256
+        let rows = 3
+        let q = randomVector rng (rows * 512)
+        let k = randomVector rng (rows * 256)
+        let positions = [| 1234; 0; 77 |]
         let factors = HostTensor.OfSingles("f", [| 64L |], ReadOnlySpan(Array.init 64 (fun i -> 1.0f + float32 i / 16.0f)))
         let run (b: IComputeBackend) (useFactors: bool) =
-            use qb = upload b q
-            use kb = upload b k
-            b.Rope(qb, kb, 1234, spec b (if useFactors then Some factors else None))
+            use qb = upload b rows q
+            use kb = upload b rows k
+            use pb = uploadIndices b positions
+            b.Rope(qb, kb, rows, pb, spec b (if useFactors then Some factors else None))
             Array.append (download b qb) (download b kb)
         for useFactors in [ false; true ] do
             let err = relativeError (run gpu useFactors) (run cpu useFactors)
             Assert.True(err < 1e-4f, $"rope (factors=%b{useFactors}): %g{err}")
 
-    [<Theory; InlineData(0); InlineData(1); InlineData(77); InlineData(300)>]
-    member _.``grouped-query attention matches the CPU backend`` (position: int) =
+    /// Three rows of two sequences over shuffled block tables (a prefill pair of one sequence and
+    /// a decode row of another), with key summaries, block copies and every layer of the pool, over
+    /// head sizes that fill whole warps of lanes or leave lanes idle, short contexts and one longer
+    /// than any GPU's shared memory per group.
+    [<Theory>]
+    [<InlineData(0, 64); InlineData(1, 64); InlineData(77, 64); InlineData(300, 64); InlineData(13000, 64)>]
+    [<InlineData(300, 48); InlineData(300, 96); InlineData(300, 128); InlineData(300, 256); InlineData(40, 80)>]
+    member _.``paged attention, KV writes, summaries and block copies match the CPU backend`` (position: int, headDim: int) =
         let gpu = requireGpu fixture
-        let rng = Random(position + 3)
-        let spec = { NumHeads = 8; NumKvHeads = 2; HeadDim = 64 }
-        let capacity = 512
-        let keys = Array.init (position + 1) (fun _ -> randomVector rng spec.KvDim)
-        let values = Array.init (position + 1) (fun _ -> randomVector rng spec.KvDim)
-        let q = randomVector rng (spec.NumHeads * spec.HeadDim)
+        let rng = Random(position * 7 + headDim)
+        let spec = { NumHeads = 8; NumKvHeads = 2; HeadDim = headDim }
+        let blockSize = 16
+        let blocks = 2 * ((position + 2 + blockSize - 1) / blockSize) + 2
+        let layers = 2
+        let layer = 1
+        let length = position + 1
+        let used = (length + 1 + blockSize - 1) / blockSize
+        // Sequence A (positions 0 .. position + 1) and sequence B (positions 0 .. position).
+        // Two disjoint shuffled tables: A takes the even blocks, B the odd ones, both permuted.
+        let shuffled () = Array.init used id |> Array.sortBy (fun _ -> rng.Next())
+        let tableA = shuffled () |> Array.map (fun i -> 2 * i)
+        let tableB = shuffled () |> Array.map (fun i -> 2 * i + 1)
+        let slotOf (table: int[]) (p: int) = table.[p / blockSize] * blockSize + p % blockSize
+        let keys = Array.init (2 * (length + 1)) (fun _ -> randomVector rng spec.KvDim)
+        let values = Array.init (2 * (length + 1)) (fun _ -> randomVector rng spec.KvDim)
+        let q = randomVector rng (3 * spec.NumHeads * spec.HeadDim)
+        let width = spec.NumHeads * spec.HeadDim
+        /// Key minimum and maximum of every (kv head, dim) over the first n positions of the block
+        /// that holds position p of sequence s: [kv head][min|max][dim], as the pools store them.
+        let expectedSummary (s: int) (p: int) =
+            let first = p / blockSize * blockSize
+            [| for h in 0 .. spec.NumKvHeads - 1 do
+                   let column d = [| for o in first .. p -> keys.[s * (length + 1) + o].[h * headDim + d] |]
+                   yield! Array.init headDim (fun d -> Array.min (column d))
+                   yield! Array.init headDim (fun d -> Array.max (column d)) |]
+        let summaryFloats = layers * spec.NumKvHeads * 2 * headDim
+        let layerSummary (all: float32[]) (block: int) =
+            all.[block * summaryFloats + layer * spec.NumKvHeads * 2 * headDim .. block * summaryFloats + (layer + 1) * spec.NumKvHeads * 2 * headDim - 1]
+        let run (b: IComputeBackend) (readSummaries: IKvPool -> float32[]) =
+            use pool = b.CreateKvPool(blocks, blockSize, layers, spec.NumKvHeads, spec.HeadDim, true)
+            // History: all positions of each sequence as one multi-row write.
+            for s, table in [ 0, tableA; 1, tableB ] do
+                use kb = upload b (length + 1) (Array.concat keys.[s * (length + 1) .. s * (length + 1) + length])
+                use vb = upload b (length + 1) (Array.concat values.[s * (length + 1) .. s * (length + 1) + length])
+                use slot = uploadIndices b (Array.init (length + 1) (slotOf table))
+                b.WriteKv(pool, layer, kb, vb, length + 1, slot)
+            // Rows: A at position (prefill pair with position + 1), then B at position.
+            use slots = uploadIndices b [| slotOf tableA position; slotOf tableA (position + 1); slotOf tableB position |]
+            use summaryRows = uploadIndices b [| 1; 2 |]
+            b.SummarizeKeys(pool, layer, slots, summaryRows, 2)
+            let tables = Array.append tableA tableB
+            use offsets = uploadIndices b [| 0; 0; used |]
+            use lengths = uploadIndices b [| length; length + 1; length |]
+            use tableBuffer = uploadIndices b tables
+            use qb = upload b 3 q
+            use out = b.Allocate(3, width)
+            b.Attention(out, qb, 3, pool, layer, { TableOffsets = offsets; Lengths = lengths; Tables = tableBuffer }, spec)
+            let attended = download b out
+            // B's row alone in its own launch.
+            use bOffset = uploadIndices b [| used |]
+            use bLength = uploadIndices b [| length |]
+            use qB = upload b 1 q.[2 * width .. 3 * width - 1]
+            use outB = b.Allocate(1, width)
+            b.Attention(outB, qB, 1, pool, layer, { TableOffsets = bOffset; Lengths = bLength; Tables = tableBuffer }, spec)
+            let alone = download b outB
+            // A copy of A's last block must read back identically through a table that points at it.
+            let last = tableA.[used - 1]
+            let spare = blocks - 1
+            b.CopyBlocks(pool, [| last |], [| spare |], 1)
+            let copiedTable = Array.append tableA.[.. used - 2] [| spare |]
+            use copiedTables = uploadIndices b copiedTable
+            use oneOffset = uploadIndices b [| 0 |]
+            use oneLength = uploadIndices b [| length + 1 |]
+            use q1 = upload b 1 q.[width .. 2 * width - 1]
+            use out1 = b.Allocate(1, width)
+            b.Attention(out1, q1, 1, pool, layer, { TableOffsets = oneOffset; Lengths = oneLength; Tables = copiedTables }, spec)
+            b.Synchronize()
+            let summaries = readSummaries pool
+            attended, alone, download b out1, summaries
+        let gpuOut, gpuAlone, gpuCopy, gpuSummaries = run gpu (fun p -> (p :?> CudaKvPool).Summaries.GetAsArray())
+        let cpuOut, cpuAlone, cpuCopy, cpuSummaries = run cpu (fun p -> Array.concat (p :?> CpuKvPool).Summaries)
+        let err = relativeError gpuOut cpuOut
+        Assert.True(err < 1e-5f, $"attention @%d{position} head %d{headDim}: %g{err}")
+        // A row computes the same bits alone or in a batch, and over a copied block.
+        Assert.Equal<float32[]>(cpuOut.[2 * width .. 3 * width - 1], cpuAlone)
+        Assert.Equal<float32[]>(gpuOut.[2 * width .. 3 * width - 1], gpuAlone)
+        Assert.Equal<float32[]>(cpuOut.[width .. 2 * width - 1], cpuCopy)
+        Assert.Equal<float32[]>(gpuOut.[width .. 2 * width - 1], gpuCopy)
+        // Key summaries of the two listed blocks, and of the copy, against a host recount.
+        for (summaries: float32[]) in [ cpuSummaries; gpuSummaries ] do
+            Assert.Equal<float32[]>(expectedSummary 0 (position + 1), layerSummary summaries tableA.[(position + 1) / blockSize])
+            Assert.Equal<float32[]>(expectedSummary 1 position, layerSummary summaries tableB.[position / blockSize])
+            Assert.Equal<float32[]>(layerSummary summaries tableA.[used - 1], layerSummary summaries (blocks - 1))
+
+    [<Fact>]
+    member _.``gather, scatter and rank-ordered weighted rows match the CPU backend`` () =
+        let gpu = requireGpu fixture
+        let rng = Random 5
+        let width = 96
+        let rows = 4
+        let ranks = 3
+        let x = randomVector rng (rows * width)
+        let experts = randomVector rng (rows * ranks * width)
+        let weights = randomVector rng (rows * ranks)
         let run (b: IComputeBackend) =
-            use cache = b.CreateKvCache(capacity, spec.KvDim)
-            for t in 0 .. position do
-                use kb = upload b keys.[t]
-                use vb = upload b values.[t]
-                b.StoreKv(cache, kb, vb, t)
-            use qb = upload b q
-            use out = b.Allocate q.Length
-            use scratch = b.Allocate(spec.NumHeads * capacity)
-            b.Attention(out, qb, cache, position, spec, scratch)
-            download b out
-        let err = relativeError (run gpu) (run cpu)
-        Assert.True(err < 1e-5f, $"attention @%d{position}: %g{err}")
+            use xb = upload b rows x
+            use gathered = b.Allocate(rows, width)
+            use order = uploadIndices b [| 2; 0; 3; 1 |]
+            b.GatherRows(gathered, xb, order, rows)
+            use scattered = b.Allocate(rows, width)
+            b.ScatterRows(scattered, gathered, order, rows)
+            let restored = download b scattered
+            use eb = upload b (rows * ranks) experts
+            use wb = upload b rows weights
+            b.AddWeightedRows(scattered, eb, wb, ranks, rows)
+            download b gathered, restored, download b scattered
+        let gg, gr, gs = run gpu
+        let cg, cr, cs = run cpu
+        Assert.Equal<float32[]>(cg, gg)
+        // Scattering by the same order undoes the gather.
+        Assert.Equal<float32[]>(x, cr)
+        Assert.Equal<float32[]>(x, gr)
+        Assert.True(relativeError gs cs < 1e-6f, $"weighted rows: %g{relativeError gs cs}")
 
     interface IClassFixture<GpuFixture>

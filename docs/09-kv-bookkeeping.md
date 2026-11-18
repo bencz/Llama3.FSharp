@@ -4,8 +4,10 @@
 > full blocks are shared by prefix, copy-on-write, sessions kept between requests, and recurrent
 > state slots. It never touches KV data: a backend following it uses the block tables and replays
 > the copies it lists. It depends on nothing else in the solution and is tested on its own against
-> a simulated device; the runtime's KV caches are contiguous per layer and do not use it, and no
-> supported architecture is recurrent. Code: `src/Engine/Llama3.Kv`.
+> a simulated device. Its block tables and copies are what the paged pools of the backends consume
+> (see [04](04-transformer-and-device-abstraction.md)); the runtime's single-sequence path does not
+> use it (it attends over the identity block table), and no supported architecture is
+> recurrent. Code: `src/Engine/Llama3.Kv`.
 
 ## 1. Concepts
 

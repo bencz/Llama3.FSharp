@@ -15,7 +15,9 @@ let private options =
         ExecutionMode = CpuOnly
         ContextLength = Some 256
         QuantizedCpuActivations = false
-        CpuThreads = 2 }
+        CpuThreads = 2
+        // Prompts span several steps, so a turn can be cancelled while its prompt is being fed.
+        StepTokens = 2 }
 
 let private greedy n =
     { GenerationSettings.Default with MaxNewTokens = n; Sampling = SamplingSettings.Greedy }

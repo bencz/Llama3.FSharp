@@ -5,10 +5,19 @@ open ILGPU
 open ILGPU.Runtime
 open Llama3.Core
 
+/// Row-major rows x columns activations in device memory.
 [<Sealed>]
-type CudaBuffer(buffer: MemoryBuffer1D<float32, Stride1D.Dense>) =
+type CudaBuffer(rows: int, columns: int, buffer: MemoryBuffer1D<float32, Stride1D.Dense>) =
     member _.View: ArrayView<float32> = buffer.View.AsContiguous()
     interface IBuffer with
+        member _.Rows = rows
+        member _.Columns = columns
+        member _.Dispose() = buffer.Dispose()
+
+[<Sealed>]
+type CudaIndexBuffer(buffer: MemoryBuffer1D<int, Stride1D.Dense>) =
+    member _.View: ArrayView<int> = buffer.View.AsContiguous()
+    interface IIndexBuffer with
         member _.Length = int buffer.Length
         member _.Dispose() = buffer.Dispose()
 
@@ -40,23 +49,53 @@ type CudaWeight(name: string, dtype: GgmlType, rows: int, cols: int, bytes: Arra
             | Some o -> o.Dispose() // MemoryBuffer.Dispose is idempotent
             | None -> ()
 
+/// Paged keys and values in device memory, one allocation: block b starts at b * BlockFloats and
+/// holds [layer][K|V][kv head][token][head dim]; key summaries, when kept, are a second allocation
+/// of [block][layer][kv head][min|max][head dim].
 [<Sealed>]
-type CudaKvCache(accelerator: Accelerator, capacity: int, kvDim: int) =
-    let keys = accelerator.Allocate1D<float32>(int64 capacity * int64 kvDim)
-    let values =
-        try accelerator.Allocate1D<float32>(int64 capacity * int64 kvDim)
+type CudaKvPool(accelerator: Accelerator, blocks: int, blockSize: int, layers: int, kvHeads: int, headDim: int, keySummaries: bool) =
+    do
+        if blocks <= 0 || layers <= 0 || kvHeads <= 0 || headDim <= 0 then invalidArg (nameof blocks) "A KV pool needs positive sizes"
+        if blockSize <= 0 || blockSize &&& (blockSize - 1) <> 0 then invalidArg (nameof blockSize) "Block size must be a positive power of two"
+        // Offsets inside a block (and inside a block's summaries) are 32-bit in the kernels.
+        if int64 layers * 2L * int64 kvHeads * int64 blockSize * int64 headDim > int64 Int32.MaxValue then
+            invalidArg (nameof blockSize) "One block exceeds 32-bit offsets"
+    let blockFloats = int64 layers * 2L * int64 kvHeads * int64 blockSize * int64 headDim
+    let summaryFloats = layers * kvHeads * 2 * headDim
+    let data = accelerator.Allocate1D<float32>(int64 blocks * blockFloats)
+    let summaries =
+        try accelerator.Allocate1D<float32>(if keySummaries then int64 blocks * int64 summaryFloats else 1L)
         with _ ->
-            keys.Dispose()
+            data.Dispose()
             reraise ()
     let mutable disposed = false
-    member _.Keys: ArrayView<float32> = keys.View.AsContiguous()
-    member _.Values: ArrayView<float32> = values.View.AsContiguous()
-    interface IKvCache with
-        member _.Capacity = capacity
-        member _.KvDim = kvDim
-        member _.SizeInBytes = keys.LengthInBytes + values.LengthInBytes
+    member _.Data: ArrayView<float32> = data.View.AsContiguous()
+    member _.Summaries: ArrayView<float32> = summaries.View.AsContiguous()
+    member _.BlockFloats = blockFloats
+    member _.SummaryFloats = summaryFloats
+
+    /// Kernel geometry of pool layer <paramref name="layer"/>.
+    member _.Args(layer: int) =
+        PoolArgs(
+            blockFloats,
+            layer * 2 * kvHeads * blockSize * headDim,
+            kvHeads,
+            headDim,
+            System.Numerics.BitOperations.Log2(uint blockSize),
+            blockSize - 1,
+            summaryFloats,
+            layer * kvHeads * 2 * headDim)
+
+    interface IKvPool with
+        member _.Blocks = blocks
+        member _.BlockSize = blockSize
+        member _.Layers = layers
+        member _.KvHeads = kvHeads
+        member _.HeadDim = headDim
+        member _.HasKeySummaries = keySummaries
+        member _.SizeInBytes = data.LengthInBytes + (if keySummaries then summaries.LengthInBytes else 0L)
         member _.Dispose() =
             if not disposed then
                 disposed <- true
-                keys.Dispose()
-                values.Dispose()
+                data.Dispose()
+                summaries.Dispose()

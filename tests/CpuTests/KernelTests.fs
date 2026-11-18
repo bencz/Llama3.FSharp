@@ -79,7 +79,7 @@ let ``integer dot products equal the exact dot of the decoded operands`` (isa: s
     let xDecoded = Array.init cols (fun i -> float32 xq.Quants.[i] * xq.Scales.[i / 32])
     let expected = referenceMatVec w xDecoded
     let scratch = Array.zeroCreate<float32> 256
-    let actual = Array.init rows (fun r -> CpuKernels.dotRow k w r x (ValueSome xq) (Span scratch))
+    let actual = Array.init rows (fun r -> CpuKernels.dotRow k w r (ReadOnlySpan x) (ValueSome xq) (Span scratch))
     let err = relativeError actual expected
     Assert.True(err < 2e-5f, $"%s{isa} %A{dtype} cols=%d{cols}: relative error %g{err}")
 
@@ -91,7 +91,7 @@ let ``float reference path matches the float64 matvec`` (isa: string, dtype: Ggm
     let x = randomVector rng cols
     let expected = referenceMatVec w x
     let scratch = Array.zeroCreate<float32> 256
-    let actual = Array.init 5 (fun r -> CpuKernels.dotRow k w r x ValueNone (Span scratch))
+    let actual = Array.init 5 (fun r -> CpuKernels.dotRow k w r (ReadOnlySpan x) ValueNone (Span scratch))
     Assert.True(relativeError actual expected < 2e-5f)
 
 [<Theory; InlineData(true); InlineData(false)>]
@@ -119,7 +119,7 @@ let ``bf16 rows match the float64 reference (vector body and scalar tail)`` (col
     let expected = referenceMatVec w x
     let k = CpuKernels.available () |> List.head
     let scratch = Array.zeroCreate<float32> 256
-    let actual = Array.init 7 (fun r -> CpuKernels.dotRow k w r x ValueNone (Span scratch))
+    let actual = Array.init 7 (fun r -> CpuKernels.dotRow k w r (ReadOnlySpan x) ValueNone (Span scratch))
     Assert.True(relativeError actual expected < 2e-5f)
 
 /// Counts executions per chunk; optionally throws on one chunk.
@@ -164,3 +164,48 @@ let ``MoE routing ignores NaN logits and never yields NaN weights`` () =
     Assert.Equal<int[]>([| 0; 1 |], experts)
     Assert.True((weights = [| 0.5f; 0.5f |]), $"uniform weights expected, got %A{weights}")
 
+
+/// Matrix products split over weight rows and, for narrow weights, over activation rows too: every
+/// output equals the single-row dot product, alone and next to a wide weight in one batch, with
+/// the exact and the integer paths.
+[<Theory; InlineData(false); InlineData(true)>]
+let ``matrix products split over activation rows equal the single-row dots`` (quantized: bool) =
+    let rng = Random 41
+    use backend = new CpuBackend({ Threads = 4; QuantizedActivations = quantized; Isa = None })
+    let b = backend :> IComputeBackend
+    let rows = 64
+    let narrow = randomTensor rng GgmlType.Q8_0 8 512
+    let wide = randomTensor rng GgmlType.Q8_0 1024 512
+    let x = randomVector rng (rows * 512)
+    use xb = b.Allocate(rows, 512)
+    b.Upload(x, xb, rows)
+    use narrowW = b.LoadWeight narrow
+    use wideW = b.LoadWeight wide
+    let expected (w: HostTensor) =
+        let k = backend.Kernels
+        let scratch = Array.zeroCreate<float32> 512
+        Array.init (rows * w.Rows) (fun i ->
+            let t = i / w.Rows
+            let r = i % w.Rows
+            let row = ReadOnlySpan<float32>(x, t * 512, 512)
+            let xq =
+                if quantized then
+                    let q = QuantizedActivations(512)
+                    q.Quantize row
+                    ValueSome q
+                else ValueNone
+            CpuKernels.dotRow k w r row xq (Span scratch))
+    use alone = b.Allocate(rows, 8)
+    b.MatMul(alone, xb, rows, narrowW)
+    let aloneOut = Array.zeroCreate<float32> (rows * 8)
+    b.Download(alone, aloneOut, rows)
+    Assert.True((expected narrow = aloneOut), "narrow product alone")
+    use n2 = b.Allocate(rows, 8)
+    use w2 = b.Allocate(rows, 1024)
+    b.MatMulBatch([| xb; xb |], [| n2; w2 |], [| rows; rows |], [| narrowW; wideW |])
+    let narrowOut = Array.zeroCreate<float32> (rows * 8)
+    let wideOut = Array.zeroCreate<float32> (rows * 1024)
+    b.Download(n2, narrowOut, rows)
+    b.Download(w2, wideOut, rows)
+    Assert.True((expected narrow = narrowOut), "narrow product in a batch")
+    Assert.True((expected wide = wideOut), "wide product in a batch")

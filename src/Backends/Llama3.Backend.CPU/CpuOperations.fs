@@ -17,11 +17,22 @@ type CpuOptions =
 
     static member Default = { Threads = 0; QuantizedActivations = true; Isa = None }
 
+/// Row-major rows x columns activations on the host.
 [<Sealed>]
-type CpuBuffer(data: float32[]) =
+type CpuBuffer(rows: int, columns: int) =
+    let data = Array.zeroCreate<float32> (rows * columns)
     member _.Data = data
+    member _.Row(t: int) = Span<float32>(data, t * columns, columns)
     interface IBuffer with
-        member _.Length = data.Length
+        member _.Rows = rows
+        member _.Columns = columns
+        member _.Dispose() = ()
+
+[<Sealed>]
+type CpuIndexBuffer(length: int) =
+    member val Data = Array.zeroCreate<int> length
+    interface IIndexBuffer with
+        member _.Length = length
         member _.Dispose() = ()
 
 /// Weights stay in the host tensor (zero copy). A weight may cover only a row range of its tensor
@@ -46,17 +57,35 @@ type CpuWeight(tensor: HostTensor, firstRow: int, rowCount: int) =
         member _.SizeInBytes = int64 rowCount * int64 tensor.RowBytes
         member _.Dispose() = ()
 
-/// Contiguous [capacity x kvDim] key and value planes.
+/// Paged keys and values on the host: one array per block, [layer][K|V][kv head][token][head dim],
+/// so a pool is not limited by the largest array and copying a block is one array copy. Key
+/// summaries are one array per block, [layer][kv head][min|max][head dim].
 [<Sealed>]
-type CpuKvCache(capacity: int, kvDim: int) =
-    let keys = Array.zeroCreate<float32> (capacity * kvDim)
-    let values = Array.zeroCreate<float32> (capacity * kvDim)
-    member _.Keys = keys
-    member _.Values = values
-    interface IKvCache with
-        member _.Capacity = capacity
-        member _.KvDim = kvDim
-        member _.SizeInBytes = int64 keys.Length * 8L
+type CpuKvPool(blocks: int, blockSize: int, layers: int, kvHeads: int, headDim: int, keySummaries: bool) =
+    do
+        if blocks <= 0 || layers <= 0 || kvHeads <= 0 || headDim <= 0 then invalidArg (nameof blocks) "A KV pool needs positive sizes"
+        if blockSize <= 0 || blockSize &&& (blockSize - 1) <> 0 then invalidArg (nameof blockSize) "Block size must be a positive power of two"
+        if int64 layers * 2L * int64 kvHeads * int64 blockSize * int64 headDim > int64 Array.MaxLength then
+            invalidArg (nameof blockSize) "One block exceeds the largest array"
+    let tile = blockSize * headDim
+    let blockFloats = layers * 2 * kvHeads * tile
+    let summaryFloats = layers * kvHeads * 2 * headDim
+    let data = Array.init blocks (fun _ -> Array.zeroCreate<float32> blockFloats)
+    let summaries = if keySummaries then Array.init blocks (fun _ -> Array.zeroCreate<float32> summaryFloats) else Array.empty
+    member _.Data = data
+    member _.Summaries = summaries
+    /// Offset in a block's array of the [token][head dim] tile of (layer, K or V, kv head).
+    member _.Tile(layer: int, kind: int, head: int) = ((layer * 2 + kind) * kvHeads + head) * tile
+    /// Offset in a block's summary array of the [min|max][head dim] pair of (layer, kv head).
+    member _.Summary(layer: int, head: int) = (layer * kvHeads + head) * 2 * headDim
+    interface IKvPool with
+        member _.Blocks = blocks
+        member _.BlockSize = blockSize
+        member _.Layers = layers
+        member _.KvHeads = kvHeads
+        member _.HeadDim = headDim
+        member _.HasKeySummaries = keySummaries
+        member _.SizeInBytes = int64 blocks * int64 (blockFloats + (if keySummaries then summaryFloats else 0)) * 4L
         member _.Dispose() = ()
 
 /// Per-thread decode scratch for the float reference path.
@@ -68,9 +97,20 @@ type internal Scratch private () =
         if isNull Scratch.buffer then Scratch.buffer <- Array.zeroCreate 256
         Scratch.buffer
 
-/// A unit of matvec work: rows [Start, End) of matrix Matrix.
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private scores: float32[]
+
+    /// Attention scores of one (row, head), grown geometrically (powers of two, from 1024) to the
+    /// longest context seen by this thread, so a growing decode reallocates O(log n) times.
+    static member Scores(length: int) =
+        if isNull Scratch.scores || Scratch.scores.Length < length then
+            Scratch.scores <- Array.zeroCreate (max 1024 (int (System.Numerics.BitOperations.RoundUpToPowerOf2(uint length))))
+        Scratch.scores
+
+/// A unit of matmul work: weight rows [Start, End) of product Matrix, for activation rows
+/// [First, Last).
 [<Struct>]
-type internal RowChunk = { Matrix: int; Start: int; End: int }
+type internal RowChunk = { Matrix: int; Start: int; End: int; First: int; Last: int }
 
 /// Host memory as seen by the kernel (MemAvailable accounts for reclaimable page cache).
 module internal HostMemory =
@@ -89,12 +129,13 @@ module internal HostMemory =
                 | _ -> None
             with :? IOException | :? FormatException -> None
 
-/// IComputeBackend on the host CPU. Not reentrant: one forward pass at a time (concurrent calls
-/// are detected and rejected). Parallel kernels run on a persistent <see cref="CpuWorkerPool"/>.
+
+/// IComputeBackend on the host CPU. Not reentrant: one step at a time (concurrent calls are
+/// detected and rejected). Parallel kernels run on a persistent <see cref="CpuWorkerPool"/>.
 [<Sealed>]
 type CpuBackend(options: CpuOptions) =
     let threads = if options.Threads > 0 then options.Threads else CpuTopology.physicalCores.Value
-    let pool = new CpuWorkerPool(threads)
+    let workers = new CpuWorkerPool(threads)
     let kernels =
         match options.Isa with
         | Some isa -> CpuKernels.forIsa isa
@@ -103,13 +144,15 @@ type CpuBackend(options: CpuOptions) =
     /// with the worker count, so the threshold scales with it.
     let parallelThreshold = 32_768L * int64 threads
 
-    /// One quantized-activation slot per distinct input of a batch (grown on demand, reused).
-    let quantPool = List<QuantizedActivations>()
+    /// Quantized activations of one input row (grown on demand, reused).
+    let quantRows = List<QuantizedActivations>()
     let chunks = List<RowChunk>()
-    let mutable batchInputs = Array.empty<float32[]>
-    let mutable batchOutputs = Array.empty<float32[]>
+    let mutable batchInputs = Array.empty<CpuBuffer>
+    let mutable batchOutputs = Array.empty<CpuBuffer>
     let mutable batchWeights = Array.empty<CpuWeight>
-    let mutable batchQuant = Array.empty<QuantizedActivations voption>
+    let mutable batchRows = Array.empty<int>
+    /// First quantized row of each product's input (-1: float path).
+    let mutable batchQuant = Array.empty<int>
     let mutable busy = 0
 
     /// Inverse RoPE frequencies per (theta, head_dim, factors weight), computed once. A model has one
@@ -118,39 +161,47 @@ type CpuBackend(options: CpuOptions) =
     let mutable ropeCos = Array.empty<float32>
     let mutable ropeSin = Array.empty<float32>
 
-    // Attention job state (set per call, read by the pool's chunks = heads).
-    let mutable attOutput = Array.empty<float32>
-    let mutable attQ = Array.empty<float32>
-    let mutable attKeys = Array.empty<float32>
-    let mutable attValues = Array.empty<float32>
-    let mutable attScores = Array.empty<float32>
-    let mutable attPosition = 0
-    let mutable attCapacity = 0
+    // Attention job state (set per call, read by the pool's chunks = rows x heads).
+    let mutable attOutput = Unchecked.defaultof<CpuBuffer>
+    let mutable attQ = Unchecked.defaultof<CpuBuffer>
+    let mutable attPool = Unchecked.defaultof<CpuKvPool>
+    let mutable attLayer = 0
+    let mutable attOffsets = Array.empty<int>
+    let mutable attLengths = Array.empty<int>
+    let mutable attTables = Array.empty<int>
     let mutable attSpec = { NumHeads = 1; NumKvHeads = 1; HeadDim = 2 }
 
-    static let data (b: IBuffer) =
+    static let buffer (b: IBuffer) =
         match b with
-        | :? CpuBuffer as c -> c.Data
+        | :? CpuBuffer as c -> c
         | other -> invalidArg (nameof b) $"Expected a CPU buffer, got %s{other.GetType().Name}"
+
+    static let indices (b: IIndexBuffer) =
+        match b with
+        | :? CpuIndexBuffer as c -> c.Data
+        | other -> invalidArg (nameof b) $"Expected a CPU index buffer, got %s{other.GetType().Name}"
 
     static let cpuWeight (w: IWeight) =
         match w with
         | :? CpuWeight as c -> c
         | other -> invalidArg (nameof w) $"Expected a CPU weight, got %s{other.GetType().Name}"
 
+    static let kvPool (p: IKvPool) =
+        match p with
+        | :? CpuKvPool as k -> k
+        | other -> invalidArg (nameof p) $"Expected a CPU KV pool, got %s{other.GetType().Name}"
+
     /// Whole-tensor F32 view (norm weights, biases, RoPE factors).
     static let singles (w: IWeight) = (cpuWeight w).Tensor.AsSingles()
 
-    static let kv (c: IKvCache) =
-        match c with
-        | :? CpuKvCache as k -> k
-        | other -> invalidArg (nameof c) $"Expected a CPU KV cache, got %s{other.GetType().Name}"
+    static let rowsOf (b: IBuffer) (rows: int) (what: string) =
+        if rows < 0 || rows > b.Rows then raise (ArgumentOutOfRangeException(what, rows, $"%s{what}: %d{rows} rows of a buffer of %d{b.Rows}"))
 
     /// Claims the shared job state (batch arrays, attention fields) for one operation; paired with
     /// <c>release</c> in a finally block at each call site, so no closure is allocated per call.
     let claim () =
         if Interlocked.Exchange(&busy, 1) = 1 then
-            invalidOp "CpuBackend is not reentrant: two forward passes are using it concurrently"
+            invalidOp "CpuBackend is not reentrant: two steps are using it concurrently"
 
     let release () = Volatile.Write(&busy, 0)
 
@@ -159,91 +210,134 @@ type CpuBackend(options: CpuOptions) =
             batchInputs <- Array.zeroCreate n
             batchOutputs <- Array.zeroCreate n
             batchWeights <- Array.zeroCreate n
+            batchRows <- Array.zeroCreate n
             batchQuant <- Array.zeroCreate n
 
+    /// Activation rows [First, Last) of the product against weight rows [Start, End): each weight
+    /// row is read once for all those rows (it stays in cache), and every output is the same dot
+    /// product a single row computes.
     let runChunk (c: RowChunk) =
         let w = batchWeights.[c.Matrix]
         let x = batchInputs.[c.Matrix]
-        let xq = batchQuant.[c.Matrix]
         let o = batchOutputs.[c.Matrix]
+        let q = batchQuant.[c.Matrix]
+        let xCols = (x :> IBuffer).Columns
+        let oCols = (o :> IBuffer).Columns
+        let xd = x.Data
+        let od = o.Data
         let scratch = Span<float32>(Scratch.Get())
         for r in c.Start .. c.End - 1 do
-            o.[r] <- CpuKernels.dotRow kernels w.Tensor (w.FirstRow + r) x xq scratch
+            let row = w.FirstRow + r
+            for t in c.First .. c.Last - 1 do
+                let xq = if q >= 0 then ValueSome quantRows.[q + t] else ValueNone
+                od.[t * oCols + r] <- CpuKernels.dotRow kernels w.Tensor row (ReadOnlySpan<float32>(xd, t * xCols, xCols)) xq scratch
 
-    let matVecJob = { new IChunkJob with member _.Execute i = runChunk chunks.[i] }
+    let matMulJob = { new IChunkJob with member _.Execute i = runChunk chunks.[i] }
 
-    /// outputs[i] = weights[i] * inputs[i] over batchInputs/Outputs/Weights[0..n-1].
-    /// Every distinct input (by reference) consumed by an integer kernel is quantized exactly once,
-    /// then all rows of all products are scheduled as one balanced job.
-    let matVecBatch (n: int) =
+    /// Products over batchInputs/Outputs/Weights/Rows[0..n-1]. Every distinct input (by reference
+    /// and row count) consumed by an integer kernel is quantized exactly once per row, then all
+    /// weight rows of all products are scheduled as one balanced job.
+    let matMulBatch (n: int) =
         let mutable totalWork = 0L
         for i in 0 .. n - 1 do
-            let w = batchWeights.[i]
-            let cols = w.Tensor.Columns
-            if batchInputs.[i].Length < cols then
-                invalidArg "inputs" $"Weight '%s{w.Tensor.Name}' expects %d{cols} inputs, got %d{batchInputs.[i].Length}"
-            if batchOutputs.[i].Length < w.RowCount then
-                invalidArg "outputs" $"Output for '%s{w.Tensor.Name}' is too small (%d{batchOutputs.[i].Length} < %d{w.RowCount})"
-            totalWork <- totalWork + int64 w.RowCount * int64 cols
-        let mutable slots = 0
+            // A product without weight rows has no output to compute.
+            if batchRows.[i] > 0 && batchWeights.[i].RowCount = 0 then batchRows.[i] <- 0
+            let rows = batchRows.[i]
+            if rows > 0 then
+                let w = batchWeights.[i]
+                let x = batchInputs.[i] :> IBuffer
+                let o = batchOutputs.[i] :> IBuffer
+                let cols = w.Tensor.Columns
+                if x.Columns < cols then invalidArg "inputs" $"Weight '%s{w.Tensor.Name}' expects %d{cols} inputs, rows have %d{x.Columns}"
+                if o.Columns < w.RowCount then invalidArg "outputs" $"Output rows for '%s{w.Tensor.Name}' are too short (%d{o.Columns} < %d{w.RowCount})"
+                rowsOf x rows "inputs"
+                rowsOf o rows "outputs"
+                totalWork <- totalWork + int64 w.RowCount * int64 cols * int64 rows
+        let mutable used = 0
         for i in 0 .. n - 1 do
-            batchQuant.[i] <- ValueNone
+            batchQuant.[i] <- -1
+            let rows = batchRows.[i]
             let x = batchInputs.[i]
-            let dtype = batchWeights.[i].Tensor.Type
-            if options.QuantizedActivations && CpuKernels.usesQuantizedActivations dtype then
-                if x.Length % 32 <> 0 then
-                    invalidOp $"Activations of length %d{x.Length} cannot feed the integer kernels (multiple of 32 required)"
+            if rows > 0 && options.QuantizedActivations && CpuKernels.usesQuantizedActivations batchWeights.[i].Tensor.Type then
+                let width = (x :> IBuffer).Columns
+                if width % 32 <> 0 then
+                    invalidOp $"Activations of length %d{width} cannot feed the integer kernels (multiple of 32 required)"
                 let mutable j = 0
-                while j < i && batchQuant.[i].IsNone do
-                    if obj.ReferenceEquals(batchInputs.[j], x) && batchQuant.[j].IsSome then batchQuant.[i] <- batchQuant.[j]
+                while j < i && batchQuant.[i] < 0 do
+                    if obj.ReferenceEquals(batchInputs.[j], x) && batchRows.[j] = rows && batchQuant.[j] >= 0 then batchQuant.[i] <- batchQuant.[j]
                     j <- j + 1
-                if batchQuant.[i].IsNone then
-                    if quantPool.Count <= slots then quantPool.Add(QuantizedActivations(max x.Length 4096))
-                    elif quantPool.[slots].Quants.Length < x.Length then quantPool.[slots] <- QuantizedActivations(x.Length)
-                    let q = quantPool.[slots]
-                    q.Quantize(ReadOnlySpan x)
-                    batchQuant.[i] <- ValueSome q
-                    slots <- slots + 1
+                if batchQuant.[i] < 0 then
+                    for t in 0 .. rows - 1 do
+                        let slot = used + t
+                        if quantRows.Count <= slot then quantRows.Add(QuantizedActivations(max width 4096))
+                        elif quantRows.[slot].Quants.Length < width then quantRows.[slot] <- QuantizedActivations(width)
+                        quantRows.[slot].Quantize(ReadOnlySpan<float32>(x.Data, t * width, width))
+                    batchQuant.[i] <- used
+                    used <- used + rows
         chunks.Clear()
         if totalWork < parallelThreshold || threads = 1 then
             for m in 0 .. n - 1 do
-                runChunk { Matrix = m; Start = 0; End = batchWeights.[m].RowCount }
+                if batchRows.[m] > 0 then runChunk { Matrix = m; Start = 0; End = batchWeights.[m].RowCount; First = 0; Last = batchRows.[m] }
         else
-            // Roughly 4 chunks per thread over the whole job, never below 8 rows per chunk.
+            // Roughly 4 chunks per thread over the whole job, each product getting its share. A
+            // product is split over weight rows (never below 8 per chunk); when that gives fewer
+            // chunks than its share (narrow weights: router, K/V, experts), its activation rows are
+            // split too. Every output is still one dot product, so the split changes no value.
             let targetChunks = int64 threads * 4L
             for m in 0 .. n - 1 do
-                let w = batchWeights.[m]
-                let rows = w.RowCount
-                let share = max 1 (int (targetChunks * int64 rows * int64 w.Tensor.Columns / totalWork))
-                let size = max 8 (Numerics.divUp rows share)
-                let mutable s = 0
-                while s < rows do
-                    chunks.Add { Matrix = m; Start = s; End = min rows (s + size) }
-                    s <- s + size
-            pool.Run(matVecJob, chunks.Count)
+                let rows = batchRows.[m]
+                if rows > 0 then
+                    let w = batchWeights.[m]
+                    let wRows = w.RowCount
+                    let share = max 1 (int (targetChunks * int64 wRows * int64 w.Tensor.Columns * int64 rows / totalWork))
+                    let size = max 8 (Numerics.divUp wRows share)
+                    let rowChunks = Numerics.divUp wRows size
+                    let rowSplits = min rows (max 1 (share / rowChunks))
+                    let span = Numerics.divUp rows rowSplits
+                    let mutable first = 0
+                    while first < rows do
+                        let last = min rows (first + span)
+                        let mutable s = 0
+                        while s < wRows do
+                            chunks.Add { Matrix = m; Start = s; End = min wRows (s + size); First = first; Last = last }
+                            s <- s + size
+                        first <- last
+            workers.Run(matMulJob, chunks.Count)
         // Drop references to the caller's buffers and weights once the job is done.
         Array.Clear(batchInputs, 0, n)
         Array.Clear(batchOutputs, 0, n)
         Array.Clear(batchWeights, 0, n)
-        Array.Clear(batchQuant, 0, n)
 
-    let attentionHead (h: int) =
+    /// One (row, head) of paged attention: scores over the row's positions, softmax, value mix,
+    /// in the same order as for a single token.
+    let attentionHead (job: int) =
         let spec = attSpec
+        let t = job / spec.NumHeads
+        let h = job - t * spec.NumHeads
         let headDim = spec.HeadDim
-        let kvDim = spec.KvDim
+        let pool = attPool
+        let p = pool :> IKvPool
+        let shift = System.Numerics.BitOperations.Log2(uint p.BlockSize)
+        let mask = p.BlockSize - 1
+        let kvHead = h / spec.KvMul
+        let keyTile = pool.Tile(attLayer, 0, kvHead)
+        let valueTile = pool.Tile(attLayer, 1, kvHead)
         let scale = MathF.Sqrt(float32 headDim)
-        let qh = ReadOnlySpan<float32>(attQ, h * headDim, headDim)
-        let kvOffset = (h / spec.KvMul) * headDim
-        let scores = Span<float32>(attScores, h * attCapacity, attPosition + 1)
-        for t in 0 .. attPosition do
-            scores.[t] <- kernels.DotF32(qh, ReadOnlySpan<float32>(attKeys, t * kvDim + kvOffset, headDim)) / scale
+        let qh = ReadOnlySpan<float32>(attQ.Data, t * (attQ :> IBuffer).Columns + h * headDim, headDim)
+        let length = attLengths.[t]
+        let table = attOffsets.[t]
+        let scores = Span<float32>(Scratch.Scores length, 0, length)
+        for pos in 0 .. length - 1 do
+            let block = pool.Data.[attTables.[table + (pos >>> shift)]]
+            scores.[pos] <- kernels.DotF32(qh, ReadOnlySpan<float32>(block, keyTile + (pos &&& mask) * headDim, headDim)) / scale
         CpuKernels.softmax scores
-        let oh = Span<float32>(attOutput, h * headDim, headDim)
+        let oh = Span<float32>(attOutput.Data, t * (attOutput :> IBuffer).Columns + h * headDim, headDim)
         oh.Clear()
-        for t in 0 .. attPosition do
-            kernels.Axpy(scores.[t], ReadOnlySpan<float32>(attValues, t * kvDim + kvOffset, headDim), oh)
+        for pos in 0 .. length - 1 do
+            let block = pool.Data.[attTables.[table + (pos >>> shift)]]
+            kernels.Axpy(scores.[pos], ReadOnlySpan<float32>(block, valueTile + (pos &&& mask) * headDim, headDim), oh)
 
-    let attentionJob = { new IChunkJob with member _.Execute h = attentionHead h }
+    let attentionJob = { new IChunkJob with member _.Execute job = attentionHead job }
 
     let inverseFrequencies (spec: RopeSpec) =
         let sameFactors (stored: IWeight voption) =
@@ -284,17 +378,34 @@ type CpuBackend(options: CpuOptions) =
         member _.DeviceIndex = 0
         member _.MemoryInfo = HostMemory.read ()
 
-        member _.Allocate(length) = new CpuBuffer(Array.zeroCreate length) :> IBuffer
+        member _.Allocate(rows, columns) =
+            if rows <= 0 || columns <= 0 then invalidArg (nameof rows) $"A buffer needs positive sizes, got %d{rows} x %d{columns}"
+            if int64 rows * int64 columns > int64 Array.MaxLength then invalidArg (nameof rows) $"%d{rows} x %d{columns} values exceed one buffer"
+            new CpuBuffer(rows, columns) :> IBuffer
 
-        member _.Upload(source, destination) =
-            let d = data destination
-            if source.Length <> d.Length then invalidArg (nameof source) $"Upload of %d{source.Length} values into a buffer of %d{d.Length}"
-            Array.Copy(source, d, d.Length)
+        member _.AllocateIndices(length) =
+            if length <= 0 then invalidArg (nameof length) "An index buffer needs a positive length"
+            new CpuIndexBuffer(length) :> IIndexBuffer
 
-        member _.Download(source, destination) =
-            let s = data source
-            if destination.Length <> s.Length then invalidArg (nameof destination) $"Download of a buffer of %d{s.Length} values into %d{destination.Length}"
-            Array.Copy(s, destination, s.Length)
+        member _.Upload(source, destination, rows) =
+            let d = buffer destination
+            rowsOf destination rows "Upload"
+            let n = rows * destination.Columns
+            if source.Length < n then invalidArg (nameof source) $"Upload of %d{rows} rows needs %d{n} values, got %d{source.Length}"
+            Array.Copy(source, d.Data, n)
+
+        member _.Download(source, destination, rows) =
+            let s = buffer source
+            rowsOf source rows "Download"
+            let n = rows * source.Columns
+            if destination.Length < n then invalidArg (nameof destination) $"Download of %d{rows} rows needs %d{n} values, got %d{destination.Length}"
+            Array.Copy(s.Data, destination, n)
+
+        member _.UploadIndices(source, destination, count) =
+            let d = indices destination
+            if count < 0 || count > d.Length || count > source.Length then
+                raise (ArgumentOutOfRangeException(nameof count, count, $"Index upload of %d{count} into %d{d.Length}"))
+            Array.Copy(source, d, count)
 
         member _.LoadWeight(t) = new CpuWeight(t) :> IWeight
 
@@ -304,86 +415,240 @@ type CpuBackend(options: CpuOptions) =
                 invalidArg (nameof rowCount) $"Slice [%d{firstRow}, %d{firstRow + rowCount}) exceeds %d{w.RowCount} rows"
             new CpuWeight(w.Tensor, w.FirstRow + firstRow, rowCount) :> IWeight
 
-        member _.CreateKvCache(capacity, kvDim) = new CpuKvCache(capacity, kvDim) :> IKvCache
+        member _.CreateKvPool(blocks, blockSize, layers, kvHeads, headDim, keySummaries) =
+            new CpuKvPool(blocks, blockSize, layers, kvHeads, headDim, keySummaries) :> IKvPool
 
-        member _.RmsNorm(output, x, weight, eps) =
-            let xd = data x
-            CpuKernels.rmsNorm kernels (Span(data output, 0, xd.Length)) (ReadOnlySpan xd) (singles weight) eps
-
-        member _.HeadRmsNorm(x, weight, numHeads, headDim, eps) =
-            let xd = data x
+        member _.RmsNorm(output, x, rows, weight, eps) =
+            let xb = buffer x
+            let ob = buffer output
+            rowsOf x rows "RmsNorm"
+            rowsOf output rows "RmsNorm"
+            if output.Columns < x.Columns then invalidArg (nameof output) "RmsNorm: output rows shorter than input rows"
             let w = singles weight
-            for h in 0 .. numHeads - 1 do
-                let span = Span<float32>(xd, h * headDim, headDim)
-                CpuKernels.rmsNorm kernels span (Span<float32>.op_Implicit span) w eps
+            for t in 0 .. rows - 1 do
+                CpuKernels.rmsNorm kernels ((ob.Row t).Slice(0, x.Columns)) (Span<float32>.op_Implicit (xb.Row t)) w eps
 
-        member _.MatVec(output, x, weight) =
+        member _.HeadRmsNorm(x, rows, weight, numHeads, headDim, eps) =
+            let xb = buffer x
+            rowsOf x rows "HeadRmsNorm"
+            if numHeads * headDim > x.Columns then invalidArg (nameof numHeads) "HeadRmsNorm: heads exceed the row"
+            let w = singles weight
+            for t in 0 .. rows - 1 do
+                let row = xb.Row t
+                for h in 0 .. numHeads - 1 do
+                    let span = row.Slice(h * headDim, headDim)
+                    CpuKernels.rmsNorm kernels span (Span<float32>.op_Implicit span) w eps
+
+        member _.MatMul(output, x, rows, weight) =
             claim ()
             try
                 ensureBatchCapacity 1
-                batchInputs.[0] <- data x
-                batchOutputs.[0] <- data output
+                batchInputs.[0] <- buffer x
+                batchOutputs.[0] <- buffer output
                 batchWeights.[0] <- cpuWeight weight
-                matVecBatch 1
+                batchRows.[0] <- rows
+                matMulBatch 1
             finally release ()
 
-        member _.MatVecBatch(inputs, outputs, weights) =
+        member _.MatMulBatch(inputs, outputs, rows, weights) =
             let n = weights.Length
-            if inputs.Length <> n || outputs.Length <> n then invalidArg (nameof weights) "inputs, outputs and weights must have the same length"
+            if inputs.Length <> n || outputs.Length <> n || rows.Length < n then
+                invalidArg (nameof weights) "inputs, outputs, rows and weights must describe the same products"
             claim ()
             try
                 ensureBatchCapacity n
                 for i in 0 .. n - 1 do
-                    batchInputs.[i] <- data inputs.[i]
-                    batchOutputs.[i] <- data outputs.[i]
-                    batchWeights.[i] <- cpuWeight weights.[i]
-                matVecBatch n
+                    batchRows.[i] <- rows.[i]
+                    if rows.[i] > 0 then
+                        batchInputs.[i] <- buffer inputs.[i]
+                        batchOutputs.[i] <- buffer outputs.[i]
+                        batchWeights.[i] <- cpuWeight weights.[i]
+                matMulBatch n
             finally release ()
 
-        member _.Add(target, other) = CpuKernels.add (Span(data target)) (ReadOnlySpan(data other))
+        member _.Add(target, other, rows) =
+            rowsOf target rows "Add"
+            rowsOf other rows "Add"
+            if other.Columns <> target.Columns then invalidArg (nameof other) "Add: operand rows differ in width"
+            let n = rows * target.Columns
+            CpuKernels.add (Span((buffer target).Data, 0, n)) (ReadOnlySpan((buffer other).Data, 0, n))
 
-        member _.AddBias(target, bias) = CpuKernels.add (Span(data target)) (singles bias)
+        member _.AddBias(target, rows, bias) =
+            let tb = buffer target
+            rowsOf target rows "AddBias"
+            let b = singles bias
+            if b.Length < target.Columns then invalidArg (nameof bias) $"Bias '%s{bias.Name}' is shorter than the rows"
+            for t in 0 .. rows - 1 do
+                CpuKernels.add (tb.Row t) (b.Slice(0, target.Columns))
 
-        member _.AddScaled(target, other, scale) = kernels.Axpy(scale, ReadOnlySpan(data other), Span(data target))
+        member _.SwiGlu(gate, up, rows) =
+            rowsOf gate rows "SwiGlu"
+            rowsOf up rows "SwiGlu"
+            if up.Columns <> gate.Columns then invalidArg (nameof up) "SwiGlu: gate and up rows differ in width"
+            let n = rows * gate.Columns
+            CpuKernels.swiGlu (Span((buffer gate).Data, 0, n)) (ReadOnlySpan((buffer up).Data, 0, n))
 
-        member _.Rope(q, k, position, spec) =
+        member _.Rope(q, k, rows, positions, spec) =
+            let qb = buffer q
+            let kb = buffer k
+            let pos = indices positions
+            rowsOf q rows "Rope"
+            rowsOf k rows "Rope"
+            if q.Columns < spec.NumHeads * spec.HeadDim || k.Columns < spec.NumKvHeads * spec.HeadDim then
+                invalidArg (nameof q) "Rope: q/k rows too short"
             let half = spec.HeadDim / 2
             if ropeCos.Length < half then
                 ropeCos <- Array.zeroCreate half
                 ropeSin <- Array.zeroCreate half
             let inverse = inverseFrequencies spec
-            for j in 0 .. half - 1 do
-                let angle = float32 position * inverse.[j]
-                ropeCos.[j] <- MathF.Cos angle
-                ropeSin.[j] <- MathF.Sin angle
-            let cos = ReadOnlySpan<float32>(ropeCos, 0, half)
-            let sin = ReadOnlySpan<float32>(ropeSin, 0, half)
-            CpuKernels.applyRope (Span(data q, 0, spec.NumHeads * spec.HeadDim)) spec.NumHeads spec.HeadDim spec.Mode cos sin
-            CpuKernels.applyRope (Span(data k, 0, spec.NumKvHeads * spec.HeadDim)) spec.NumKvHeads spec.HeadDim spec.Mode cos sin
+            for t in 0 .. rows - 1 do
+                let position = float32 pos.[t]
+                for j in 0 .. half - 1 do
+                    let angle = position * inverse.[j]
+                    ropeCos.[j] <- MathF.Cos angle
+                    ropeSin.[j] <- MathF.Sin angle
+                let cos = ReadOnlySpan<float32>(ropeCos, 0, half)
+                let sin = ReadOnlySpan<float32>(ropeSin, 0, half)
+                CpuKernels.applyRope ((qb.Row t).Slice(0, spec.NumHeads * spec.HeadDim)) spec.NumHeads spec.HeadDim spec.Mode cos sin
+                CpuKernels.applyRope ((kb.Row t).Slice(0, spec.NumKvHeads * spec.HeadDim)) spec.NumKvHeads spec.HeadDim spec.Mode cos sin
 
-        member _.StoreKv(cache, k, v, position) =
-            let c = kv cache
-            let kvDim = (c :> IKvCache).KvDim
-            Array.Copy(data k, 0, c.Keys, position * kvDim, kvDim)
-            Array.Copy(data v, 0, c.Values, position * kvDim, kvDim)
+        member _.WriteKv(pool, layer, k, v, rows, slots) =
+            let p = kvPool pool
+            let kd = buffer k
+            let vd = buffer v
+            let s = indices slots
+            rowsOf k rows "WriteKv"
+            rowsOf v rows "WriteKv"
+            let headDim = pool.HeadDim
+            let kvDim = pool.KvHeads * headDim
+            if k.Columns < kvDim || v.Columns < kvDim then invalidArg (nameof k) "WriteKv: k/v rows shorter than the pool's KV width"
+            if uint layer >= uint pool.Layers then raise (ArgumentOutOfRangeException(nameof layer, layer, "Layer outside the pool"))
+            let shift = System.Numerics.BitOperations.Log2(uint pool.BlockSize)
+            let mask = pool.BlockSize - 1
+            let capacity = pool.Blocks * pool.BlockSize
+            for t in 0 .. rows - 1 do
+                let slot = s.[t]
+                if uint slot >= uint capacity then raise (ArgumentOutOfRangeException(nameof slots, slot, "KV slot outside the pool"))
+                let block = p.Data.[slot >>> shift]
+                let offset = (slot &&& mask) * headDim
+                for h in 0 .. pool.KvHeads - 1 do
+                    Array.Copy(kd.Data, t * k.Columns + h * headDim, block, p.Tile(layer, 0, h) + offset, headDim)
+                    Array.Copy(vd.Data, t * v.Columns + h * headDim, block, p.Tile(layer, 1, h) + offset, headDim)
 
-        member _.Attention(output, q, cache, position, spec, scratch) =
-            let c = kv cache
+        member _.SummarizeKeys(pool, layer, slots, summaryRows, count) =
+            let p = kvPool pool
+            if not pool.HasKeySummaries then invalidOp "This KV pool keeps no key summaries"
+            if uint layer >= uint pool.Layers then raise (ArgumentOutOfRangeException(nameof layer, layer, "Layer outside the pool"))
+            let s = indices slots
+            let r = indices summaryRows
+            if count < 0 || count > r.Length then raise (ArgumentOutOfRangeException(nameof count, count, "More summary rows than listed"))
+            let capacity = pool.Blocks * pool.BlockSize
+            let headDim = pool.HeadDim
+            let shift = System.Numerics.BitOperations.Log2(uint pool.BlockSize)
+            let mask = pool.BlockSize - 1
+            for i in 0 .. count - 1 do
+                let slot = s.[r.[i]]
+                if uint slot >= uint capacity then raise (ArgumentOutOfRangeException(nameof slots, slot, "KV slot outside the pool"))
+                let blockIndex = slot >>> shift
+                let block = p.Data.[blockIndex]
+                let summary = p.Summaries.[blockIndex]
+                let last = slot &&& mask
+                for h in 0 .. pool.KvHeads - 1 do
+                    let tile = p.Tile(layer, 0, h)
+                    let target = p.Summary(layer, h)
+                    for d in 0 .. headDim - 1 do
+                        let mutable lo = block.[tile + d]
+                        let mutable hi = lo
+                        for o in 1 .. last do
+                            let v = block.[tile + o * headDim + d]
+                            if v < lo then lo <- v
+                            if v > hi then hi <- v
+                        summary.[target + d] <- lo
+                        summary.[target + headDim + d] <- hi
+
+        member _.Attention(output, q, rows, pool, layer, attention, spec) =
+            let p = kvPool pool
+            rowsOf q rows "Attention"
+            rowsOf output rows "Attention"
+            if q.Columns < spec.NumHeads * spec.HeadDim || output.Columns < spec.NumHeads * spec.HeadDim then
+                invalidArg (nameof q) "Attention: q/output rows too short"
+            if spec.NumKvHeads <> pool.KvHeads || spec.HeadDim <> pool.HeadDim then invalidArg (nameof spec) "Attention: spec does not match the pool"
+            if spec.NumHeads % spec.NumKvHeads <> 0 then invalidArg (nameof spec) "Attention: query heads must be a multiple of KV heads"
+            if uint layer >= uint pool.Layers then raise (ArgumentOutOfRangeException(nameof layer, layer, "Layer outside the pool"))
             claim ()
             try
-                attOutput <- data output
-                attQ <- data q
-                attKeys <- c.Keys
-                attValues <- c.Values
-                attScores <- data scratch
-                attPosition <- position
-                attCapacity <- (c :> IKvCache).Capacity
+                attOutput <- buffer output
+                attQ <- buffer q
+                attPool <- p
+                attLayer <- layer
+                attOffsets <- indices attention.TableOffsets
+                attLengths <- indices attention.Lengths
+                attTables <- indices attention.Tables
                 attSpec <- spec
-                if int64 spec.NumHeads * int64 (position + 1) * int64 spec.HeadDim < parallelThreshold then
-                    for h in 0 .. spec.NumHeads - 1 do attentionHead h
-                else pool.Run(attentionJob, spec.NumHeads)
-            finally release ()
+                let mutable work = 0L
+                for t in 0 .. rows - 1 do
+                    work <- work + int64 attLengths.[t]
+                if work * int64 spec.NumHeads * int64 spec.HeadDim < parallelThreshold then
+                    for job in 0 .. rows * spec.NumHeads - 1 do attentionHead job
+                else workers.Run(attentionJob, rows * spec.NumHeads)
+            finally
+                // Drop references to the caller's buffers and indices.
+                attOutput <- Unchecked.defaultof<_>
+                attQ <- Unchecked.defaultof<_>
+                attPool <- Unchecked.defaultof<_>
+                attOffsets <- Array.empty
+                attLengths <- Array.empty
+                attTables <- Array.empty
+                release ()
 
-        member _.SwiGlu(gate, up) = CpuKernels.swiGlu (Span(data gate)) (ReadOnlySpan(data up))
+        member _.CopyBlocks(pool, sources, destinations, count) =
+            let p = kvPool pool
+            if count < 0 || count > sources.Length || count > destinations.Length then
+                raise (ArgumentOutOfRangeException(nameof count, count, "Fewer sources or destinations than copies"))
+            for i in 0 .. count - 1 do
+                if uint sources.[i] >= uint pool.Blocks || uint destinations.[i] >= uint pool.Blocks then
+                    raise (ArgumentOutOfRangeException(nameof sources, $"Block copy %d{sources.[i]} -> %d{destinations.[i]} outside the pool"))
+            for i in 0 .. count - 1 do
+                let src = sources.[i]
+                let dst = destinations.[i]
+                Array.Copy(p.Data.[src], p.Data.[dst], p.Data.[src].Length)
+                if pool.HasKeySummaries then Array.Copy(p.Summaries.[src], p.Summaries.[dst], p.Summaries.[src].Length)
+
+        member _.GatherRows(output, x, rowIndices, count) =
+            let o = buffer output
+            let xb = buffer x
+            let idx = indices rowIndices
+            rowsOf output count "GatherRows"
+            if output.Columns < x.Columns then invalidArg (nameof output) "GatherRows: output rows shorter than input rows"
+            for i in 0 .. count - 1 do
+                let r = idx.[i]
+                if uint r >= uint x.Rows then raise (ArgumentOutOfRangeException(nameof rowIndices, r, "Row outside the input"))
+                Array.Copy(xb.Data, r * x.Columns, o.Data, i * output.Columns, x.Columns)
+
+        member _.ScatterRows(output, x, rowIndices, count) =
+            let o = buffer output
+            let xb = buffer x
+            let idx = indices rowIndices
+            rowsOf x count "ScatterRows"
+            if output.Columns < x.Columns then invalidArg (nameof output) "ScatterRows: output rows shorter than input rows"
+            for i in 0 .. count - 1 do
+                let r = idx.[i]
+                if uint r >= uint output.Rows then raise (ArgumentOutOfRangeException(nameof rowIndices, r, "Row outside the output"))
+                Array.Copy(xb.Data, i * x.Columns, o.Data, r * output.Columns, x.Columns)
+
+        member _.AddWeightedRows(target, x, weights, ranks, rows) =
+            let tb = buffer target
+            let xb = buffer x
+            let wb = buffer weights
+            rowsOf target rows "AddWeightedRows"
+            rowsOf weights rows "AddWeightedRows"
+            if ranks <= 0 || weights.Columns < ranks || x.Rows < rows * ranks || x.Columns < target.Columns then
+                invalidArg (nameof ranks) "AddWeightedRows: shapes do not match"
+            let width = target.Columns
+            for t in 0 .. rows - 1 do
+                let row = tb.Row t
+                for r in 0 .. ranks - 1 do
+                    kernels.Axpy(wb.Data.[t * weights.Columns + r], ReadOnlySpan<float32>(xb.Data, (t * ranks + r) * x.Columns, width), row)
+
         member _.Synchronize() = ()
-        member _.Dispose() = (pool :> IDisposable).Dispose()
+        member _.Dispose() = (workers :> IDisposable).Dispose()

@@ -9,6 +9,7 @@ open Llama3
 open Llama3.Core
 open Llama3.Backend.Cpu
 open Llama3.Backend.Cuda
+open ILGPU.Runtime
 open Llama3.Runtime
 open Llama3.Tests.TestSupport
 
@@ -174,3 +175,144 @@ let ``routing observer reports the experts each MoE layer selected`` () =
         Assert.Equal(2, experts.Length)
         Assert.Equal(1.0f, Array.sum weights, 5)
         Assert.NotEqual(experts.[0], experts.[1])
+
+// ------------------------------------------------------------------------------------------------
+// Batched steps
+// ------------------------------------------------------------------------------------------------
+
+/// Prompts of 5, 9 and 2 tokens followed by 4 decoded tokens each (fixed tokens: the comparison is
+/// of logits, so it does not depend on sampling).
+let private batchSequences =
+    [| [| 5; 17; 200; 3; 99; 42; 7; 81; 9 |]
+       [| 11; 23; 47; 150; 2; 64; 128; 31; 77; 6; 19; 233; 1 |]
+       [| 90; 14; 55; 70; 101; 8 |] |]
+
+let private promptLengths = [| 5; 9; 2 |]
+
+let batchCases () =
+    let data = TheoryData<string, bool, bool>()
+    for placement in [ "cpu"; "gpu"; "attention-gpu-ffn-cpu"; "gpu-kv-host"; "two-gpus-pipeline" ] do
+        for moe in [ false; true ] do
+            for quantized in [ false; true ] do
+                data.Add(placement, moe, quantized)
+    data
+
+/// A sequence computes the same logits alone (one token per step, its own block table) and in a
+/// batch (one step with every prompt, then one row per sequence per decode step, over other,
+/// shuffled blocks), bit for bit on every placement; and the key summaries of the blocks the
+/// batch wrote match a recount of the pools' keys.
+[<Theory; MemberData(nameof batchCases)>]
+let ``a sequence computes the same logits alone and in a batch`` (placement: string, moe: bool, quantized: bool) =
+    let model, _ = modelAndReference GgmlType.Q8_0 moe
+    let layers, output = (placements |> List.find (fun (n, _) -> n = placement) |> snd) moe
+    let plan =
+        { Mode = Hybrid
+          Gpus = []
+          Capacity = 64
+          Layers = layers
+          Output = output
+          GpuBudgets = [| 0L; 0L |]
+          GpuBytes = [| 0L; 0L |]
+          StagingBytes = 0L
+          Notes = [] }
+    let gpus =
+        if plan.UsesGpu then
+            match gpuPlatform.Value with
+            | Some p ->
+                [| for i in 0 .. 1 -> if List.contains i plan.UsedGpus then Some(p.CreateBackend(min i (p.Devices.Length - 1)) :> IComputeBackend) else None |]
+            | None ->
+                skipUnavailable "No CUDA device available"
+                [||]
+        else [| None; None |]
+    let blockSize = 4
+    let kv = { Blocks = 16; BlockSize = blockSize; KeySummaries = true }
+    let limits = { MaxRows = 16; MaxTableEntries = 12; MaxSamples = 16 }
+    use cpu = new CpuBackend({ Threads = 4; QuantizedActivations = quantized; Isa = None })
+    try
+        use engine = ExecutionEngine.Create(model, plan, cpu, gpus, kv, limits)
+        let batch = StepBatch(limits)
+        let tablesAlone = [| [| 0; 1; 2; 3 |]; [| 4; 5; 6; 7 |]; [| 8; 9; 10; 11 |] |]
+        let tablesBatch = [| [| 15; 9; 4; 2 |]; [| 0; 13; 6; 11 |]; [| 7; 1; 12; 3 |] |]
+        /// Row r of the batch: token at position of sequence s, attending through table offset.
+        let setRow (r: int) (s: int) (position: int) (table: int[]) (offset: int) =
+            batch.Tokens.[r] <- batchSequences.[s].[position]
+            batch.Positions.[r] <- position
+            batch.Slots.[r] <- table.[position / blockSize] * blockSize + position % blockSize
+            batch.TableOffsets.[r] <- offset
+            batch.Lengths.[r] <- position + 1
+        let setTables (tables: int[][]) =
+            let mutable n = 0
+            for t in tables do
+                Array.blit t 0 batch.Tables n t.Length
+                n <- n + t.Length
+            batch.TableLength <- n
+        // Alone: every token of every sequence in its own step.
+        let alone =
+            [| for s in 0 .. 2 ->
+                   [| for position in 0 .. batchSequences.[s].Length - 1 ->
+                          setTables [| tablesAlone.[s] |]
+                          setRow 0 s position tablesAlone.[s] 0
+                          batch.Rows <- 1
+                          batch.SampleRows.[0] <- 0
+                          batch.SampleCount <- 1
+                          Assert.Equal(1, engine.Step batch)
+                          Array.copy (engine.Transformer.Logits 0) |] |]
+        // Batched: all prompts in one step, then one row per sequence per decode position.
+        setTables tablesBatch
+        let mutable row = 0
+        for s in 0 .. 2 do
+            for position in 0 .. promptLengths.[s] - 1 do
+                setRow row s position tablesBatch.[s] (4 * s)
+                batch.SampleRows.[row] <- row
+                row <- row + 1
+        batch.Rows <- row
+        batch.SampleCount <- row
+        Assert.Equal(row, engine.Step batch)
+        let batched = Array.init 3 (fun s -> Array.zeroCreate<float32[]> batchSequences.[s].Length)
+        row <- 0
+        for s in 0 .. 2 do
+            for position in 0 .. promptLengths.[s] - 1 do
+                batched.[s].[position] <- Array.copy (engine.Transformer.Logits row)
+                row <- row + 1
+        for step in 0 .. 3 do
+            for s in 0 .. 2 do
+                setRow s s (promptLengths.[s] + step) tablesBatch.[s] (4 * s)
+                batch.SampleRows.[s] <- s
+            batch.Rows <- 3
+            batch.SampleCount <- 3
+            Assert.Equal(3, engine.Step batch)
+            for s in 0 .. 2 do
+                batched.[s].[promptLengths.[s] + step] <- Array.copy (engine.Transformer.Logits s)
+        for s in 0 .. 2 do
+            for position in 0 .. batchSequences.[s].Length - 1 do
+                Assert.True(
+                    (alone.[s].[position] = batched.[s].[position]),
+                    $"%s{placement} moe=%b{moe} quantized=%b{quantized} seq %d{s} @%d{position}: batch differs from alone")
+        // Key summaries of every block the batched run wrote: a recount over the block's filled
+        // offsets, from the pool's own keys, in every pool and layer.
+        let config = model.Config
+        let headDim = config.HeadDim
+        let kvHeads = config.NumKvHeads
+        for pool in engine.Transformer.Stages |> Array.map (fun st -> st.Pool) |> Array.distinct do
+            let data, summaries =
+                match pool with
+                | :? CpuKvPool as c -> Array.concat c.Data, Array.concat c.Summaries
+                | :? CudaKvPool as c -> c.Data.GetAsArray(), c.Summaries.GetAsArray()
+                | other -> failwith $"Unexpected pool %s{other.GetType().Name}"
+            let blockFloats = pool.Layers * 2 * kvHeads * blockSize * headDim
+            let summaryFloats = pool.Layers * kvHeads * 2 * headDim
+            for s in 0 .. 2 do
+                let total = batchSequences.[s].Length
+                for j in 0 .. (total - 1) / blockSize do
+                    let block = tablesBatch.[s].[j]
+                    let filled = min blockSize (total - j * blockSize)
+                    for layer in 0 .. pool.Layers - 1 do
+                        for h in 0 .. kvHeads - 1 do
+                            let keyTile = block * blockFloats + ((layer * 2) * kvHeads + h) * blockSize * headDim
+                            let at = block * summaryFloats + (layer * kvHeads + h) * 2 * headDim
+                            for d in 0 .. headDim - 1 do
+                                let column = Array.init filled (fun o -> data.[keyTile + o * headDim + d])
+                                Assert.Equal(Array.min column, summaries.[at + d])
+                                Assert.Equal(Array.max column, summaries.[at + headDim + d])
+    finally
+        for g in gpus do g |> Option.iter (fun b -> b.Dispose())

@@ -21,6 +21,8 @@
 | `Offload` (CpuCompute) | Hybrid: what happens to layers that do not fit: `CpuCompute` or `StreamWeights` |
 | `KvCache` (WithCompute) | `WithCompute`, or `HostMemory` (attention of GPU layers runs on the CPU next to the cache) |
 | `ContextLength` (None) | KV capacity in tokens; None means min(model context, 4096) |
+| `KvBlockSize` (16) | tokens per KV block (a power of two) |
+| `StepTokens` (128) | tokens per forward step: prompts are fed in steps of up to this many tokens |
 | `QuantizedCpuActivations` (true) | integer dot products on the CPU |
 | `CpuIsa` (None) | force CPU kernels; None means autotuned |
 | `TokenizerPath` (None) | llama2.c tokenizer (default: `tokenizer.bin` next to the model) |
@@ -35,11 +37,13 @@ backends.
 
 ## 3. Memory estimate (`Planning/MemoryManager.fs`)
 
-`MemoryManager.estimate deviceBytes model capacity` returns, in the accelerator's storage layout
-(allocation granularity included): attention weights and FFN weights per layer (separately, so MoE
-parts can be placed independently), KV bytes per layer at full capacity (float32 keys and values),
-the output stage (final norm and classifier), one device workspace (activations, attention scores,
-MoE scratch, logits, RoPE factors) and the embedding (always on the host).
+`MemoryManager.estimate deviceBytes model capacity blockSize stepRows` returns, in the
+accelerator's storage layout (allocation granularity included): attention weights and FFN weights
+per layer (separately, so MoE parts can be placed independently), KV bytes per layer for the whole
+blocks that hold the capacity (float32 keys and values), the output stage (final norm and
+classifier), one device workspace for a step of `stepRows` rows (activations, step indices, MoE
+scratch, one sampled row's classifier output, RoPE factors) and the embedding (always on the
+host).
 `gpuBudget free total reserve limit` is free memory minus the reserve, capped by the limit.
 
 ## 4. Placement plans (`Planning/Scheduler.fs`)
@@ -54,7 +58,7 @@ Policies:
 - **CpuOnly**, or no usable GPU with fallback: everything on the CPU.
 - **Hybrid, CpuCompute**: the classifier goes to the last GPU when it fits; GPUs take the longest
   suffix of whole layers that fits (`fillBackward`: the last GPU fills first), so the activation
-  crosses PCIe once per token; the CPU runs the prefix.
+  crosses PCIe once per step; the CPU runs the prefix.
 - **Hybrid, forced `GpuLayers = k`**: 0 keeps everything on the CPU; the last k layers go to the
   GPUs; layers beyond the budget stream (with `StreamWeights`, one GPU, dense models) or over-commit
   the GPU with the most room, which is charged in `GpuBytes` and reported in the notes.
@@ -76,23 +80,28 @@ several GPUs a model that fits on the last one leaves the others unused.
 
 ## 5. Execution engine (`Execution/ExecutionEngine.fs`)
 
-`ExecutionEngine.Create(model, plan, cpu, gpus)` materializes a plan:
+`ExecutionEngine.Create(model, plan, cpu, gpus, kv, limits)` materializes a plan:
 
 1. one `ResidentLayerSource` per device holding exactly the layer parts placed there;
 2. one streamed source per GPU for its `Streamed` layers (both parts on that GPU);
-3. one KV cache per layer on its placement;
+3. one paged KV pool per device that holds the KV of some layers, with those layers (the pool
+   layout and the step limits are parameters; without them, blocks for `plan.Capacity` tokens of
+   one sequence and the block and step sizes of `ModelOptions.Default`);
 4. the classifier and final norm on their device, then the `Transformer`;
 5. a warm-up token at position 0 (compiles every GPU kernel the plan uses and waits for all
    uploads; the KV slot it writes is overwritten by the first real token).
 
-Anything allocated is released in reverse order if a step fails, and on `Dispose`.
+Anything allocated is released in reverse order if a step fails, and on `Dispose`. The engine
+exposes the transformer's `Step` (any batch within its limits), and `Forward` and `Prefill` (one
+sequence over the identity block table).
 
 ## 6. Public entry points (`Llama3.fs`)
 
 - `Llama3.load options path`: load (memory-mapped and populated by default), open the requested
-  GPUs, plan with their free memory, release GPUs the plan does not use, build the engine, release
-  upload staging, and return a `Llama3Model`. Warnings (a missing GPU with fallback, a GPU that
-  would not open) become plan notes. Failure releases backends, devices and mappings.
+  GPUs, plan with their free memory, release GPUs the plan does not use, build the engine (pools of
+  `KvBlockSize`-token blocks for the plan's capacity, steps of up to `StepTokens` rows, one sampled
+  row), release upload staging, and return a `Llama3Model`. Warnings (a missing GPU with fallback, a
+  GPU that would not open) become plan notes. Failure releases backends, devices and mappings.
 - `Llama3.fromLoaded options loadedModel`: the same from an already loaded model (custom loaders,
   synthetic models); it takes ownership of the model's mappings.
 - `Llama3.plan options path`: the plan only. The file is mapped without populating, so even a very

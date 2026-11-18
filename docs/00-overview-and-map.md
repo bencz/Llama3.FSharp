@@ -41,7 +41,8 @@ Llama3.Kv (paged KV bookkeeping, depends on nothing)                            
   engine and exposes the public API (`Llama3.load`, `Llama3Model`, `ChatSession`).
 - `Llama3.Kv` is the host bookkeeping of a paged KV cache (blocks, prefix sharing, sessions,
   recurrent state slots). It is a standalone library, tested on its own against a simulated
-  device; the runtime's caches are contiguous per layer and do not use it.
+  device; the runtime's single-sequence path does not use it (it attends over the identity block
+  table of the paged pools).
 
 ## 4. Repository map
 
@@ -64,7 +65,7 @@ Llama3.Kv (paged KV bookkeeping, depends on nothing)                            
 | [01 Conventions and build](01-conventions-and-build.md) | build policy, coding rules, organization, test tiers |
 | [02 Models, formats and loading](02-models-formats-and-loading.md) | GGUF, llama2.c, memory mapping, splits, validation, tensor formats |
 | [03 Tokenization and chat](03-tokenization-and-chat.md) | byte-level BPE, SentencePiece, chat templates, UTF-8 streaming |
-| [04 Transformer and device abstraction](04-transformer-and-device-abstraction.md) | `IComputeBackend`, layer stages, MoE routing, observers, profiler |
+| [04 Transformer and device abstraction](04-transformer-and-device-abstraction.md) | `IComputeBackend` over the rows of a step, paged KV pools, steps and stages, batched MoE, observers, profiler |
 | [05 CPU backend](05-cpu-backend.md) | ISA kernels, int8 activations, autotune, worker pool, topology |
 | [06 CUDA backend](06-cuda-backend.md) | ILGPU kernels, device layouts, uploads, weight streaming |
 | [07 Runtime planning and execution](07-runtime-planning-and-execution.md) | options, devices, memory estimate, placement plans, execution engine, facade |
@@ -78,10 +79,11 @@ Llama3.Kv (paged KV bookkeeping, depends on nothing)                            
 | Term | Meaning |
 |---|---|
 | Backend | an `IComputeBackend` implementation for one device (the CPU, or one CUDA device) |
-| Stage | one decoder layer as the transformer runs it: attention backend, FFN backend, KV backend and cache |
+| Stage | one decoder layer as the transformer runs it: attention backend, FFN backend, KV backend with its pool and pool layer |
 | Placement | where each part of each layer computes (`OnCpu`, `OnGpu i`) and where its KV cache lives |
-| Resident / Streamed | weights kept on the device versus copied in from pinned host memory every token |
+| Resident / Streamed | weights kept on the device versus copied in from pinned host memory every step |
 | Host model | the model's tensors on the host (`HostModel`), possibly views into a mapped file |
-| Block | in `Llama3.Kv`, `BlockSize` consecutive token positions of a paged KV cache |
-| Session | in `Llama3.Kv`, a sequence kept between two requests; in the runtime, `ChatSession` is a multi-turn chat over the contiguous cache |
+| Block | `BlockSize` consecutive token positions of a paged KV pool (every hosted layer, keys and values) |
+| Step | one run of the decoder over a batch of rows (tokens of any number of sequences) |
+| Session | in `Llama3.Kv`, a sequence kept between two requests; in the runtime, `ChatSession` is a multi-turn chat over the single-sequence KV |
 | Provenance | where a token came from (system, prompt, memory, sampled, injected, spliced) |

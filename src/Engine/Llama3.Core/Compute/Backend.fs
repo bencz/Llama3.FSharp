@@ -9,8 +9,16 @@ type DeviceKind =
     | Cuda
     | OpenCL
 
-/// A float32 activation vector resident on one device.
+/// A float32 activation matrix resident on one device: <c>Rows</c> x <c>Columns</c>, row-major.
+/// Every operation acts on the first <c>rows</c> rows it is given (the tokens of the current
+/// step); the rest of the capacity is untouched.
 type IBuffer =
+    inherit IDisposable
+    abstract Rows: int
+    abstract Columns: int
+
+/// An int32 vector resident on one device (positions, KV slots, block tables, row indices).
+type IIndexBuffer =
     inherit IDisposable
     abstract Length: int
 
@@ -23,13 +31,32 @@ type IWeight =
     abstract Columns: int
     abstract SizeInBytes: int64
 
-/// Keys and values of one layer for every position of a sequence.
-/// Backends may implement any layout (contiguous, paged, reduced precision...) behind this handle.
-type IKvCache =
+/// Paged keys and values of the layers whose attention reads them on one device. A block holds
+/// <c>BlockSize</c> consecutive token positions of every hosted layer, laid out as
+/// [block][layer][K|V][kv head][token][head dim], so one block is one contiguous copy. Block ids
+/// are global to a model (the same id names the same token range on every device). With key
+/// summaries, each block also keeps per layer, KV head and dimension the minimum and maximum of
+/// its keys, laid out as [block][layer][kv head][min|max][head dim].
+type IKvPool =
     inherit IDisposable
-    abstract Capacity: int
-    abstract KvDim: int
+    abstract Blocks: int
+    abstract BlockSize: int
+    /// Layers hosted by this pool (pool-local indices 0 .. Layers - 1).
+    abstract Layers: int
+    abstract KvHeads: int
+    abstract HeadDim: int
+    abstract HasKeySummaries: bool
     abstract SizeInBytes: int64
+
+/// Where each row of a step attends: row t reads the first <c>Lengths[t]</c> positions of the
+/// sequence whose block table starts at <c>TableOffsets[t]</c> in <c>Tables</c> (position p lives
+/// in block <c>Tables[TableOffsets[t] + p / BlockSize]</c>). Rows of one sequence share its table;
+/// a row's length is its position + 1, which makes prefill causal.
+[<Struct>]
+type AttentionRows =
+    { TableOffsets: IIndexBuffer
+      Lengths: IIndexBuffer
+      Tables: IIndexBuffer }
 
 type RopeSpec =
     { Mode: RopeMode
@@ -51,8 +78,10 @@ type AttentionSpec =
 /// Device memory status in bytes.
 type MemoryInfo = { Free: int64; Total: int64 }
 
-/// The operations a device must provide to run the decoder. All calls are enqueued in order on the
-/// device's compute stream; only <c>Download</c> and <c>Synchronize</c> block the caller.
+/// The operations a device must provide to run the decoder over the T tokens (rows) of a step.
+/// All calls are enqueued in order on the device's compute stream; only <c>Download</c> and
+/// <c>Synchronize</c> block the caller. A single token is the case rows = 1 of the same kernels,
+/// so a sequence computes the same values alone or in any batch.
 type IComputeBackend =
     inherit IDisposable
     abstract Name: string
@@ -60,39 +89,56 @@ type IComputeBackend =
     abstract DeviceIndex: int
     abstract MemoryInfo: MemoryInfo option
 
-    abstract Allocate: length: int -> IBuffer
-    abstract Upload: source: float32[] * destination: IBuffer -> unit
-    abstract Download: source: IBuffer * destination: float32[] -> unit
+    abstract Allocate: rows: int * columns: int -> IBuffer
+    abstract AllocateIndices: length: int -> IIndexBuffer
+    /// Copies the first rows x Columns values of <paramref name="source"/> into the buffer.
+    abstract Upload: source: float32[] * destination: IBuffer * rows: int -> unit
+    /// Copies the first rows of the buffer into <paramref name="destination"/> and waits for them.
+    abstract Download: source: IBuffer * destination: float32[] * rows: int -> unit
+    abstract UploadIndices: source: int[] * destination: IIndexBuffer * count: int -> unit
     abstract LoadWeight: tensor: HostTensor -> IWeight
     /// Non-owning view of rows [firstRow, firstRow + rowCount) of a loaded weight (MoE experts are
     /// row ranges of one stacked tensor). Disposing the view does not release the parent.
     abstract SliceRows: weight: IWeight * firstRow: int * rowCount: int -> IWeight
-    abstract CreateKvCache: capacity: int * kvDim: int -> IKvCache
+    abstract CreateKvPool: blocks: int * blockSize: int * layers: int * kvHeads: int * headDim: int * keySummaries: bool -> IKvPool
 
-    /// out = x / rms(x) * weight
-    abstract RmsNorm: output: IBuffer * x: IBuffer * weight: IWeight * eps: float32 -> unit
-    /// In-place RMSNorm applied independently to each head of x (Qwen3 QK-norm).
-    abstract HeadRmsNorm: x: IBuffer * weight: IWeight * numHeads: int * headDim: int * eps: float32 -> unit
-    /// output = W * x (W has Rows outputs of Columns inputs).
-    abstract MatVec: output: IBuffer * x: IBuffer * weight: IWeight -> unit
-    /// outputs[i] = weights[i] * inputs[i] for every i, as one job. Inputs may repeat (Q/K/V and
-    /// gate/up share theirs): a backend may quantize each distinct input once and schedule all rows
-    /// of all products together (MoE experts are many small products with distinct inputs).
-    abstract MatVecBatch: inputs: IBuffer[] * outputs: IBuffer[] * weights: IWeight[] -> unit
-    /// target += other
-    abstract Add: target: IBuffer * other: IBuffer -> unit
-    /// target += bias
-    abstract AddBias: target: IBuffer * bias: IWeight -> unit
-    /// target += scale * other
-    abstract AddScaled: target: IBuffer * other: IBuffer * scale: float32 -> unit
-    /// Rotary embedding of q (NumHeads) and k (NumKvHeads) at position pos.
-    abstract Rope: q: IBuffer * k: IBuffer * position: int * spec: RopeSpec -> unit
-    /// Writes k and v into slot <paramref name="position"/> of the cache.
-    abstract StoreKv: cache: IKvCache * k: IBuffer * v: IBuffer * position: int -> unit
-    /// Causal multi-head attention of q over cache positions 0..position (inclusive).
-    abstract Attention: output: IBuffer * q: IBuffer * cache: IKvCache * position: int * spec: AttentionSpec * scratch: IBuffer -> unit
-    /// gate = silu(gate) * up
-    abstract SwiGlu: gate: IBuffer * up: IBuffer -> unit
+    /// out[t] = x[t] / rms(x[t]) * weight for every row t.
+    abstract RmsNorm: output: IBuffer * x: IBuffer * rows: int * weight: IWeight * eps: float32 -> unit
+    /// In-place RMSNorm applied independently to each head of every row (Qwen3 QK-norm).
+    abstract HeadRmsNorm: x: IBuffer * rows: int * weight: IWeight * numHeads: int * headDim: int * eps: float32 -> unit
+    /// output[t] = W * x[t] for every row t (W has Rows outputs of Columns inputs).
+    abstract MatMul: output: IBuffer * x: IBuffer * rows: int * weight: IWeight -> unit
+    /// outputs[i][t] = weights[i] * inputs[i][t] for t below rows[i], as one job. Inputs may repeat
+    /// (Q/K/V and gate/up share theirs): a backend may quantize each distinct input once and
+    /// schedule all products together. A product with 0 rows is skipped.
+    abstract MatMulBatch: inputs: IBuffer[] * outputs: IBuffer[] * rows: int[] * weights: IWeight[] -> unit
+    /// target[t] += other[t]
+    abstract Add: target: IBuffer * other: IBuffer * rows: int -> unit
+    /// target[t] += bias
+    abstract AddBias: target: IBuffer * rows: int * bias: IWeight -> unit
+    /// gate[t] = silu(gate[t]) * up[t]
+    abstract SwiGlu: gate: IBuffer * up: IBuffer * rows: int -> unit
+    /// Rotary embedding of q (NumHeads) and k (NumKvHeads) of row t at position positions[t].
+    abstract Rope: q: IBuffer * k: IBuffer * rows: int * positions: IIndexBuffer * spec: RopeSpec -> unit
+    /// Writes k[t] and v[t] into slot slots[t] (block * BlockSize + offset) of pool layer
+    /// <paramref name="layer"/>.
+    abstract WriteKv: pool: IKvPool * layer: int * k: IBuffer * v: IBuffer * rows: int * slots: IIndexBuffer -> unit
+    /// For each of the first <paramref name="count"/> rows listed in <paramref name="summaryRows"/>,
+    /// recomputes the key summaries of the block of its slot over offsets 0 .. its offset. The
+    /// caller lists, per block written in the step, the row with the highest offset.
+    abstract SummarizeKeys: pool: IKvPool * layer: int * slots: IIndexBuffer * summaryRows: IIndexBuffer * count: int -> unit
+    /// Causal multi-head attention of q[t] over the positions <paramref name="attention"/> gives row t.
+    abstract Attention: output: IBuffer * q: IBuffer * rows: int * pool: IKvPool * layer: int * attention: AttentionRows * spec: AttentionSpec -> unit
+    /// Copies whole blocks (every layer, keys, values and summaries) from sources[i] to
+    /// destinations[i], in order.
+    abstract CopyBlocks: pool: IKvPool * sources: int[] * destinations: int[] * count: int -> unit
+    /// output[i] = x[indices[i]] for i below count.
+    abstract GatherRows: output: IBuffer * x: IBuffer * indices: IIndexBuffer * count: int -> unit
+    /// output[indices[i]] = x[i] for i below count (indices are distinct).
+    abstract ScatterRows: output: IBuffer * x: IBuffer * indices: IIndexBuffer * count: int -> unit
+    /// target[t] += weights[t][r] * x[t * ranks + r] for r = 0 .. ranks - 1 in that order, for every
+    /// row t (the routed experts of a MoE layer, added in rank order).
+    abstract AddWeightedRows: target: IBuffer * x: IBuffer * weights: IBuffer * ranks: int * rows: int -> unit
     abstract Synchronize: unit -> unit
 
 /// Attention weights of one block on a device.

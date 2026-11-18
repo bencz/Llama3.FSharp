@@ -19,29 +19,39 @@ type CudaDeviceInfo =
 /// delegate targets the static method itself, which is what ILGPU compiles.
 type internal KernelSet(accelerator: Accelerator) =
     member val MatVecF32 =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int>(MatVecKernels.matVecF32)))
+        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int>(MatVecKernels.matVecF32)))
     member val MatVecWordsShared =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int>(MatVecKernels.matVecWordsShared)))
+        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>(MatVecKernels.matVecWordsShared)))
     member val MatVecQ4KPairs =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int>(MatVecKernels.matVecQ4KPairs)))
+        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>(MatVecKernels.matVecQ4KPairs)))
     member val MatVecQ6KPairs =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int>(MatVecKernels.matVecQ6KPairs)))
+        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>(MatVecKernels.matVecQ6KPairs)))
     member val MatVecWordsGlobal =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int>(MatVecKernels.matVecWordsGlobal)))
+        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>(MatVecKernels.matVecWordsGlobal)))
     member val RmsNorm =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32>(AttentionKernels.rmsNorm)))
+        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>(AttentionKernels.rmsNorm)))
     member val HeadRmsNorm =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, int, float32>(AttentionKernels.headRmsNorm)))
+        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, int, float32, int>(AttentionKernels.headRmsNorm)))
     member val Attention =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, AttentionArgs>(AttentionKernels.attention)))
+        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, AttentionArgs>(AttentionKernels.attention)))
     member val Rope =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index1D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, RopeArgs>(ElementwiseKernels.rope)))
+        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, RopeArgs>(ElementwiseKernels.rope)))
     member val SwiGlu =
         lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index1D, ArrayView<float32>, ArrayView<float32>>(ElementwiseKernels.swiGlu)))
     member val Add =
         lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index1D, ArrayView<float32>, ArrayView<float32>>(ElementwiseKernels.add)))
-    member val AddScaled =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index1D, ArrayView<float32>, ArrayView<float32>, float32>(ElementwiseKernels.addScaled)))
+    member val AddBias =
+        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index1D, ArrayView<float32>, ArrayView<float32>, int>(ElementwiseKernels.addBias)))
+    member val GatherRows =
+        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, int, int>(ElementwiseKernels.gatherRows)))
+    member val ScatterRows =
+        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, int, int>(ElementwiseKernels.scatterRows)))
+    member val AddWeightedRows =
+        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int>(ElementwiseKernels.addWeightedRows)))
+    member val WriteKv =
+        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, int, int, PoolArgs>(ElementwiseKernels.writeKv)))
+    member val SummarizeKeys =
+        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, PoolArgs>(ElementwiseKernels.summarizeKeys)))
 
 /// Host -> device weight upload through two page-locked staging buffers. The host side may be a
 /// memory-mapped file of any size: rows are converted to the device layout chunk by chunk, and
@@ -119,63 +129,96 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
     /// Longest row (floats) whose activations fit in a group's shared memory.
     let sharedColumns = max 0 (accelerator.MaxSharedMemoryPerGroup / sizeof<float32>)
 
-    static let length (b: IBuffer) = b.Length
+    /// Validation failure (checks are written inline, so a passing check allocates nothing).
+    static let fail (message: string) : unit = raise (ArgumentException message)
 
-    static let require (condition: bool) (message: unit -> string) =
-        if not condition then raise (ArgumentException(message ()))
-
-    static let view (b: IBuffer) : ArrayView<float32> =
+    static let buffer (b: IBuffer) =
         match b with
-        | :? CudaBuffer as c -> c.View
+        | :? CudaBuffer as c -> c
         | other -> invalidArg (nameof b) $"Expected a CUDA buffer, got %s{other.GetType().Name}"
+
+    static let view (b: IBuffer) : ArrayView<float32> = (buffer b).View
+
+    static let indices (b: IIndexBuffer) : ArrayView<int> =
+        match b with
+        | :? CudaIndexBuffer as c -> c.View
+        | other -> invalidArg (nameof b) $"Expected a CUDA index buffer, got %s{other.GetType().Name}"
 
     static let weight (w: IWeight) =
         match w with
         | :? CudaWeight as c -> c
         | other -> invalidArg (nameof w) $"Expected a CUDA weight, got %s{other.GetType().Name}"
 
-    static let cache (c: IKvCache) =
-        match c with
-        | :? CudaKvCache as k -> k
-        | other -> invalidArg (nameof c) $"Expected a CUDA KV cache, got %s{other.GetType().Name}"
+    static let kvPool (p: IKvPool) =
+        match p with
+        | :? CudaKvPool as k -> k
+        | other -> invalidArg (nameof p) $"Expected a CUDA KV pool, got %s{other.GetType().Name}"
+
+    static let rowsOf (b: IBuffer) (rows: int) (what: string) =
+        if rows < 0 || rows > b.Rows then raise (ArgumentOutOfRangeException(what, rows, $"%s{what}: %d{rows} rows of a buffer of %d{b.Rows}"))
+
+    /// rows x columns as a launch size (buffers never exceed int elements, see Allocate).
+    static let elements (rows: int) (columns: int) = int (int64 rows * int64 columns)
+
+    /// An F32 weight covering at least <paramref name="length"/> values.
+    static let requireVector (w: IWeight) (length: int) (what: string) =
+        if w.Type <> GgmlType.F32 || int64 w.Rows * int64 w.Columns < int64 length then
+            fail $"%s{what}: '%s{w.Name}' must be F32 with at least %d{length} values"
 
     /// Groups for grid-stride matvec: enough to fill every SM a few times over.
     let strideGroups = max 1 (info.Multiprocessors * 8)
 
-    let matVec (output: IBuffer) (x: IBuffer) (w: IWeight) =
+    /// The rows of a step go to grid Y, which the device bounds.
+    let maxGridRows = accelerator.MaxGridSize.Y
+
+    let gridRows (rows: int) (what: string) =
+        if rows > maxGridRows then fail $"%s{what}: %d{rows} rows exceed this device's %d{maxGridRows} grid rows per launch"
+
+    /// Word-format product (F16, BF16, Q8_0, K-quants with rows beyond shared memory).
+    let matMulWords (o: ArrayView<float32>) (xv: ArrayView<float32>) (cw: CudaWeight) (outRows: int) (cols: int) (rows: int) (xs: int) (os: int) (format: int) =
+        let groups = min (Numerics.divUp outRows MatVecKernels.MatVecRowsPerGroup) strideGroups
+        if cols <= sharedColumns then
+            let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(cols))
+            kernels.MatVecWordsShared.Value.Invoke(config, o, xv, cw.Words, outRows, cols, format, xs, os)
+        else
+            let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1))
+            kernels.MatVecWordsGlobal.Value.Invoke(config, o, xv, cw.Words, outRows, cols, format, xs, os)
+
+    /// K-quant product with two weight rows per warp (rows that fit in shared memory).
+    let matMulPairs
+        (kernel: Action<KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>)
+        (o: ArrayView<float32>) (xv: ArrayView<float32>) (cw: CudaWeight) (outRows: int) (cols: int) (rows: int) (xs: int) (os: int) =
+        let pairGroups = Numerics.divUp (Numerics.divUp outRows 2) MatVecKernels.MatVecRowsPerGroup
+        let config = KernelConfig(Index2D(min pairGroups strideGroups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(cols))
+        kernel.Invoke(config, o, xv, cw.Words, outRows, cols, xs, os)
+
+    /// output[t] = W x[t] for t below rows: Y of the grid is the activation row.
+    let matMul (output: IBuffer) (x: IBuffer) (rows: int) (w: IWeight) =
         let cw = weight w
-        let rows = w.Rows
+        let outRows = w.Rows
         let cols = w.Columns
-        require (length x >= cols) (fun () -> $"'%s{w.Name}' needs %d{cols} inputs, buffer has %d{length x}")
-        require (length output >= rows) (fun () -> $"'%s{w.Name}' writes %d{rows} outputs, buffer has %d{length output}")
-        let o = view output
-        let xv = view x
-        let rowGroups = Numerics.divUp rows MatVecKernels.MatVecRowsPerGroup
-        let words format =
-            let groups = min rowGroups strideGroups
-            if cols <= sharedColumns then
-                let config = KernelConfig(Index1D(groups), Index1D(MatVecKernels.MatVecGroupSize), SharedMemoryConfig.RequestDynamic<float32>(cols))
-                kernels.MatVecWordsShared.Value.Invoke(config, o, xv, cw.Words, rows, cols, format)
-            else
-                let config = KernelConfig(Index1D(groups), Index1D(MatVecKernels.MatVecGroupSize))
-                kernels.MatVecWordsGlobal.Value.Invoke(config, o, xv, cw.Words, rows, cols, format)
-        /// Two rows per warp: half as many warps, same grid-stride scheme.
-        let pairs (kernel: Action<KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int>) =
-            let pairGroups = Numerics.divUp (Numerics.divUp rows 2) MatVecKernels.MatVecRowsPerGroup
-            let config = KernelConfig(Index1D(min pairGroups strideGroups), Index1D(MatVecKernels.MatVecGroupSize), SharedMemoryConfig.RequestDynamic<float32>(cols))
-            kernel.Invoke(config, o, xv, cw.Words, rows, cols)
-        match w.Type with
-        | GgmlType.F32 ->
-            let config = KernelConfig(Index1D(rowGroups), Index1D(MatVecKernels.MatVecGroupSize))
-            kernels.MatVecF32.Value.Invoke(config, o, xv, cw.Singles, rows, cols)
-        | GgmlType.F16 -> words MatVecKernels.FormatF16
-        | GgmlType.BF16 -> words MatVecKernels.FormatBF16
-        | GgmlType.Q8_0 -> words MatVecKernels.FormatQ8_0
-        | GgmlType.Q4_K when cols <= sharedColumns -> pairs kernels.MatVecQ4KPairs.Value
-        | GgmlType.Q6_K when cols <= sharedColumns -> pairs kernels.MatVecQ6KPairs.Value
-        | GgmlType.Q4_K -> words MatVecKernels.FormatQ4_K
-        | GgmlType.Q6_K -> words MatVecKernels.FormatQ6_K
-        | other -> raise (NotSupportedException $"CUDA matvec does not support %A{other} ('%s{w.Name}')")
+        if x.Columns < cols then fail $"'%s{w.Name}' needs %d{cols} inputs, rows have %d{x.Columns}"
+        if output.Columns < outRows then fail $"'%s{w.Name}' writes %d{outRows} outputs, rows have %d{output.Columns}"
+        rowsOf x rows "MatMul"
+        rowsOf output rows "MatMul"
+        gridRows rows "MatMul"
+        if rows > 0 && outRows > 0 then
+            let o = view output
+            let xv = view x
+            let xs = x.Columns
+            let os = output.Columns
+            match w.Type with
+            | GgmlType.F32 ->
+                let config = KernelConfig(Index2D(Numerics.divUp outRows MatVecKernels.MatVecRowsPerGroup, rows), Index2D(MatVecKernels.MatVecGroupSize, 1))
+                kernels.MatVecF32.Value.Invoke(config, o, xv, cw.Singles, outRows, cols, xs, os)
+            | GgmlType.F16 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatF16
+            | GgmlType.BF16 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatBF16
+            | GgmlType.Q8_0 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatQ8_0
+            | GgmlType.Q4_K when cols <= sharedColumns -> matMulPairs kernels.MatVecQ4KPairs.Value o xv cw outRows cols rows xs os
+            | GgmlType.Q6_K when cols <= sharedColumns -> matMulPairs kernels.MatVecQ6KPairs.Value o xv cw outRows cols rows xs os
+            | GgmlType.Q4_K -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatQ4_K
+            | GgmlType.Q6_K -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatQ6_K
+            | other -> raise (NotSupportedException $"CUDA matmul does not support %A{other} ('%s{w.Name}')")
 
     member _.Info = info
     /// Built once: the profiler reads it at every phase boundary.
@@ -198,20 +241,42 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             bind ()
             Some { Free = accelerator.GetFreeMemory(); Total = info.TotalMemory }
 
-        member _.Allocate(length) =
+        member _.Allocate(rows, columns) =
             bind ()
-            new CudaBuffer(accelerator.Allocate1D<float32>(int64 length)) :> IBuffer
+            if rows <= 0 || columns <= 0 then invalidArg (nameof rows) $"A buffer needs positive sizes, got %d{rows} x %d{columns}"
+            if int64 rows * int64 columns > int64 Int32.MaxValue then invalidArg (nameof rows) $"%d{rows} x %d{columns} values exceed one buffer"
+            new CudaBuffer(rows, columns, accelerator.Allocate1D<float32>(int64 rows * int64 columns)) :> IBuffer
 
-        member _.Upload(source, destination) =
+        member _.AllocateIndices(length) =
             bind ()
-            require (source.Length = length destination) (fun () -> $"Upload of %d{source.Length} values into a buffer of %d{length destination}")
-            (view destination).CopyFromCPU(stream, source)
+            if length <= 0 then invalidArg (nameof length) "An index buffer needs a positive length"
+            new CudaIndexBuffer(accelerator.Allocate1D<int>(int64 length)) :> IIndexBuffer
 
-        member _.Download(source, destination) =
+        member _.Upload(source, destination, rows) =
             bind ()
-            require (destination.Length = length source) (fun () -> $"Download of a buffer of %d{length source} values into %d{destination.Length}")
-            (view source).CopyToCPU(stream, destination)
+            rowsOf destination rows "Upload"
+            let n = elements rows destination.Columns
+            if not (source.Length >= n) then fail ($"Upload of %d{rows} rows needs %d{n} values, got %d{source.Length}")
+            if n > 0 then
+                let span = ReadOnlySpan<float32>(source, 0, n)
+                (view destination).SubView(0L, int64 n).CopyFromCPU(stream, &span)
+
+        member _.Download(source, destination, rows) =
+            bind ()
+            rowsOf source rows "Download"
+            let n = elements rows source.Columns
+            if not (destination.Length >= n) then fail ($"Download of %d{rows} rows needs %d{n} values, got %d{destination.Length}")
+            if n > 0 then
+                let span = Span<float32>(destination, 0, n)
+                (view source).SubView(0L, int64 n).CopyToCPU(stream, &span)
             stream.Synchronize()
+
+        member _.UploadIndices(source, destination, count) =
+            bind ()
+            if not (count >= 0 && count <= destination.Length && count <= source.Length) then fail ($"Index upload of %d{count} into %d{destination.Length}")
+            if count > 0 then
+                let span = ReadOnlySpan<int>(source, 0, count)
+                (indices destination).SubView(0L, int64 count).CopyFromCPU(stream, &span)
 
         member _.LoadWeight(t) =
             bind ()
@@ -232,87 +297,169 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             bind ()
             (weight w).Slice(firstRow, rowCount) :> IWeight
 
-        member _.CreateKvCache(capacity, kvDim) =
+        member _.CreateKvPool(blocks, blockSize, layers, kvHeads, headDim, keySummaries) =
             bind ()
-            new CudaKvCache(accelerator, capacity, kvDim) :> IKvCache
+            new CudaKvPool(accelerator, blocks, blockSize, layers, kvHeads, headDim, keySummaries) :> IKvPool
 
-        member _.RmsNorm(output, x, w, eps) =
+        member _.RmsNorm(output, x, rows, w, eps) =
             bind ()
-            let size = int (view x).Length
-            kernels.RmsNorm.Value.Invoke(KernelConfig(Index1D(1), Index1D(AttentionKernels.ReductionGroupSize)), view output, view x, (weight w).Singles, size, eps)
+            rowsOf x rows "RmsNorm"
+            rowsOf output rows "RmsNorm"
+            if not (output.Columns >= x.Columns) then fail ("RmsNorm: output rows shorter than input rows")
+            requireVector w x.Columns "RmsNorm"
+            if rows > 0 then
+                kernels.RmsNorm.Value.Invoke(
+                    KernelConfig(Index1D(rows), Index1D(AttentionKernels.ReductionGroupSize)),
+                    view output, view x, (weight w).Singles, x.Columns, eps, x.Columns, output.Columns)
 
-        member _.HeadRmsNorm(x, w, numHeads, headDim, eps) =
+        member _.HeadRmsNorm(x, rows, w, numHeads, headDim, eps) =
             bind ()
-            kernels.HeadRmsNorm.Value.Invoke(KernelConfig(Index1D(numHeads), Index1D(32)), view x, (weight w).Singles, headDim, eps)
+            gridRows rows "HeadRmsNorm"
+            rowsOf x rows "HeadRmsNorm"
+            if not (numHeads * headDim <= x.Columns) then fail ("HeadRmsNorm: heads exceed the row")
+            requireVector w headDim "HeadRmsNorm"
+            if rows > 0 then
+                kernels.HeadRmsNorm.Value.Invoke(KernelConfig(Index2D(numHeads, rows), Index2D(32, 1)), view x, (weight w).Singles, headDim, eps, x.Columns)
 
-        member _.MatVec(output, x, w) =
+        member _.MatMul(output, x, rows, w) =
             bind ()
-            matVec output x w
+            matMul output x rows w
 
-        member _.MatVecBatch(inputs, outputs, weights) =
+        member _.MatMulBatch(inputs, outputs, rows, weights) =
             bind ()
-            if inputs.Length <> weights.Length || outputs.Length <> weights.Length then
-                invalidArg (nameof weights) "inputs, outputs and weights must have the same length"
-            for i in 0 .. weights.Length - 1 do matVec outputs.[i] inputs.[i] weights.[i]
+            if inputs.Length <> weights.Length || outputs.Length <> weights.Length || rows.Length < weights.Length then
+                invalidArg (nameof weights) "inputs, outputs, rows and weights must describe the same products"
+            for i in 0 .. weights.Length - 1 do
+                if rows.[i] > 0 then matMul outputs.[i] inputs.[i] rows.[i] weights.[i]
 
-        member _.Add(target, other) =
+        member _.Add(target, other, rows) =
             bind ()
-            require (length other >= length target) (fun () -> "Add: operand shorter than target")
-            let t = view target
-            kernels.Add.Value.Invoke(Index1D(int t.Length), t, view other)
+            rowsOf target rows "Add"
+            rowsOf other rows "Add"
+            if not (other.Columns = target.Columns) then fail ("Add: operand rows differ in width")
+            let n = elements rows target.Columns
+            if n > 0 then kernels.Add.Value.Invoke(Index1D(n), view target, view other)
 
-        member _.AddScaled(target, other, scale) =
+        member _.AddBias(target, rows, bias) =
             bind ()
-            require (length other >= length target) (fun () -> "AddScaled: operand shorter than target")
-            let t = view target
-            kernels.AddScaled.Value.Invoke(Index1D(int t.Length), t, view other, scale)
+            rowsOf target rows "AddBias"
+            if not (bias.Type = GgmlType.F32 && int64 bias.Rows * int64 bias.Columns >= int64 target.Columns) then fail ($"Bias '%s{bias.Name}' must be F32 and cover the rows")
+            let n = elements rows target.Columns
+            if n > 0 then kernels.AddBias.Value.Invoke(Index1D(n), view target, (weight bias).Singles, target.Columns)
 
-        member _.AddBias(target, bias) =
+        member _.SwiGlu(gate, up, rows) =
             bind ()
-            require (bias.Type = GgmlType.F32 && int64 bias.Rows * int64 bias.Columns >= int64 (length target)) (fun () -> $"Bias '%s{bias.Name}' must be F32 and cover the target")
-            let t = view target
-            kernels.Add.Value.Invoke(Index1D(int t.Length), t, (weight bias).Singles)
+            rowsOf gate rows "SwiGlu"
+            rowsOf up rows "SwiGlu"
+            if not (up.Columns = gate.Columns) then fail ("SwiGlu: gate and up rows differ in width")
+            let n = elements rows gate.Columns
+            if n > 0 then kernels.SwiGlu.Value.Invoke(Index1D(n), view gate, view up)
 
-        member _.Rope(q, k, position, spec) =
+        member _.Rope(q, k, rows, positions, spec) =
             bind ()
-            require (length q >= spec.NumHeads * spec.HeadDim && length k >= spec.NumKvHeads * spec.HeadDim) (fun () -> "Rope: q/k buffers too small")
+            gridRows rows "Rope"
+            rowsOf q rows "Rope"
+            rowsOf k rows "Rope"
+            if not (q.Columns >= spec.NumHeads * spec.HeadDim && k.Columns >= spec.NumKvHeads * spec.HeadDim) then fail ("Rope: q/k rows too short")
+            if not (positions.Length >= rows) then fail ("Rope: fewer positions than rows")
             let factors, has =
                 match spec.FreqFactors with
-                | Some f -> (weight f).Singles, 1
+                | Some f ->
+                    requireVector f (spec.HeadDim / 2) "Rope"
+                    (weight f).Singles, 1
                 | None -> dummy.View.AsContiguous(), 0
             let args =
-                RopeArgs(position, spec.NumHeads, spec.NumKvHeads, spec.HeadDim, spec.Theta, (if spec.Mode = NeoX then 1 else 0), has)
+                RopeArgs(spec.NumHeads, spec.NumKvHeads, spec.HeadDim, spec.Theta, (if spec.Mode = NeoX then 1 else 0), has, q.Columns, k.Columns)
             let pairs = (spec.NumHeads + spec.NumKvHeads) * (spec.HeadDim / 2)
-            kernels.Rope.Value.Invoke(Index1D(pairs), view q, view k, factors, args)
+            if rows > 0 then kernels.Rope.Value.Invoke(Index2D(pairs, rows), view q, view k, indices positions, factors, args)
 
-        member _.StoreKv(c, k, v, position) =
+        member _.WriteKv(pool, layer, k, v, rows, slots) =
             bind ()
-            let kc = cache c
-            require (position >= 0 && position < c.Capacity) (fun () -> $"KV position %d{position} outside capacity %d{c.Capacity}")
-            require (length k >= c.KvDim && length v >= c.KvDim) (fun () -> "StoreKv: k/v buffers too small")
-            let kvDim = int64 c.KvDim
-            let offset = int64 position * kvDim
-            let keyTarget = kc.Keys.SubView(offset, kvDim)
-            let valueTarget = kc.Values.SubView(offset, kvDim)
-            (view k).SubView(0L, kvDim).CopyTo(stream, &keyTarget)
-            (view v).SubView(0L, kvDim).CopyTo(stream, &valueTarget)
+            gridRows rows "WriteKv"
+            let p = kvPool pool
+            rowsOf k rows "WriteKv"
+            rowsOf v rows "WriteKv"
+            let kvDim = pool.KvHeads * pool.HeadDim
+            if not (k.Columns >= kvDim && v.Columns >= kvDim) then fail ("WriteKv: k/v rows shorter than the pool's KV width")
+            if not (uint layer < uint pool.Layers) then fail ($"WriteKv: layer %d{layer} outside the pool")
+            if not (slots.Length >= rows) then fail ("WriteKv: fewer slots than rows")
+            if rows > 0 then
+                kernels.WriteKv.Value.Invoke(Index2D(kvDim, rows), p.Data, view k, view v, indices slots, k.Columns, v.Columns, p.Args layer)
 
-        member _.Attention(output, q, c, position, spec, scratch) =
+        member _.SummarizeKeys(pool, layer, slots, summaryRows, count) =
             bind ()
-            let kc = cache c
-            require (position >= 0 && position < c.Capacity) (fun () -> $"Attention position %d{position} outside capacity %d{c.Capacity}")
-            require (length scratch >= spec.NumHeads * c.Capacity) (fun () -> "Attention: score buffer smaller than NumHeads x capacity")
-            require (length q >= spec.NumHeads * spec.HeadDim && length output >= spec.NumHeads * spec.HeadDim) (fun () -> "Attention: q/output buffers too small")
-            let args = AttentionArgs(position, c.Capacity, spec.KvDim, spec.HeadDim, spec.KvMul, MathF.Sqrt(float32 spec.HeadDim))
-            kernels.Attention.Value.Invoke(
-                KernelConfig(Index1D(spec.NumHeads), Index1D(AttentionKernels.ReductionGroupSize)),
-                view output, view q, kc.Keys, kc.Values, view scratch, args)
+            gridRows count "SummarizeKeys"
+            let p = kvPool pool
+            if not pool.HasKeySummaries then fail "This KV pool keeps no key summaries"
+            if count < 0 then fail "SummarizeKeys: negative row count"
+            if not (uint layer < uint pool.Layers) then fail ($"SummarizeKeys: layer %d{layer} outside the pool")
+            if not (count <= summaryRows.Length) then fail ("SummarizeKeys: more rows than listed")
+            if count > 0 then
+                kernels.SummarizeKeys.Value.Invoke(
+                    Index2D(pool.KvHeads * pool.HeadDim, count), p.Data, p.Summaries, indices slots, indices summaryRows, p.Args layer)
 
-        member _.SwiGlu(gate, up) =
+        member _.Attention(output, q, rows, pool, layer, attention, spec) =
             bind ()
-            require (length up >= length gate) (fun () -> "SwiGlu: up shorter than gate")
-            let g = view gate
-            kernels.SwiGlu.Value.Invoke(Index1D(int g.Length), g, view up)
+            gridRows rows "Attention"
+            let p = kvPool pool
+            rowsOf q rows "Attention"
+            rowsOf output rows "Attention"
+            if not (q.Columns >= spec.NumHeads * spec.HeadDim && output.Columns >= spec.NumHeads * spec.HeadDim) then fail ("Attention: q/output rows too short")
+            if not (spec.NumKvHeads = pool.KvHeads && spec.HeadDim = pool.HeadDim) then fail ("Attention: spec does not match the pool")
+            if spec.HeadDim > AttentionKernels.MaxHeadDim then fail $"Attention: head size %d{spec.HeadDim} above %d{AttentionKernels.MaxHeadDim}"
+            if spec.NumKvHeads <= 0 || spec.NumHeads % spec.NumKvHeads <> 0 then fail "Attention: query heads must be a multiple of KV heads"
+            if not (uint layer < uint pool.Layers) then fail ($"Attention: layer %d{layer} outside the pool")
+            if attention.TableOffsets.Length < rows || attention.Lengths.Length < rows then fail "Attention: fewer table offsets or lengths than rows"
+            if rows > 0 then
+                let args = AttentionArgs(p.Args layer, spec.KvMul, MathF.Sqrt(float32 spec.HeadDim), q.Columns, output.Columns)
+                let partials = (AttentionKernels.ReductionGroupSize / 32) * spec.HeadDim
+                kernels.Attention.Value.Invoke(
+                    KernelConfig(Index2D(spec.NumHeads, rows), Index2D(AttentionKernels.ReductionGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(partials)),
+                    view output, view q, p.Data, indices attention.TableOffsets, indices attention.Lengths, indices attention.Tables, args)
+
+        member _.CopyBlocks(pool, sources, destinations, count) =
+            bind ()
+            let p = kvPool pool
+            if count < 0 || count > sources.Length || count > destinations.Length then fail "CopyBlocks: fewer sources or destinations than copies"
+            for i in 0 .. count - 1 do
+                if uint sources.[i] >= uint pool.Blocks || uint destinations.[i] >= uint pool.Blocks then
+                    fail $"Block copy %d{sources.[i]} -> %d{destinations.[i]} outside the pool"
+            let floats = p.BlockFloats
+            let summary = int64 p.SummaryFloats
+            for i in 0 .. count - 1 do
+                let target = p.Data.SubView(int64 destinations.[i] * floats, floats)
+                p.Data.SubView(int64 sources.[i] * floats, floats).CopyTo(stream, &target)
+                if pool.HasKeySummaries then
+                    let summaryTarget = p.Summaries.SubView(int64 destinations.[i] * summary, summary)
+                    p.Summaries.SubView(int64 sources.[i] * summary, summary).CopyTo(stream, &summaryTarget)
+
+        member _.GatherRows(output, x, rowIndices, count) =
+            bind ()
+            gridRows count "GatherRows"
+            rowsOf output count "GatherRows"
+            if not (output.Columns >= x.Columns) then fail ("GatherRows: output rows shorter than input rows")
+            if not (count <= rowIndices.Length) then fail ("GatherRows: more rows than indices")
+            if count > 0 then
+                kernels.GatherRows.Value.Invoke(Index2D(x.Columns, count), view output, view x, indices rowIndices, output.Columns, x.Columns)
+
+        member _.ScatterRows(output, x, rowIndices, count) =
+            bind ()
+            gridRows count "ScatterRows"
+            rowsOf x count "ScatterRows"
+            if not (output.Columns >= x.Columns) then fail ("ScatterRows: output rows shorter than input rows")
+            if not (count <= rowIndices.Length) then fail ("ScatterRows: more rows than indices")
+            if count > 0 then
+                kernels.ScatterRows.Value.Invoke(Index2D(x.Columns, count), view output, view x, indices rowIndices, output.Columns, x.Columns)
+
+        member _.AddWeightedRows(target, x, weights, ranks, rows) =
+            bind ()
+            gridRows rows "AddWeightedRows"
+            rowsOf target rows "AddWeightedRows"
+            rowsOf weights rows "AddWeightedRows"
+            if not (ranks > 0 && weights.Columns >= ranks && x.Rows >= rows * ranks && x.Columns >= target.Columns) then fail ("AddWeightedRows: shapes do not match")
+            if rows > 0 then
+                kernels.AddWeightedRows.Value.Invoke(
+                    Index2D(target.Columns, rows), view target, view x, view weights, ranks, target.Columns, x.Columns, weights.Columns)
 
         member _.Synchronize() =
             bind ()

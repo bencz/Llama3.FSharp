@@ -26,7 +26,10 @@
 
 Feeds the given tokens from a start position, then samples until a stop condition:
 
-- prompt tokens are forwarded without computing logits, except the last one;
+- the prompt is fed in steps of up to `StepTokens` tokens (the CPU reads each weight row once per
+  step);
+  only the step holding the last prompt token computes logits, and cancellation and the token
+  limit are checked between steps; echoed prompt tokens are delivered after their step;
 - each sampled token is decoded through `Utf8StreamDecoder` and delivered as a `GeneratedToken`
   (token, text, channel, position, whether it is an echoed prompt token); bytes of an incomplete
   UTF-8 sequence left at the end are flushed into the stream too;
@@ -34,9 +37,11 @@ Feeds the given tokens from a start position, then samples until a stop conditio
   or `MaxTotalTokens`), `ContextFull` (the KV capacity) and `Cancelled` (the cancellation token);
 - one cache slot stays free for the last sampled token, which the next chat turn feeds; tokens that
   would not fit in the context raise `ContextOverflowException` before anything is fed;
-- the result (`GenerationResult`) carries the answer text, the thinking text, prompt and generated
-  token counts, prompt and generation times (tokens per second derived from them), the stop reason
-  and the final position.
+- the result (`GenerationResult`) carries the answer text, the thinking text, the prompt tokens
+  given and fed, the generated tokens, the prompt time (feeding the prompt, the step that yields
+  the first logits included) and the generation time (from the first sampled token), the stop
+  reason and the final position. The prompt rate is the tokens fed over the prompt time; the
+  decode rate is the tokens generated after the first over the generation time.
 
 ### Thinking channel
 

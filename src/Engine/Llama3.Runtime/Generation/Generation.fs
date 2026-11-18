@@ -71,19 +71,29 @@ type GenerationSettings =
 type GenerationResult =
     { Text: string
       Thinking: string
+      /// Tokens of the prompt given to the run.
       PromptTokens: int
+      /// Prompt tokens that reached the model (all of them unless the run stopped while feeding).
+      PromptTokensFed: int
       GeneratedTokens: int
+      /// Feeding the prompt, the step holding its last token (which yields the first logits)
+      /// included.
       PromptTime: TimeSpan
+      /// From the first sampled token to the end of the run.
       GenerationTime: TimeSpan
       StopReason: StopReason
       /// Sequence length after generation (KV cache fill).
       FinalPosition: int }
 
+    /// Decode rate: the first sampled token comes from the prompt's last step, so the generation
+    /// time covers the forward passes of the tokens after it.
     member r.TokensPerSecond =
-        if r.GenerationTime.TotalSeconds > 0.0 then float r.GeneratedTokens / r.GenerationTime.TotalSeconds else 0.0
+        if r.GenerationTime.TotalSeconds > 0.0 && r.GeneratedTokens > 1 then
+            float (r.GeneratedTokens - 1) / r.GenerationTime.TotalSeconds
+        else 0.0
 
     member r.PromptTokensPerSecond =
-        if r.PromptTime.TotalSeconds > 0.0 then float (r.PromptTokens - 1) / r.PromptTime.TotalSeconds else 0.0
+        if r.PromptTime.TotalSeconds > 0.0 then float r.PromptTokensFed / r.PromptTime.TotalSeconds else 0.0
 
 /// The tokens to feed do not fit in the KV cache (prompt longer than the context).
 type ContextOverflowException(message: string) =
@@ -159,41 +169,44 @@ module internal Decoding =
         let stopwatch = Stopwatch.StartNew()
         let mutable promptTime = TimeSpan.Zero
         let mutable position = startPosition
-        let mutable token = tokens.[0]
         let mutable index = 0
         let mutable generated = 0
         let mutable stop = None
         let mutable pending = None
-        let mutable fed = 0
-        let mutable lastToken = token
-        while stop.IsNone do
+        let mutable lastToken = tokens.[0]
+        let mutable logits = ValueNone
+        let stopReason () = if limit < capacity then TokenLimit else ContextFull
+        // The prompt goes in steps of up to StepTokens tokens; only the step holding the last
+        // prompt token computes logits. Cancellation and the limit are checked between steps.
+        let stepTokens = engine.Transformer.Limits.MaxRows
+        while stop.IsNone && index < tokens.Length do
             if cancellation.IsCancellationRequested then
                 stop <- Some Cancelled
-                pending <- Some token
+                pending <- Some tokens.[index]
             elif position >= limit - 1 then
-                stop <- Some(if limit < capacity then TokenLimit else ContextFull)
-                pending <- Some token
+                stop <- Some(stopReason ())
+                pending <- Some tokens.[index]
             else
-                let inPrompt = index < tokens.Length - 1
-                let logits = engine.Forward(token, position, not inPrompt)
-                history.Add token
-                if index < tokens.Length then fed <- index + 1
-                position <- position + 1
-                if inPrompt then
-                    index <- index + 1
-                    let next = tokens.[index]
-                    if settings.EchoPrompt then emit token next position true
-                    token <- next
-                    if index = tokens.Length - 1 then
-                        promptTime <- stopwatch.Elapsed
-                        stopwatch.Restart()
-                else
-                    let next =
-                        match logits with
-                        | ValueSome l -> sampler.Sample(l, history)
-                        | ValueNone -> invalidOp "The forward pass returned no logits"
-                    // From here on every input token has been fed.
-                    index <- tokens.Length
+                let count = min stepTokens (min (tokens.Length - index) (limit - 1 - position))
+                let last = index + count = tokens.Length
+                logits <- engine.Prefill(tokens, index, count, position, last)
+                for i in index .. index + count - 1 do
+                    history.Add tokens.[i]
+                    position <- position + 1
+                    if settings.EchoPrompt && i + 1 < tokens.Length then emit tokens.[i] tokens.[i + 1] position true
+                index <- index + count
+        let fed = index
+        promptTime <- stopwatch.Elapsed
+        stopwatch.Restart()
+        let mutable token = tokens.[tokens.Length - 1]
+        if stop.IsNone then
+            // The last prompt token was fed with logits: sample, then feed each sampled token.
+            let mutable available = logits
+            while stop.IsNone do
+                match available with
+                | ValueSome l ->
+                    available <- ValueNone
+                    let next = sampler.Sample(l, history)
                     generated <- generated + 1
                     if info.StopTokens.Contains next then
                         stop <- Some EndOfTurn
@@ -205,6 +218,18 @@ module internal Decoding =
                         if generated >= settings.MaxNewTokens then
                             stop <- Some TokenLimit
                             pending <- Some token
+                | ValueNone ->
+                    if cancellation.IsCancellationRequested then
+                        stop <- Some Cancelled
+                        pending <- Some token
+                    elif position >= limit - 1 then
+                        stop <- Some(stopReason ())
+                        pending <- Some token
+                    else
+                        available <- engine.Forward(token, position, true)
+                        history.Add token
+                        position <- position + 1
+                        if available.IsNone then invalidOp "The forward pass returned no logits"
         // Bytes of an incomplete UTF-8 sequence left at the end reach the stream as well.
         let tail = utf8.Flush()
         if tail.Length > 0 then
@@ -214,6 +239,7 @@ module internal Decoding =
             { Text = answer.ToString()
               Thinking = thinking.ToString()
               PromptTokens = tokens.Length
+              PromptTokensFed = fed
               GeneratedTokens = generated
               PromptTime = promptTime
               GenerationTime = stopwatch.Elapsed

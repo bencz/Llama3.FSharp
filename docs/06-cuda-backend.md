@@ -9,13 +9,13 @@
 
 | Path | Content |
 |---|---|
-| `Kernels/KernelArgs.fs` | scalar argument structs passed by value (`RopeArgs`, `AttentionArgs`) |
+| `Kernels/KernelArgs.fs` | scalar argument structs passed by value (`RopeArgs`, `PoolArgs`, `AttentionArgs`) |
 | `Kernels/DeviceMath.fs` | hardware binary16 conversion, warp and group reductions, byte extraction |
-| `Kernels/MatVecKernels.fs` | matrix-vector kernels per storage format |
-| `Kernels/AttentionKernels.fs` | RMSNorm, per-head RMSNorm, grouped-query attention |
-| `Kernels/ElementwiseKernels.fs` | RoPE, SwiGLU, add, scaled add |
+| `Kernels/MatVecKernels.fs` | matrix products per storage format, one activation row per grid row |
+| `Kernels/AttentionKernels.fs` | RMSNorm, per-head RMSNorm, paged grouped-query attention |
+| `Kernels/ElementwiseKernels.fs` | RoPE, SwiGLU, add, bias, KV writes, key summaries, gather, scatter, weighted rows |
 | `Memory/GpuLayout.fs` | device storage layouts and the row converter |
-| `Memory/CudaMemory.fs` | `CudaBuffer`, `CudaWeight` (owning or a view), `CudaKvCache` |
+| `Memory/CudaMemory.fs` | `CudaBuffer` (rows x columns), `CudaIndexBuffer`, `CudaWeight` (owning or a view), `CudaKvPool` (one allocation, blocks contiguous; summaries in a second one) |
 | `Memory/WeightStreaming.fs` | `CudaStreamedLayerSource` |
 | `CudaOperations.fs` | `KernelSet`, `StagedUploader`, `CudaBackend` |
 | `CudaPlatform.fs` | `CudaPlatform`: the ILGPU context and device discovery |
@@ -38,12 +38,14 @@ compiler checks every signature and the delegate targets the static method ILGPU
 loaded lazily (compiled on first use) by `KernelSet`; the execution engine runs one warm-up token so
 compilation never happens during generation.
 
-### Matrix-vector
+### Matrix products
 
-One warp per output row; lanes stride over the row so each load instruction of a warp is
-coalesced. Groups of 256 threads (8 rows). Word kernels walk rows with a grid-stride loop over
-`8 x multiprocessors` groups and stage the input vector in dynamic shared memory when the row fits
-(`MaxSharedMemoryPerGroup` of the device); longer rows read it from global memory.
+The second grid dimension is the activation row of the step: each launch computes W x row t for
+every row t, with x and output rows a stride apart. Within a row, one warp per output row; lanes
+stride over the row so each load instruction of a warp is coalesced. Groups of 256 threads (8
+rows). Word kernels walk rows with a grid-stride loop over `8 x multiprocessors` groups and stage
+the input row in dynamic shared memory when it fits (`MaxSharedMemoryPerGroup` of the device);
+longer rows read it from global memory.
 
 | Format | Kernel |
 |---|---|
@@ -55,11 +57,27 @@ coalesced. Groups of 256 threads (8 rows). Word kernels walk rows with a grid-st
 Device code converts unsigned integers to float through `int` (a direct conversion goes through
 float64 at a fraction of the throughput) and binary16 through the hardware converter.
 
-### Attention and the rest
+### Attention
 
-RMSNorm and attention use groups of 256 threads with group-wide reductions; attention runs one
-group per query head over the cached positions (scores in a scratch buffer, softmax, value mix),
-with grouped-query KV head sharing. RoPE handles both pairing modes and optional frequency factors.
+Paged attention runs one group of 256 threads per (query head, row), over the row's positions
+through its block table, with grouped-query KV head sharing, and an online softmax over tiles of 32
+positions. Each lane keeps its dimensions of q in registers (d = lane + 32 j, any head size up to
+256); each warp scores positions of the tile (lanes over the head, then a warp reduction); warp 0
+turns the tile's scores into weights against the running maximum (one exponential per position),
+their sum and the rescaling factor; every warp rescales its partial value mix and adds its positions
+(lanes over dimensions, so each value row is one coalesced read). The warps' partials are summed in
+warp order at the end. No score buffer, so the context length is bounded only by the block table,
+and every value of a row depends only on that row, its length and its table: a row computes the
+same bits alone or in any batch.
+
+### The rest
+
+RMSNorm runs one group per row with group-wide reductions; the per-head RMSNorm one warp per
+(head, row). RoPE (one thread per rotation pair and row, position per row) handles both pairing
+modes and optional frequency factors. `WriteKv` writes each row's keys and values at its slot;
+`SummarizeKeys` computes each listed block's key minimum and maximum; `CopyBlocks` is one device
+copy per block (and per summary block). Gather, scatter and rank-ordered weighted adds move rows for
+the MoE path and the classifier.
 
 ## 4. Device layouts (`Memory/GpuLayout.fs`)
 
@@ -95,7 +113,11 @@ streams before freeing.
 
 ## 7. Checks
 
-Every operation validates buffer lengths and positions on the host before launching (matvec input
-and output sizes, KV positions against capacity, score buffer size, RoPE and SwiGLU operand sizes);
-`Upload` and `Download` require exact lengths. Dispose is idempotent and frees the uploader, the
-placeholder buffer and the accelerator even if synchronization fails.
+Every operation validates shapes on the host before launching (row counts against buffer rows and
+against the device's grid rows per launch, row widths of matrix products and element-wise operands,
+F32 vectors for norms and RoPE factors, pool layers, head sizes, index counts; block copies are all
+validated before the first one); `Upload` and `Download` copy the first rows and require the host
+array to hold them, and uploads (also of index buffers) return once the host data is copied.
+Slots, block-table entries and row indices are not re-checked on the device: the transformer
+validates them for every step. Dispose is idempotent and frees the uploader, the placeholder buffer
+and the accelerator even if synchronization fails.

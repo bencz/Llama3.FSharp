@@ -51,6 +51,11 @@ type ModelOptions =
       KvCache: KvCachePlacement
       /// KV-cache capacity in tokens (None = min(model context, 4096)).
       ContextLength: int option
+      /// Tokens per KV block (a power of two).
+      KvBlockSize: int
+      /// Tokens per forward step: prompts are fed in steps of up to this many tokens (the CPU
+      /// reads each weight row once per step instead of once per token).
+      StepTokens: int
       /// CPU integer dot products for quantized weights (faster, slightly less precise).
       QuantizedCpuActivations: bool
       /// CPU kernel implementation; None = autotuned per format on this machine.
@@ -74,6 +79,8 @@ type ModelOptions =
           Offload = CpuCompute
           KvCache = WithCompute
           ContextLength = None
+          KvBlockSize = 16
+          StepTokens = 128
           QuantizedCpuActivations = true
           CpuIsa = None
           TokenizerPath = None

@@ -11,11 +11,12 @@ type MemoryEstimate =
       FfnWeights: int64[]
       /// Sparse model: FFN parts dominate and are placed independently of attention.
       IsMoe: bool
-      /// Keys + values of one layer at full capacity (float32).
+      /// Keys + values of one layer at full capacity (float32, whole blocks).
       KvPerLayer: int64
       /// Final norm + classifier.
       Output: int64
-      /// Activation buffers of one device workspace (incl. attention scores and logits).
+      /// Activation buffers and step indices of one device workspace for a step of the maximum
+      /// size (incl. the classifier output of one sampled row).
       Workspace: int64
       /// Token embedding table (always host-resident).
       Embedding: int64 }
@@ -40,28 +41,34 @@ module MemoryManager =
 
     let private padded (bytes: int64) = Numerics.alignUp bytes allocationGranularity
 
-    /// <paramref name="deviceBytes"/> gives the size of a tensor in the accelerator's storage layout.
-    let estimate (deviceBytes: HostTensor -> int64) (model: HostModel) (capacity: int) : MemoryEstimate =
+    /// <paramref name="deviceBytes"/> gives the size of a tensor in the accelerator's storage
+    /// layout; <paramref name="stepRows"/> is the most tokens a step carries.
+    let estimate (deviceBytes: HostTensor -> int64) (model: HostModel) (capacity: int) (blockSize: int) (stepRows: int) : MemoryEstimate =
         let c = model.Config
-        let floats (n: int) = padded (int64 n * 4L)
+        let r = int64 stepRows
+        let floats (n: int64) = padded (n * 4L)
         let size (tensors: HostTensor list) = tensors |> List.sumBy (fun t -> padded (deviceBytes t))
+        let blocks = int64 (Numerics.divUp capacity blockSize)
         let moeScratch =
             match c.Moe with
-            | Some m -> floats m.ExpertCount + int64 m.ExpertsPerToken * (2L * floats m.ExpertHiddenDim + floats c.Dim)
+            | Some m ->
+                let k = int64 m.ExpertsPerToken
+                floats (r * int64 m.ExpertCount) + floats (r * k * int64 c.Dim) + floats (r * k)
+                + k * (2L * floats (r * int64 c.Dim) + 2L * floats (r * int64 m.ExpertHiddenDim) + 2L * floats r)
             | None -> 0L
         { AttentionWeights = model.Layers |> Array.map (fun l -> size l.Attention.Tensors)
           FfnWeights = model.Layers |> Array.map (fun l -> size l.Ffn.Tensors)
           IsMoe = c.Moe.IsSome
-          KvPerLayer = 2L * padded (int64 capacity * int64 c.KvDim * 4L)
+          KvPerLayer = 2L * padded (blocks * int64 blockSize * int64 c.KvDim * 4L)
           Output = padded (deviceBytes model.OutputNorm) + padded (deviceBytes model.Output)
           Workspace =
-            3L * floats c.Dim
-            + 2L * floats c.QDim
-            + 2L * floats c.KvDim
-            + floats (c.NumHeads * capacity)
-            + (if c.Moe.IsSome then 0L else 2L * floats c.HiddenDim)
+            3L * floats (r * int64 c.Dim)
+            + 2L * floats (r * int64 c.QDim)
+            + 2L * floats (r * int64 c.KvDim)
+            + (if c.Moe.IsSome then 2L * floats 1L else 2L * floats (r * int64 c.HiddenDim))
+            + 5L * floats r + floats blocks
             + moeScratch
-            + floats c.VocabSize
+            + floats (int64 c.VocabSize) + floats (int64 c.Dim) + floats 1L
             + (model.RopeFreqFactors |> Option.map (fun t -> padded t.SizeInBytes) |> Option.defaultValue 0L)
           Embedding = model.TokenEmbedding.SizeInBytes }
 

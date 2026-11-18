@@ -39,6 +39,6 @@ let reportStats (model: Llama3Model) (r: GenerationResult) =
 let reportProfile (profile: ForwardProfile) =
     let rows = profile.PerToken()
     let total = rows |> List.sumBy (fun (_, _, ms) -> ms)
-    eprintfn $"profile over %d{profile.Tokens} forward passes (ms per token, %.2f{total} total):"
+    eprintfn $"profile over %d{profile.Tokens} tokens (ms per token, %.2f{total} total):"
     for phase, device, ms in rows do
         eprintfn $"  %-10s{string phase} %-55s{device} %8.3f{ms}  %5.1f{100.0 * ms / total}%%"

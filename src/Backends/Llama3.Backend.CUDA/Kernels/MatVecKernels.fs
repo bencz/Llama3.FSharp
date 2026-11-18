@@ -2,7 +2,9 @@ namespace Llama3.Backend.Cuda
 
 open ILGPU
 
-/// Matrix-vector products: one warp per output row; lanes walk the row with a 32-element stride
+/// Matrix-vector products over the rows of a step: Grid.IdxY selects the activation row (x and
+/// output rows are <c>xStride</c> and <c>outStride</c> floats apart), and within it one warp per
+/// output row; lanes walk the row with a 32-element stride
 /// so every load instruction of a warp touches a contiguous range (coalesced). Quantized formats
 /// read whole 32-bit words of the padded device layouts (see GpuLayout) and stage x in shared memory
 /// when the row fits (the limit comes from the device, see CudaBackend).
@@ -31,7 +33,9 @@ module MatVecKernels =
     [<Literal>]
     let MatVecRowsPerGroup = MatVecGroupSize / 32
 
-    let matVecF32 (output: ArrayView<float32>) (x: ArrayView<float32>) (w: ArrayView<float32>) (rows: int) (cols: int) =
+    let matVecF32 (output: ArrayView<float32>) (x: ArrayView<float32>) (w: ArrayView<float32>) (rows: int) (cols: int) (xStride: int) (outStride: int) =
+        let x = x.SubView(int64 Grid.IdxY * int64 xStride, int64 cols)
+        let output = output.SubView(int64 Grid.IdxY * int64 outStride, int64 rows)
         let row = Grid.IdxX * (Group.DimX / 32) + Warp.WarpIdx
         if row < rows then
             let lane = Warp.LaneIdx
@@ -171,7 +175,9 @@ module MatVecKernels =
 
     /// Word-format matvec with x staged in dynamic shared memory once per group; warps then walk
     /// rows with a grid-stride loop, so global traffic is essentially the weights alone.
-    let matVecWordsShared (output: ArrayView<float32>) (x: ArrayView<float32>) (w: ArrayView<uint32>) (rows: int) (cols: int) (format: int) =
+    let matVecWordsShared (output: ArrayView<float32>) (x: ArrayView<float32>) (w: ArrayView<uint32>) (rows: int) (cols: int) (format: int) (xStride: int) (outStride: int) =
+        let x = x.SubView(int64 Grid.IdxY * int64 xStride, int64 cols)
+        let output = output.SubView(int64 Grid.IdxY * int64 outStride, int64 rows)
         let xs = SharedMemory.GetDynamic<float32>()
         let mutable i = Group.IdxX
         while i < cols do
@@ -189,7 +195,9 @@ module MatVecKernels =
 
     /// Same as <c>matVecWordsShared</c> reading x from global memory: rows longer than the
     /// device's shared memory per group can stage.
-    let matVecWordsGlobal (output: ArrayView<float32>) (x: ArrayView<float32>) (w: ArrayView<uint32>) (rows: int) (cols: int) (format: int) =
+    let matVecWordsGlobal (output: ArrayView<float32>) (x: ArrayView<float32>) (w: ArrayView<uint32>) (rows: int) (cols: int) (format: int) (xStride: int) (outStride: int) =
+        let x = x.SubView(int64 Grid.IdxY * int64 xStride, int64 cols)
+        let output = output.SubView(int64 Grid.IdxY * int64 outStride, int64 rows)
         let warps = Group.DimX / 32
         let lane = Warp.LaneIdx
         let mutable row = Grid.IdxX * warps + Warp.WarpIdx
@@ -229,7 +237,9 @@ module MatVecKernels =
         d * (float32 (int (scales &&& 0xFFu)) * dotLo + float32 (int ((scales >>> 8) &&& 0xFFu)) * dotHi)
         - dmin * (float32 (int (mins &&& 0xFFu)) * sumLo + float32 (int ((mins >>> 8) &&& 0xFFu)) * sumHi)
 
-    let matVecQ4KPairs (output: ArrayView<float32>) (x: ArrayView<float32>) (w: ArrayView<uint32>) (rows: int) (cols: int) =
+    let matVecQ4KPairs (output: ArrayView<float32>) (x: ArrayView<float32>) (w: ArrayView<uint32>) (rows: int) (cols: int) (xStride: int) (outStride: int) =
+        let x = x.SubView(int64 Grid.IdxY * int64 xStride, int64 cols)
+        let output = output.SubView(int64 Grid.IdxY * int64 outStride, int64 rows)
         let xs = SharedMemory.GetDynamic<float32>()
         let mutable i = Group.IdxX
         while i < cols do
@@ -299,7 +309,9 @@ module MatVecKernels =
             + float32 (int ((ql >>> 28) ||| (((qh >>> 28) &&& 3u) <<< 4)) - 32) * y3
         d * (sLo * dotLo + sHi * dotHi)
 
-    let matVecQ6KPairs (output: ArrayView<float32>) (x: ArrayView<float32>) (w: ArrayView<uint32>) (rows: int) (cols: int) =
+    let matVecQ6KPairs (output: ArrayView<float32>) (x: ArrayView<float32>) (w: ArrayView<uint32>) (rows: int) (cols: int) (xStride: int) (outStride: int) =
+        let x = x.SubView(int64 Grid.IdxY * int64 xStride, int64 cols)
+        let output = output.SubView(int64 Grid.IdxY * int64 outStride, int64 rows)
         let xs = SharedMemory.GetDynamic<float32>()
         let mutable i = Group.IdxX
         while i < cols do

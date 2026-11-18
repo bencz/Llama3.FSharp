@@ -3,8 +3,9 @@ namespace Llama3.Runtime
 open System
 open Llama3.Core
 
-/// Materialises an <see cref="ExecutionPlan"/>: uploads weights, creates KV caches and builds the
-/// transformer pipeline. Owns every device resource except the backends themselves.
+/// Materialises an <see cref="ExecutionPlan"/>: uploads weights, creates one paged KV pool per
+/// device that hosts the attention of some layers, and builds the transformer pipeline. Owns
+/// every device resource except the backends themselves.
 [<Sealed>]
 type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, resources: IDisposable list, backends: IComputeBackend list) =
     let mutable disposed = false
@@ -15,8 +16,20 @@ type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, res
 
     member _.Forward(token: int, position: int, computeLogits: bool) = transformer.Forward(token, position, computeLogits)
 
-    /// <paramref name="gpus"/> is aligned with <c>plan.Gpus</c>; entries the plan does not use may be None.
-    static member Create(model: HostModel, plan: ExecutionPlan, cpu: IComputeBackend, gpus: IComputeBackend option[]) =
+    member _.Prefill(tokens: int[], first: int, count: int, startPosition: int, lastLogits: bool) =
+        transformer.Prefill(tokens, first, count, startPosition, lastLogits)
+
+    member _.Step(batch: StepBatch) = transformer.Step batch
+
+    /// <paramref name="gpus"/> is aligned with <c>plan.Gpus</c>; entries the plan does not use may
+    /// be None. Every pool has <c>kv.Blocks</c> blocks; steps are bounded by <paramref name="limits"/>.
+    /// Without them: blocks for <c>plan.Capacity</c> tokens of one sequence, and the block size
+    /// and step size of <see cref="ModelOptions.Default"/>.
+    static member Create(model: HostModel, plan: ExecutionPlan, cpu: IComputeBackend, gpus: IComputeBackend option[], ?kv: KvLayout, ?limits: StepLimits) =
+        let defaults = Llama3.ModelOptions.Default
+        let kv =
+            defaultArg kv { Blocks = Numerics.divUp plan.Capacity defaults.KvBlockSize; BlockSize = defaults.KvBlockSize; KeySummaries = false }
+        let limits = defaultArg limits { MaxRows = defaults.StepTokens; MaxTableEntries = kv.Blocks; MaxSamples = 1 }
         let config = model.Config
         let backendOf placement =
             match placement with
@@ -49,17 +62,24 @@ type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, res
                 match backendOf (OnGpu g) with
                 | :? IWeightStreaming as s -> register (s.CreateStreamedSource(layers |> Array.map (fun l -> l.Layer, model.Layers.[l.Layer])))
                 | b -> invalidOp $"Backend %s{b.Name} cannot stream weights")
+            // One pool per KV device, holding the layers whose keys and values live there.
+            let poolOf = Collections.Generic.Dictionary<int, struct (IKvPool * int)>()
+            plan.Layers
+            |> Array.groupBy (fun l -> l.KvCache)
+            |> Array.iter (fun (placement, layers) ->
+                let pool = (backendOf placement).CreateKvPool(kv.Blocks, kv.BlockSize, layers.Length, config.NumKvHeads, config.HeadDim, kv.KeySummaries)
+                resources.Add pool
+                layers |> Array.iteri (fun i l -> poolOf.[l.Layer] <- struct (pool, i)))
             let stages =
                 plan.Layers
                 |> Array.map (fun l ->
-                    let kvBackend = backendOf l.KvCache
-                    let cache = kvBackend.CreateKvCache(plan.Capacity, config.KvDim)
-                    resources.Add cache
+                    let struct (pool, poolLayer) = poolOf.[l.Layer]
                     { Layer = l.Layer
                       AttentionBackend = backendOf l.Attention
                       AttentionWeights = sourceFor.[struct (l.Layer, AttentionPart)]
-                      KvBackend = kvBackend
-                      Cache = cache
+                      KvBackend = backendOf l.KvCache
+                      Pool = pool
+                      PoolLayer = poolLayer
                       FfnBackend = backendOf l.Ffn
                       FfnWeights = sourceFor.[struct (l.Layer, FfnPart)] })
             let outputBackend = backendOf plan.Output
@@ -74,12 +94,13 @@ type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, res
                     model.RopeFreqFactors,
                     stages,
                     { Backend = outputBackend; Norm = norm; Classifier = classifier },
-                    plan.Capacity)
+                    limits)
             // The transformer is disposed before the weights and caches it uses (same order as
             // ExecutionEngine.Dispose), including when the warm-up below fails.
             resources.Add transformer
             // Warm-up: JIT-compiles every kernel the plan uses (ILGPU compiles on first launch) and
-            // waits for all uploads. The KV slot written here is overwritten by the first real token.
+            // waits for all uploads. The KV slot written here is overwritten by the first real token
+            // (or holds nothing anyone reads: block tables decide what is attended).
             transformer.Forward(0, 0, true) |> ignore
             let backends = cpu :: (plan.UsedGpus |> List.map (fun g -> backendOf (OnGpu g)))
             for b in backends do b.Synchronize()

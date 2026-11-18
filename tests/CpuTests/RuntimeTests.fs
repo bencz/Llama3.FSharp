@@ -299,3 +299,55 @@ let ``forward passes and sampling allocate nothing in steady state`` (quantized:
                for position in 192 + 64 * window .. 255 + 64 * window do step position
                GC.GetAllocatedBytesForCurrentThread() - before |]
     Assert.True(Array.forall ((=) 0L) windows, $"bytes allocated per window of 64 steps: %A{windows}")
+
+/// A step that could touch another sequence's KV is rejected before anything runs: a slot that is
+/// not the one the row's table gives for its position, a length other than position + 1, a table
+/// too short for the position, two rows writing one slot, a block outside the pool.
+[<Fact>]
+let ``steps that could touch another sequence's KV are rejected`` () =
+    let model = ReferenceModel.synthetic 57 GgmlType.Q8_0 false
+    let n = model.Config.NumLayers
+    let plan =
+        { Mode = CpuOnly
+          Gpus = []
+          Capacity = 64
+          Layers = Array.init n (fun i -> { Layer = i; Attention = OnCpu; Ffn = OnCpu; Weights = Resident; KvCache = OnCpu })
+          Output = OnCpu
+          GpuBudgets = Array.empty
+          GpuBytes = Array.empty
+          StagingBytes = 0L
+          Notes = [] }
+    use cpu = new CpuBackend({ Threads = 1; QuantizedActivations = false; Isa = None })
+    let limits = { MaxRows = 4; MaxTableEntries = 8; MaxSamples = 2 }
+    use engine = ExecutionEngine.Create(model, plan, cpu, Array.empty, { Blocks = 8; BlockSize = 4; KeySummaries = false }, limits)
+    let batch = StepBatch(limits)
+    /// Two rows of one sequence at positions 4 and 5 over the table [3; 6].
+    let valid () =
+        batch.Tables.[0] <- 3
+        batch.Tables.[1] <- 6
+        batch.TableLength <- 2
+        for r, position in [ 0, 4; 1, 5 ] do
+            batch.Tokens.[r] <- 7
+            batch.Positions.[r] <- position
+            batch.Slots.[r] <- 6 * 4 + (position - 4)
+            batch.TableOffsets.[r] <- 0
+            batch.Lengths.[r] <- position + 1
+        batch.Rows <- 2
+        batch.SampleRows.[0] <- 1
+        batch.SampleCount <- 1
+    valid ()
+    Assert.Equal(1, engine.Step batch)
+    let rejected (corrupt: unit -> unit) =
+        valid ()
+        corrupt ()
+        Assert.Throws<ArgumentOutOfRangeException>(fun () -> engine.Step batch |> ignore) |> ignore
+    rejected (fun () -> batch.Slots.[1] <- 3 * 4 + 1)
+    rejected (fun () -> batch.Lengths.[0] <- 3)
+    rejected (fun () -> batch.TableLength <- 1)
+    rejected (fun () ->
+        batch.Positions.[1] <- 4
+        batch.Lengths.[1] <- 5
+        batch.Slots.[1] <- 24)
+    rejected (fun () -> batch.Tables.[1] <- 8)
+    rejected (fun () -> batch.SampleRows.[0] <- 2)
+    rejected (fun () -> batch.Rows <- 5)
