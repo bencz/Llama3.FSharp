@@ -1,0 +1,87 @@
+# Llama3.FSharp: overview and documentation map
+
+> Purpose of this documentation: give an LLM, or a person new to the project, a complete
+> understanding of the code, its rules, data model and execution paths without reading the whole
+> source. Each block is a standalone file. Start here (the map), then open the block you need.
+
+## 1. What it is
+
+An inference engine for decoder-only transformer models (Llama 2/3, Qwen2, Qwen3, Qwen3-MoE)
+written in F# 11 on .NET 11. One device-agnostic implementation of the transformer runs on the
+CPU, on NVIDIA GPUs through CUDA, or on both at once (hybrid), with memory planning, op-level and
+multi-GPU placement, and weight streaming from pinned host memory. It started as a port of
+`llama3.cu` (likejazz/llama3.cuda) and still reproduces its output byte for byte on the llama2.c
+`stories15M` checkpoint.
+
+## 2. Technology stack
+
+| Concern | Technology |
+|---|---|
+| Language and runtime | F# 11, .NET 11, central package management, every warning an error |
+| CPU kernels | `System.Runtime.Intrinsics` (AVX2, AVX-512 VNNI, ARM64 AdvSimd and DotProd) and portable `Vector<T>` |
+| GPU kernels | ILGPU 1.5 (F# kernels compiled to PTX at runtime); only the NVIDIA driver is needed |
+| Model formats | GGUF (memory-mapped, llama.cpp splits) and llama2.c checkpoints |
+| Tests | xUnit v3 on Microsoft.Testing.Platform |
+
+## 3. Layers
+
+```
+Llama3.CLI ----------------> Llama3.Runtime ----------> Llama3.Backend.CPU  --+
+(src/Hosts)                  (planning, execution,  +-> Llama3.Backend.CUDA --+--> Llama3.Core
+                              generation, facade)   |                                (formats, model,
+                                                    +---------------------------------> tokenizers,
+                                                                                         transformer,
+Llama3.Kv (paged KV bookkeeping, depends on nothing)                                     device abstraction)
+```
+
+- `Llama3.Core` knows no device: it defines `IComputeBackend` and runs the transformer as a
+  pipeline of stages over whatever backends it is given.
+- Backends implement `IComputeBackend` (and optionally `IWeightStreaming`).
+- `Llama3.Runtime` discovers devices, estimates memory, plans placement, builds the execution
+  engine and exposes the public API (`Llama3.load`, `Llama3Model`, `ChatSession`).
+- `Llama3.Kv` is the host bookkeeping of a paged KV cache (blocks, prefix sharing, sessions,
+  recurrent state slots). It is a standalone library, tested on its own against a simulated
+  device; the runtime's caches are contiguous per layer and do not use it.
+
+## 4. Repository map
+
+| Path | Content | Doc |
+|---|---|---|
+| `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, GGUF, tokenizers and chat templates, loading, sampler, device abstraction, transformer | 02, 03, 04, 08 |
+| `src/Engine/Llama3.Kv` | block pool, chained hashing, sequences, sessions, recurrent state slots | 09 |
+| `src/Engine/Llama3.Runtime` | options, device manager, memory estimate and scheduler, execution engine, generation, public facade | 07, 08 |
+| `src/Backends/Llama3.Backend.CPU` | CPU topology and worker pool, ISA kernels, autotune, CPU backend | 05 |
+| `src/Backends/Llama3.Backend.CUDA` | ILGPU kernels, device layouts, uploads and streaming, CUDA backend and platform | 06 |
+| `src/Hosts/Llama3.CLI` | command line | 10 |
+| `tests/` | CpuTests, CudaTests, KvTests, NumericalParityTests, Shared | 11 |
+| `tools/` | NumPy float64 reference for Qwen3, ARM64 test script | 11 |
+| `models/` | the llama2.c golden checkpoint and its tokenizer (GGUF models live outside the repository) | 02, 11 |
+
+## 5. Documentation blocks
+
+| Block | Subject |
+|---|---|
+| [01 Conventions and build](01-conventions-and-build.md) | build policy, coding rules, organization, test tiers |
+| [02 Models, formats and loading](02-models-formats-and-loading.md) | GGUF, llama2.c, memory mapping, splits, validation, tensor formats |
+| [03 Tokenization and chat](03-tokenization-and-chat.md) | byte-level BPE, SentencePiece, chat templates, UTF-8 streaming |
+| [04 Transformer and device abstraction](04-transformer-and-device-abstraction.md) | `IComputeBackend`, layer stages, MoE routing, observers, profiler |
+| [05 CPU backend](05-cpu-backend.md) | ISA kernels, int8 activations, autotune, worker pool, topology |
+| [06 CUDA backend](06-cuda-backend.md) | ILGPU kernels, device layouts, uploads, weight streaming |
+| [07 Runtime planning and execution](07-runtime-planning-and-execution.md) | options, devices, memory estimate, placement plans, execution engine, facade |
+| [08 Generation, sessions and sampling](08-generation-sessions-and-sampling.md) | decode loop, chat sessions, sampler, thinking channel |
+| [09 KV bookkeeping](09-kv-bookkeeping.md) | `Llama3.Kv`: blocks, prefix sharing, sessions, recurrent state |
+| [10 Command line](10-cli.md) | `llama3` options and behavior |
+| [11 Testing and validation](11-testing-and-validation.md) | test suites, references, golden output, ARM64, deliberate-bug checks |
+
+## 6. Glossary
+
+| Term | Meaning |
+|---|---|
+| Backend | an `IComputeBackend` implementation for one device (the CPU, or one CUDA device) |
+| Stage | one decoder layer as the transformer runs it: attention backend, FFN backend, KV backend and cache |
+| Placement | where each part of each layer computes (`OnCpu`, `OnGpu i`) and where its KV cache lives |
+| Resident / Streamed | weights kept on the device versus copied in from pinned host memory every token |
+| Host model | the model's tensors on the host (`HostModel`), possibly views into a mapped file |
+| Block | in `Llama3.Kv`, `BlockSize` consecutive token positions of a paged KV cache |
+| Session | in `Llama3.Kv`, a sequence kept between two requests; in the runtime, `ChatSession` is a multi-turn chat over the contiguous cache |
+| Provenance | where a token came from (system, prompt, memory, sampled, injected, spliced) |

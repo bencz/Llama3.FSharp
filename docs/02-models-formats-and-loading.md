@@ -1,0 +1,121 @@
+# Models, formats and loading
+
+> Block on how a model file becomes a `LoadedModel`: file formats, memory mapping, split files,
+> validation, the host tensor representation and the model configuration.
+> Code: `src/Engine/Llama3.Core/{Storage,Tensors,Model,Formats,Loading}`.
+
+## 1. Entry point
+
+`ModelLoader.load path tokenizerPath options` picks the loader by content: a file that starts with
+the GGUF magic goes to `loadGguf`; anything else must be a llama2.c checkpoint. The result is a
+`LoadedModel`:
+
+| Field | Meaning |
+|---|---|
+| `Name`, `SourcePath` | `general.name` (or the file name) and the path |
+| `Model` | the `HostModel` (config, tensors per layer, embedding, classifier, RoPE factors) |
+| `Tokenizer` | an `ITokenizer` (byte-level BPE for GGUF, SentencePiece for llama2.c) |
+| `ChatTemplate` | detected from `tokenizer.chat_template` (see [03](03-tokenization-and-chat.md)) |
+| `AddBos` | prepend BOS to raw prompts |
+| `StopTokens` | sampling any of them ends generation |
+| `Resources` | the file mappings that back the tensors; disposed after every consumer of the weights |
+
+`LoadOptions` controls how payloads are brought in: `UseMmap` (map the files, the default),
+`Populate` (fault every page in at load time) and `Concurrency` (reads in flight when not mapping,
+and the parallelism used to populate a mapping).
+
+## 2. Memory mapping (`Storage/MappedFile.fs`)
+
+- `MappedFile` maps a whole file read-only. Tensors are views into it: `MappedStorage` slices the
+  mapping with byref arithmetic from its base address (no pointer types), so a tensor can exceed
+  2 GiB and nothing is copied. `ArrayStorage` is the managed alternative (buffered loading,
+  converted tensors, tests).
+- `Populate` faults the mapping in before inference, the equivalent of llama.cpp's `MAP_POPULATE`:
+  64 MiB chunks in parallel with `madvise(MADV_POPULATE_READ)`; kernels without it fall back to
+  touching one byte per page. Decoding then never stalls on page faults, and the pages stay shared
+  with the OS page cache (a second process or run maps them for free).
+- `Prefetch` asks for asynchronous readahead (`posix_madvise WILLNEED`); planning-only loads use it
+  instead of populating.
+
+## 3. GGUF (`Formats/Gguf.fs`)
+
+`GgufFile.Open` parses the header, the metadata (`GgufValue`: integers, floats, booleans, strings
+and arrays of each) and the tensor directory, and validates before allocating anything:
+
+- every count and length is checked against the bytes left in the file (a huge string or array
+  count is rejected instead of exhausting memory);
+- at most 4 dimensions per tensor, checked element counts, only known `GgmlType`s;
+- `general.alignment` must be a positive power of two; every tensor offset must be aligned and its
+  data must lie inside the file;
+- a truncated header raises `InvalidDataException`, like every other format error.
+
+`ReadTensor` and `ReadTensorAsync` read one payload with positional I/O (used when not mapping);
+a payload read this way lives in a managed array, so it is limited to 2 GiB per tensor (mapped
+tensors have no such limit).
+
+### Split files
+
+`ModelLoader.splitFiles` follows llama.cpp's naming, `<prefix>-00001-of-0000N.gguf`, when the first
+file declares `split.count > 1`. Opening any other part, or missing a part, is an error.
+`tensorDirectory` locates every tensor the configuration needs across the parts.
+
+### Configuration (`configOf`)
+
+| `ModelConfig` field | GGUF key (prefixed by `general.architecture`) |
+|---|---|
+| `Architecture` | `general.architecture`: `llama`, `qwen2`, `qwen3`, `qwen3moe` |
+| `Dim`, `HiddenDim`, `NumLayers` | `embedding_length`, `feed_forward_length`, `block_count` |
+| `NumHeads`, `NumKvHeads`, `HeadDim` | `attention.head_count`, `attention.head_count_kv`, `attention.key_length` (defaults: heads, dim / heads) |
+| `VocabSize` | second dimension of `token_embd.weight` |
+| `ContextLength`, `RopeTheta`, `NormEps` | `context_length` (4096), `rope.freq_base` (10000), `attention.layer_norm_rms_epsilon` (1e-5) |
+| `RopeMode` | `Interleaved` for llama and llama2.c, `NeoX` for the Qwen families |
+| `Moe` | `expert_count`, `expert_used_count`, `expert_feed_forward_length` (else the dense size), `expert_weights_norm` (default true) |
+
+`ModelConfig.Validate` rejects non-positive or inconsistent dimensions.
+
+### Tensors
+
+Names follow llama.cpp: `token_embd.weight`, `output_norm.weight`, `output.weight` (absent when
+the classifier is tied to the embedding), `rope_freqs.weight`, and per layer `blk.N.attn_norm`,
+`attn_q/k/v/output`, optional `attn_q/k/v.bias`, optional `attn_q_norm`/`attn_k_norm`, `ffn_norm`,
+then either `ffn_gate/up/down` or the MoE set `ffn_gate_inp` (router) and
+`ffn_gate_exps/ffn_up_exps/ffn_down_exps` (three-dimensional, one slice per expert).
+
+Each tensor is taken out of the loaded set as it is converted, so converted originals become
+garbage immediately. `ModelValidation.model` checks every tensor's shape against the
+configuration and fails at load time instead of later on a device.
+
+### Stop tokens, BOS
+
+Stop tokens are the EOS id, `tokenizer.ggml.eot_token_id`, and whichever of `<|im_end|>`,
+`<|endoftext|>`, `<|eot_id|>`, `<|end_of_text|>`, `<|eom_id|>` the vocabulary defines as special
+tokens. `AddBos` follows `tokenizer.ggml.add_bos_token` (default: true for `llama`).
+
+## 4. llama2.c checkpoints
+
+`loadLlama2C` reads the 7 int32 header (dim, hidden, layers, heads, kv heads, vocab, sequence
+length), rejects implausible values, and checks that the file size equals what the header implies
+before reading any weight (a negative vocab size means an untied classifier). The tokenizer is the
+separate `tokenizer.bin` next to the checkpoint (or the path given). Stop token: BOS (1), as in
+`llama3.cu`.
+
+## 5. Host tensors and formats (`Tensors/`)
+
+- `HostTensor(name, type, shape, storage)`: GGUF shape order (`[columns; rows; ...]`), row access
+  as spans (`RowSpan`, `RowsSpan`), `Bytes` for tensors under 2 GiB, `AsSingles` for F32.
+- `GgmlType` covers every type GGUF defines; `isKnown` is what the parser accepts, `isDecodable`
+  what can be converted to F32 (F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q6_K), `isNativeComputeType`
+  what the backends consume directly (F32, F16, BF16, Q8_0, Q4_K, Q6_K).
+- `TensorConversion.toComputeFormat` keeps native types as they are, converts Q4_0 to Q8_0 exactly
+  (the values `(q - 8) * d` are representable with the same scale), decodes the other decodable
+  types to F32 and rejects the rest (`NotSupportedException`). Vectors consumed element-wise (norms,
+  biases, RoPE factors) are always F32.
+- `Dequantize` decodes every supported block format to float32 (K-quant scales follow ggml's
+  `get_scale_min_k4`).
+
+## 6. Host model (`Model/HostModel.fs`)
+
+`HostModel` holds the config, the token embedding (looked up on the host every token), the layers
+(`HostAttention` with optional biases and QK norms; `HostFfn` with a `Dense` or `Moe` block), the
+final norm, the classifier (`TiedEmbeddings` when it is the embedding object) and optional RoPE
+frequency factors. A MoE expert is a row range of the stacked tensor viewed as 2-D.

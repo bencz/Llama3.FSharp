@@ -1,0 +1,124 @@
+# KV bookkeeping (`Llama3.Kv`)
+
+> Block on the host bookkeeping of a paged KV cache: which device blocks each sequence owns, how
+> full blocks are shared by prefix, copy-on-write, sessions kept between requests, and recurrent
+> state slots. It never touches KV data: a backend following it uses the block tables and replays
+> the copies it lists. It depends on nothing else in the solution and is tested on its own against
+> a simulated device; the runtime's KV caches are contiguous per layer and do not use it, and no
+> supported architecture is recurrent. Code: `src/Engine/Llama3.Kv`.
+
+## 1. Concepts
+
+| Type | Role |
+|---|---|
+| `KvConfig` | `BlockSize` (tokens per block, a power of two), `Blocks` (pool size), `SessionBudgetBlocks`, `StateSlots` (0 for attention-only models), `CheckpointsPerSequence` |
+| `BlockPool` | per-block metadata as struct-of-arrays: live and parked reference counts, registration (hash, parent registration, namespace, extra key, tokens), free lists |
+| `BlockIdentity` | one registration of a block: block id and registration generation, packed in 64 bits |
+| `StatePool` | recurrent state slots with reference counts and a checkpoint cache keyed by `BlockIdentity` |
+| `Sequence` | tokens and their `Provenance`, block table, chain of sealed blocks, `Computed`, state slot and checkpoints, owner (`Live`, `Parked session`, `Released`), priority |
+| `KvManager` | the operations below; not thread-safe (one owner thread) |
+| `BlockCopy`, `StateCopy` | device copies to replay, in issue order, before the next step's writes |
+
+A sequence's KV for position `p` lives in slot `Blocks[p / BlockSize] * BlockSize + p % BlockSize`
+(`SlotOf`).
+
+## 2. Prefix sharing
+
+A full block of exact KV is **sealed** when it is computed: its 128-bit chained hash covers the
+parent block's hash, the tokens, the namespace and an extra key (an adapter id), and it is
+registered under the parent's registration (`BlockIdentity`). A block id is reused once its
+registration ends (eviction bumps the generation), so registrations, not ids, name content.
+
+- **Lookups** accept a registration only when tokens, namespace and extra key are equal and it was
+  made under the very parent registration the caller matched one level up, which must still be
+  current. A walk from the root only crosses current registrations, each verified by content and by
+  its parent's identity: a hash collision is a miss.
+- **Sealing** returns the registration that stands for the content: the block's own, or an identical
+  one made earlier under the same parent (the block then stays private and the chain names the
+  earlier one). It fails, and sealing stops for the rest of the sequence, when the parent's
+  registration has ended, when the block is already registered under another hash, or when the hash
+  indexes other content whose parent registration is still current.
+- **Orphans:** a registration whose parent's registration ended can never be reached; it keeps its
+  hash slot only until a block with the same hash is sealed, which evicts it (a free orphan moves to
+  the clean list).
+- **Chain repair:** before a seal or a prefix lookup extends a chain, every entry from the first
+  one whose registration has ended is registered again from the sequence's own blocks (which hold
+  the same exact KV), so the chain stays reachable from the root. The chain is only scanned when
+  registrations ended since it was last found current. If re-registering fails the chain is cut
+  there and sealing stops.
+
+**Namespaces:** blocks that end at or before a request's `SaltOffset` use namespace 0 (shared by
+everyone: a system prompt); the block containing the offset and every later one use the request's
+`Salt` (a private conversation).
+
+**Provenance:** blocks containing `Spliced` tokens (KV reused from another position) are never
+sealed, and sealing stops for the rest of the sequence.
+
+`Open` reuses registered blocks of the longest prefix but never covers the last prompt token (its
+logits must be computed); this holds for fresh and resumed sequences.
+
+## 3. Free blocks
+
+A block nobody references sits in one of two lists: **clean** (not registered, reused first) or
+**reclaimable** (still registered, revived by a later prefix hit, evicted oldest first, which ends
+its registration).
+
+## 4. Operations
+
+| Operation | Effect |
+|---|---|
+| `Open request` | fresh sequence with a prefix match, or the continuation of a session (below); allocates no block |
+| `Append` | tokens with their provenance (sampled, injected) |
+| `BlocksNeeded(s, count)` | blocks `Reserve` would take for the next `count` tokens (`count` within the uncomputed tokens; not for a released handle) |
+| `Reserve(s, count)` | make the next `count` tokens writable: allocate missing blocks; replace shared or registered blocks by private ones, listing a copy only for the block that already holds earlier tokens of this sequence. All or nothing |
+| `Commit(s, count)` | the KV of those tokens was written: seal full blocks, take recurrent checkpoints |
+| `Fork s` | a live copy sharing every block that holds computed KV (copy-on-write); blocks reserved beyond `Computed` stay with `s`, and a reservation of `s` covering its shared partial block must be made again |
+| `Truncate(s, n)` | roll back to `n` tokens |
+| `Release s` | free everything |
+| `Park(s, session)` | hand the sequence to a session (below) |
+| `ReleaseSession` | drop what a session keeps |
+| `TakeBlockCopies`, `TakeStateCopies` | the pending device copies, in order |
+
+Sequences belong to the manager that created them; using one with another manager, or a released
+handle, fails loudly. Counts and pool sizes are checked against overflow.
+
+## 5. Sessions
+
+`Park` keeps a sequence's computed blocks (partial last block included) under a session name; the
+session's earlier sequence, if any, is released. `Open` with that session continues from it under a
+new handle (the old handle is released) when the request has the session's salt, salt offset and
+extra key: the common token prefix keeps its KV to the token, the rest of the prompt is appended,
+and when the kept part ends on a sealed block boundary the shared prefix cache extends it further.
+With another salt, offset or key the parked sequence is released and a fresh one starts.
+
+- **Budget:** the blocks pinned by sessions (referenced by at least one parked sequence, counted
+  once however many share them) never exceed `SessionBudgetBlocks`. Only `Park` can raise that
+  count; on `Park`, other sessions that may yield give up tails, and the newly parked session is
+  trimmed last, as far as needed.
+- **Pressure:** when `Reserve` lacks blocks, sessions whose priority number is at least the
+  requester's (lower is more urgent) give up blocks from their end. A block counts only when every
+  parked reference to it is dropped and nothing live holds it, or when the only live holder is the
+  requester and the block is unregistered and in its write range (dropping the parked references
+  makes it writable in place, with no copy). The plan must cover the whole shortfall, or nothing is
+  trimmed.
+- **Trimming order** (budget and pressure): least recently used sessions first; first the tails each
+  session holds alone (every dropped block gains at once), then, if still short, the shared tails
+  the plan allows. Tails stop at the first block that dropping would not gain.
+- **Failure memo:** a failed plan is remembered; a later request no more urgent, needing no fewer
+  blocks and with nothing in its write range to take back fails at once until something changes.
+- **State slots:** when `Open` or `Fork` of a recurrent model needs a live state slot, yielding
+  sessions first give up checkpoints whose release makes a slot available (oldest first), then whole
+  sessions (their live slot is theirs alone). Checkpoints taken by `Commit` never trim sessions.
+
+## 6. Recurrent state
+
+Each sequence of a recurrent model (`StateSlots > 0`) owns one live state slot. When `Computed`
+lands on a block boundary, `Commit` copies the state into a checkpoint and, when that block was
+sealed and no checkpoint is registered for it yet, registers it under the block's registration. At
+most `CheckpointsPerSequence` are kept: a new slot is taken first and the oldest checkpoint then
+given back; when no slot is free, the oldest is given back first only if that makes a slot available
+(otherwise no checkpoint is taken). `Truncate` rolls `Computed` back to the newest checkpoint at or
+before the new length and lists the restoring copy (with no such checkpoint, `Computed` falls to 0
+and the state is reset to its initial value); a prefix hit stops at the deepest block with a
+registered checkpoint and starts from it. Registered checkpoints that only the cache references are
+reclaimable.

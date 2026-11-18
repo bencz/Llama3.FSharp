@@ -1,0 +1,105 @@
+# Runtime: options, devices, planning and execution
+
+> Block on `Llama3.Runtime` up to the point where a model is ready to generate: the options, device
+> discovery, the memory estimate, the placement plan for every execution mode, the execution engine
+> that materializes it, and the public entry points.
+> Code: `src/Engine/Llama3.Runtime/{Configuration,Devices,Planning,Execution}` and `Llama3.fs`.
+
+## 1. Options (`Configuration/Options.fs`)
+
+`ModelOptions` (`ModelOptions.Default` in parentheses):
+
+| Field | Meaning |
+|---|---|
+| `ExecutionMode` (Hybrid) | `CpuOnly`, `GpuOnly` (everything computes on GPUs, streaming weights that do not fit) or `Hybrid` (layers split between GPUs and the CPU by budget) |
+| `Devices` ([]) | GPUs to use, in pipeline order (`CUDA id`); empty means every GPU; only `CPU` means CpuOnly |
+| `UseCpuFallback` (true) | run on the CPU instead of failing when a GPU is missing or too small |
+| `GpuMemoryLimitMB` (None) | cap on what the plan uses per GPU |
+| `GpuReserveMB` (None) | VRAM left free per GPU; None means max(256 MiB, 1/64 of the device) |
+| `CpuThreads` (0) | CPU workers; 0 means physical cores |
+| `GpuLayers` (None) | Hybrid: force this many layers onto the GPUs |
+| `Offload` (CpuCompute) | Hybrid: what happens to layers that do not fit: `CpuCompute` or `StreamWeights` |
+| `KvCache` (WithCompute) | `WithCompute`, or `HostMemory` (attention of GPU layers runs on the CPU next to the cache) |
+| `ContextLength` (None) | KV capacity in tokens; None means min(model context, 4096) |
+| `QuantizedCpuActivations` (true) | integer dot products on the CPU |
+| `CpuIsa` (None) | force CPU kernels; None means autotuned |
+| `TokenizerPath` (None) | llama2.c tokenizer (default: `tokenizer.bin` next to the model) |
+| `UseMmap` (true), `LoadConcurrency` (None) | loading (see [02](02-models-formats-and-loading.md)) |
+
+## 2. Devices (`Devices/DeviceManager.fs`)
+
+`DeviceManager` opens the CUDA platform lazily. `Gpus` lists the devices (kind, index, name, total
+memory, architecture); `CudaUnavailableReason` says why the list is empty; `ResolveGpus` maps the
+requested devices to available ones and reports unknown ids; `OpenGpu` and `OpenCpu` create
+backends.
+
+## 3. Memory estimate (`Planning/MemoryManager.fs`)
+
+`MemoryManager.estimate deviceBytes model capacity` returns, in the accelerator's storage layout
+(allocation granularity included): attention weights and FFN weights per layer (separately, so MoE
+parts can be placed independently), KV bytes per layer at full capacity (float32 keys and values),
+the output stage (final norm and classifier), one device workspace (activations, attention scores,
+MoE scratch, logits, RoPE factors) and the embedding (always on the host).
+`gpuBudget free total reserve limit` is free memory minus the reserve, capped by the limit.
+
+## 4. Placement plans (`Planning/Scheduler.fs`)
+
+An `ExecutionPlan` holds, for every layer, where attention computes, where the FFN computes, whether
+its weights are `Resident` or `Streamed`, and where its KV cache lives; plus the classifier's
+placement, the GPUs, their budgets and planned bytes, the streaming slot bytes and notes for the
+user. `Describe` prints it, grouping consecutive identical layers.
+
+Policies:
+
+- **CpuOnly**, or no usable GPU with fallback: everything on the CPU.
+- **Hybrid, CpuCompute**: the classifier goes to the last GPU when it fits; GPUs take the longest
+  suffix of whole layers that fits (`fillBackward`: the last GPU fills first), so the activation
+  crosses PCIe once per token; the CPU runs the prefix.
+- **Hybrid, forced `GpuLayers = k`**: 0 keeps everything on the CPU; the last k layers go to the
+  GPUs; layers beyond the budget stream (with `StreamWeights`, one GPU, dense models) or over-commit
+  the GPU with the most room, which is charged in `GpuBytes` and reported in the notes.
+- **GpuOnly, or Hybrid with StreamWeights**: on one GPU, the first k layers are resident and the
+  rest stream through two slots, choosing the largest k whose resident bytes plus slots fit. Several
+  GPUs: every layer resident, split across them in proportion to their room (streaming is
+  single-GPU). When this does not fit (MoE experts are never streamed), GpuOnly with
+  `UseCpuFallback` and Hybrid with StreamWeights fall back to the hybrid split (with a note);
+  GpuOnly without the fallback fails.
+- **MoE models**: attention and KV of every layer go to the GPUs first (small, used every token), in
+  contiguous segments proportional to each GPU's room (`fillProportional`), so no GPU is idle. Then
+  each layer's experts join their attention GPU while budget remains; leftovers use any other GPU
+  with room (one activation round trip); the rest run on the CPU. Experts are never streamed. If
+  even the attention parts do not fit, whole layers are split as for dense models.
+
+Splits proportional to each GPU's room are used where every layer goes to the GPUs (GpuOnly and
+StreamWeights plans, MoE attention); hybrid splits of dense models always fill backwards, so with
+several GPUs a model that fits on the last one leaves the others unused.
+
+## 5. Execution engine (`Execution/ExecutionEngine.fs`)
+
+`ExecutionEngine.Create(model, plan, cpu, gpus)` materializes a plan:
+
+1. one `ResidentLayerSource` per device holding exactly the layer parts placed there;
+2. one streamed source per GPU for its `Streamed` layers (both parts on that GPU);
+3. one KV cache per layer on its placement;
+4. the classifier and final norm on their device, then the `Transformer`;
+5. a warm-up token at position 0 (compiles every GPU kernel the plan uses and waits for all
+   uploads; the KV slot it writes is overwritten by the first real token).
+
+Anything allocated is released in reverse order if a step fails, and on `Dispose`.
+
+## 6. Public entry points (`Llama3.fs`)
+
+- `Llama3.load options path`: load (memory-mapped and populated by default), open the requested
+  GPUs, plan with their free memory, release GPUs the plan does not use, build the engine, release
+  upload staging, and return a `Llama3Model`. Warnings (a missing GPU with fallback, a GPU that
+  would not open) become plan notes. Failure releases backends, devices and mappings.
+- `Llama3.fromLoaded options loadedModel`: the same from an already loaded model (custom loaders,
+  synthetic models); it takes ownership of the model's mappings.
+- `Llama3.plan options path`: the plan only. The file is mapped without populating, so even a very
+  large model is planned without reading its weights.
+- `Llama3.devices ()`: the visible GPUs.
+
+`Llama3Model` exposes `Info`, `Config`, `Tokenizer`, `Plan`, `Backends`, `DefaultSettings`, the
+profiler and observers, `GenerateStream`, `Generate`, `Forward` (raw logits), `BuildPrompt` and
+`CreateChat` (see [08](08-generation-sessions-and-sampling.md)). Dispose is idempotent and frees the
+engine, the backends, the driver context and the mappings, in that order.

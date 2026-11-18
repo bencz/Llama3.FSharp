@@ -27,5 +27,20 @@
     <File Path="Directory.Packages.props" />
     <File Path="global.json" />
     <File Path="README.md" />
+    <File Path="AGENTS.md" />
+  </Folder>
+  <Folder Name="/docs/">
+    <File Path="docs/00-overview-and-map.md" />
+    <File Path="docs/01-conventions-and-build.md" />
+    <File Path="docs/02-models-formats-and-loading.md" />
+    <File Path="docs/03-tokenization-and-chat.md" />
+    <File Path="docs/04-transformer-and-device-abstraction.md" />
+    <File Path="docs/05-cpu-backend.md" />
+    <File Path="docs/06-cuda-backend.md" />
+    <File Path="docs/07-runtime-planning-and-execution.md" />
+    <File Path="docs/08-generation-sessions-and-sampling.md" />
+    <File Path="docs/09-kv-bookkeeping.md" />
+    <File Path="docs/10-cli.md" />
+    <File Path="docs/11-testing-and-validation.md" />
   </Folder>
 </Solution>
