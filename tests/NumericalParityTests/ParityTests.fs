@@ -189,3 +189,45 @@ let ``Qwen3-30B-A3B MoE answers a factual question with op-level hybrid placemen
     if gpuAvailable.Value then
         // Attention of every layer on a GPU; at least some experts on the CPU (4 GB card).
         Assert.All(model.Plan.Layers, fun l -> Assert.NotEqual(Llama3.Runtime.OnCpu, l.Attention))
+
+// ------------------------------------------------------------------------------------------------
+// Qwen3-Embedding against the NumPy float64 reference (qwen3_reference.py --embed)
+// ------------------------------------------------------------------------------------------------
+
+type private EmbeddingReference = { Text: string; Tokens: int[]; Embedding: float[] }
+
+let private embeddingReference =
+    lazy
+        (let path = Path.Combine(repoRoot, "tests", "NumericalParityTests", "data", "qwen3-embedding-0.6b-q8_0.reference.json")
+         use doc = JsonDocument.Parse(File.ReadAllText path)
+         [| for e in doc.RootElement.GetProperty("entries").EnumerateArray() ->
+                { Text = e.GetProperty("text").GetString()
+                  Tokens = [| for t in e.GetProperty("tokens").EnumerateArray() -> t.GetInt32() |]
+                  Embedding = [| for v in e.GetProperty("embedding").EnumerateArray() -> v.GetDouble() |] } |])
+
+let embeddingConfigurations () =
+    let data = TheoryData<string>()
+    for name in [ "cpu"; "cpu-int8"; "gpu"; "hybrid" ] do data.Add name
+    data
+
+/// The exact CPU path matches the reference to float32 rounding; the int8-activation path, the GPU
+/// and a split plan stay within their summation and quantization error.
+[<Theory; MemberData(nameof embeddingConfigurations)>]
+let ``Qwen3-Embedding matches the NumPy float64 reference`` (configuration: string) =
+    let path = requireModel (qwen3Embedding ())
+    let options, tolerance =
+        match configuration with
+        | "cpu" -> cpuExact, 1e-6
+        | "cpu-int8" -> { ModelOptions.Default with ExecutionMode = CpuOnly }, 5e-3
+        | "gpu" ->
+            requireGpu ()
+            { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false }, 1e-3
+        | _ ->
+            requireGpu ()
+            { ModelOptions.Default with GpuLayers = Some 14; UseCpuFallback = false; QuantizedCpuActivations = false }, 1e-3
+    use model = Llama3.load { options with ContextLength = Some 64 } path
+    for r in embeddingReference.Value do
+        Assert.Equal<int[]>(r.Tokens, model.EmbeddingTokens r.Text)
+        let actual = model.Embed r.Text
+        let worst = Array.fold2 (fun acc (a: float32) e -> max acc (abs (float a - e))) 0.0 actual r.Embedding
+        Assert.True(worst < tolerance, $"%s{configuration} '%s{r.Text}': max difference %g{worst}")

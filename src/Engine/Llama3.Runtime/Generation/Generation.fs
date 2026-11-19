@@ -122,6 +122,10 @@ type ModelInfo =
       /// Why a chat template present in the model could not be used.
       ProtocolError: string option
       AddBos: bool
+      /// Append EOS to a text to embed.
+      AddEos: bool
+      /// How the model pools hidden states into an embedding (NoPooling: not an embedding model).
+      Pooling: Pooling
       StopTokens: Set<int>
       /// StopTokens as one bit per token id (built from StopTokens at load): the per-token check
       /// is a shift and a mask.

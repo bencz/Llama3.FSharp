@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Independent NumPy reference forward pass for Qwen3 F32 GGUF checkpoints.
+"""Independent NumPy reference forward pass for Qwen3 GGUF checkpoints (F32 or Q8_0 weights).
 
 Written from the Hugging Face Qwen3 definition (rotate_half RoPE, per-head q/k RMSNorm, GQA,
-SwiGLU), in float64, with a self-contained GGUF reader. It shares no code with the F# runtime and
-is used to produce the golden logits consumed by tests/NumericalParityTests.
+SwiGLU), in float64, with a self-contained GGUF reader (Q8_0 blocks: an f16 scale and 32 int8
+values, dequantized exactly). It shares no code with the F# runtime and is used to produce the
+golden logits and embeddings consumed by tests/NumericalParityTests.
 
 usage: qwen3_reference.py MODEL.gguf OUTPUT.json TOKEN [TOKEN ...]
+       qwen3_reference.py --embed MODEL.gguf OUTPUT.json INPUT.json
+
+With --embed, INPUT.json holds {"entries": [{"text": ..., "tokens": [...]}, ...]} (an earlier
+output serves) and OUTPUT.json gets each entry's embedding: the last token's final normalized
+hidden state scaled to unit length (the last-token pooling of an embedding model such as
+Qwen3-Embedding).
 """
 import json
 import struct
@@ -66,11 +73,20 @@ def read_gguf(path):
 
     def tensor(name):
         dims, dtype, offset = tensors[name]
-        assert dtype == 0, f"{name}: only F32 checkpoints are supported by the reference"
         count = int(np.prod(dims))
-        flat = mm[base + offset: base + offset + 4 * count].view(np.float32)
+        if dtype == 0:
+            flat = np.asarray(mm[base + offset: base + offset + 4 * count].view(np.float32), dtype=np.float64)
+        elif dtype == 8:
+            # Q8_0: blocks of 34 bytes, an f16 scale then 32 int8 values.
+            blocks = count // 32
+            raw = mm[base + offset: base + offset + 34 * blocks].reshape(blocks, 34)
+            scales = raw[:, :2].copy().view("<f2").astype(np.float64)
+            values = raw[:, 2:].copy().view(np.int8).astype(np.float64)
+            flat = (values * scales).reshape(count)
+        else:
+            raise AssertionError(f"{name}: type {dtype} is not supported by the reference (F32, Q8_0)")
         # ggml dims are fastest-first: a weight W(out, in) has dims [in, out].
-        return np.asarray(flat.reshape(list(reversed(dims))), dtype=np.float64)
+        return flat.reshape(list(reversed(dims)))
 
     return meta, tensor
 
@@ -85,9 +101,38 @@ def rotate_half(x):
 
 
 def main():
-    model_path, out_path = sys.argv[1], sys.argv[2]
-    tokens = [int(t) for t in sys.argv[3:]]
+    args = sys.argv[1:]
+    embed = args[0] == "--embed"
+    if embed:
+        args = args[1:]
+    model_path, out_path = args[0], args[1]
     meta, tensor = read_gguf(model_path)
+    if embed:
+        with open(args[2]) as f:
+            entries = json.load(f)["entries"]
+        out = []
+        for e in entries:
+            vector = forward(meta, tensor, [int(t) for t in e["tokens"]], embed=True)
+            out.append({"text": e["text"], "tokens": e["tokens"], "embedding": [float(v) for v in vector]})
+        with open(out_path, "w") as f:
+            json.dump({"model": model_path.split("/")[-1], "generator": "tools/reference/qwen3_reference.py --embed", "entries": out}, f)
+        print(f"wrote {out_path}: {len(out)} embeddings")
+        return
+    tokens = [int(t) for t in args[2:]]
+    logits = forward(meta, tensor, tokens, embed=False)
+    T = len(tokens)
+    positions_out = []
+    for t in range(T):
+        top = np.argsort(-logits[t])[:10]
+        positions_out.append({"top_ids": [int(i) for i in top], "top_logits": [float(logits[t, i]) for i in top]})
+    with open(out_path, "w") as f:
+        json.dump({"model": model_path.split("/")[-1], "tokens": tokens, "positions": positions_out}, f, indent=1)
+    print(f"wrote {out_path}: {T} positions, argmax {[p['top_ids'][0] for p in positions_out]}")
+
+
+def forward(meta, tensor, tokens, embed):
+    """The logits per position, or with embed the last token's normalized hidden state at unit
+    length."""
     arch = meta["general.architecture"]
     assert arch == "qwen3", arch
     n_layers = meta[f"{arch}.block_count"]
@@ -133,19 +178,13 @@ def main():
         x = x + ((gate / (1.0 + np.exp(-gate))) * up) @ tensor(p + "ffn_down.weight").T
 
     x = rms_norm(x, tensor("output_norm.weight"), eps)
+    if embed:
+        return x[-1] / np.linalg.norm(x[-1])
     try:
         classifier = tensor("output.weight")
     except KeyError:
         classifier = embedding
-    logits = x @ classifier.T  # (T, vocab)
-
-    positions_out = []
-    for t in range(T):
-        top = np.argsort(-logits[t])[:10]
-        positions_out.append({"top_ids": [int(i) for i in top], "top_logits": [float(logits[t, i]) for i in top]})
-    with open(out_path, "w") as f:
-        json.dump({"model": model_path.split("/")[-1], "tokens": tokens, "positions": positions_out}, f, indent=1)
-    print(f"wrote {out_path}: {T} positions, argmax {[p['top_ids'][0] for p in positions_out]}")
+    return x @ classifier.T  # (T, vocab)
 
 
 if __name__ == "__main__":

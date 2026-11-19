@@ -79,7 +79,14 @@ never touch another sequence's KV, and runs it:
 `Forward(token, position, computeLogits)` and `Prefill(tokens, first, count, start, lastLogits)`
 run a single sequence over the identity block table (block i holds positions i * BlockSize ..):
 `Prefill` feeds a token range in steps of up to `MaxRows` rows and returns the logits of the last
-token when asked.
+token when asked. `Embed(tokens, pooling)` feeds a text from position 0 the same way, but the
+steps whose rows it pools give the final normalized hidden state of every row instead of logits
+(the output stage normalizes the residual rows and downloads them; no gather, no classifier): the
+last token's for `LastPooling` (only the last step), or the mean of every token's for
+`MeanPooling` (summed in float64), scaled to unit length (a zero vector stays zero). A causal model
+refuses CLS pooling (its first token sees nothing after it), rank pooling (a reranker's score, not
+an embedding) and no pooling, and an empty token list. A step that fails leaves the engine giving
+logits again.
 
 Each backend that executes any stage gets one `Workspace` (activation buffers for `MaxRows` rows
 and the step's index buffers); the workspaces and the RoPE factor weights are created up front, and

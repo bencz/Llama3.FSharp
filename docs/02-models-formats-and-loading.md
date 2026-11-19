@@ -20,6 +20,8 @@ the GGUF magic goes to `loadGguf`; anything else must be a llama2.c checkpoint. 
 | `TokenizerFingerprint` | the tokenizer's fingerprint (section 7): GGUF tokenizer metadata, or the bytes of the llama2.c `tokenizer.bin` and the vocabulary size read of it (the file is read once, for both) |
 | `Protocol`, `ProtocolError` | the chat protocol from `tokenizer.chat_template` (see [03](03-tokenization-and-chat.md)), or why the template could not be used |
 | `AddBos` | prepend BOS to raw prompts |
+| `AddEos` | append EOS to a text to embed (`tokenizer.ggml.add_eos_token`, when the tokenizer has an EOS) |
+| `Pooling` | how an embedding model pools its hidden states (`<arch>.pooling_type`: 0 none, 1 mean, 2 CLS, 3 last token, 4 rank, llama.cpp's numbering; another value fails the load); `NoPooling` for generative models and llama2.c |
 | `StopTokens` | sampling any of them ends generation |
 | `Sampling` | the model's recommended sampling: `general.sampling.temp`, `top_k`, `top_p`, `min_p`, `penalty_repeat`, `penalty_last_n` (-1: the whole context) over `SamplingSettings.Default` |
 | `Resources` | the file mappings that back the tensors; disposed after every consumer of the weights |

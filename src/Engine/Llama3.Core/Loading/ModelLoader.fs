@@ -26,6 +26,10 @@ type LoadedModel =
       ProtocolError: string option
       /// Prepend BOS when encoding a raw (non-chat) prompt.
       AddBos: bool
+      /// Append EOS when encoding a text to embed (tokenizer.ggml.add_eos_token).
+      AddEos: bool
+      /// How an embedding model pools its hidden states (NoPooling for generative models).
+      Pooling: Pooling
       /// Sampling any of these ends generation.
       StopTokens: Set<int>
       /// The model's recommended sampling (general.sampling.*), or the generic default.
@@ -232,6 +236,8 @@ module ModelLoader =
           Protocol = None
           ProtocolError = None
           AddBos = true
+          AddEos = false
+          Pooling = NoPooling
           // llama3.cu stops when the model emits BOS (=1), which delimits stories.
           StopTokens = Set.singleton 1
           Sampling = SamplingSettings.Default
@@ -522,6 +528,11 @@ module ModelLoader =
               Protocol = protocol
               ProtocolError = protocolError
               AddBos = addBos && itok.BosId.IsSome
+              AddEos = (gguf.TryGetBool "tokenizer.ggml.add_eos_token" |> Option.defaultValue false) && itok.EosId.IsSome
+              Pooling =
+                  match gguf.TryGetString "general.architecture" |> Option.bind (fun a -> gguf.TryGetInt(a + ".pooling_type")) with
+                  | Some v -> Pooling.OfGguf v
+                  | None -> NoPooling
               StopTokens = stopTokens
               Sampling = sampling
               Resources = List.ofSeq resources }

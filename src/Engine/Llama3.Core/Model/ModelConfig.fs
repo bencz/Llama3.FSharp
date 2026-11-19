@@ -15,6 +15,30 @@ type Architecture =
     /// GGUF <c>qwen3moe</c>: Qwen3 attention with a sparse mixture-of-experts FFN.
     | Qwen3Moe
 
+/// How an embedding model turns the hidden states of a text into one vector (GGUF
+/// <c>&lt;arch&gt;.pooling_type</c>).
+type Pooling =
+    /// Not an embedding model.
+    | NoPooling
+    /// The mean of every token's hidden state.
+    | MeanPooling
+    /// The first token's hidden state (encoders).
+    | ClsPooling
+    /// The last token's hidden state (decoders, after the EOS the tokenizer adds).
+    | LastPooling
+    /// A reranker's score head (not an embedding).
+    | RankPooling
+
+    /// The pooling a GGUF pooling_type value names (llama.cpp's numbering).
+    static member OfGguf(value: int64) =
+        match value with
+        | 0L -> NoPooling
+        | 1L -> MeanPooling
+        | 2L -> ClsPooling
+        | 3L -> LastPooling
+        | 4L -> RankPooling
+        | other -> invalidOp $"Unknown pooling_type %d{other}"
+
 /// How rotary embeddings pair the dimensions of a head.
 type RopeMode =
     /// Adjacent pairs (2i, 2i+1): GPT-J / Meta layout (ggml ROPE_TYPE_NORM).

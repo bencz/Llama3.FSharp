@@ -16,6 +16,7 @@
     <Compile Include="FormatTests.fs" />
     <Compile Include="FingerprintTests.fs" />
     <Compile Include="TextTests.fs" />
+    <Compile Include="EmbeddingTests.fs" />
     <Compile Include="RuntimeTests.fs" />
     <Compile Include="LoaderTests.fs" />
     <Compile Include="SessionTests.fs" />

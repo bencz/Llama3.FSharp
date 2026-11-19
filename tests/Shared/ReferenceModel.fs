@@ -102,8 +102,9 @@ let syntheticWith (spec: SyntheticSpec) : HostModel =
 
 let synthetic (seed: int) (dtype: GgmlType) (moe: bool) : HostModel = syntheticWith (SyntheticSpec.Create(seed, dtype, moe))
 
-/// Float64 reference forward over a whole token sequence; returns logits per position.
-let forward (model: HostModel) (tokens: int[]) : float[][] =
+/// Float64 reference forward over a whole token sequence; returns, per position, the final
+/// normalized hidden state when <paramref name="hidden"/> is set, else the logits.
+let private run (hidden: bool) (model: HostModel) (tokens: int[]) : float[][] =
     let c = model.Config
     let decoded = Collections.Generic.Dictionary<HostTensor, float[]>(HashIdentity.Reference)
     let values (t: HostTensor) =
@@ -212,4 +213,11 @@ let forward (model: HostModel) (tokens: int[]) : float[][] =
                        let u = matvecRows m.UpExperts (e * hiddenRows) hiddenRows h
                        let down = matvecRows m.DownExperts (e * c.Dim) c.Dim (Array.map2 (fun gi ui -> silu gi * ui) g u)
                        x <- Array.map2 (fun xi di -> xi + p / total * di) x down
-           yield matvec model.Output (rmsNorm x model.OutputNorm) |]
+           let normed = rmsNorm x model.OutputNorm
+           yield (if hidden then normed else matvec model.Output normed) |]
+
+/// Float64 reference forward over a whole token sequence; returns logits per position.
+let forward (model: HostModel) (tokens: int[]) : float[][] = run false model tokens
+
+/// Float64 reference forward; returns the final normalized hidden state per position.
+let hiddenStates (model: HostModel) (tokens: int[]) : float[][] = run true model tokens

@@ -168,9 +168,13 @@ let private metadataOf (model: HostModel) : (string * MetaValue) list =
 
 /// Writes <paramref name="model"/> to <paramref name="path"/> in <paramref name="parts"/> files
 /// (llama.cpp split naming when parts > 1). Returns the path to open (the first part).
-let writeModel (directory: string) (stem: string) (model: HostModel) (parts: int) : string =
+let rec writeModel (directory: string) (stem: string) (model: HostModel) (parts: int) : string =
+    writeModelWith directory stem model parts []
+
+/// writeModel with extra metadata (an embedding model's pooling_type, its tokenizer's EOS flag).
+and writeModelWith (directory: string) (stem: string) (model: HostModel) (parts: int) (extra: (string * MetaValue) list) : string =
     let tensors = tensorsOf model
-    let metadata = metadataOf model
+    let metadata = metadataOf model @ extra
     if parts <= 1 then
         let path = Path.Combine(directory, $"%s{stem}.gguf")
         writeFile path metadata tensors

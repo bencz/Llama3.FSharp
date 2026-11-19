@@ -76,6 +76,32 @@ type Llama3Model internal
         let result = this.GenerateStream(prompt, defaultArg settings this.DefaultSettings, ignore)
         result.Text
 
+    /// The tokens a text is embedded from: BOS and EOS around it when the tokenizer adds them.
+    member _.EmbeddingTokens(text: string) : int[] =
+        let body = info.Tokenizer.Encode text
+        [| match info.AddBos, info.Tokenizer.BosId with
+           | true, Some bos -> yield bos
+           | _ -> ()
+           yield! body
+           match info.AddEos, info.Tokenizer.EosId with
+           | true, Some eos -> yield eos
+           | _ -> () |]
+
+    /// The embedding of <paramref name="text"/> by an embedding model (Pooling other than
+    /// NoPooling): unit length, Config.Dim components. Uses the model's cache from position 0, so a
+    /// conversation on the same model feeds its dialogue again at its next turn. Raises
+    /// InvalidOperationException for a model that is not an embedding model, and
+    /// ContextOverflowException when the text does not fit the cache.
+    member this.Embed(text: string) : float32[] =
+        if info.Pooling = NoPooling then invalidOp $"Model '%s{info.Name}' is not an embedding model"
+        let tokens = this.EmbeddingTokens text
+        let capacity = min engine.Plan.Capacity engine.Transformer.CacheCapacity
+        if tokens.Length = 0 then invalidArg (nameof text) "Nothing to embed"
+        if tokens.Length > capacity then
+            raise (ContextOverflowException $"%d{tokens.Length} tokens do not fit in a context of %d{capacity} tokens")
+        cacheOwner <- this.NewOwner()
+        engine.Transformer.Embed(tokens, info.Pooling)
+
     /// Raw forward pass (tests, introspection). Returns a copy of the logits.
     member _.Forward(token: int, position: int) : float32[] =
         cacheOwner <- -1L
@@ -329,6 +355,8 @@ module Llama3 =
                   Protocol = loaded.Protocol
                   ProtocolError = loaded.ProtocolError
                   AddBos = loaded.AddBos
+                  AddEos = loaded.AddEos
+                  Pooling = loaded.Pooling
                   StopTokens = loaded.StopTokens
                   StopMask =
                       // Sized by the logits width, the range the sampler draws from.

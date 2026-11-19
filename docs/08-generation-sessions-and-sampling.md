@@ -70,6 +70,14 @@ rendering the optional system prompt and the user message with the generation pr
 has one and `UseChatTemplate` allows it; otherwise BOS plus the encoded text) and runs the loop from
 position 0. `Generate` returns the answer text. `Forward(token, position)` exposes raw logits.
 
+`Embed(text)` gives an embedding model's embedding of a text (`Config.Dim` components, unit
+length): the tokens of `EmbeddingTokens(text)` (BOS and EOS around the encoded text when the model
+adds them) pooled as its metadata says (block 04). It uses the model's cache from position 0, so a
+conversation on the same model feeds its dialogue again at its next turn, exactly. A model without
+pooling, or with a pooling a causal model cannot embed with (CLS, rank), raises
+`InvalidOperationException`; a text longer than the cache raises `ContextOverflowException`, and
+an empty text of a model that adds neither BOS nor EOS raises `ArgumentException`.
+
 ## 4. Chat sessions (`ChatSession`)
 
 `CreateChat(systemPrompt, enableThinking)` (models with a usable chat protocol only). The session

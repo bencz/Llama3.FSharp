@@ -34,9 +34,14 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   configurations: CPU, CPU portable kernels, GPU, hybrid 3+3, KV on the host, full streaming, mixed
   streaming. CPU and GPU logits must agree at every position.
 - **NumPy float64 reference** (`tools/reference/qwen3_reference.py`): a Qwen3 forward pass with its
-  own GGUF reader and Hugging Face semantics (`rotate_half`), sharing no code with the engine. Its
-  output for Qwen3-0.6B F32 is stored in `tests/NumericalParityTests/data`; the engine must match
-  the top-1 token at every position and the top-10 logits within 2e-3 on CPU, GPU and hybrid.
+  own GGUF reader (F32 and Q8_0 weights) and Hugging Face semantics (`rotate_half`), sharing no
+  code with the engine. Its outputs are stored in `tests/NumericalParityTests/data` (with `--embed`
+  it regenerates its embedding file from that file's own texts and tokens): for
+  Qwen3-0.6B F32 the engine must match the top-1 token at every position and the top-10 logits
+  within 2e-3 on CPU, GPU and hybrid; for Qwen3-Embedding-0.6B Q8_0 (`--embed`: the last token's
+  normalized hidden state at unit length) the tokens of three texts (English, Portuguese, Chinese
+  with symbols) and every component within 1e-6 on the exact CPU path, 5e-3 with int8
+  activations and 1e-3 on GPU and hybrid.
 - **float64 reference model** (`tests/Shared/ReferenceModel.fs`): synthetic dense and MoE models and
   a forward pass written from the model definition (pre-norm decoder, GQA, RoPE in both modes, QK
   norm, SwiGLU, softmax then top-k then renormalized MoE routing).
@@ -209,6 +214,15 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   sentence while partial UTF-8 bytes and control tokens do not; runs of 400000 regional
   indicators, marks, spaces after a period and digits before a lowercase letter give the right
   boundaries in linear time.
+- **Embeddings:** a synthetic model written with an embedding model's metadata embeds four texts
+  (English, accents and ideographs, one letter, a long one) as the float64 reference does, by the
+  last token and by the mean, at unit length, its tokens the encoded text and the tokenizer's EOS;
+  steps of 1, 3, 8 and 64 rows give the same bits; a model without pooling and a causal model asked
+  for CLS pooling refuse, a text longer than the cache overflows, the empty text is its EOS alone,
+  and a conversation whose turns are interleaved with embeddings on the same model gives the
+  replies of one that never shared it; a step that fails inside an embedding (a token outside the
+  vocabulary) leaves the engine giving logits, and rank, CLS and empty inputs are refused before
+  anything runs.
 - **KV sessions:** a conversation of four turns, saved after one, two or three turns and restored
   into a new engine with block size 16, 4 or 32, gives the uninterrupted conversation's replies and
   cache tokens and feeds each turn exactly what it fed uninterrupted; a flipped byte anywhere, a

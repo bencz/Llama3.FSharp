@@ -118,6 +118,10 @@ type Transformer
     let writtenSlots = HashSet<int>()
     let observers = ResizeArray<IForwardObserver>()
     let mutable hidden = Array.empty<float32>
+    /// When set, a step gives the final normalized hidden state of every row (into pooled) instead
+    /// of sampling logits: the classifier is not run.
+    let mutable hiddenOutput = false
+    let pooled = Array.zeroCreate<float32> (limits.MaxRows * config.Dim)
     let mutable summaryCount = 0
     let mutable step = 0L
     let mutable profile: ForwardProfile option = None
@@ -429,7 +433,15 @@ type Transformer
                     for o in 0 .. observers.Count - 1 do
                         if observers.[o].CaptureHiddenStates then observers.[o].OnHiddenState(stage.Layer, batch.Positions.[t], copy)
         let samples = batch.SampleCount
-        if samples > 0 then
+        if hiddenOutput then
+            // Every row's final normalized hidden state: no gather, no classifier.
+            let ws = workspace output.Backend
+            transfer current ws rows
+            let b = output.Backend
+            b.RmsNorm(ws.Xb, ws.X, rows, output.Norm, config.NormEps)
+            b.Download(ws.Xb, pooled, rows)
+            lap ForwardPhase.Output b
+        elif samples > 0 then
             let ws = workspace output.Backend
             transfer current ws rows
             let b = output.Backend
@@ -517,6 +529,48 @@ type Transformer
             if runStep single > 0 then result <- ValueSome rowLogits.[0]
             fed <- fed + rows
         result
+
+    /// The embedding of <paramref name="tokens"/> (a single sequence fed from position 0, over the
+    /// identity block table, in steps of up to MaxRows rows): the final normalized hidden states
+    /// pooled by <paramref name="pooling"/> (the last token's, or the mean of every token's,
+    /// accumulated in float64) and scaled to unit length (a zero vector stays zero). The classifier
+    /// is not run. A causal model has no CLS pooling (its first token sees nothing after it), and
+    /// rank pooling is a reranker's score, not an embedding.
+    member _.Embed(tokens: int[], pooling: Pooling) : float32[] =
+        if tokens.Length = 0 then raise (ArgumentException("Nothing to embed", nameof tokens))
+        match pooling with
+        | LastPooling | MeanPooling -> ()
+        | ClsPooling -> invalidOp "A causal model cannot embed with CLS pooling"
+        | RankPooling -> invalidOp "Rank pooling is a reranker's score, not an embedding"
+        | NoPooling -> invalidOp "The model has no pooling: it is not an embedding model"
+        let n = tokens.Length
+        let sum = Array.zeroCreate<float> config.Dim
+        try
+            let mutable fed = 0
+            while fed < n do
+                let rows = min limits.MaxRows (n - fed)
+                for r in 0 .. rows - 1 do singleRow r tokens.[fed + r] (fed + r)
+                single.Rows <- rows
+                single.TableLength <- ((fed + rows - 1) >>> blockShift) + 1
+                single.SampleCount <- 0
+                let last = fed + rows = n
+                // Only the steps whose rows are pooled give hidden states.
+                hiddenOutput <- pooling = MeanPooling || last
+                runStep single |> ignore
+                if pooling = MeanPooling then
+                    for r in 0 .. rows - 1 do
+                        for d in 0 .. config.Dim - 1 do sum.[d] <- sum.[d] + float pooled.[r * config.Dim + d]
+                elif last then
+                    for d in 0 .. config.Dim - 1 do sum.[d] <- float pooled.[(rows - 1) * config.Dim + d]
+                fed <- fed + rows
+        finally
+            hiddenOutput <- false
+        if pooling = MeanPooling then
+            for d in 0 .. config.Dim - 1 do sum.[d] <- sum.[d] / float n
+        let mutable norm = 0.0
+        for d in 0 .. config.Dim - 1 do norm <- norm + sum.[d] * sum.[d]
+        let scale = if norm > 0.0 then 1.0 / sqrt norm else 0.0
+        Array.init config.Dim (fun d -> float32 (sum.[d] * scale))
 
     interface IDisposable with
         member _.Dispose() = release ()
