@@ -240,18 +240,25 @@ let ``invalid records are found by verification and reads, never returned`` () =
         let path = m.Path
         close m
         root, path
-    let good =
-        let bytes = Array.zeroCreate<byte> (EpisodeCodec.encodedSize "UTC" "x")
-        EpisodeCodec.encode (Span bytes) Speaker.User (Instant.FromUnixTimeSeconds 0L) "UTC" Offset.Zero "x"
-        bytes
-    // Intact on disk (valid checksums), invalid for format 1: a newer build would have raised the
-    // format marker before writing any of these.
+    let good = EpisodeTests.encodeOf Speaker.User (Instant.FromUnixTimeSeconds 0L) "UTC" Offset.Zero "x"
+    let shown (turn: uint64) (reply: uint64) (added: uint64[]) =
+        let s = { Turn = turn; Reply = reply; Clock = DateTime(2026, 1, 1); Rebase = false; Added = added; Removed = [||] }
+        let b = Array.zeroCreate<byte> (ShownCodec.encodedSize s)
+        ShownCodec.encode (Span b) s
+        b
+    // Intact on disk (valid checksums), invalid in the mind's format: a newer build would have
+    // raised the format marker before writing any of these.
     let cases =
         [ "unknown kind", 99u, good
           "episode version 9", MindRecord.Episode, (let b = Array.copy good in b.[0] <- 9uy; b)
           "episode version 0", MindRecord.Episode, (let b = Array.copy good in b.[0] <- 0uy; b)
           "bad text", MindRecord.Episode, Array.append good [| 0xFFuy |]
-          "empty payload", MindRecord.Episode, [||] ]
+          "empty payload", MindRecord.Episode, [||]
+          // A Shown record whose turn is the user episode 1 but whose reply is no episode, one that
+          // names itself as the reply, and one whose payload is cut.
+          "shown without a reply", MindRecord.Shown, shown 1UL 5UL [||]
+          "shown naming itself", MindRecord.Shown, shown 1UL 2UL [||]
+          "shown cut", MindRecord.Shown, (shown 1UL 5UL [||]).[.. 40] ]
     for name, kind, payload in cases do
         let chat = name.Replace(' ', '-')
         let root, path = make chat
@@ -260,6 +267,8 @@ let ``invalid records are found by verification and reads, never returned`` () =
             // A third, valid episode after the invalid one.
             do
                 let m = openOk root "frank" chat
+                // Replayed after the snapshot: the record the table cannot apply is skipped.
+                Assert.Equal<uint64[]>([| 2UL |], m.Skipped)
                 m.Say(Speaker.Assistant, "depois", at "UTC" 2026 1 1 0 2) |> ignore
                 m.Commit() |> ignore
                 close m
@@ -268,8 +277,13 @@ let ``invalid records are found by verification and reads, never returned`` () =
                 match m.Verify() with
                 | Error(InvalidRecord(2UL, _)) -> ()
                 | other -> failwith $"%s{name}: verification found %A{other}"
-                Assert.ThrowsAny<InvalidDataException>(fun () -> m.Episode 2UL |> ignore) |> ignore
-                Assert.ThrowsAny<InvalidDataException>(fun () -> episodes m |> ignore) |> ignore
+                if kind = MindRecord.Shown then
+                    // Not an episode: reads of episodes pass over it; the table left it out.
+                    Assert.Throws<ArgumentException>(fun () -> m.Episode 2UL |> ignore) |> ignore
+                    Assert.Equal<string[]>([| "verdade"; "depois" |], episodes m |> Array.map _.Text)
+                else
+                    Assert.ThrowsAny<InvalidDataException>(fun () -> m.Episode 2UL |> ignore) |> ignore
+                    Assert.ThrowsAny<InvalidDataException>(fun () -> episodes m |> ignore) |> ignore
                 Assert.Equal("verdade", (m.Episode 1UL).Text)
                 Assert.Equal("depois", (m.Episode 3UL).Text)
                 let from3 = Collect()

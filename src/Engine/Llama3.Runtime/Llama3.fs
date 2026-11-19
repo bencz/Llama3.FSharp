@@ -138,6 +138,10 @@ and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol
     /// The local time the conversation started: what the template's clock reports.
     member _.Started = started
 
+    /// Whether the model's cache holds this conversation's tokens (no other generation used the
+    /// model since its last turn; an empty conversation always does): SaveSession can save it.
+    member _.HoldsCache = history.Count = 0 || model.CacheOwner = owner
+
     /// Replaces the conversation by <paramref name="conversation"/> (the system prompt included,
     /// when there is one) started at <paramref name="startedAt"/>, keeping the cache: the next Send
     /// renders it and feeds only what differs from the tokens the cache holds.

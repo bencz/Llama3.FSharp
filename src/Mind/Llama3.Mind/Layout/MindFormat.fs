@@ -16,10 +16,12 @@ open Llama3.Storage
 module MindFormat =
 
     /// The newest record format version this build reads and writes. Version 1 holds episodes;
-    /// version 2 adds decisions (MindRecord). A mind is created at this version; a mind of version 1
-    /// is raised to 2 before its first decision is written.
+    /// version 2 adds decisions; version 3 adds episodes of encoding version 2 (reasoning and
+    /// markup) and the record of what a turn showed the model (MindRecord). A mind is created at
+    /// this version; an older mind is raised (durably) before the first record it could not hold is
+    /// written.
     [<Literal>]
-    let Version = 2u
+    let Version = 3u
 
     [<Literal>]
     let FileName = "format"
@@ -68,6 +70,19 @@ module MindRecord =
     [<Literal>]
     let Supersede = 4u
 
+    /// What a turn showed the model (ShownCodec). Format 3 and later.
+    [<Literal>]
+    let Shown = 5u
+
     /// Whether a mind of format <paramref name="version"/> may hold records of <paramref name="kind"/>.
     let isKnown (version: uint32) (kind: uint32) =
-        kind = Episode || (version >= 2u && (kind = Touch || kind = Suppress || kind = Supersede))
+        kind = Episode
+        || (version >= 2u && (kind = Touch || kind = Suppress || kind = Supersede))
+        || (version >= 3u && kind = Shown)
+
+    /// The format a mind needs to hold a record of <paramref name="kind"/> whose payload starts
+    /// with <paramref name="firstByte"/> (an episode's encoding version).
+    let formatFor (kind: uint32) (firstByte: byte) =
+        if kind = Episode then (if firstByte >= 2uy then 3u else 1u)
+        elif kind = Shown then 3u
+        else 2u

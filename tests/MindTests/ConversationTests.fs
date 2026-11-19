@@ -1,0 +1,391 @@
+/// A mind's conversation with a model: reopened in a new process (a new mind instance, a new model
+/// of another block size) it continues token by token, feeding only the new message; without its
+/// session, or with a damaged one, it still continues exactly; episodes said by others join the
+/// shown dialogue and suppressed ones leave it, exactly as a chat given that dialogue directly;
+/// reasoning and markup survive; a turn that stops before its prompt reached the model keeps the
+/// user's episode; the turn's events are recorded.
+module Llama3.Tests.ConversationTests
+
+open System
+open System.IO
+open System.Threading
+open NodaTime
+open Xunit
+open Llama3
+open Llama3.Core
+open Llama3.Runtime
+open Llama3.Mind
+open Llama3.Tests.GgufWriter
+
+let private zone = DateTimeZoneProviders.Tzdb.["America/Sao_Paulo"]
+let private t0 = Instant.FromUtc(2026, 11, 19, 12, 0)
+
+/// A clock that moves a second per reading: replies get distinct, reproducible instants.
+type private SteppingClock(start: Instant) =
+    let mutable now = start
+    interface IClock with
+        member _.GetCurrentInstant() =
+            now <- now + Duration.FromSeconds 1L
+            now
+
+let private texts = [ "ol\u00e1, tudo bem?"; "me conte algo"; "e depois?"; "\u4f60\u597d"; "fim" ]
+
+let private greedy n = { GenerationSettings.Default with MaxNewTokens = n; Sampling = SamplingSettings.Greedy }
+
+let private request (i: int) (text: string) =
+    { Text = text
+      Said = (t0 + Duration.FromMinutes(float (10 * i))).InZone zone
+      Settings = greedy 6
+      OnToken = None
+      Cancellation = CancellationToken.None }
+
+type private Fixture(thinking: bool) =
+    let root = Directory.CreateTempSubdirectory("llama3-conversation-").FullName
+    let modelPath = writeModel root "chat" (ReferenceModel.synthetic 41 GgmlType.Q8_0 false) 1
+    let fingerprint = Fingerprint.ofFiles [| modelPath |] 1
+    member _.Root = root
+    member _.Fingerprint = fingerprint
+    member _.Options = { ConversationOptions.Default with SystemPrompt = Some "sistema"; EnableThinking = thinking; Clock = SteppingClock t0 }
+    member _.Load(blockSize: int) =
+        let options =
+            { ModelOptions.Default with
+                ExecutionMode = CpuOnly
+                ContextLength = Some 512
+                QuantizedCpuActivations = false
+                CpuThreads = 2
+                KvBlockSize = blockSize
+                StepTokens = 8 }
+        Llama3.fromLoaded options (ModelLoader.load modelPath None LoadOptions.Default)
+    member _.Mind(chat: string) =
+        match Mind.Open(Path.Combine(root, "minds"), "ana", chat) with
+        | Ok m -> m
+        | Error e -> failwith $"%A{e}"
+    interface IDisposable with
+        member _.Dispose() = Directory.Delete(root, true)
+
+/// The uninterrupted conversation: replies, prompt tokens fed per turn, every episode's text.
+let private uninterrupted (f: Fixture) (chat: string) =
+    use mind = f.Mind chat
+    use model = f.Load 16
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    let outcomes = texts |> List.mapi (fun i t -> c.Turn(request i t))
+    outcomes |> List.map _.Result.Text,
+    outcomes |> List.map _.Result.PromptTokensFed,
+    [| for o in outcomes do
+           yield (mind.Episode o.Turn).Text
+           yield (mind.Episode o.Reply).Text |]
+
+let private episodeTexts (mind: Mind) =
+    let items = Collections.Generic.List<string>()
+    mind.Episodes(1UL, { new EpisodeVisitor() with member _.Visit(e) = items.Add e.Text; true })
+    items.ToArray()
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``a conversation reopened in a new process continues token by token`` (thinking: bool) =
+    use f = new Fixture(thinking)
+    let refReplies, refFed, refEpisodes = uninterrupted f "reference"
+    for split in 1 .. texts.Length - 1 do
+        for blockSize in [ 16; 4 ] do
+            let chat = $"split-%d{split}-%d{blockSize}"
+            do
+                use mind = f.Mind chat
+                use model = f.Load 16
+                use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+                texts |> List.take split |> List.iteri (fun i t -> c.Turn(request i t) |> ignore)
+            // The restart: everything closed; a new mind instance, a new model, another block size.
+            use mind = f.Mind chat
+            use model = f.Load blockSize
+            use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+            Assert.Equal(2 * split, c.Shown.Count)
+            let outcomes = texts |> List.indexed |> List.skip split |> List.map (fun (i, t) -> c.Turn(request i t))
+            Assert.Equal<string list>(refReplies |> List.skip split, outcomes |> List.map _.Result.Text)
+            // Only the new message (and the reply's prompt) is fed: nothing earlier is recomputed.
+            Assert.Equal<int list>(refFed |> List.skip split, outcomes |> List.map _.Result.PromptTokensFed)
+            Assert.Equal<string[]>(refEpisodes, episodeTexts mind)
+            // The mind's events persist across openings: the last restore is this opening's.
+            let restored = mind.Events.Recent 1024 |> Array.filter (fun e -> e.Kind = EventKind.Restored)
+            Assert.Equal(2, restored.Length)
+            Assert.Equal(4L, restored.[0].B)
+            Assert.Equal(0L, restored.[1].B)
+            Assert.True(restored.[1].A > 0L)
+
+[<Fact>]
+let ``without its session, or with a damaged one, a reopened conversation still continues exactly`` () =
+    use f = new Fixture(false)
+    let refReplies, refFed, _ = uninterrupted f "reference"
+    for damage, code in [ "missing", 4L; "damaged", 1L ] do
+        let chat = damage
+        do
+            use mind = f.Mind chat
+            use model = f.Load 16
+            use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+            texts |> List.take 2 |> List.iteri (fun i t -> c.Turn(request i t) |> ignore)
+        use mind = f.Mind chat
+        let session = Conversation.SessionPath(mind, f.Fingerprint)
+        if damage = "missing" then File.Delete session
+        else
+            let bytes = File.ReadAllBytes session
+            bytes.[bytes.Length - 5] <- bytes.[bytes.Length - 5] ^^^ 1uy
+            File.WriteAllBytes(session, bytes)
+        use model = f.Load 16
+        use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+        let outcomes = texts |> List.indexed |> List.skip 2 |> List.map (fun (i, t) -> c.Turn(request i t))
+        Assert.Equal<string list>(refReplies |> List.skip 2, outcomes |> List.map _.Result.Text)
+        // The first turn feeds the whole dialogue again; the later ones only their message.
+        Assert.True(outcomes.Head.Result.PromptTokensFed > refFed.[2])
+        Assert.Equal<int list>(refFed |> List.skip 3, outcomes.Tail |> List.map _.Result.PromptTokensFed)
+        let restored = mind.Events.Recent 1024 |> Array.findBack (fun e -> e.Kind = EventKind.Restored)
+        Assert.Equal(code, restored.B)
+
+/// The reply a plain chat gives to <paramref name="text"/> after exactly the episodes
+/// <paramref name="dialogue"/>, rendered with their markup.
+let private replyAfter (f: Fixture) (dialogue: Episode list) (clock: DateTime) (text: string) =
+    use model = f.Load 16
+    use chat = model.CreateChat()
+    let message (e: Episode) =
+        { ChatMessage.Create((if e.Speaker = Speaker.User then User else Assistant), e.Text) with
+            ContentMarkup = e.TextMarkup |> Array.map (fun (struct (a, b)) -> a, b) |> List.ofArray }
+    chat.Load(ChatMessage.Create(System, "sistema") :: (dialogue |> List.map message), clock)
+    (chat.Send(text, greedy 6)).Text
+
+[<Fact>]
+let ``episodes said by others join the shown dialogue, suppressed ones leave it, across reopenings`` () =
+    use f = new Fixture(false)
+    let clock = ((request 0 "").Said.LocalDateTime).ToDateTimeUnspecified()
+    use mind = f.Mind "others"
+    let first, aside, second =
+        use model = f.Load 16
+        use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+        let first = c.Turn(request 0 texts.[0])
+        // Said outside the turns (another area, another device), then one suppressed.
+        let aside = mind.Say(Speaker.User, "uma nota ao lado", (t0 + Duration.FromMinutes 5.0).InZone zone)
+        mind.Commit() |> ignore
+        let second = c.Turn(request 1 texts.[1])
+        Assert.Equal<uint64[]>([| first.Turn; first.Reply; aside; second.Turn; second.Reply |], Seq.toArray c.Shown)
+        mind.Decide(Decision.Suppress first.Reply, t0 + Duration.FromHours 1.0) |> ignore
+        mind.Commit() |> ignore
+        first, aside, second
+    // Reopened: the shown dialogue is rebuilt; the suppression applies at the next turn.
+    use model = f.Load 16
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    Assert.Equal<uint64[]>([| first.Turn; first.Reply; aside; second.Turn; second.Reply |], Seq.toArray c.Shown)
+    let third = c.Turn(request 2 texts.[2])
+    Assert.Equal<uint64[]>([| first.Turn; aside; second.Turn; second.Reply; third.Turn; third.Reply |], Seq.toArray c.Shown)
+    // The reply is the one a chat gives after exactly that dialogue.
+    let dialogue = [ first.Turn; aside; second.Turn; second.Reply ] |> List.map mind.Episode
+    Assert.Equal(replyAfter f dialogue clock texts.[2], third.Result.Text)
+    // The Shown record holds the change: the suppressed reply left, the turn before joined.
+    let struct (kind, payload) = mind.Record third.Shown
+    Assert.Equal(MindRecord.Shown, kind)
+    match ShownCodec.decode (ReadOnlySpan payload) with
+    | Ok shown ->
+        Assert.Equal<uint64[]>([| second.Turn; second.Reply |], shown.Added)
+        Assert.Equal<uint64[]>([| first.Reply |], shown.Removed)
+        Assert.Equal(clock, shown.Clock)
+    | Error e -> failwith e
+    // A reply suppressed while still pending in the change (shown since the last record) is in
+    // neither list of the next record: the previous one never showed it.
+    mind.Decide(Decision.Suppress third.Reply, t0 + Duration.FromHours 2.0) |> ignore
+    mind.Commit() |> ignore
+    let fourth = c.Turn(request 3 texts.[3])
+    let struct (_, payload) = mind.Record fourth.Shown
+    match ShownCodec.decode (ReadOnlySpan payload) with
+    | Ok shown ->
+        Assert.Equal<uint64[]>([| third.Turn |], shown.Added)
+        Assert.Empty shown.Removed
+    | Error e -> failwith e
+    Assert.DoesNotContain(third.Reply, c.Shown)
+    Assert.Equal(Ok(), mind.Verify())
+
+[<Fact>]
+let ``replies keep their reasoning and markup as the chat rendered them`` () =
+    use f = new Fixture(true)
+    use mind = f.Mind "reasoning"
+    use model = f.Load 16
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    let mutable reasoned = 0
+    let mutable marked = 0
+    for i, t in List.indexed (List.take 3 texts) do
+        let o = c.Turn({ request i t with Settings = greedy 24 })
+        if o.Result.Thinking.Length > 0 then reasoned <- reasoned + 1
+        if not o.Result.TextMarkup.IsEmpty || not o.Result.ThinkingMarkup.IsEmpty then marked <- marked + 1
+        let e = mind.Episode o.Reply
+        Assert.Equal(Speaker.Assistant, e.Speaker)
+        Assert.Equal(o.Result.Text, e.Text)
+        Assert.Equal((if o.Result.Thinking.Length > 0 then ValueSome o.Result.Thinking else ValueNone), e.Reasoning)
+        Assert.Equal<(int * int) list>(o.Result.TextMarkup, e.TextMarkup |> Array.map (fun (struct (a, b)) -> a, b) |> List.ofArray)
+        Assert.Equal<(int * int) list>(o.Result.ThinkingMarkup, e.ReasoningMarkup |> Array.map (fun (struct (a, b)) -> a, b) |> List.ofArray)
+        Assert.Equal((request i t).Said.Zone.Id, e.ZoneId)
+    // The synthetic model reasons and writes control tokens: both paths are exercised.
+    Assert.True(reasoned > 0 && marked > 0, $"replies with reasoning %d{reasoned}, with markup %d{marked}")
+
+[<Fact>]
+let ``a turn that stops before its prompt reached the model keeps the user's episode`` () =
+    use f = new Fixture(false)
+    use mind = f.Mind "cancelled"
+    use model = f.Load 16
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    c.Turn(request 0 texts.[0]) |> ignore
+    use cancelled = new CancellationTokenSource()
+    cancelled.Cancel()
+    let stopped = c.Turn({ request 1 texts.[1] with Cancellation = cancelled.Token })
+    Assert.Equal(0UL, stopped.Reply)
+    Assert.Equal(0UL, stopped.Shown)
+    Assert.True(mind.DurableLsn >= stopped.Turn)
+    Assert.Equal(texts.[1], (mind.Episode stopped.Turn).Text)
+    // The next turn shows it: the dialogue holds both user messages.
+    let next = c.Turn(request 2 texts.[2])
+    Assert.Contains(stopped.Turn, c.Shown)
+    Assert.True(next.Reply > 0UL)
+    Assert.Equal(Ok(), mind.Verify())
+
+[<Fact>]
+let ``a turn records its events in order, and closing records the saved session`` () =
+    use f = new Fixture(false)
+    let mind = f.Mind "events"
+    let turn =
+        use model = f.Load 16
+        use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+        c.Turn(request 0 texts.[0])
+    let events = mind.Events.Recent 64
+    let kinds = events |> Array.map _.Kind |> Array.filter (fun k -> k <> EventKind.Opened && k <> EventKind.Snapshot)
+    Assert.Equal<EventKind[]>(
+        [| EventKind.TurnBegan; EventKind.Restored; EventKind.Shown; EventKind.FirstToken; EventKind.Ended; EventKind.Committed; EventKind.SessionSaved |],
+        kinds)
+    for e in events do
+        if e.Kind <> EventKind.Opened && e.Kind <> EventKind.Snapshot && e.Kind <> EventKind.SessionSaved then
+            Assert.Equal(turn.Turn, e.Turn)
+    let ended = events |> Array.find (fun e -> e.Kind = EventKind.Ended)
+    Assert.Equal(int64 turn.Result.GeneratedTokens, ended.A)
+    Assert.Equal(int64 turn.Reply, ended.C)
+    let saved = events |> Array.find (fun e -> e.Kind = EventKind.SessionSaved)
+    Assert.Equal(int64 turn.Result.FinalPosition, saved.A)
+    // They are in the mind's event file too, after it is closed and reopened.
+    (mind :> IDisposable).Dispose()
+    use again = f.Mind "events"
+    let onDisk = again.Events.ReadAll() |> Array.map _.Kind
+    Assert.Equal<EventKind[]>(events |> Array.map _.Kind, onDisk.[.. events.Length - 1])
+
+[<Fact>]
+let ``turn clauses build the request a record builds, and allocate the same`` () =
+    let said = (t0 + Duration.FromMinutes 3.0).InZone zone
+    use cts = new CancellationTokenSource()
+    let seen = Collections.Generic.List<int>()
+    let onToken (t: GeneratedToken) = seen.Add t.Token
+    let viaDsl =
+        turn {
+            says "ol\u00e1" said
+            maxTokens 12
+            sampling SamplingSettings.Greedy
+            streaming onToken
+            cancelledBy cts.Token
+        }
+    let byHand =
+        { Text = "ol\u00e1"
+          Said = said
+          Settings = { GenerationSettings.Default with MaxNewTokens = 12; Sampling = SamplingSettings.Greedy }
+          OnToken = Some onToken
+          Cancellation = cts.Token }
+    Assert.Equal(byHand.Text, viaDsl.Text)
+    Assert.Equal(byHand.Said, viaDsl.Said)
+    Assert.Equal(byHand.Settings, viaDsl.Settings)
+    Assert.Equal(byHand.Cancellation, viaDsl.Cancellation)
+    Assert.True(obj.ReferenceEquals(byHand.OnToken.Value, viaDsl.OnToken.Value))
+    // The settings clause replaces them whole; later clauses refine them.
+    let whole = turn { says "x" said; maxTokens 3; settings GenerationSettings.Default; maxTokens 5 }
+    Assert.Equal({ GenerationSettings.Default with MaxNewTokens = 5 }, whole.Settings)
+    Assert.Throws<ArgumentException>(fun () -> turn { maxTokens 3 } |> ignore) |> ignore
+    // A turn built by clauses drives a conversation like one built by hand.
+    use f = new Fixture(false)
+    use mind = f.Mind "dsl"
+    use model = f.Load 16
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    let o = c.Turn(turn { says texts.[0] (request 0 "").Said; maxTokens 6; sampling SamplingSettings.Greedy; streaming onToken })
+    Assert.Equal(o.Result.GeneratedTokens, seen.Count)
+    // Allocation: the request and one settings record, as building them by hand at best.
+    let measure (f: unit -> TurnRequest) =
+        f () |> ignore
+        let before = GC.GetAllocatedBytesForCurrentThread()
+        for _ in 1 .. 1000 do f () |> ignore
+        GC.GetAllocatedBytesForCurrentThread() - before
+    let viaClauses () = turn { says "x" said; maxTokens 9; sampling SamplingSettings.Greedy; cancelledBy cts.Token }
+    let viaRecords () =
+        { Text = "x"
+          Said = said
+          Settings = { GenerationSettings.Default with MaxNewTokens = 9; Sampling = SamplingSettings.Greedy }
+          OnToken = None
+          Cancellation = cts.Token }
+    Assert.Equal(measure viaRecords, measure viaClauses)
+
+[<Fact>]
+let ``an episode said while a turn generates joins the dialogue in journal order, live and reopened`` () =
+    use f = new Fixture(false)
+    let clock = ((request 0 "").Said.LocalDateTime).ToDateTimeUnspecified()
+    use mind = f.Mind "during"
+    let mutable during = 0UL
+    let live, turns =
+        use model = f.Load 16
+        use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+        let first = c.Turn(request 0 texts.[0])
+        // Another part of the system speaks while the second turn generates.
+        let saying (_: GeneratedToken) =
+            if during = 0UL then during <- mind.Say(Speaker.User, "dito no meio", (t0 + Duration.FromMinutes 11.0).InZone zone)
+        let second = c.Turn({ request 1 texts.[1] with OnToken = Some saying })
+        Assert.True(second.Turn < during && during < second.Reply)
+        let third = c.Turn(request 2 texts.[2])
+        let expected = [| first.Turn; first.Reply; second.Turn; during; second.Reply; third.Turn; third.Reply |]
+        Assert.Equal<uint64[]>(expected, Seq.toArray c.Shown)
+        // The third reply is a chat's after exactly that dialogue.
+        let dialogue = expected.[.. 4] |> Array.map mind.Episode |> List.ofArray
+        Assert.Equal(replyAfter f dialogue clock texts.[2], third.Result.Text)
+        Seq.toArray c.Shown, [ first; second; third ]
+    use model = f.Load 16
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    Assert.Equal<uint64[]>(live, Seq.toArray c.Shown)
+    let fourth = c.Turn(request 3 texts.[3])
+    Assert.Equal<uint64[]>(Array.append live [| fourth.Turn; fourth.Reply |], Seq.toArray c.Shown)
+    Assert.Equal(3, turns.Length)
+    Assert.Equal(Ok(), mind.Verify())
+
+[<Fact>]
+let ``a broken chain of Shown records is rebased by the next turn`` () =
+    use f = new Fixture(false)
+    let path, outcomes =
+        use mind = f.Mind "broken"
+        use model = f.Load 16
+        use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+        let o = [ c.Turn(request 0 texts.[0]); c.Turn(request 1 texts.[1]) ]
+        mind.Path, o
+    // A Shown record intact on disk but invalid (its reply is no episode) in the chain.
+    do
+        match Llama3.Storage.Journal.Open(Path.Combine(path, Mind.JournalDirectory)) with
+        | Ok j ->
+            let bad = { Turn = outcomes.[1].Turn; Reply = 999UL; Clock = DateTime(2026, 1, 1); Rebase = false; Added = [||]; Removed = [||] }
+            let b = Array.zeroCreate<byte> (ShownCodec.encodedSize bad)
+            ShownCodec.encode (Span b) bad
+            j.Append(MindRecord.Shown, ReadOnlySpan b) |> ignore
+            j.Commit() |> ignore
+            (j :> IDisposable).Dispose()
+        | Error e -> failwith $"%A{e}"
+    let live =
+        use mind = f.Mind "broken"
+        use model = f.Load 16
+        use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+        // The chain cannot be trusted: nothing is assumed shown until the next turn shows it all.
+        Assert.Empty c.Shown
+        let third = c.Turn(request 2 texts.[2])
+        let all = [| for o in outcomes do yield o.Turn; yield o.Reply |]
+        Assert.Equal<uint64[]>(Array.append all [| third.Turn; third.Reply |], Seq.toArray c.Shown)
+        let struct (_, payload) = mind.Record third.Shown
+        match ShownCodec.decode (ReadOnlySpan payload) with
+        | Ok shown ->
+            Assert.True shown.Rebase
+            Assert.Equal<uint64[]>(all, shown.Added)
+        | Error e -> failwith e
+        Seq.toArray c.Shown
+    use mind = f.Mind "broken"
+    use model = f.Load 16
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    Assert.Equal<uint64[]>(live, Seq.toArray c.Shown)

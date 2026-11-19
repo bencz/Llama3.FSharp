@@ -101,7 +101,9 @@ with its reasoning) and the tokens whose KV is in the cache (`History`).
 ### Sessions in files (`KvSession`)
 
 `SaveSession(path, fingerprint)` writes the cache a conversation holds: its tokens and their keys
-and values (a conversation that has not sent anything saves an empty session). `RestoreSession(path,
+and values (a conversation that has not sent anything saves an empty session); `HoldsCache` says
+whether the model's cache still holds them (no other generation used the model since the
+conversation's last turn), else saving raises. `RestoreSession(path,
 fingerprint)` puts them back into the model's cache for this conversation and returns the token
 count, or why it could not (`KvSessionError`: `Missing`, `Damaged`, `Foreign` for another model or
 geometry, `TooLong` for more tokens than the engine's capacity). Everything is verified before the

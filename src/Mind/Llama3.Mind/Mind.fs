@@ -29,9 +29,11 @@ type MindOptions =
     { Journal: JournalOptions
       /// The pheromone's half-life: a deposit counts half as much after it. Part of the episode
       /// table's identity (a snapshot of another half-life is not used).
-      HalfLife: Duration }
+      HalfLife: Duration
+      /// Events kept in RAM (the mind's event log keeps every one in its file).
+      EventRing: int }
 
-    static member Default = { Journal = JournalOptions.Default; HalfLife = Duration.FromDays 14 }
+    static member Default = { Journal = JournalOptions.Default; HalfLife = Duration.FromDays 14; EventRing = 1024 }
 
 /// Receives episodes in order; returning false stops the scan.
 [<AbstractClass>]
@@ -49,7 +51,7 @@ type EpisodeVisitor() =
 /// Decide append and apply under one lock, so the table's rows follow the journal; readers of the
 /// table need no lock. Commit makes everything appended durable at once (one group commit per turn).
 [<Sealed>]
-type Mind private (path: string, user: string, chat: string, claim: DirectoryClaim, journal: Journal, table: EpisodeTable, format0: uint32, snapshot0: uint64, replayed: uint64, skipped: uint64[]) =
+type Mind private (path: string, user: string, chat: string, claim: DirectoryClaim, journal: Journal, table: EpisodeTable, events: EventLog, format0: uint32, snapshot0: uint64, replayed: uint64, skipped: uint64[]) =
     /// The views open over this mind, by directory: one instance each, closed with the mind.
     let views = Generic.Dictionary<string, struct (obj * (unit -> unit))>(StringComparer.Ordinal)
     let mutable closed = false
@@ -89,38 +91,109 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     member _.Format = format
     /// The state of every episode; readable from any thread.
     member _.Table = table
+    /// The mind's events (EventLog).
+    member _.Events = events
+    /// Whether the mind was closed (its claim released).
+    member _.IsClosed = lock views (fun () -> closed)
+
+    /// Records an event that happened now, taking <paramref name="duration"/>.
+    member internal _.Event(kind: EventKind, turn: uint64, duration: TimeSpan, a: int64, b: int64, c: int64) =
+        events.Record
+            { Kind = kind
+              At = SystemClock.Instance.GetCurrentInstant()
+              Turn = turn
+              Duration = Duration.FromTimeSpan duration
+              A = a
+              B = b
+              C = c }
 
     /// Whether this mind's format holds records of <paramref name="kind"/>.
     member internal _.Knows(kind: uint32) = MindRecord.isKnown format kind
 
+    /// Raises the mind's format marker to <paramref name="version"/> (durably) when it is lower:
+    /// before a record only that format holds is appended. Writer lock held.
+    member private _.Require(version: uint32) =
+        if format < version then
+            MindFormat.write path version
+            format <- version
+
     /// Records that <paramref name="speaker"/> said <paramref name="text"/> at <paramref name="said"/>,
-    /// on the speaker's clock; returns the episode's LSN. Not durable until a Commit covers it.
-    /// Raises ArgumentException, appending nothing, for text that is not well-formed Unicode or a
-    /// zone whose id cannot be stored.
-    member _.Say(speaker: Speaker, text: string, said: ZonedDateTime) : uint64 =
+    /// on the speaker's clock, with the reasoning that preceded it and the character ranges of text
+    /// and reasoning the model wrote as control tokens, when there are; returns the episode's LSN.
+    /// Not durable until a Commit covers it. Raises ArgumentException, appending nothing, for text
+    /// that is not well-formed Unicode, markup that does not fit its text, or a zone whose id cannot
+    /// be stored. A mind of an older format is raised to format 3 (durably) first.
+    member this.Say(speaker: Speaker, text: string, said: ZonedDateTime, ?reasoning: string, ?textMarkup: struct (int * int)[], ?reasoningMarkup: struct (int * int)[]) : uint64 =
         ArgumentNullException.ThrowIfNull text
+        let reasoning = match reasoning with Some r -> ArgumentNullException.ThrowIfNull r; ValueSome r | None -> ValueNone
+        let textMarkup = defaultArg textMarkup (Array.Empty())
+        let reasoningMarkup = defaultArg reasoningMarkup (Array.Empty())
         let zoneId = said.Zone.Id
         match EpisodeCodec.zoneIdProblem zoneId with
         | ValueSome reason -> raise (ArgumentException(reason, nameof said))
         | ValueNone -> ()
-        let size = EpisodeCodec.encodedSize zoneId text
+        let size = EpisodeCodec.encodedSize zoneId text reasoning textMarkup reasoningMarkup
         let buffer = ArrayPool<byte>.Shared.Rent size
         try
             let instant = said.ToInstant()
-            EpisodeCodec.encode (Span(buffer, 0, size)) speaker instant zoneId said.Offset text
+            EpisodeCodec.encode (Span(buffer, 0, size)) speaker instant zoneId said.Offset text reasoning textMarkup reasoningMarkup
             lock writeLock (fun () ->
+                this.Require 3u
                 let lsn = journal.Append(MindRecord.Episode, ReadOnlySpan(buffer, 0, size))
                 table.Add(lsn, instant, speaker) |> ignore
                 lsn)
         finally
             ArrayPool<byte>.Shared.Return buffer
 
+    /// Records what a turn showed the model; returns the record's LSN. Not durable until a Commit
+    /// covers it. Raises ArgumentException, appending nothing, when the turn is not a user episode,
+    /// the reply not an assistant episode, or a listed LSN no episode of the mind.
+    member internal this.RecordShown(shown: Shown) : uint64 =
+        match ShownCodec.problem shown with
+        | ValueSome reason -> raise (ArgumentException(reason, nameof shown))
+        | ValueNone -> ()
+        let size = ShownCodec.encodedSize shown
+        let buffer = ArrayPool<byte>.Shared.Rent size
+        try
+            ShownCodec.encode (Span(buffer, 0, size)) shown
+            lock writeLock (fun () ->
+                match Mind.ShownProblem(shown, Mind.SpeakerIn table) with
+                | ValueSome reason -> raise (ArgumentException(reason, nameof shown))
+                | ValueNone -> ()
+                this.Require 3u
+                journal.Append(MindRecord.Shown, ReadOnlySpan(buffer, 0, size)))
+        finally
+            ArrayPool<byte>.Shared.Return buffer
+
+    /// Who said the episode <paramref name="lsn"/> of <paramref name="table"/>, when it is one.
+    static member internal SpeakerIn (table: EpisodeTable) (lsn: uint64) =
+        let row = table.RowOf lsn
+        if row < 0 then ValueNone
+        elif (table.State row).Flags.HasFlag EpisodeFlags.Assistant then ValueSome Speaker.Assistant
+        else ValueSome Speaker.User
+
+    /// Why <paramref name="shown"/> does not name a user turn, an assistant reply and episodes, if it
+    /// does not.
+    static member internal ShownProblem(shown: Shown, episode: uint64 -> Speaker voption) =
+        if episode shown.Turn <> ValueSome Speaker.User then ValueSome $"the turn %d{shown.Turn} is no user episode"
+        elif episode shown.Reply <> ValueSome Speaker.Assistant then ValueSome $"the reply %d{shown.Reply} is no assistant episode"
+        else
+            match Array.tryFind (fun e -> (episode e).IsNone) (Array.append shown.Added shown.Removed) with
+            | Some e -> ValueSome $"LSN %d{e} is no episode"
+            | None -> ValueNone
+
+    /// Why <paramref name="payload"/> is not an episode a mind of <paramref name="version"/> holds.
+    static member internal EpisodeProblem(version: uint32, payload: ReadOnlySpan<byte>) =
+        if payload.Length > 0 && MindRecord.formatFor MindRecord.Episode payload.[0] > version then
+            ValueSome $"an episode encoding (version %d{payload.[0]}) the mind's format %d{version} does not hold"
+        else EpisodeCodec.problem payload
+
     /// Records <paramref name="decision"/>, made at <paramref name="at"/>, and applies it to the
     /// episode table; returns its LSN. Not durable until a Commit covers it. Raises
     /// ArgumentException, appending nothing, when it names no episode of the mind, when an episode
     /// would replace itself or close a loop of replacements, or when a Touch amount is not finite
     /// and positive. A mind of format 1 is raised to format 2 (durably) first.
-    member _.Decide(decision: Decision, at: Instant) : uint64 =
+    member this.Decide(decision: Decision, at: Instant) : uint64 =
         match DecisionCodec.problem decision with
         | ValueSome reason -> raise (ArgumentException(reason, nameof decision))
         | ValueNone -> ()
@@ -136,9 +209,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                 if table.WouldLoop(target, by) then
                     raise (ArgumentException($"Replacing %d{target} by %d{by} would close a loop of replacements", nameof decision))
             | _ -> ()
-            if format < 2u then
-                MindFormat.write path 2u
-                format <- 2u
+            this.Require 2u
             let lsn = journal.Append(DecisionCodec.kindOf decision, ReadOnlySpan(payload, 0, DecisionCodec.Size))
             table.Apply(decision, at)
             lsn)
@@ -164,8 +235,9 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
 
     /// Writes the snapshot as of the durable LSN when it differs from the last one (writer lock held;
     /// the table's rows are then exactly the records through that LSN, nothing being pending).
-    member private _.WriteSnapshot() : uint64 =
+    member private this.WriteSnapshot() : uint64 =
             let applied = journal.DurableLsn
+            let started = Diagnostics.Stopwatch.GetTimestamp()
             if applied <> snapshotLsn then
                 let tieValue =
                     if applied = 0UL then 0UL
@@ -181,6 +253,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                         table.WriteSnapshot(stream, applied, tieValue)
                     File.Move(temporary, file, true)
                     snapshotLsn <- applied
+                    this.Event(EventKind.Snapshot, 0UL, Diagnostics.Stopwatch.GetElapsedTime started, int64 applied, int64 table.Count, 0L)
                 with
                 | :? IOException
                 | :? UnauthorizedAccessException -> try File.Delete temporary with _ -> ()
@@ -199,7 +272,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
             raise (InvalidDataException $"Record %d{lsn} of '%s{path}' is of no known kind (%d{kind})")
         if kind <> MindRecord.Episode then
             raise (ArgumentException($"Record %d{lsn} is not an episode", nameof lsn))
-        match EpisodeCodec.problem payload with
+        match Mind.EpisodeProblem(format, payload) with
         | ValueSome reason -> raise (InvalidDataException $"Episode %d{lsn} of '%s{path}' is damaged: %s{reason}")
         | ValueNone -> EpisodeCodec.decode lsn payload
 
@@ -232,16 +305,22 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                           raise (InvalidDataException $"Record %d{lsn} of '%s{path}' is of no known kind (%d{kind})")
                                       elif kind <> MindRecord.Episode then true
                                       else
-                                          match EpisodeCodec.problem payload with
+                                          match Mind.EpisodeProblem(format, payload) with
                                           | ValueSome reason -> raise (InvalidDataException $"Episode %d{lsn} of '%s{path}' is damaged: %s{reason}")
                                           | ValueNone -> visitor.Visit(EpisodeCodec.decode lsn payload) })
 
     /// Why record <paramref name="lsn"/> of <paramref name="kind"/> is not valid in a mind of
-    /// <paramref name="version"/> whose earlier episodes are <paramref name="episodes"/> (LSNs
-    /// below lsn), if it is not.
-    static member internal RecordProblem(version: uint32, lsn: uint64, kind: uint32, payload: ReadOnlySpan<byte>, episodes: uint64 -> bool) =
+    /// <paramref name="version"/> whose earlier episodes are <paramref name="episode"/> (LSNs below
+    /// lsn, with their speakers), if it is not.
+    static member internal RecordProblem(version: uint32, lsn: uint64, kind: uint32, payload: ReadOnlySpan<byte>, episode: uint64 -> Speaker voption) =
+        let episodes (e: uint64) = (episode e).IsSome
         if not (MindRecord.isKnown version kind) then ValueSome $"no record kind %d{kind} in format %d{version}"
-        elif kind = MindRecord.Episode then EpisodeCodec.problem payload
+        elif kind = MindRecord.Episode then Mind.EpisodeProblem(version, payload)
+        elif kind = MindRecord.Shown then
+            match ShownCodec.decode payload with
+            | Error reason -> ValueSome reason
+            | Ok shown when shown.Reply >= lsn -> ValueSome $"the reply %d{shown.Reply} does not precede the record"
+            | Ok shown -> Mind.ShownProblem(shown, episode)
         else
             match DecisionCodec.decode kind payload with
             | Error reason -> ValueSome reason
@@ -258,11 +337,12 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     /// (Journal.Verify) and that each record is a valid record of the mind's format (decisions name
     /// earlier episodes). Returns the first problem found. Its cost grows with the conversation: a
     /// host runs it as background work.
-    member _.Verify() : Result<unit, MindError> =
+    member this.Verify() : Result<unit, MindError> =
+        let started = Diagnostics.Stopwatch.GetTimestamp()
         let mutable failure = None
         // Valid episodes are rows of the table; replacements are followed in a map of their own,
         // built in journal order, to find the loops the table refused.
-        let isEpisode (e: uint64) = table.RowOf e >= 0
+        let isEpisode = Mind.SpeakerIn table
         let parents = Generic.Dictionary<uint64, uint64>()
         let loops (target: uint64) (by: uint64) =
             let mutable at = by
@@ -287,11 +367,15 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                 else parents.[target] <- by
                             | _ -> ()
                     failure.IsNone }
-        match journal.Verify check, failure with
-        | Error(JournalError.Corrupt(file, offset, reason)), _ -> Error(Corrupt(file, offset, reason))
-        | Error(JournalError.Unreadable(p, reason)), _ -> Error(Unavailable(p, reason))
-        | Ok(), Some e -> Error e
-        | Ok(), None -> Ok()
+        let result =
+            match journal.Verify check, failure with
+            | Error(JournalError.Corrupt(file, offset, reason)), _ -> Error(Corrupt(file, offset, reason))
+            | Error(JournalError.Unreadable(p, reason)), _ -> Error(Unavailable(p, reason))
+            | Ok(), Some e -> Error e
+            | Ok(), None -> Ok()
+        let firstProblem = match result with Error(InvalidRecord(lsn, _)) -> int64 lsn | _ -> 0L
+        this.Event(EventKind.Verified, 0UL, Diagnostics.Stopwatch.GetElapsedTime started, (if result.IsOk then 1L else 0L), firstProblem, 0L)
+        result
 
     /// The episode table of a journal: from the snapshot when it is intact, of this half-life, not
     /// ahead of the journal and tied to the record it was made at; then every later record applied.
@@ -328,10 +412,15 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                          replayed <- replayed + 1UL
                                          if not (MindRecord.isKnown version kind) then skipped.Add lsn
                                          elif kind = MindRecord.Episode then
-                                             if (EpisodeCodec.problem payload).IsSome then skipped.Add lsn
+                                             if (Mind.EpisodeProblem(version, payload)).IsSome then skipped.Add lsn
                                              else
                                                  let struct (said, speaker) = EpisodeCodec.decodeHeader payload
                                                  table.Add(lsn, said, speaker) |> ignore
+                                         elif kind = MindRecord.Shown then
+                                             // What turns showed changes no episode's state; one
+                                             // that names no episodes is left out of reads too.
+                                             if (Mind.RecordProblem(version, lsn, kind, payload, Mind.SpeakerIn table)).IsSome then
+                                                 skipped.Add lsn
                                          else
                                              // Decisions name earlier episodes: rows already added.
                                              let named (e: uint64) = e < lsn && table.RowOf e >= 0
@@ -353,6 +442,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     /// table cannot apply are left out of it (Skipped).
     static member Open(root: string, user: string, chat: string, ?options: MindOptions) : Result<Mind, MindError> =
         let options = defaultArg options MindOptions.Default
+        let openedAt = Diagnostics.Stopwatch.GetTimestamp()
         match MindNames.segment user, MindNames.segment chat with
         | Error reason, _ -> Error(InvalidName(user, reason))
         | _, Error reason -> Error(InvalidName(chat, reason))
@@ -403,7 +493,17 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                     (journal :> IDisposable).Dispose()
                                     Error e
                                 | Ok(struct (table, snapshot, replayed, skipped)) ->
-                                    Ok(new Mind(path, user, chat, claim, journal, table, version, snapshot, replayed, skipped))
+                                    let events =
+                                        try EventLog.Open(path, options.EventRing)
+                                        with _ ->
+                                            (journal :> IDisposable).Dispose()
+                                            reraise ()
+                                    let mind = new Mind(path, user, chat, claim, journal, table, events, version, snapshot, replayed, skipped)
+                                    try mind.Event(EventKind.Opened, 0UL, Diagnostics.Stopwatch.GetElapsedTime openedAt, int64 replayed, int64 skipped.Length, (if snapshot > 0UL then 1L else 0L))
+                                    with _ ->
+                                        (mind :> IDisposable).Dispose()
+                                        reraise ()
+                                    Ok mind
                     with
                     | :? IOException as ex -> Error(Unavailable(path, ex.Message))
                     | :? UnauthorizedAccessException as ex -> Error(Unavailable(path, ex.Message))
@@ -442,5 +542,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                 | :? InvalidDataException
                                 | :? ObjectDisposedException -> ())
                 finally
-                    try (journal :> IDisposable).Dispose()
+                    try
+                        try (events :> IDisposable).Dispose()
+                        finally (journal :> IDisposable).Dispose()
                     finally (claim :> IDisposable).Dispose()

@@ -10,6 +10,7 @@
 
   <ItemGroup>
     <Compile Include="../Shared/TestSupport.fs" Link="TestSupport.fs" />
+    <Compile Include="../Shared/ReferenceModel.fs" Link="ReferenceModel.fs" />
     <Compile Include="../Shared/GgufWriter.fs" Link="GgufWriter.fs" />
     <Compile Include="NameTests.fs" />
     <Compile Include="EpisodeTests.fs" />
@@ -17,6 +18,8 @@
     <Compile Include="EpisodeTableTests.fs" />
     <Compile Include="ModelFingerprintTests.fs" />
     <Compile Include="TokenViewTests.fs" />
+    <Compile Include="EventLogTests.fs" />
+    <Compile Include="ConversationTests.fs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -30,6 +33,7 @@
     <ProjectReference Include="../../src/Mind/Llama3.Mind/Llama3.Mind.fsproj" />
     <ProjectReference Include="../../src/Engine/Llama3.Storage/Llama3.Storage.fsproj" />
     <ProjectReference Include="../../src/Engine/Llama3.Core/Llama3.Core.fsproj" />
+    <ProjectReference Include="../../src/Engine/Llama3.Runtime/Llama3.Runtime.fsproj" />
   </ItemGroup>
 
 </Project>

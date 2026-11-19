@@ -306,32 +306,82 @@ let ``a snapshot is used only over the journal it was made from`` () =
         Directory.Delete(root, true)
         Directory.Delete(other, true)
 
+/// Version 1 episodes appended straight to a mind's journal, as earlier builds wrote them.
+let private forgeVersion1 (mindPath: string) (count: int) =
+    match Llama3.Storage.Journal.Open(Path.Combine(mindPath, Mind.JournalDirectory)) with
+    | Ok j ->
+        for i in 0 .. count - 1 do
+            let payload = EpisodeTests.encodeVersion1 Speaker.User (t0 + Duration.FromMinutes(float i)) "UTC" Offset.Zero $"antigo %d{i}"
+            j.Append(MindRecord.Episode, ReadOnlySpan payload) |> ignore
+        j.Commit() |> ignore
+        (j :> IDisposable).Dispose()
+    | Error e -> failwith $"%A{e}"
+
 [<Fact>]
-let ``a format 1 mind is raised to format 2 by its first decision, and closing never commits`` () =
+let ``older minds are raised by the first record they cannot hold, and closing never commits`` () =
     let root = tempRoot ()
     try
+        // A mind as a format 1 build left it: its marker, its version 1 episodes.
         let path =
             let m = openMind root
-            for i in 0 .. 3 do say m i |> ignore
-            m.Commit() |> ignore
             let p = m.Path
             close m
             p
         let format = Path.Combine(path, MindFormat.FileName)
         File.WriteAllBytes(format, MindFormat.encode 1u)
+        forgeVersion1 path 4
         let m = openMind root
         Assert.Equal(1u, m.Format)
+        Assert.Equal(4, m.Table.Count)
+        Assert.Equal(Ok(), m.Verify())
         m.Decide(Decision.Touch(2UL, 1.0f), t0) |> ignore
         Assert.Equal(2u, m.Format)
         Assert.Equal(Ok 2u, MindFormat.decode (ReadOnlySpan(File.ReadAllBytes format)))
+        m.Commit() |> ignore
+        // A version 2 episode needs format 3: raised before it is appended.
+        let v2 = m.Say(Speaker.Assistant, "novo", ZonedDateTime(t0 + day, DateTimeZone.Utc), "pensei")
+        Assert.Equal(3u, m.Format)
+        Assert.Equal(Ok 3u, MindFormat.decode (ReadOnlySpan(File.ReadAllBytes format)))
+        m.Commit() |> ignore
         // Pending when closed: neither committed nor in the snapshot.
         say m 4 |> ignore
         let pending = m.LastLsn
         close m
         let m = openMind root
         Assert.True(m.DurableLsn < pending)
-        Assert.Equal(4, m.Table.Count)
+        Assert.Equal(5, m.Table.Count)
+        Assert.Equal("antigo 3", (m.Episode 4UL).Text)
+        Assert.Equal(ValueSome "pensei", (m.Episode v2).Reasoning)
+        Assert.Equal(Ok(), m.Verify())
         close m
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``a version 2 episode in a mind whose marker says format 2 is invalid`` () =
+    let root = tempRoot ()
+    try
+        let path =
+            let m = openMind root
+            say m 0 |> ignore
+            m.Say(Speaker.User, "com marca\u00e7\u00e3o", ZonedDateTime(t0, DateTimeZone.Utc)) |> ignore
+            m.Commit() |> ignore
+            let p = m.Path
+            close m
+            p
+        // The marker lowered by hand: the episodes it holds are of a newer encoding.
+        File.WriteAllBytes(Path.Combine(path, MindFormat.FileName), MindFormat.encode 2u)
+        File.Delete(Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap"))
+        let m = openMind root
+        try
+            Assert.Equal(0, m.Table.Count)
+            Assert.Equal<uint64[]>([| 1UL; 2UL |], m.Skipped)
+            match m.Verify() with
+            | Error(InvalidRecord(1UL, _)) -> ()
+            | other -> failwith $"%A{other}"
+            Assert.ThrowsAny<InvalidDataException>(fun () -> m.Episode 1UL |> ignore) |> ignore
+        finally
+            close m
     finally
         Directory.Delete(root, true)
 
@@ -486,3 +536,44 @@ let ``closing a mind whose last record went bad still releases it`` () =
         | Error e -> failwith $"the claim leaked: %A{e}"
     finally
         Directory.Delete(root, true)
+
+[<Fact>]
+let ``recall queries select what direct calls select, and allocate the same`` () =
+    let table, rng = filled 50_000 17
+    for row in 0 .. table.Count - 1 do
+        let lsn = (table.State row).Lsn
+        if rng.Next 4 > 0 then table.Apply(Decision.Touch(lsn, float32 (rng.Next(1, 4))), t0.Plus(Duration.FromDays(float (rng.Next(0, 3)))))
+        if rng.Next 11 = 0 then table.Apply(Decision.Suppress lsn, t0)
+        if row > 0 && rng.Next 13 = 0 then table.Apply(Decision.Supersede((table.State(row - 1)).Lsn, lsn), t0)
+    let instantOf (seconds: int64) = Instant.FromUnixTimeSeconds seconds
+    let saids = Array.init table.Count (fun row -> (table.State row).SaidSeconds)
+    let start = Array.min saids
+    let span = Array.max saids - start
+    for _ in 0 .. 200 do
+        let k = rng.Next(0, 40)
+        let a = start + rng.NextInt64(-10L, span + 10L)
+        let b = start + rng.NextInt64(-10L, span + 10L)
+        let c = start + rng.NextInt64(-10L, span + 10L)
+        // Clauses in another order, repeated: exclusions add up, time clauses intersect.
+        let viaDsl =
+            recall table {
+                saidSince (instantOf a)
+                excluding EpisodeFlags.Suppressed
+                strongest k
+                saidUntil (instantOf b)
+                excluding EpisodeFlags.Superseded
+                saidBetween (instantOf (min a c)) (instantOf (max b c))
+            }
+        let direct = table.Strongest(k, EpisodeFlags.Suppressed ||| EpisodeFlags.Superseded, max a (min a c), min b (max b c))
+        Assert.Equal<int[]>(direct, viaDsl)
+    Assert.Equal<int[]>(table.Strongest(0, EpisodeFlags.None, Int64.MinValue, Int64.MaxValue), recall table { excluding EpisodeFlags.None })
+    // The query costs nothing beyond the call it makes.
+    let measure (f: unit -> int[]) =
+        f () |> ignore
+        let before = GC.GetAllocatedBytesForCurrentThread()
+        for _ in 1 .. 100 do f () |> ignore
+        GC.GetAllocatedBytesForCurrentThread() - before
+    let since = instantOf start
+    Assert.Equal(
+        measure (fun () -> table.Strongest(8, EpisodeFlags.Suppressed, start, Int64.MaxValue)),
+        measure (fun () -> recall table { strongest 8; excluding EpisodeFlags.Suppressed; saidSince since }))

@@ -1,0 +1,385 @@
+namespace Llama3.Mind
+
+open System
+open System.Collections.Generic
+open System.IO
+open System.Threading
+open NodaTime
+open Llama3
+open Llama3.Core
+open Llama3.Runtime
+open Llama3.Storage
+
+/// How a conversation talks to its model.
+type ConversationOptions =
+    { /// The system prompt every rendering starts with (None: the template's default).
+      SystemPrompt: string option
+      /// Passed to the chat template as enable_thinking.
+      EnableThinking: bool
+      /// The clock replies are dated by.
+      Clock: IClock }
+
+    static member Default = { SystemPrompt = None; EnableThinking = false; Clock = SystemClock.Instance }
+
+/// One turn to take: what the user said, when, on the user's clock, and how to reply.
+type TurnRequest =
+    { Text: string
+      Said: ZonedDateTime
+      Settings: GenerationSettings
+      /// Called with each generated token as it comes (None: nothing streamed).
+      OnToken: (GeneratedToken -> unit) option
+      Cancellation: CancellationToken }
+
+/// What a turn did.
+type TurnOutcome =
+    { /// The user's episode.
+      Turn: uint64
+      /// The reply's episode; 0 when the turn stopped before the whole prompt reached the model.
+      Reply: uint64
+      /// The Shown record; 0 without a reply.
+      Shown: uint64
+      Result: GenerationResult }
+
+/// A mind's conversation with a model. Every turn records the user's episode (durable before the
+/// model runs), renders the dialogue the model is shown with the chat template, feeds only the
+/// tokens the model's cache does not hold yet, records the reply as an assistant episode with its
+/// reasoning and markup, records what the turn showed (Shown) and commits. The conversation's cache
+/// is saved to <c>kv/&lt;model fingerprint&gt;.kvs</c> in the mind when it is closed and restored
+/// before its first turn, so a conversation reopened in another process continues token by token:
+/// the shown dialogue is rebuilt from the Shown records, renders the tokens the session holds, and
+/// only the new message is fed.
+///
+/// The dialogue shown is every episode of the mind that is not suppressed, in journal order:
+/// episodes said by others between two turns join it, suppressed ones leave it. Each turn costs a
+/// rendering of the whole shown dialogue (the template's) and a pass over it for suppressions;
+/// what a Shown record stores is the change since the previous one.
+///
+/// Not thread-safe: one turn at a time. The mind and the model stay owned by the caller.
+[<Sealed>]
+type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerprint, options: ConversationOptions, chat: ChatSession,
+                           shownLsns: List<uint64>, shownRows: List<int>, shownMessages: List<ChatMessage>,
+                           added0: List<uint64>, rebase0: bool, clock0: DateTime voption, seen0: uint64) =
+    /// Episodes joined since the last Shown record (increasing) and those that left it.
+    let added = added0
+    let removed = List<uint64>()
+    /// The next Shown record states the whole set (the chain read at opening was broken).
+    let mutable rebase = rebase0
+    let mutable clock = clock0
+    /// The highest LSN considered for showing; the shown lists hold every episode up to it that
+    /// is shown.
+    let mutable seen = seen0
+    let mutable restoreTried = false
+    let mutable closed = false
+
+    static let toMessage (e: Episode) =
+        let role = if e.Speaker = Speaker.User then User else Assistant
+        let ranges (r: struct (int * int)[]) = r |> Array.map (fun (struct (a, b)) -> a, b) |> List.ofArray
+        { ChatMessage.Create(role, e.Text) with
+            Reasoning = (match e.Reasoning with ValueSome r -> Some r | ValueNone -> None)
+            ContentMarkup = ranges e.TextMarkup
+            ReasoningMarkup = ranges e.ReasoningMarkup }
+
+    static let structRanges (r: (int * int) list) = r |> List.map (fun (a, b) -> struct (a, b)) |> Array.ofList
+
+    /// The session file of this mind for the model.
+    static member SessionPath(mind: Mind, fingerprint: Fingerprint) =
+        Path.Combine(mind.Path, "kv", fingerprint.ToString() + ".kvs")
+
+    member _.Mind = mind
+    member _.Model = model
+    /// LSNs of the episodes the next turn shows before its message (suppressions and episodes said
+    /// since the last turn are applied when it starts).
+    member _.Shown = shownLsns :> IReadOnlyList<uint64>
+    /// The tokens the model's cache holds for this conversation.
+    member _.CachedTokens = chat.Position
+
+    /// Brings the shown dialogue up to <paramref name="before"/> (exclusive): committed episodes
+    /// said since the last turn (also while it generated) join it at their place in journal order
+    /// unless suppressed; shown ones suppressed since leave it. One pass over the shown dialogue.
+    member private _.Refresh(before: uint64) =
+        let table = mind.Table
+        // Suppressed episodes leave: one compaction of the three lists, then a merge with added.
+        let left = List<uint64>()
+        let mutable write = 0
+        for read in 0 .. shownLsns.Count - 1 do
+            if (table.State shownRows.[read]).Flags.HasFlag EpisodeFlags.Suppressed then left.Add shownLsns.[read]
+            else
+                if write <> read then
+                    shownLsns.[write] <- shownLsns.[read]
+                    shownRows.[write] <- shownRows.[read]
+                    shownMessages.[write] <- shownMessages.[read]
+                write <- write + 1
+        if left.Count > 0 then
+            let gone = shownLsns.Count - write
+            shownLsns.RemoveRange(write, gone)
+            shownRows.RemoveRange(write, gone)
+            shownMessages.RemoveRange(write, gone)
+            // Both increasing: a leaving episode still pending in added just leaves it; the others
+            // are removed from what the last record showed.
+            let mutable j = 0
+            let mutable kept = 0
+            for i in 0 .. added.Count - 1 do
+                let a = added.[i]
+                while j < left.Count && left.[j] < a do
+                    removed.Add left.[j]
+                    j <- j + 1
+                if j < left.Count && left.[j] = a then j <- j + 1
+                else
+                    added.[kept] <- a
+                    kept <- kept + 1
+            while j < left.Count do
+                removed.Add left.[j]
+                j <- j + 1
+            added.RemoveRange(kept, added.Count - kept)
+        if seen + 1UL < before then
+            mind.Episodes(seen + 1UL, { new EpisodeVisitor() with
+                                         member _.Visit(e) =
+                                             if e.Lsn >= before then false
+                                             else
+                                                 let row = table.RowOf e.Lsn
+                                                 let at = shownLsns.BinarySearch e.Lsn
+                                                 if at < 0 && row >= 0 && not ((table.State row).Flags.HasFlag EpisodeFlags.Suppressed) then
+                                                     // Usually the end; an episode said while a turn
+                                                     // generated goes before that turn's reply.
+                                                     let at = ~~~at
+                                                     shownLsns.Insert(at, e.Lsn)
+                                                     shownRows.Insert(at, row)
+                                                     shownMessages.Insert(at, toMessage e)
+                                                     added.Insert(~~~(added.BinarySearch e.Lsn), e.Lsn)
+                                                 true })
+            seen <- before - 1UL
+
+    /// Takes a turn: see the type. Raises what the chat raises (ContextOverflowException when the
+    /// dialogue does not fit the context); the user's episode is recorded and durable whatever
+    /// happens after it.
+    member this.Turn(request: TurnRequest) : TurnOutcome =
+        if closed then raise (ObjectDisposedException "Conversation")
+        let began = Diagnostics.Stopwatch.GetTimestamp()
+        let turn = mind.Say(Speaker.User, request.Text, request.Said)
+        mind.Commit() |> ignore
+        mind.Event(EventKind.TurnBegan, turn, Diagnostics.Stopwatch.GetElapsedTime began, int64 turn, 0L, 0L)
+        this.Refresh turn
+        let turnClock =
+            match clock with
+            | ValueSome c -> c
+            | ValueNone ->
+                let c = request.Said.LocalDateTime.ToDateTimeUnspecified()
+                clock <- ValueSome c
+                c
+        let system = options.SystemPrompt |> Option.map (fun s -> ChatMessage.Create(System, s)) |> Option.toList
+        chat.Load(Seq.append system shownMessages, turnClock)
+        if not restoreTried then
+            restoreTried <- true
+            let started = Diagnostics.Stopwatch.GetTimestamp()
+            let path = Conversation.SessionPath(mind, fingerprint)
+            let struct (tokens, code) =
+                match chat.RestoreSession(path, fingerprint) with
+                | Ok n -> struct (n, 0L)
+                | Error(Damaged _) -> struct (0, 1L)
+                | Error(Foreign _) -> struct (0, 2L)
+                | Error(TooLong _) -> struct (0, 3L)
+                | Error(Missing _) -> struct (0, 4L)
+            mind.Event(EventKind.Restored, turn, Diagnostics.Stopwatch.GetElapsedTime started, int64 tokens, code, 0L)
+        mind.Event(EventKind.Shown, turn, Diagnostics.Stopwatch.GetElapsedTime began, int64 shownLsns.Count, int64 chat.Position, 0L)
+        let before = chat.Messages.Count
+        let mutable first = true
+        let onToken (t: GeneratedToken) =
+            if first then
+                first <- false
+                mind.Event(EventKind.FirstToken, turn, Diagnostics.Stopwatch.GetElapsedTime began, int64 t.Position, 0L, 0L)
+            match request.OnToken with
+            | Some f -> f t
+            | None -> ()
+        let result = chat.Send(request.Text, request.Settings, onToken, request.Cancellation)
+        let struct (reply, shown) =
+            if chat.Messages.Count = before + 2 then
+                let user = chat.Messages.[before]
+                let answer = chat.Messages.[before + 1]
+                let said = options.Clock.GetCurrentInstant().InZone request.Said.Zone
+                let reply =
+                    mind.Say(Speaker.Assistant, answer.Content, said,
+                             ?reasoning = answer.Reasoning,
+                             textMarkup = structRanges answer.ContentMarkup,
+                             reasoningMarkup = structRanges answer.ReasoningMarkup)
+                removed.Sort()
+                let shown =
+                    mind.RecordShown
+                        { Turn = turn
+                          Reply = reply
+                          Clock = turnClock
+                          Rebase = rebase
+                          Added = added.ToArray()
+                          Removed = (if rebase then Array.Empty() else removed.ToArray()) }
+                rebase <- false
+                added.Clear()
+                removed.Clear()
+                // The turn and its reply join what the next turn shows, as the chat rendered them.
+                for lsn, message in [ turn, user; reply, answer ] do
+                    shownLsns.Add lsn
+                    shownRows.Add(mind.Table.RowOf lsn)
+                    shownMessages.Add message
+                    added.Add lsn
+                // Episodes said while the turn generated (between it and the reply) join at the
+                // next turn.
+                seen <- turn
+                struct (reply, shown)
+            else struct (0UL, 0UL)
+        let durable = mind.Commit()
+        mind.Event(EventKind.Ended, turn, Diagnostics.Stopwatch.GetElapsedTime began, int64 result.GeneratedTokens, int64 result.PromptTokensFed, int64 reply)
+        mind.Event(EventKind.Committed, turn, TimeSpan.Zero, int64 durable, 0L, 0L)
+        { Turn = turn; Reply = reply; Shown = shown; Result = result }
+
+    /// Saves the conversation's cache to its session file (when the cache still holds it: another
+    /// generation on the model since the last turn leaves the previous file). Returns the tokens
+    /// saved, 0 when nothing was saved.
+    member _.SaveSession() =
+        if closed then raise (ObjectDisposedException "Conversation")
+        // The session lives in the mind's directory: only while the mind holds its claim.
+        if mind.IsClosed then raise (ObjectDisposedException "Mind")
+        let started = Diagnostics.Stopwatch.GetTimestamp()
+        if chat.Position = 0 || not chat.HoldsCache then 0
+        else
+            let path = Conversation.SessionPath(mind, fingerprint)
+            Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+            let n = chat.SaveSession(path, fingerprint)
+            mind.Event(EventKind.SessionSaved, 0UL, Diagnostics.Stopwatch.GetElapsedTime started, int64 n, 0L, 0L)
+            n
+
+    /// Opens the conversation of <paramref name="mind"/> with <paramref name="model"/>, whose
+    /// content fingerprint is <paramref name="fingerprint"/>: the shown dialogue is rebuilt from the
+    /// mind's Shown records (one pass over the journal). Records the mind skips are left out.
+    static member Open(mind: Mind, model: Llama3Model, fingerprint: Fingerprint, ?options: ConversationOptions) =
+        let options = defaultArg options ConversationOptions.Default
+        let table = mind.Table
+        let speaker = Mind.SpeakerIn table
+        let format = mind.Format
+        let episodes = Dictionary<uint64, Episode>()
+        let shownSet = SortedSet<uint64>()
+        let mutable last = ValueNone
+        // A Shown record that is not valid breaks the chain of changes until the next rebase.
+        let mutable broken = false
+        mind.Records(1UL, { new RecordVisitor() with
+                              member _.Visit(lsn, kind, payload) =
+                                  if kind = MindRecord.Episode then
+                                      if MindRecord.isKnown format kind && (Mind.EpisodeProblem(format, payload)).IsNone then
+                                          episodes.[lsn] <- EpisodeCodec.decode lsn payload
+                                  elif kind = MindRecord.Shown then
+                                      match ShownCodec.decode payload with
+                                      | Ok shown when (Mind.RecordProblem(format, lsn, kind, payload, speaker)).IsNone ->
+                                          if shown.Rebase then
+                                              shownSet.Clear()
+                                              broken <- false
+                                          for e in shown.Removed do shownSet.Remove e |> ignore
+                                          for e in shown.Added do shownSet.Add e |> ignore
+                                          last <- ValueSome shown
+                                      | _ -> broken <- true
+                                  true })
+        let shownLsns = List<uint64>()
+        let shownRows = List<int>()
+        let shownMessages = List<ChatMessage>()
+        let added = List<uint64>()
+        let struct (clock, seen) =
+            match last with
+            | ValueSome shown when not broken ->
+                // What the last turn showed, then its message and reply: the cache's dialogue. An
+                // LSN that names no readable episode is left out (the mind skips it too).
+                for lsn in Seq.append shownSet [ shown.Turn; shown.Reply ] do
+                    match episodes.TryGetValue lsn with
+                    | true, e ->
+                        shownLsns.Add lsn
+                        shownRows.Add(table.RowOf lsn)
+                        shownMessages.Add(toMessage e)
+                    | _ -> ()
+                added.Add shown.Turn
+                added.Add shown.Reply
+                struct (ValueSome shown.Clock, shown.Turn)
+            | ValueSome shown -> struct (ValueSome shown.Clock, 0UL)
+            | ValueNone -> struct (ValueNone, 0UL)
+        // The system prompt is part of every rendering (Load), not of the chat.
+        let chat = model.CreateChat(enableThinking = options.EnableThinking)
+        new Conversation(mind, model, fingerprint, options, chat, shownLsns, shownRows, shownMessages, added, broken, clock, seen)
+
+    interface IDisposable with
+        /// Saves the session, then closes the chat.
+        member this.Dispose() =
+            if not closed then
+                try if not mind.IsClosed then this.SaveSession() |> ignore
+                finally
+                    closed <- true
+                    (chat :> IDisposable).Dispose()
+
+/// A turn being written by clauses: a struct, so clauses copy it on the stack; the settings are
+/// composed once, when the turn is built.
+[<Struct; NoComparison; NoEquality>]
+type TurnDraft =
+    { Text: string
+      Said: ZonedDateTime
+      /// The settings the refinements apply to.
+      Base: GenerationSettings
+      MaxNewTokens: int voption
+      Sampling: SamplingSettings voption
+      OnToken: (GeneratedToken -> unit) option
+      Cancellation: CancellationToken }
+
+/// The <c>turn</c> computation expression: a TurnRequest written as clauses.
+///
+/// <code>conversation.Turn(turn { says "hello" said; maxTokens 64; sampling SamplingSettings.Greedy })</code>
+///
+/// Only custom operations: a turn desugars into direct calls of the inline members below (no
+/// closures) over a struct draft, and Run allocates the request and at most one settings record,
+/// no more than building them by hand. Run refuses a turn that says nothing.
+[<Struct>]
+type TurnBuilder =
+    member inline _.Yield(()) =
+        { Text = null
+          Said = Unchecked.defaultof<ZonedDateTime>
+          Base = GenerationSettings.Default
+          MaxNewTokens = ValueNone
+          Sampling = ValueNone
+          OnToken = None
+          Cancellation = CancellationToken.None }
+
+    /// The user says <paramref name="text"/> at <paramref name="said"/>, on the user's clock.
+    [<CustomOperation("says")>]
+    member inline _.Says(d: TurnDraft, text: string, said: ZonedDateTime) = { d with Text = text; Said = said }
+
+    /// The generation settings, whole (refinements before this clause are dropped).
+    [<CustomOperation("settings")>]
+    member inline _.WithSettings(d: TurnDraft, settings: GenerationSettings) =
+        { d with Base = settings; MaxNewTokens = ValueNone; Sampling = ValueNone }
+
+    /// At most <paramref name="n"/> new tokens.
+    [<CustomOperation("maxTokens")>]
+    member inline _.MaxTokens(d: TurnDraft, n: int) = { d with MaxNewTokens = ValueSome n }
+
+    /// How tokens are sampled.
+    [<CustomOperation("sampling")>]
+    member inline _.Sampling(d: TurnDraft, sampling: SamplingSettings) = { d with Sampling = ValueSome sampling }
+
+    /// Each generated token is handed to <paramref name="onToken"/> as it comes.
+    [<CustomOperation("streaming")>]
+    member inline _.Streaming(d: TurnDraft, onToken: GeneratedToken -> unit) = { d with OnToken = Some onToken }
+
+    /// The turn stops when <paramref name="token"/> is cancelled.
+    [<CustomOperation("cancelledBy")>]
+    member inline _.CancelledBy(d: TurnDraft, token: CancellationToken) = { d with Cancellation = token }
+
+    member _.Run(d: TurnDraft) : TurnRequest =
+        if isNull d.Text then invalidArg "says" "A turn says something: the says clause is missing"
+        let settings =
+            match d.MaxNewTokens, d.Sampling with
+            | ValueNone, ValueNone -> d.Base
+            | ValueSome n, ValueNone -> { d.Base with MaxNewTokens = n }
+            | ValueNone, ValueSome s -> { d.Base with Sampling = s }
+            | ValueSome n, ValueSome s -> { d.Base with MaxNewTokens = n; Sampling = s }
+        { Text = d.Text
+          Said = d.Said
+          Settings = settings
+          OnToken = d.OnToken
+          Cancellation = d.Cancellation }
+
+/// The turn syntax.
+[<AutoOpen>]
+module TurnSyntax =
+    /// <c>turn { clauses }</c>: a TurnRequest.
+    let turn = TurnBuilder()

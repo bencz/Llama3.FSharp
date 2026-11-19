@@ -78,6 +78,7 @@ type TokenView private (directory: string, key: Fingerprint, mind: Mind, tokeniz
     member _.CatchUp() : uint64 =
         lock catchUpLock (fun () ->
             if closed then raise (ObjectDisposedException "TokenView")
+            let started = Diagnostics.Stopwatch.GetTimestamp()
             let target = mind.DurableLsn
             let first = journal.DurableLsn + 1UL
             if first <= target then
@@ -117,6 +118,7 @@ type TokenView private (directory: string, key: Fingerprint, mind: Mind, tokeniz
                     | Ok j -> Volatile.Write(&journal, j)
                     | Error e -> raise (IOException($"The token view in '%s{directory}' cannot be reopened: %A{e}", failure))
                     reraise ()
+            mind.Event(EventKind.CaughtUp, 0UL, Diagnostics.Stopwatch.GetElapsedTime started, int64 journal.DurableLsn, int64 (journal.DurableLsn + 1UL - first), 0L)
             journal.DurableLsn)
 
     /// The token ids of episode <paramref name="lsn"/>: from the view when it covers it and its

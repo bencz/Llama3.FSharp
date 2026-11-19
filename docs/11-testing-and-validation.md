@@ -12,7 +12,7 @@
 | `tests/CudaTests` | every GPU kernel against float64 or CPU references |
 | `tests/KvTests` | `Llama3.Kv`: unit tests and model-based random tests against a simulated device |
 | `tests/StorageTests` | `Llama3.Storage`: the journal (round trips, crashes, corruption, concurrency) and the file helpers |
-| `tests/MindTests` | `Llama3.Mind`: names, the episode codec, minds on disk, decisions and the episode table, model fingerprints, token views |
+| `tests/MindTests` | `Llama3.Mind`: names, the episode and Shown codecs, minds on disk, decisions, the episode table and recall, model fingerprints, token views, events, the conversation |
 | `tests/NumericalParityTests` | end to end against `llama3.cu`'s golden output, the NumPy reference and the float64 reference model; every placement |
 | `tests/Shared` | linked into the projects (not referenced): `TestSupport`, `ReferenceModel`, `GgufWriter` |
 
@@ -157,8 +157,15 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   distinct segments that stay inside the root. Episodes round-trip exactly for texts of every script
   (surrogate pairs, combining marks, NUL, controls, right-to-left), instants to the nanosecond
   across NodaTime's whole range and zones with odd offsets, and a reading whose local time leaves
-  the range is refused; every malformed payload (each field out of range, cut, invalid or overlong
-  UTF-8, an encoded surrogate) is refused. A conversation over five years and three zones, across a
+  the range is refused; every malformed payload (each field out of range, cut, grown, invalid or
+  overlong UTF-8, an encoded surrogate, sizes that do not add up) is refused, in encoding version 2
+  and in version 1, whose payloads still read as the same episodes. Reasoning and markup round-trip
+  for texts of every script; markup that does not fit its text (empty, reversed, overlapping, past
+  the end, reasoning markup without reasoning) is refused before encoding and when decoding. Shown
+  records round-trip (empty lists, the extremes of LSNs and clock, thousands of LSNs, a rebase); each invalid
+  field is refused before encoding and, written past that check, when decoding, as are cuts,
+  growth, reserved bytes, an unknown flag, a rebase that removes, negative and moved counts and
+  clocks out of range. A conversation over five years and three zones, across a
   daylight-saving change, reopens with every episode dated on the speaker's clock; a turn whose
   commit did not return vanishes whole; a mind has one owner (in this process and in another one)
   while other minds of the same user or chat name stay independent; hostile names stay inside the
@@ -167,7 +174,9 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   marker of a newer version, of version 0, damaged, cut, empty, with reserved bytes set or missing
   next to a journal refuses the open with every file unchanged and the claim released; records
   intact on disk but invalid for the format (unknown kind, another episode version, bad text, empty)
-  are found by `Verify` at their LSN and by reads, while the episodes around them still read; a
+  are found by `Verify` at their LSN and by reads, while the episodes around them still read, and
+  Shown records naming no reply, naming themselves or cut are found by `Verify`, skipped at opening
+  and passed over by reads of episodes; a
   conversation of 20000 episodes in more than 20 segments opens through the indexes, reading only
   its last segment; every state a crash can leave while a mind is created (its directory and lock
   only, the marker with its temporary file left, the marker without a journal, an empty journal)
@@ -224,10 +233,39 @@ names no record falls back to replaying everything; k far beyond the rows is ser
 invalid decisions appending nothing, keeps its table across reopenings (from the snapshot with
 nothing replayed, from an older snapshot replaying the tail, from no snapshot replaying everything,
 all to the same state), uses a snapshot only over the journal it was made from (another text, or a
-journal behind it), raises a format 1 mind to format 2 at its first decision, never commits when it
-closes, skips at opening the records the table cannot apply (a decision about no episode, a
+journal behind it), raises a format 1 mind of version 1 episodes to format 2 at its first decision
+and to format 3 at its first episode (the old and new episodes both read and verify), finds a
+version 2 episode under a marker of format 2 invalid (skipped, reported by Verify, refused by
+reads), never commits when it closes, skips at opening the records the table cannot apply (a decision about no episode, a
 replacement closing a loop) while Verify reports the first of them, and is released when it closes
-even if its last record went bad.
+even if its last record went bad. Recall queries written as clauses (in any order, repeated,
+intersecting intervals) select what direct calls select over 50000 rows under random filters, and
+allocate the same.
+- **Events:** events round-trip through the file and the RAM ring (reopened with another ring
+  size); a torn tail is cut at the last intact record whether it was cut inside a record, grown with
+  garbage, zeroed at the end or flipped in its last record, and appends continue right after it; a
+  header torn while the log was created is begun again; a damaged record in the middle is skipped
+  by reads and left out of the ring; a file that is not an event log (text, a short file, zeros) is
+  never written and the log stays in RAM, as does a log over a device that is always full and one
+  recorded after it closed, nothing raised; ranges read what the whole read gives (across chunk
+  boundaries, past the end) and another reader sees each record as soon as it is recorded; eight
+  concurrent writers leave every record whole and each writer's order.
+- **Conversation:** a conversation of five turns closed after one to four turns and reopened (a
+  new mind instance, a new model of block size 16 or 4), with and without reasoning, gives the
+  uninterrupted conversation's replies and episodes and feeds each turn exactly what it fed
+  uninterrupted (only the new message), its restore event saying so; without its session or with a
+  damaged one it still gives the same replies, feeding the whole dialogue once; episodes said by
+  others join the shown dialogue and a suppressed reply leaves it across a reopening, the next reply
+  being the one a chat gives after exactly that dialogue and the Shown record holding just the
+  change, and a reply suppressed while still pending in the change is in neither list of the next
+  record; an episode said while a turn generates joins the dialogue before that turn's reply, live
+  and reopened, the next reply being a chat's after exactly that dialogue; a Shown record intact on
+  disk but invalid in the middle of the chain makes the reopened conversation assume nothing shown,
+  and the next turn writes a rebase with the whole dialogue that the next opening reproduces; replies keep reasoning and markup as the chat rendered them (both exercised); a turn
+  cancelled before its prompt reached the model keeps the user's episode, durable, shown at the
+  next turn; a turn records its events in order and they read back from the file after reopening;
+  turns written as clauses build the request a record builds, drive a conversation, refuse a turn
+  without `says`, and allocate what building the records by hand allocates.
 - **Model fingerprint cache and views:** a model's fingerprint is computed once (a forged cached
   value proves the files are not read again), kept for a file rewritten with the same size and time
   (documented), and recomputed for another time, size, order or path; files changed since loading
@@ -278,8 +316,12 @@ in the view key, the modification time in the fingerprint cache, the drop of a f
 pending records, the cache-miss rule of damaged view records, the closed state of views, the
 unknown-kind rule of catch-ups and the versions in the view key; the SIMD filters of the top-k scan,
 the log-sum-exp of deposits, the loop check of replacements, the snapshot's tie to its journal, the
-rule that a snapshot's rows name a record, the loop check of loaded snapshots and of Verify, and the
-no-commit rule of closing; the pinned definition covers the chat-template rule and the file framing
+rule that a snapshot's rows name a record, the loop check of loaded snapshots and of Verify, the
+no-commit rule of closing, the tie of episode encoding version 2 to format 3, the disjointness check
+of Shown records, the cut of a torn event tail, and in the conversation the restore before the
+first turn, the reply in the reopened dialogue, the turn and reply in the next Shown change, the
+removal of suppressed episodes (also pending ones), the scan of episodes said during a turn, the
+rebase of a broken chain, and the unbuffered writes of the event log; the pinned definition covers the chat-template rule and the file framing
 of fingerprints. A test added for an invariant names it.
 
 ## 6. ARM64

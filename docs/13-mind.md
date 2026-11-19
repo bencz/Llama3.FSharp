@@ -1,9 +1,10 @@
 # The mind on disk
 
 > Block on a conversation's mind as stored state: user and chat names as directory segments, the
-> mind's directory and its claim, the mind's journal of episodes dated when they were said and of
-> the decisions made about them, the episode table and its snapshot, the cache of model
-> fingerprints and the views derived per model.
+> mind's directory and its claim, the mind's journal of episodes dated when they were said, of the
+> decisions made about them and of what each turn showed the model, the episode table, its snapshot
+> and the recall query, the cache of model fingerprints, the views derived per model, the mind's
+> events, and the conversation of a mind with a model.
 > Code: `src/Mind/Llama3.Mind`.
 
 ## 1. Layout (`Layout/MindNames.fs`, `Mind.fs`)
@@ -33,26 +34,32 @@ Inside a mind:
 | `journal/` | the mind's journal (block 12): the one truth of the mind, episodes and decisions |
 | `snap/episodes.snap` | a snapshot of the episode table (section 6), a cache |
 | `views/` | views derived from the journal, one directory per model-dependent key (section 4) |
+| `kv/<model fingerprint>.kvs` | the conversation's KV session for one model (section 8, block 08), a cache |
+| `events.bin` | the mind's events (section 9), telemetry |
 
 The format marker is 32 bytes (magic `LLMIND01`, version u32, 16 reserved zero bytes, CRC-32 of
 bytes 0..27 at 28). It is written atomically and durably before the journal exists; a build that
 writes records an older build cannot read raises it before writing them. This build reads versions
-1 and 2 and writes version 2. Version 1 holds episodes (record kind 1); version 2 adds decisions
-(kinds 2 Touch, 3 Suppress, 4 Supersede). A mind is created at version 2; a mind of version 1 is
-raised to 2 before its first decision is written.
+1 to 3 and writes version 3. Version 1 holds episodes of encoding version 1 (record kind 1); version
+2 adds decisions (kinds 2 Touch, 3 Suppress, 4 Supersede); version 3 adds episodes of encoding
+version 2 (reasoning and markup) and Shown records (kind 5, section 7). A mind is created at
+version 3; an older mind is raised before the first record it cannot hold is written (to 2 by a
+decision, to 3 by an episode, since every episode is now written in encoding version 2, or a Shown
+record).
 
 ## 2. The mind (`Mind.fs`)
 
 | Member | Meaning |
 |---|---|
 | `Mind.Open(root, user, chat, options)` | claims and opens the mind, creating it when missing; `Error` with `InvalidName`, `Busy` (another owner has it), `Unavailable`, `Corrupt` (its files are damaged on disk) or `NewerFormat`. `MindOptions`: the journal's options and the pheromone's half-life (14 days by default) |
-| `Say(speaker, text, said)` | buffers an episode, adds it to the episode table and returns its LSN; nothing is durable yet |
+| `Say(speaker, text, said, ?reasoning, ?textMarkup, ?reasoningMarkup)` | buffers an episode (with the reasoning that preceded it and the character ranges written as control tokens, when there are), adds it to the episode table and returns its LSN; nothing is durable yet |
 | `Decide(decision, at)` | buffers a decision made at `at` (section 6), applies it to the table and returns its LSN; `ArgumentException`, appending nothing, when it names no episode, an episode would replace itself or close a loop of replacements, or a Touch amount is not finite and positive |
 | `Commit()` | makes everything said so far durable at once: one group commit per turn |
 | `Episode(lsn)`, `Episodes(fromLsn, visitor)` | committed episodes, one or in order |
 | `Verify()` | reads and verifies every committed record in one pass (checksums and lengths, and that each is a valid record of the format); the first problem as `Corrupt` or `InvalidRecord` |
 | `Table` | the episode table (section 6), readable from any thread |
 | `Snapshot()`, `SnapshotDue` | commits and writes the table's snapshot; whether the records since the last one are at least as many as the table's rows (and at least 65536), so snapshots taken when due cost O(1) per record |
+| `Events` | the mind's event log (section 9) |
 | `Path`, `User`, `Chat`, `LastLsn`, `DurableLsn`, `Recovery`, `Format`, `Replayed`, `Skipped` | identity, journal state, what opening read, the format on disk, the records applied to the table at opening and those it left out |
 
 Opening removes temporary files a crash left, checks the format marker, opens the journal (whose
@@ -64,9 +71,10 @@ nothing is changed and the claim is released. Records are verified when they are
 episode, or a record of no kind of the format, raises `InvalidDataException` from `Episode` and
 `Episodes` and is never returned. A record after the snapshot that the table cannot apply at opening
 (not a valid record of the format, a decision naming no earlier episode, a replacement closing a
-loop) is left out of it and listed in `Skipped`. `Verify` reads everything, also checking that each
-decision names earlier episodes and that no replacement closes a loop, and is run by a host as
-background work. A turn is durable whole or not at all: the episodes of a turn whose commit did not
+loop, a Shown record whose turn, reply or episodes are not earlier episodes of the right speakers)
+is left out of it and listed in `Skipped`. `Verify` reads everything, also checking that each
+decision and Shown record names earlier episodes and that no replacement closes a loop, and is run
+by a host as background work. A turn is durable whole or not at all: the episodes of a turn whose commit did not
 return are cut on the next open (block 12). Closing writes the table's snapshot when nothing is
 pending, and never commits. `Say` and `Decide` append and apply under one lock, so the table's rows
 follow the journal; every member may be called from any thread.
@@ -84,31 +92,43 @@ a mind is derived from.
 | `ZoneId` | the speaker's zone: a tzdb id or a fixed-offset id |
 | `Offset` | the UTC offset the speaker's clock showed then, kept as it was: a later tzdb that redraws the zone's history does not move it |
 | `Text` | the text, exactly |
+| `Reasoning` | the reasoning that preceded a reply (models that reason), when there was one |
+| `TextMarkup`, `ReasoningMarkup` | character ranges `[start, end)` of the text and of the reasoning that the model wrote as control or user-defined tokens: they render as those tokens again, the rest is data |
 | `Local` | the local date and time the speaker saw (`Said` at `Offset`) |
 
 `Say` takes the time as a NodaTime `ZonedDateTime`, so the reading always comes from a valid
-clock. It refuses (with `ArgumentException`, appending nothing) text that is not well-formed
-Unicode and zone ids that are not printable ASCII (spaces included: Windows ids hold them).
+clock. It refuses (with `ArgumentException`, appending nothing) text or reasoning that is not
+well-formed Unicode, markup ranges that are not increasing, disjoint, non-empty and inside their
+text, and zone ids that are not printable ASCII (spaces included: Windows ids hold them).
 
 ### Record format
 
-Journal record kind 1 (`MindRecord.Episode`), little endian:
+Journal record kind 1 (`MindRecord.Episode`), little endian. Encoding version 2 (written):
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 1 | version (1) |
+| 0 | 1 | version (2) |
 | 1 | 1 | speaker (1 user, 2 assistant) |
 | 2 | 2 | zone id length in bytes |
 | 4 | 4 | UTC offset in seconds (within +-18 h) |
 | 8 | 8 | Unix seconds of the instant (floored) |
 | 16 | 4 | nanoseconds within that second |
-| 20 | n | zone id (printable ASCII, 0x20 to 0x7E) |
-| 20+n | rest | text (UTF-8) |
+| 20 | 4 | text length in bytes |
+| 24 | 4 | reasoning length in bytes + 1 (0: no reasoning) |
+| 28 | 2 | text markup ranges |
+| 30 | 2 | reasoning markup ranges |
+| 32 | n | zone id (printable ASCII, 0x20 to 0x7E) |
+| 32+n | | text (UTF-8), reasoning (UTF-8), then each range as two u32 (start, end), the text's first |
+
+Encoding version 1 (read): bytes 0 to 19 as above with version 1, then the zone id and the text
+(UTF-8) to the end of the payload; no reasoning, no markup.
 
 Decoding accepts exactly what encoding produces from a valid clock reading: every field is
-range-checked (the instant, and the local time it shows at the offset, within NodaTime's range) and
-the text must be well-formed UTF-8, so a damaged payload is refused, never misread. Format 1 holds
-episode version 1 only: a newer episode version comes with a newer format marker.
+range-checked (the instant, and the local time it shows at the offset, within NodaTime's range),
+texts must be well-formed UTF-8, the sizes must add up to the payload and markup ranges must be
+valid over their text (in UTF-16 characters), so a damaged payload is refused, never misread. A
+mind holds encoding version 2 only from format 3 on: in an older format such an episode is an
+invalid record.
 
 ## 4. Views (`Views/TokenView.fs`)
 
@@ -157,7 +177,7 @@ fingerprint, and CRC-32 of everything before. A cache file that is missing, dama
 other files is recomputed; one that cannot be written is not an error. Nothing is cached when the
 files change while they are read.
 
-## 6. Decisions and the episode table (`Episodes/Decision.fs`, `Episodes/EpisodeTable.fs`)
+## 6. Decisions, the episode table and recall (`Episodes/Decision.fs`, `Episodes/EpisodeTable.fs`, `Episodes/Recall.fs`)
 
 A decision is something the mind decides about an episode after it was said; episodes are never
 rewritten. Each is a journal record, dated when it was made:
@@ -192,6 +212,14 @@ millennia. The relative error of a strength is about `|t - origin| / H * 2^-52`.
 the pheromone, flags and said columns with `Vector<T>`, lanes that pass every filter and beat the
 current k-th checked by a k-heap, O(n log k).
 
+A query can be written as clauses of the `recall` computation expression, run over a table:
+`recall mind.Table { strongest 6; excluding EpisodeFlags.Suppressed; saidBetween a b }` gives the
+rows `Strongest` gives. Clauses compose in any order: `strongest k` sets the count (0 when absent),
+`excluding` adds flags, and `saidBetween`, `saidSince` and `saidUntil` narrow the interval (to the
+second, the table's unit). The builder has only custom operations over a struct `RecallQuery`, so a
+query desugars into direct calls of inline members: it allocates and costs what the direct call
+does.
+
 The snapshot `snap/episodes.snap` is a 64-byte header (magic `LLEPTAB1`, version, rows, the LSN of
 the last record applied, a hash tying it to that record, the half-life, CRC-32 of the data, CRC-32
 of the header) and the five columns whole. It is a cache, written to a temporary file and renamed.
@@ -199,3 +227,123 @@ It is used only when both checksums hold, its half-life is the mind's, it is not
 journal, the record it was made at hashes to its tie (rows always name such a record), and its rows
 are well formed (LSNs increasing, known flags, parents among the episodes, no loop of replacements,
 checked in one walk per chain); otherwise the table is built from every record.
+
+## 7. What turns showed (`Episodes/Shown.fs`)
+
+A `Shown` record (kind 5, format 3) says what a turn showed the model: the episodes rendered before
+the turn's user episode, as a change to what the previous Shown record in the journal showed
+(nothing before the first) or, for a rebase, whole, and the clock the chat template read. A rebase
+restarts the chain: records before it, an invalid one included, no longer count. After the turn the model's cache
+holds exactly the rendering of the shown episodes, the user episode and the reply, so a
+conversation reopened from the last record renders the same tokens. Storing the change keeps a
+record's size independent of the conversation's length.
+
+| Field | Meaning |
+|---|---|
+| `Turn` | the turn's user episode |
+| `Reply` | the reply (an assistant episode after the turn) |
+| `Clock` | the local time the template's clock reported (`DateTime` ticks) |
+| `Rebase` | `Added` is the whole set shown and `Removed` is empty |
+| `Added` | episodes shown that the previous record did not show, increasing |
+| `Removed` | episodes the previous record showed that this one does not, increasing |
+
+Record format, little endian: version (1), flags (1: rebase), 6 zero bytes, turn at 8, reply at 16, clock ticks at 24,
+added count (i32) at 32, removed count at 36, 8 zero bytes, then the added LSNs and the removed
+LSNs (u64 each) from 48. Decoding accepts exactly what encoding produces: lists strictly increasing
+and disjoint, every LSN above 0 and below the turn, the reply after the turn, nothing removed by a
+rebase, the clock within
+`DateTime`'s range, sizes adding up to the payload. That the turn is a user episode, the reply an
+assistant episode before the record and every listed LSN an episode is the mind's check (section 2).
+
+## 8. The conversation (`Dialogue/Conversation.fs`)
+
+`Conversation.Open(mind, model, fingerprint, options)` binds a mind to a model (`Llama3Model`, block
+08) whose content fingerprint is `fingerprint` (section 5). Opening rebuilds the dialogue the next
+turn shows from the Shown records (one pass over the journal): the episodes the last record showed,
+then its turn and reply (an LSN that names no readable episode is left out). When a Shown record
+after the last rebase is invalid, the chain cannot be trusted: nothing is taken as shown, the next
+turn shows the whole dialogue and its record is a rebase. `ConversationOptions`: the system prompt every rendering starts with,
+`EnableThinking`, and the clock replies are dated by.
+
+`Turn(request)` takes one turn (`TurnRequest`: the text, when it was said on the user's clock, the
+generation settings, an optional token callback and a cancellation token):
+
+1. the user's episode is recorded and committed: it is durable before the model runs, whatever
+   happens after;
+2. the shown dialogue is brought up to date: committed episodes said since the last turn by other
+   parts of the system (also while the last turn generated: they go before its reply) join it at
+   their place in journal order unless suppressed, and shown episodes suppressed since leave it.
+   The dialogue shown is every episode that is not suppressed, in journal order;
+3. the dialogue is loaded into the chat (`ChatSession.Load`) with the template clock: the first
+   turn's local time on the user's clock, kept for the whole conversation and carried by every
+   Shown record;
+4. before the first turn after opening, the cache is restored from the session file
+   `kv/<fingerprint>.kvs` (block 08); a missing, damaged or foreign file only means the dialogue is
+   fed whole;
+5. the chat sends the message, feeding only the tokens the cache does not hold;
+6. when the whole prompt reached the model, the reply is recorded as an assistant episode (with its
+   reasoning and markup as the chat rendered them, dated by the clock in the user's zone) and a
+   Shown record with the change since the previous one, and the turn and reply join the shown
+   dialogue; a turn that stopped before (cancellation, a limit) has no reply and no Shown record,
+   and its user episode joins the dialogue at the next turn;
+7. everything is committed: two group commits per turn.
+
+`TurnOutcome` gives the turn's and the reply's LSNs, the Shown record's LSN (0 without a reply) and
+the generation result. `SaveSession()` writes the session file when the cache still holds the
+conversation (`ChatSession.HoldsCache`; after another generation on the model it leaves the previous
+file, which still holds a prefix of the dialogue) and raises `ObjectDisposedException` once the
+mind is closed (the file lives under its claim); closing the conversation saves it while its mind
+is open, then closes its chat. The mind and the
+model belong to the caller. A conversation is used by one turn at a time.
+
+Each turn renders the whole shown dialogue (the template's work) and makes one pass over it for
+suppressions, so a turn's rendering cost grows with the dialogue; feeding stays proportional to what
+is new.
+
+A turn can be written as clauses of the `turn` computation expression:
+`c.Turn(turn { says "hello" said; maxTokens 64; sampling SamplingSettings.Greedy })`, with
+`settings` (whole settings; refinements before it are dropped), `streaming f` and `cancelledBy
+token`. The clauses build a struct `TurnDraft` through inline members (no closures) and `Run`
+builds the request and at most one settings record; a turn without `says` is refused.
+
+## 9. Events (`Events/EventLog.fs`)
+
+The mind keeps a log of what happened to it, for its own loops (homeostasis) and for long tests:
+telemetry, not truth. `MindEvent`: kind, the instant, the turn (the user episode's LSN, 0 outside
+turns), the duration and three numbers whose meaning depends on the kind:
+
+| Kind | A, B, C |
+|---|---|
+| `Opened` | records applied at opening, records skipped, 1 when a snapshot was used |
+| `Snapshot` | the snapshot's LSN, rows |
+| `Verified` | 1 when sound, the LSN of the first invalid record (0: none) |
+| `CaughtUp` | the LSN a view covers, records it added |
+| `TurnBegan` | the user episode's LSN |
+| `Shown` | episodes shown, tokens the cache held before the turn |
+| `Restored` | tokens restored, 0 when restored else why not (1 damaged, 2 foreign, 3 too long, 4 none) |
+| `FirstToken` | the first token's position |
+| `Ended` | reply tokens, prompt tokens fed, the reply's LSN |
+| `SessionSaved` | tokens saved |
+| `Committed` | the durable LSN |
+
+`events.bin` is a 64-byte header (magic `LLEVENT1`, version 1, record size 64, CRC-32 of bytes
+0..59 at 60) and 64-byte records: CRC-32 of bytes 4..63, kind (u16), a zero u16, the instant in Unix
+nanoseconds, the turn, the duration in nanoseconds, A, B, C, eight zero bytes. Records are written
+to the operating system as they come, never flushed to the device: a power cut may lose the last
+ones. Each record is one write with no buffer in the process: a crash of the process loses none
+and other readers see it at once. A write that fails (a full disk) turns the log to RAM only, as
+does a file that cannot be opened, read or written: the mind's work never fails for its telemetry.
+Records are appended whole, so a crash tears only the end: opening checks from the end back, cuts
+the records that are not intact and reads the last ones into a ring in RAM
+(`MindOptions.EventRing`, 1024 by default), whatever the file's length. A damaged record in the
+middle is skipped by reads and left out of the ring. A header torn while the log was created is
+written again; a file whose header is not an event log's is never written, and the log then lives
+in RAM only (`Persistent` false).
+
+| Member | Meaning |
+|---|---|
+| `Record(e)` | appends an event (any thread) |
+| `Recent(n)` | the last n events held in RAM, oldest first |
+| `Read(first, count)` | up to `count` intact events of the file from record `first` on, in order, read in chunks (without a file, from the ring) |
+| `ReadAll()` | every intact event of the file, in order (more than an array holds raises: read ranges) |
+| `Count`, `Persistent`, `Path` | events in the log, whether it reaches the file, its path |
