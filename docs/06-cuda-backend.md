@@ -72,12 +72,13 @@ same bits alone or in any batch.
 
 ### The rest
 
-RMSNorm runs one group per row with group-wide reductions; the per-head RMSNorm one warp per
-(head, row). RoPE (one thread per rotation pair and row, position per row) handles both pairing
-modes and optional frequency factors. `WriteKv` writes each row's keys and values at its slot;
-`SummarizeKeys` computes each listed block's key minimum and maximum; `CopyBlocks` is one device
-copy per block (and per summary block). Gather, scatter and rank-ordered weighted adds move rows for
-the MoE path and the classifier.
+RMSNorm runs one group per row with group-wide reductions; the per-head RMSNorm one warp per (head,
+row). RoPE (one thread per rotation pair and row, position per row) handles both pairing modes and
+optional frequency factors. `WriteKv` writes each row's keys and values at its slot; `SummarizeKeys`
+computes each listed block's key minimum and maximum; `CopyBlocks` is one device copy per block (and
+per summary block); `ReadBlocks` and `WriteBlocks` copy each listed block (and its summaries)
+between the pool and host memory on the stream, then wait for it. Gather, scatter and rank-ordered
+weighted adds move rows for the MoE path and the classifier.
 
 ## 4. Device layouts (`Memory/GpuLayout.fs`)
 

@@ -135,6 +135,40 @@ and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol
         history.Clear()
         start ()
 
+    /// The local time the conversation started: what the template's clock reports.
+    member _.Started = started
+
+    /// Replaces the conversation by <paramref name="conversation"/> (the system prompt included,
+    /// when there is one) started at <paramref name="startedAt"/>, keeping the cache: the next Send
+    /// renders it and feeds only what differs from the tokens the cache holds.
+    member _.Load(conversation: ChatMessage seq, startedAt: DateTime) =
+        let loaded = List<ChatMessage>(conversation)
+        messages.Clear()
+        messages.AddRange loaded
+        started <- startedAt
+
+    /// Writes the cache this conversation holds (its tokens and their keys and values) to
+    /// <paramref name="path"/> for the model whose content fingerprint is <paramref name="fingerprint"/>
+    /// (KvSession). Returns the tokens saved; raises InvalidOperationException when another
+    /// generation used the model since this conversation's last turn (its cache is gone).
+    member _.SaveSession(path: string, fingerprint: Fingerprint) =
+        if history.Count > 0 && model.CacheOwner <> owner then invalidOp "Another generation used the model since this conversation's last turn"
+        KvSession.save model.Engine fingerprint (history.ToArray()) path
+        history.Count
+
+    /// Restores a session file into the model's cache for this conversation; returns the tokens it
+    /// holds, or why it could not. A refusal changes nothing (neither this conversation's tokens nor
+    /// the cache another conversation may hold).
+    member _.RestoreSession(path: string, fingerprint: Fingerprint) : Result<int, KvSessionError> =
+        let claim () =
+            history.Clear()
+            model.CacheOwner <- owner
+        match KvSession.restore model.Engine fingerprint path claim with
+        | Ok tokens ->
+            history.AddRange tokens
+            Ok tokens.Length
+        | Error e -> Error e
+
     /// Feeds the new turn and generates the reply. The turn is transactional: if it stops before
     /// the whole prompt reached the model (cancellation, token limit) or throws, the conversation
     /// is left as before the call, so the message can simply be sent again.

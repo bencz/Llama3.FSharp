@@ -433,6 +433,40 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
                     let summaryTarget = p.Summaries.SubView(int64 destinations.[i] * summary, summary)
                     p.Summaries.SubView(int64 sources.[i] * summary, summary).CopyTo(stream, &summaryTarget)
 
+        member _.ReadBlocks(pool, blocks, count, destination) =
+            bind ()
+            let p = kvPool pool
+            let floats = p.BlockFloats
+            let summary = if pool.HasKeySummaries then int64 p.SummaryFloats else 0L
+            if count < 0 || count > blocks.Length then fail "ReadBlocks: more blocks than listed"
+            if int64 destination.Length < int64 count * (floats + summary) then fail "ReadBlocks: the destination is shorter than the blocks"
+            for i in 0 .. count - 1 do
+                if uint blocks.[i] >= uint pool.Blocks then fail $"ReadBlocks: block %d{blocks.[i]} outside the pool"
+            for i in 0 .. count - 1 do
+                let span = Span<float32>(destination, int (int64 i * floats), int floats)
+                p.Data.SubView(int64 blocks.[i] * floats, floats).CopyToCPU(stream, &span)
+                if summary > 0L then
+                    let summarySpan = Span<float32>(destination, int (int64 count * floats + int64 i * summary), int summary)
+                    p.Summaries.SubView(int64 blocks.[i] * summary, summary).CopyToCPU(stream, &summarySpan)
+            stream.Synchronize()
+
+        member _.WriteBlocks(pool, blocks, count, source) =
+            bind ()
+            let p = kvPool pool
+            let floats = p.BlockFloats
+            let summary = if pool.HasKeySummaries then int64 p.SummaryFloats else 0L
+            if count < 0 || count > blocks.Length then fail "WriteBlocks: more blocks than listed"
+            if int64 source.Length < int64 count * (floats + summary) then fail "WriteBlocks: the source is shorter than the blocks"
+            for i in 0 .. count - 1 do
+                if uint blocks.[i] >= uint pool.Blocks then fail $"WriteBlocks: block %d{blocks.[i]} outside the pool"
+            for i in 0 .. count - 1 do
+                let span = ReadOnlySpan<float32>(source, int (int64 i * floats), int floats)
+                p.Data.SubView(int64 blocks.[i] * floats, floats).CopyFromCPU(stream, &span)
+                if summary > 0L then
+                    let summarySpan = ReadOnlySpan<float32>(source, int (int64 count * floats + int64 i * summary), int summary)
+                    p.Summaries.SubView(int64 blocks.[i] * summary, summary).CopyFromCPU(stream, &summarySpan)
+            stream.Synchronize()
+
         member _.GatherRows(output, x, rowIndices, count) =
             bind ()
             gridRows count "GatherRows"

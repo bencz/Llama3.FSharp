@@ -1,8 +1,9 @@
 # Generation, chat sessions and sampling
 
 > Block on producing text: the decode loop shared by single prompts and chats, the transactional
-> chat session, the thinking channel, stop conditions and the sampler.
+> chat session and its sessions in files, the thinking channel, stop conditions and the sampler.
 > Code: `src/Engine/Llama3.Runtime/Generation/Generation.fs`, `src/Engine/Llama3.Runtime/Llama3.fs`,
+> `src/Engine/Llama3.Runtime/Sessions/KvSession.fs`,
 > `src/Engine/Llama3.Core/Sampling/Sampler.fs`.
 
 ## 1. Settings
@@ -93,6 +94,41 @@ with its reasoning) and the tokens whose KV is in the cache (`History`).
   was written (keeping the old tail when nothing was written), so the next turn reuses whatever the
   cache holds. If the run throws, `History` claims nothing past the tokens it had fed. The message
   can simply be sent again.
+- **Loading a conversation:** `Load(messages, started)` replaces the messages (system prompt
+  included) and the clock, keeping the cache: the next turn feeds only what differs. `Started` is
+  the clock.
+
+### Sessions in files (`KvSession`)
+
+`SaveSession(path, fingerprint)` writes the cache a conversation holds: its tokens and their keys
+and values (a conversation that has not sent anything saves an empty session). `RestoreSession(path,
+fingerprint)` puts them back into the model's cache for this conversation and returns the token
+count, or why it could not (`KvSessionError`: `Missing`, `Damaged`, `Foreign` for another model or
+geometry, `TooLong` for more tokens than the engine's capacity). Everything is verified before the
+conversation takes the cache, so a refusal changes nothing: neither this conversation's tokens nor
+the cache another conversation holds. A conversation loaded with its messages and clock and
+restored continues exactly as if it had never stopped: the same replies, feeding only what the
+uninterrupted conversation fed.
+
+The file is a 64-byte header (magic `LLKVSES1`, version, token count, layers, KV heads, head dim,
+the model's content fingerprint, the content hash, CRC-32 of the header), the tokens, then for each
+layer its keys and values, each `[kv head][position][head dim]` float32. It does not depend on the
+block size or on the device each layer's cache is on, so a session restores into any plan of the
+same model (a plan splitting the cache between devices and a CPU-only one exchange the same bytes).
+Each run (a layer, K or V, a head, every position) is contiguous; the content hash is the sum of
+XxHash64 of the tokens and of each run, fed in chunks and computed over runs in parallel. Both
+directions map the file and move blocks between the devices and the mapping through pooled
+buffers (`ReadBlocks`, `WriteBlocks`), as many blocks at a time as fit in 64 MiB (at least one);
+restoring derives key summaries from the keys when the pool keeps them, exactly as the kernel
+computes them. Rows past the last token and blocks not used are left out of the file; a device pool
+is not cleared, so they hold whatever its memory held, and nothing attends to them.
+
+Saving writes `path.tmp` (one writer per path at a time; a temporary file left by a crash is
+replaced) with its space reserved before it is mapped, so a full disk raises an `IOException`
+instead of a fault on a page of a sparse mapping, then renames it over the target. A session is a
+cache of the conversation: the rename is not forced to the device, and a session lost to a power
+cut costs feeding the conversation again. The file must not be changed by another process while it
+is restored (it is mapped).
 
 ## 5. Sampler (`Sampler.fs`)
 

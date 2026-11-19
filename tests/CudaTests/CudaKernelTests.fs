@@ -7,6 +7,7 @@ open Llama3.Backend.Cpu
 open Llama3.Backend.Cuda
 open ILGPU.Runtime
 open Llama3.Tests.TestSupport
+open Llama3.Runtime
 
 /// One CUDA backend for the whole test class (kernel JIT is expensive).
 type GpuFixture() =
@@ -255,5 +256,107 @@ type CudaKernelTests(fixture: GpuFixture) =
         Assert.Equal<float32[]>(x, cr)
         Assert.Equal<float32[]>(x, gr)
         Assert.True(relativeError gs cs < 1e-6f, $"weighted rows: %g{relativeError gs cs}")
+
+    [<Fact>]
+    member _.``blocks read and written through the host round-trip exactly, in the CPU layout`` () =
+        let gpu = requireGpu fixture
+        let blocks, blockSize, layers, kvHeads, headDim = 9, 8, 3, 2, 32
+        let blockFloats = layers * 2 * kvHeads * blockSize * headDim
+        let summaryFloats = layers * kvHeads * 2 * headDim
+        for summaries in [ false; true ] do
+            use gpuPool = gpu.CreateKvPool(blocks, blockSize, layers, kvHeads, headDim, summaries)
+            use cpuPool = cpu.CreateKvPool(blocks, blockSize, layers, kvHeads, headDim, summaries)
+            let per = blockFloats + (if summaries then summaryFloats else 0)
+            let rng = Random 11
+            let data = Array.init (4 * per) (fun _ -> float32 (rng.NextDouble() * 4.0 - 2.0))
+            // Written in one order, read back in another: each block keeps its own floats.
+            let ids = [| 7; 2; 5; 0 |]
+            gpu.WriteBlocks(gpuPool, ids, 4, data)
+            cpu.WriteBlocks(cpuPool, ids, 4, data)
+            let readBack (b: IComputeBackend) (pool: IKvPool) (order: int[]) =
+                let out = Array.zeroCreate<float32> (order.Length * per)
+                b.ReadBlocks(pool, order, order.Length, out)
+                out
+            Assert.Equal<float32[]>(data, readBack gpu gpuPool ids)
+            Assert.Equal<float32[]>(readBack cpu cpuPool [| 0; 5; 2; 7 |], readBack gpu gpuPool [| 0; 5; 2; 7 |])
+            // A block copy on the device is seen by the next read.
+            gpu.CopyBlocks(gpuPool, [| 7 |], [| 8 |], 1)
+            Assert.Equal<float32[]>(readBack gpu gpuPool [| 7 |], readBack gpu gpuPool [| 8 |])
+
+    /// A session saved from a plan whose KV is split between the GPU and the CPU (model layers 0
+    /// and 2 on the GPU as its pool layers 0 and 1, layer 1 on the CPU) restores into a CPU-only plan
+    /// of another block size, which saves the same bytes, and back into the split plan, which then
+    /// holds the blocks and key summaries the uninterrupted engine holds and continues with its
+    /// logits.
+    [<Fact>]
+    member _.``KV sessions move between split and CPU-only plans exactly``() =
+        let gpu = requireGpu fixture
+        let model = ReferenceModel.synthetic 31 Llama3.Core.GgmlType.Q8_0 false
+        let fp = Fingerprint.ofBytes "kv-session-test" (ReadOnlySpan "synthetic 31"B)
+        let placements = [| OnGpu 0; OnCpu; OnGpu 0 |]
+        Assert.Equal(placements.Length, model.Config.NumLayers)
+        let planOf (split: bool) =
+            { Mode = (if split then Llama3.Hybrid else Llama3.CpuOnly)
+              Gpus = []
+              Capacity = 64
+              Layers = Array.init placements.Length (fun i ->
+                  let at = if split then placements.[i] else OnCpu
+                  { Layer = i; Attention = at; Ffn = at; Weights = Resident; KvCache = at })
+              Output = OnCpu
+              GpuBudgets = Array.empty
+              GpuBytes = Array.empty
+              StagingBytes = 0L
+              Notes = [] }
+        let engine split blockSize =
+            ExecutionEngine.Create(model, planOf split, cpu, [| Some gpu |], { Blocks = 64 / blockSize; BlockSize = blockSize; KeySummaries = true })
+        /// What a pool holds for positions 0 .. n-1: each used block's rows below n (device pools
+        /// are not cleared, so rows past n and unused blocks hold whatever the memory held), then
+        /// the used blocks' key summaries.
+        let blocksOf (e: ExecutionEngine) (n: int) =
+            [| for struct (backend, pool, _) in e.KvLayers |> Array.distinctBy (fun (struct (_, p, _)) -> p) ->
+                   let bs, hd, heads = pool.BlockSize, pool.HeadDim, pool.KvHeads
+                   let used = (n + bs - 1) / bs
+                   let blockFloats = pool.Layers * 2 * heads * bs * hd
+                   let summaryFloats = pool.Layers * heads * 2 * hd
+                   let all = Array.zeroCreate<float32> (used * (blockFloats + summaryFloats))
+                   backend.ReadBlocks(pool, Array.init used id, used, all)
+                   [| for b in 0 .. used - 1 do
+                          let rows = min bs (n - b * bs)
+                          for run in 0 .. pool.Layers * 2 * heads - 1 do
+                              yield! all.[b * blockFloats + run * bs * hd .. b * blockFloats + run * bs * hd + rows * hd - 1]
+                      yield! all.[used * blockFloats ..] |] |]
+        let rng = Random 5
+        let tokens = Array.init 30 (fun _ -> rng.Next(1, model.Config.VocabSize))
+        let n = 13
+        let feed (e: ExecutionEngine) first last = [| for p in first .. last -> (e.Forward(tokens.[p], p, true)).Value |]
+        let dir = IO.Directory.CreateTempSubdirectory("llama3-kvsession-cuda-").FullName
+        try
+            let fromSplit = IO.Path.Combine(dir, "split.kvs")
+            let fromCpu = IO.Path.Combine(dir, "cpu.kvs")
+            use uninterrupted = engine true 4
+            feed uninterrupted 0 (n - 1) |> ignore
+            KvSession.save uninterrupted fp tokens.[.. n - 1] fromSplit
+            do
+                use cpuOnly = engine false 8
+                match KvSession.restore cpuOnly fp fromSplit ignore with
+                | Ok back -> Assert.Equal<int[]>(tokens.[.. n - 1], back)
+                | Error e -> failwith $"%A{e}"
+                KvSession.save cpuOnly fp tokens.[.. n - 1] fromCpu
+            Assert.True(ReadOnlySpan(IO.File.ReadAllBytes fromSplit).SequenceEqual(ReadOnlySpan(IO.File.ReadAllBytes fromCpu)))
+            use restored = engine true 4
+            match KvSession.restore restored fp fromCpu ignore with
+            | Ok _ -> ()
+            | Error e -> failwith $"%A{e}"
+            let expected = blocksOf uninterrupted n
+            let actual = blocksOf restored n
+            Assert.Equal(2, expected.Length)
+            for p in 0 .. expected.Length - 1 do
+                Assert.True(ReadOnlySpan(expected.[p]).SequenceEqual(ReadOnlySpan actual.[p]), $"pool %d{p}")
+            let a = feed uninterrupted n (tokens.Length - 1)
+            let b = feed restored n (tokens.Length - 1)
+            for p in 0 .. a.Length - 1 do
+                Assert.True(ReadOnlySpan(a.[p]).SequenceEqual(ReadOnlySpan b.[p]), $"position %d{n + p}")
+        finally
+            IO.Directory.Delete(dir, true)
 
     interface IClassFixture<GpuFixture>

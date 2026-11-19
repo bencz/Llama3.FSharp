@@ -667,6 +667,34 @@ type CpuBackend(options: CpuOptions) =
                 Array.Copy(p.Data.[src], p.Data.[dst], p.Data.[src].Length)
                 if pool.HasKeySummaries then Array.Copy(p.Summaries.[src], p.Summaries.[dst], p.Summaries.[src].Length)
 
+        member _.ReadBlocks(pool, blocks, count, destination) =
+            let p = kvPool pool
+            let blockFloats = p.Data.[0].Length
+            let summaryFloats = if pool.HasKeySummaries then p.Summaries.[0].Length else 0
+            if count < 0 || count > blocks.Length then raise (ArgumentOutOfRangeException(nameof count, count, "More blocks than listed"))
+            if int64 destination.Length < int64 count * int64 (blockFloats + summaryFloats) then
+                invalidArg (nameof destination) "ReadBlocks: the destination is shorter than the blocks"
+            for i in 0 .. count - 1 do
+                if uint blocks.[i] >= uint pool.Blocks then raise (ArgumentOutOfRangeException(nameof blocks, blocks.[i], "Block outside the pool"))
+            for i in 0 .. count - 1 do
+                Array.Copy(p.Data.[blocks.[i]], 0, destination, i * blockFloats, blockFloats)
+                if summaryFloats > 0 then
+                    Array.Copy(p.Summaries.[blocks.[i]], 0, destination, count * blockFloats + i * summaryFloats, summaryFloats)
+
+        member _.WriteBlocks(pool, blocks, count, source) =
+            let p = kvPool pool
+            let blockFloats = p.Data.[0].Length
+            let summaryFloats = if pool.HasKeySummaries then p.Summaries.[0].Length else 0
+            if count < 0 || count > blocks.Length then raise (ArgumentOutOfRangeException(nameof count, count, "More blocks than listed"))
+            if int64 source.Length < int64 count * int64 (blockFloats + summaryFloats) then
+                invalidArg (nameof source) "WriteBlocks: the source is shorter than the blocks"
+            for i in 0 .. count - 1 do
+                if uint blocks.[i] >= uint pool.Blocks then raise (ArgumentOutOfRangeException(nameof blocks, blocks.[i], "Block outside the pool"))
+            for i in 0 .. count - 1 do
+                Array.Copy(source, i * blockFloats, p.Data.[blocks.[i]], 0, blockFloats)
+                if summaryFloats > 0 then
+                    Array.Copy(source, count * blockFloats + i * summaryFloats, p.Summaries.[blocks.[i]], 0, summaryFloats)
+
         member _.GatherRows(output, x, rowIndices, count) =
             let o = buffer output
             let xb = buffer x

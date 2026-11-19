@@ -183,6 +183,21 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   chain, and an empty byte piece merges into its neighbour; a
   400000-character text encodes and decodes back exactly; concurrent encodings from many threads
   stay exact.
+- **KV sessions:** a conversation of four turns, saved after one, two or three turns and restored
+  into a new engine with block size 16, 4 or 32, gives the uninterrupted conversation's replies and
+  cache tokens and feeds each turn exactly what it fed uninterrupted; a flipped byte anywhere, a
+  cut, a grown and an empty file are `Damaged`, another model's fingerprint and another geometry
+  are `Foreign`, a context too short is `TooLong`, a missing file is `Missing`, and after each
+  refusal the conversation still continues exactly; refusals that pass the header (a content hash
+  that does not match, another model) leave the cache another conversation holds in place; a
+  conversation that never spoke saves and restores an empty session. An engine with key summaries
+  restored from a session saved under another block size holds the uninterrupted engine's pools bit
+  for bit (data, zeros past the last token, summaries) and computes the same logits after; on the
+  GPU, a plan splitting the cache between GPU and CPU (pool layers that are not the model's layers)
+  and a CPU-only plan of another block size save the same bytes, and the split plan restored holds
+  the uninterrupted one's rows and summaries and continues with its logits. Blocks written and read
+  back through the host keep data and key summaries bit for bit on the CPU, and on the GPU in any
+  order and in the CPU's layout.
 - **Fingerprints:** the definition is pinned (fixed inputs give fixed values). File fingerprints
   depend on contents and order only: equal under other names, equal at every parallelism, different
   for another order, a concatenation, an empty file added, every single flipped byte of a file of

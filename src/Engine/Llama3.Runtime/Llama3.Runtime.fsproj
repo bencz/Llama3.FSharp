@@ -10,6 +10,7 @@
     <Compile Include="Planning/MemoryManager.fs" />
     <Compile Include="Planning/Scheduler.fs" />
     <Compile Include="Execution/ExecutionEngine.fs" />
+    <Compile Include="Sessions/KvSession.fs" />
     <Compile Include="Generation/Generation.fs" />
     <Compile Include="Llama3.fs" />
   </ItemGroup>

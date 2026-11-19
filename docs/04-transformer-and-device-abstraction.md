@@ -16,7 +16,7 @@ bits alone or in any batch.
 | Identity | `Name`, `Kind` (`Cpu`, `Cuda`; `OpenCL` is declared but has no backend), `DeviceIndex`, `MemoryInfo` (free and total bytes, when the device reports them) |
 | Memory | `Allocate(rows, columns)` (row-major float32 `IBuffer`), `AllocateIndices length` (int32 `IIndexBuffer`), `Upload` and `Download` of the first rows, `UploadIndices`, `LoadWeight HostTensor` (`IWeight` in the device's own layout), `SliceRows` (a row range of a weight: one MoE expert), `CreateKvPool` |
 | Math over rows | `RmsNorm`, `HeadRmsNorm` (Qwen3 per-head QK norm), `MatMul` (output row t = W x row t), `MatMulBatch` (several products in one call, each with its own row count; inputs may repeat, and a backend may schedule them as one job), `Add`, `AddBias`, `SwiGlu`, `Rope` (q and k in place at a position per row, `RopeSpec`: mode, theta, head size, optional frequency factors) |
-| Paged KV | `WriteKv` (k and v of each row into the slot of that row), `SummarizeKeys`, `Attention` (grouped-query, `AttentionSpec`, rows described by `AttentionRows`), `CopyBlocks` |
+| Paged KV | `WriteKv` (k and v of each row into the slot of that row), `SummarizeKeys`, `Attention` (grouped-query, `AttentionSpec`, rows described by `AttentionRows`), `CopyBlocks`, `ReadBlocks` and `WriteBlocks` (whole blocks to and from the host in the pool layout `[layer][K\|V][kv head][token][head dim]` float32, then the blocks' key summaries when the pool keeps them) |
 | Row movement | `GatherRows`, `ScatterRows`, `AddWeightedRows` (adds k weighted rows per target row, in rank order) |
 | Ordering | `Synchronize` (wait for queued device work) |
 

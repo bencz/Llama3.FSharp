@@ -7,12 +7,15 @@ open Llama3.Core
 /// device that hosts the attention of some layers, and builds the transformer pipeline. Owns
 /// every device resource except the backends themselves.
 [<Sealed>]
-type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, resources: IDisposable list, backends: IComputeBackend list) =
+type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, resources: IDisposable list, backends: IComputeBackend list, kvLayers: struct (IComputeBackend * IKvPool * int)[]) =
     let mutable disposed = false
 
     member _.Plan = plan
     member _.Transformer = transformer
     member _.Backends = backends
+    /// Where the keys and values of each model layer live: the backend, its pool and the layer's
+    /// index inside the pool.
+    member _.KvLayers = kvLayers
 
     member _.Forward(token: int, position: int, computeLogits: bool) = transformer.Forward(token, position, computeLogits)
 
@@ -104,7 +107,8 @@ type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, res
             transformer.Forward(0, 0, true) |> ignore
             let backends = cpu :: (plan.UsedGpus |> List.map (fun g -> backendOf (OnGpu g)))
             for b in backends do b.Synchronize()
-            new ExecutionEngine(plan, transformer, List.ofSeq resources, backends)
+            let kvLayers = stages |> Array.sortBy (fun s -> s.Layer) |> Array.map (fun s -> struct (s.KvBackend, s.Pool, s.PoolLayer))
+            new ExecutionEngine(plan, transformer, List.ofSeq resources, backends, kvLayers)
         with _ ->
             for r in Seq.rev resources do r.Dispose()
             reraise ()

@@ -132,6 +132,15 @@ type IComputeBackend =
     /// Copies whole blocks (every layer, keys, values and summaries) from sources[i] to
     /// destinations[i], in order.
     abstract CopyBlocks: pool: IKvPool * sources: int[] * destinations: int[] * count: int -> unit
+    /// Copies the first <paramref name="count"/> blocks listed in <paramref name="blocks"/> to the
+    /// host, one after another: each block's floats in the pool layout
+    /// [layer][K|V][kv head][token][head dim] (Layers * 2 * KvHeads * BlockSize * HeadDim of them),
+    /// then, when the pool keeps key summaries, each block's summaries [layer][kv head][min|max][head
+    /// dim] (Layers * KvHeads * 2 * HeadDim each) after all the blocks. Waits for the copy.
+    abstract ReadBlocks: pool: IKvPool * blocks: int[] * count: int * destination: float32[] -> unit
+    /// The inverse of ReadBlocks: writes the listed blocks (and their summaries, when the pool
+    /// keeps them) from <paramref name="source"/> in the same layout.
+    abstract WriteBlocks: pool: IKvPool * blocks: int[] * count: int * source: float32[] -> unit
     /// output[i] = x[indices[i]] for i below count.
     abstract GatherRows: output: IBuffer * x: IBuffer * indices: IIndexBuffer * count: int -> unit
     /// output[indices[i]] = x[i] for i below count (indices are distinct).
