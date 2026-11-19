@@ -288,6 +288,13 @@ module Llama3 =
                   ProtocolError = loaded.ProtocolError
                   AddBos = loaded.AddBos
                   StopTokens = loaded.StopTokens
+                  StopMask =
+                      // Sized by the logits width, the range the sampler draws from.
+                      let width = max model.Config.VocabSize tokenizer.VocabSize
+                      let mask = Array.zeroCreate<uint64> ((width + 63) >>> 6)
+                      for t in loaded.StopTokens do
+                          if t >= 0 && t < width then mask.[t >>> 6] <- mask.[t >>> 6] ||| (1UL <<< (t &&& 63))
+                      mask
                   Sampling = loaded.Sampling
                   ThinkOpen = loaded.Protocol |> Option.bind (fun p -> p.Thinking) |> Option.map (fun d -> d.Open)
                   ThinkClose = loaded.Protocol |> Option.bind (fun p -> p.Thinking) |> Option.map (fun d -> d.Close) }

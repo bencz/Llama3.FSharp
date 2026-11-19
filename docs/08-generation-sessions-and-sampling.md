@@ -35,8 +35,9 @@ Feeds the given tokens from a start position, then samples until a stop conditio
 - each sampled token is decoded through `Utf8StreamDecoder` and delivered as a `GeneratedToken`
   (token, text, channel, position, whether it is an echoed prompt token); bytes of an incomplete
   UTF-8 sequence left at the end are flushed into the stream too;
-- stop reasons: `EndOfTurn` (a stop token was sampled; it is not fed), `TokenLimit` (`MaxNewTokens`
-  or `MaxTotalTokens`), `ContextFull` (the KV capacity) and `Cancelled` (the cancellation token);
+- stop reasons: `EndOfTurn` (a stop token was sampled, checked with one bit of `ModelInfo.StopMask`;
+  it is not fed), `TokenLimit` (`MaxNewTokens` or `MaxTotalTokens`), `ContextFull` (the KV capacity)
+  and `Cancelled` (the cancellation token);
 - one cache slot stays free for the first sampled token; tokens that would not fit in the context
   raise `ContextOverflowException` before anything is fed;
 - a control token the model writes as output (one that is not a stop token) keeps its token text;

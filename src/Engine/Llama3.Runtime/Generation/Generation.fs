@@ -115,6 +115,9 @@ type ModelInfo =
       ProtocolError: string option
       AddBos: bool
       StopTokens: Set<int>
+      /// StopTokens as one bit per token id (built from StopTokens at load): the per-token check
+      /// is a shift and a mask.
+      StopMask: uint64[]
       /// The model's recommended sampling.
       Sampling: SamplingSettings
       ThinkOpen: int option
@@ -249,7 +252,7 @@ module internal Decoding =
                     available <- ValueNone
                     let next = sampler.Sample(l, history)
                     generated <- generated + 1
-                    if info.StopTokens.Contains next then
+                    if uint32 next < uint32 (info.StopMask.Length <<< 6) && ((info.StopMask.[next >>> 6] >>> (next &&& 63)) &&& 1UL) <> 0UL then
                         stop <- Some EndOfTurn
                     else
                         emit token next position false
