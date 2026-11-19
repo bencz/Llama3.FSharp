@@ -107,8 +107,14 @@ type ContextOverflowException(message: string) =
 type ModelInfo =
     { Name: string
       SourcePath: string
+      /// Every file the weights and the tokenizer come from, in order.
+      SourceFiles: string[]
+      /// Size and modification time of each source file when the model was loaded.
+      SourceStamps: FileStamp[]
       Config: ModelConfig
       Tokenizer: ITokenizer
+      /// Names what is derived from how this model turns text into tokens.
+      TokenizerFingerprint: Fingerprint
       /// The conversation protocol from the chat template (None: raw completion only).
       Protocol: ModelProtocol option
       /// Why a chat template present in the model could not be used.

@@ -14,6 +14,7 @@
     <Compile Include="../Shared/GgufWriter.fs" Link="GgufWriter.fs" />
     <Compile Include="KernelTests.fs" />
     <Compile Include="FormatTests.fs" />
+    <Compile Include="FingerprintTests.fs" />
     <Compile Include="RuntimeTests.fs" />
     <Compile Include="LoaderTests.fs" />
     <Compile Include="SessionTests.fs" />

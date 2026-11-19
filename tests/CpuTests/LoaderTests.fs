@@ -139,3 +139,22 @@ let ``tensor data beyond the end of the file is rejected`` () =
             use f = new FileStream(path, FileMode.Open)
             f.SetLength(f.Length / 2L)
         Assert.Throws<InvalidDataException>(fun () -> GgufFile.Open path |> ignore) |> ignore)
+
+[<Fact>]
+let ``files are stamped before they are read, and a change after that is refused`` () =
+    inTempDirectory (fun dir ->
+        let first = writeModel dir "stamped" (ReferenceModel.synthetic 4 GgmlType.Q8_0 false) 3
+        let struct (files, stamps) = ModelLoader.splitFilesStamped first
+        Assert.Equal(3, files.Length)
+        Assert.Equal<FileStamp[]>(files |> Array.map (fun f -> FileStamp.Of f.Path), stamps)
+        let paths = files |> Array.map (fun f -> f.Path)
+        ModelLoader.ensureUnchanged paths stamps
+        // Another modification time, then another size.
+        File.SetLastWriteTimeUtc(paths.[1], DateTime(2031, 1, 1, 0, 0, 0, DateTimeKind.Utc))
+        Assert.Throws<IOException>(fun () -> ModelLoader.ensureUnchanged paths stamps) |> ignore
+        let restamped = paths |> Array.map FileStamp.Of
+        ModelLoader.ensureUnchanged paths restamped
+        do
+            use s = new FileStream(paths.[2], FileMode.Append)
+            s.WriteByte 0uy
+        Assert.Throws<IOException>(fun () -> ModelLoader.ensureUnchanged paths restamped) |> ignore)

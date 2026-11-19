@@ -13,6 +13,7 @@
     <Compile Include="Model/ModelConfig.fs" />
     <Compile Include="Model/HostModel.fs" />
     <Compile Include="Formats/Gguf.fs" />
+    <Compile Include="Identity/Fingerprint.fs" />
     <Compile Include="Tokenization/Tokenizer.fs" />
     <Compile Include="Tokenization/SentencePieceTokenizer.fs" />
     <Compile Include="Tokenization/BpeTokenizer.fs" />
@@ -26,6 +27,10 @@
     <Compile Include="Inference/MoeRouting.fs" />
     <Compile Include="Inference/Attention.fs" />
     <Compile Include="Inference/Transformer.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.IO.Hashing" />
   </ItemGroup>
 
 </Project>

@@ -1,8 +1,8 @@
 # Models, formats and loading
 
 > Block on how a model file becomes a `LoadedModel`: file formats, memory mapping, split files,
-> validation, the host tensor representation and the model configuration.
-> Code: `src/Engine/Llama3.Core/{Storage,Tensors,Model,Formats,Loading}`.
+> validation, the host tensor representation, the model configuration and fingerprints.
+> Code: `src/Engine/Llama3.Core/{Storage,Tensors,Model,Formats,Identity,Loading}`.
 
 ## 1. Entry point
 
@@ -13,8 +13,11 @@ the GGUF magic goes to `loadGguf`; anything else must be a llama2.c checkpoint. 
 | Field | Meaning |
 |---|---|
 | `Name`, `SourcePath` | `general.name` (or the file name) and the path |
+| `SourceFiles` | every file the weights and the tokenizer come from, full paths in order: the GGUF splits, or the llama2.c checkpoint and its tokenizer |
+| `SourceStamps` | the size and modification time of each source file (`FileStamp`), taken before the file is opened; loading raises `IOException` when a file no longer has its stamp at the end |
 | `Model` | the `HostModel` (config, tensors per layer, embedding, classifier, RoPE factors) |
 | `Tokenizer` | an `ITokenizer` (byte-level BPE for GGUF, SentencePiece for llama2.c) |
+| `TokenizerFingerprint` | the tokenizer's fingerprint (section 7): GGUF tokenizer metadata, or the bytes of the llama2.c `tokenizer.bin` and the vocabulary size read of it (the file is read once, for both) |
 | `Protocol`, `ProtocolError` | the chat protocol from `tokenizer.chat_template` (see [03](03-tokenization-and-chat.md)), or why the template could not be used |
 | `AddBos` | prepend BOS to raw prompts |
 | `StopTokens` | sampling any of them ends generation |
@@ -127,3 +130,25 @@ separate `tokenizer.bin` next to the checkpoint (or the path given). Stop token:
 (`HostAttention` with optional biases and QK norms; `HostFfn` with a `Dense` or `Moe` block), the
 final norm, the classifier (`TiedEmbeddings` when it is the embedding object) and optional RoPE
 frequency factors. A MoE expert is a row range of the stacked tensor viewed as 2-D.
+
+## 7. Fingerprints (`Identity/Fingerprint.fs`)
+
+A `Fingerprint` is a 128-bit XxHash128 value (printed as 32 hex digits) that names what is derived
+from a model or a tokenizer: caches are stored under it and rebuilt when it changes. Every
+fingerprint starts from a domain tag, so fingerprints of different kinds of content never meet.
+
+- `Fingerprint.ofFiles paths parallelism`: the contents of files, in order (names and places do not
+  count). A tree hash: each file is cut in 64 MiB leaves (`LeafBytes`, part of the definition)
+  hashed in parallel, and the root hashes the file count, each file's length and the leaf hashes. It
+  reads every byte once; a file that shrinks while it is read raises `IOException`. `ofFilesWith`
+  builds the same tree over other leaf sizes.
+- `Fingerprint.ofGgufTokenizer metadata`: every `tokenizer.` key and its typed value, in ordinal
+  key order, except the chat templates (`tokenizer.chat_template` and `tokenizer.chat_template.*`),
+  which shape prompts and not how text becomes tokens.
+- `Fingerprint.ofLlama2cTokenizer bytes vocabSize`: a llama2.c `tokenizer.bin` and the vocabulary
+  size a checkpoint reads of it (two checkpoints sharing the file but not the size tokenize
+  differently).
+- `Fingerprint.ofBytes domain bytes` and `Fingerprint.combine domain parts` for other content.
+
+Fingerprints are stable across processes and machines; the tests pin the values of fixed inputs,
+so a change of definition (which would orphan every cache) cannot go unnoticed.

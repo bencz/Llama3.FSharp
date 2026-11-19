@@ -22,8 +22,12 @@ type SentencePieceTokenizer private (pieces: byte[][], scores: float32[], maxTok
         | true, id -> id
         | _ -> -1
 
-    static member Load(path: string, vocabSize: int) =
-        use stream = File.OpenRead path
+    static member Load(path: string, vocabSize: int) = SentencePieceTokenizer.Parse(File.ReadAllBytes path, vocabSize)
+
+    /// The tokenizer the bytes of a llama2.c <c>tokenizer.bin</c> hold: its first
+    /// <paramref name="vocabSize"/> pieces (the checkpoint's vocabulary size).
+    static member Parse(bytes: byte[], vocabSize: int) =
+        use stream = new MemoryStream(bytes, false)
         use r = new BinaryReader(stream)
         let maxLen = r.ReadInt32()
         let scores = Array.zeroCreate<float32> vocabSize

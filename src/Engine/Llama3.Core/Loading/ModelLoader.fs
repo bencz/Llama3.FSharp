@@ -10,8 +10,16 @@ open System.Threading.Tasks
 type LoadedModel =
     { Name: string
       SourcePath: string
+      /// Every file the weights and the tokenizer come from, in order (the GGUF splits, or the
+      /// llama2.c checkpoint and its tokenizer): what the model's content fingerprint covers.
+      SourceFiles: string[]
+      /// Size and modification time of each source file when the model was loaded: a fingerprint
+      /// is taken of the files only while they still match (the loaded content is what it names).
+      SourceStamps: FileStamp[]
       Model: HostModel
       Tokenizer: ITokenizer
+      /// Names what is derived from how this model turns text into tokens (Fingerprint).
+      TokenizerFingerprint: Fingerprint
       /// The conversation protocol from the model's chat template (None: no template).
       Protocol: ModelProtocol option
       /// Why the chat template could not be used, when it is present but unusable.
@@ -112,11 +120,19 @@ module ModelLoader =
     // llama2.c checkpoint (stories15M.bin & co.), the format consumed by llama3.cu.
     // ------------------------------------------------------------------------------------------
 
+    /// Raises IOException when a model file no longer has the stamp it had before it was read: the
+    /// loaded content would not be what the file now holds.
+    let ensureUnchanged (paths: string[]) (stamps: FileStamp[]) =
+        Array.iter2 (fun (p: string) (s: FileStamp) ->
+            if FileStamp.Of p <> s then raise (IOException $"'%s{p}' changed while the model was loaded")) paths stamps
+
     /// Reads a llama2.c checkpoint: 7 int32 header followed by float32 tensors grouped by kind.
     /// The expected file size is derived from the header and checked before any weight is read.
     let loadLlama2C (checkpointPath: string) (tokenizerPath: string) : LoadedModel =
         if not (File.Exists tokenizerPath) then
             raise (FileNotFoundException($"Tokenizer for llama2.c checkpoint not found: %s{tokenizerPath}", tokenizerPath))
+        let stamps = [| FileStamp.Of checkpointPath; FileStamp.Of tokenizerPath |]
+        let tokenizerBytes = File.ReadAllBytes tokenizerPath
         use stream = new FileStream(checkpointPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 <<< 20)
         use r = new BinaryReader(stream)
         if stream.Length < 28L then raise (InvalidDataException $"'%s{checkpointPath}' is too small to be a llama2.c checkpoint")
@@ -208,8 +224,11 @@ module ModelLoader =
                   RopeFreqFactors = None }
         { Name = Path.GetFileNameWithoutExtension checkpointPath
           SourcePath = checkpointPath
+          SourceFiles = [| Path.GetFullPath checkpointPath; Path.GetFullPath tokenizerPath |]
+          SourceStamps = (ensureUnchanged [| checkpointPath; tokenizerPath |] stamps; stamps)
           Model = model
-          Tokenizer = SentencePieceTokenizer.Load(tokenizerPath, vocab)
+          Tokenizer = SentencePieceTokenizer.Parse(tokenizerBytes, vocab)
+          TokenizerFingerprint = Fingerprint.ofLlama2cTokenizer (ReadOnlySpan tokenizerBytes) vocab
           Protocol = None
           ProtocolError = None
           AddBos = true
@@ -283,9 +302,10 @@ module ModelLoader =
                           "ffn_gate_inp.weight"; "ffn_gate_exps.weight"; "ffn_up_exps.weight"; "ffn_down_exps.weight" ] do
                    yield $"blk.%d{l}.%s{t}" |]
 
-    /// All files of a (possibly split) GGUF model, in split order. llama.cpp names splits
-    /// "&lt;prefix&gt;-00001-of-0000N.gguf" (llama_split_path) and records split.count in each file.
-    let splitFiles (path: string) : GgufFile[] =
+    /// All files of a (possibly split) GGUF model, in split order, with each file's stamp taken
+    /// before the file is opened.
+    let splitFilesStamped (path: string) : struct (GgufFile[] * FileStamp[]) =
+        let firstStamp = FileStamp.Of path
         let first = GgufFile.Open path
         match first.TryGetInt "split.count" with
         | Some count when count > 1L ->
@@ -293,13 +313,24 @@ module ModelLoader =
             if not m.Success || int m.Groups.[2].Value <> 1 then
                 raise (InvalidDataException $"'%s{path}' is split in %d{count} files: open the first one (<prefix>-00001-of-%05d{count}.gguf)")
             let dir = Path.GetDirectoryName(Path.GetFullPath path)
-            Array.init (int count) (fun i ->
-                if i = 0 then first
-                else
-                    let part = Path.Combine(dir, $"%s{m.Groups.[1].Value}-%05d{i + 1}-of-%05d{count}.gguf")
-                    if not (File.Exists part) then raise (FileNotFoundException($"Missing GGUF split %d{i + 1}/%d{count}: %s{part}", part))
-                    GgufFile.Open part)
-        | _ -> [| first |]
+            let stamps = Array.zeroCreate<FileStamp> (int count)
+            stamps.[0] <- firstStamp
+            let files =
+                Array.init (int count) (fun i ->
+                    if i = 0 then first
+                    else
+                        let part = Path.Combine(dir, $"%s{m.Groups.[1].Value}-%05d{i + 1}-of-%05d{count}.gguf")
+                        if not (File.Exists part) then raise (FileNotFoundException($"Missing GGUF split %d{i + 1}/%d{count}: %s{part}", part))
+                        stamps.[i] <- FileStamp.Of part
+                        GgufFile.Open part)
+            struct (files, stamps)
+        | _ -> struct ([| first |], [| firstStamp |])
+
+    /// All files of a (possibly split) GGUF model, in split order. llama.cpp names splits
+    /// "&lt;prefix&gt;-00001-of-0000N.gguf" (llama_split_path) and records split.count in each file.
+    let splitFiles (path: string) : GgufFile[] =
+        let struct (files, _) = splitFilesStamped path
+        files
 
     /// Tensor directory of a model across its splits (types and shapes only; used for planning).
     let tensorDirectory (files: GgufFile[]) (config: ModelConfig) : (GgufTensorInfo * int)[] =
@@ -366,7 +397,7 @@ module ModelLoader =
     /// kernel prefetches the files asynchronously; otherwise payloads are read with bounded
     /// concurrency through asynchronous positional I/O.
     let loadGguf (path: string) (options: LoadOptions) (cancellation: CancellationToken) : LoadedModel =
-        let files = splitFiles path
+        let struct (files, stamps) = splitFilesStamped path
         let gguf = files.[0]
         let config = configOf gguf
         // The tokenizer is validated before any weight is touched.
@@ -483,8 +514,11 @@ module ModelLoader =
 
             { Name = gguf.TryGetString "general.name" |> Option.defaultValue (Path.GetFileNameWithoutExtension path)
               SourcePath = path
+              SourceFiles = files |> Array.map (fun f -> Path.GetFullPath f.Path)
+              SourceStamps = (ensureUnchanged (files |> Array.map (fun f -> f.Path)) stamps; stamps)
               Model = model
               Tokenizer = tokenizer
+              TokenizerFingerprint = Fingerprint.ofGgufTokenizer gguf.Metadata
               Protocol = protocol
               ProtocolError = protocolError
               AddBos = addBos && itok.BosId.IsSome

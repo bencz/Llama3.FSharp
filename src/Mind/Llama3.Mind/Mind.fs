@@ -47,6 +47,9 @@ type EpisodeVisitor() =
 /// once (one group commit per turn). Every member may be called from any thread.
 [<Sealed>]
 type Mind private (path: string, user: string, chat: string, claim: DirectoryClaim, journal: Journal) =
+    /// The views open over this mind, by directory: one instance each, closed with the mind.
+    let views = Collections.Generic.Dictionary<string, struct (obj * (unit -> unit))>(StringComparer.Ordinal)
+    let mutable closed = false
 
     /// Name of the journal directory inside a mind.
     static member JournalDirectory = "journal"
@@ -85,15 +88,39 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
 
     /// The committed episode <paramref name="lsn"/>. Raises ArgumentException when the record is of
     /// another known kind, InvalidDataException when it is damaged or of no kind of the format.
-    member _.Episode(lsn: uint64) : Episode =
+    member this.Episode(lsn: uint64) : Episode =
         let struct (kind, payload) = journal.Read lsn
+        this.DecodeEpisode(lsn, kind, ReadOnlySpan payload)
+
+    /// The episode in committed record <paramref name="lsn"/> of <paramref name="kind"/>, read by
+    /// the caller: ArgumentException for another known kind, InvalidDataException for damage.
+    member internal _.DecodeEpisode(lsn: uint64, kind: uint32, payload: ReadOnlySpan<byte>) : Episode =
         if not (MindRecord.isKnown kind) then
             raise (InvalidDataException $"Record %d{lsn} of '%s{path}' is of no known kind (%d{kind})")
         if kind <> MindRecord.Episode then
             raise (ArgumentException($"Record %d{lsn} is not an episode", nameof lsn))
-        match EpisodeCodec.problem (ReadOnlySpan payload) with
+        match EpisodeCodec.problem payload with
         | ValueSome reason -> raise (InvalidDataException $"Episode %d{lsn} of '%s{path}' is damaged: %s{reason}")
-        | ValueNone -> EpisodeCodec.decode lsn (ReadOnlySpan payload)
+        | ValueNone -> EpisodeCodec.decode lsn payload
+
+    /// The view in <paramref name="directory"/>: the one already open, or the one
+    /// <paramref name="create"/> opens (with the function that closes it), kept until the mind is
+    /// closed.
+    member internal _.View(directory: string, create: unit -> struct (obj * (unit -> unit))) : obj =
+        lock views (fun () ->
+            if closed then raise (ObjectDisposedException "Mind")
+            match views.TryGetValue directory with
+            | true, struct (view, _) -> view
+            | _ ->
+                let struct (view, closeView) = create ()
+                views.[directory] <- struct (view, closeView)
+                view)
+
+    /// Committed record <paramref name="lsn"/> as stored (views derive from it).
+    member internal _.Record(lsn: uint64) = journal.Read lsn
+
+    /// Committed records from <paramref name="fromLsn"/> on, as stored (views derive from them).
+    member internal _.Records(fromLsn: uint64, visitor: RecordVisitor) = journal.Scan(fromLsn, visitor)
 
     /// Calls <paramref name="visitor"/> for every committed episode from <paramref name="fromLsn"/>
     /// on, in order, until it returns false; records of other known kinds are passed over, damaged
@@ -183,5 +210,12 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
 
     interface IDisposable with
         member _.Dispose() =
+            let open' =
+                lock views (fun () ->
+                    closed <- true
+                    let all = Seq.toArray views.Values
+                    views.Clear()
+                    all)
+            for struct (_, closeView) in open' do closeView ()
             (journal :> IDisposable).Dispose()
             (claim :> IDisposable).Dispose()

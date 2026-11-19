@@ -33,7 +33,7 @@ Llama3.CLI ----------------> Llama3.Runtime ----------> Llama3.Backend.CPU  --+
                                                                                          transformer,
 Llama3.Kv (paged KV bookkeeping, depends on nothing)                                     device abstraction)
 Llama3.Storage (journal, directory claims, atomic files; depends on nothing)
-Llama3.Mind (src/Mind: a conversation's mind on disk) --> Llama3.Storage
+Llama3.Mind (src/Mind: a conversation's mind on disk) --> Llama3.Storage, Llama3.Core
 ```
 
 - `Llama3.Core` knows no device: it defines `IComputeBackend` and runs the transformer as a
@@ -48,17 +48,18 @@ Llama3.Mind (src/Mind: a conversation's mind on disk) --> Llama3.Storage
 - `Llama3.Storage` keeps durable state: the crash-safe append-only journal, directory claims and
   atomic file replacement.
 - `Llama3.Mind` is a conversation's mind as stored state: names and layout under the root, the
-  claim, and the journal of episodes dated when they were said (NodaTime).
+  claim, the journal of episodes dated when they were said (NodaTime), the cache of model
+  fingerprints and the views derived per model from the journal.
 
 ## 4. Repository map
 
 | Path | Content | Doc |
 |---|---|---|
-| `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, GGUF, tokenizers, Jinja interpreter and chat protocol, loading, sampler, device abstraction, transformer | 02, 03, 04, 08 |
+| `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, GGUF, fingerprints, tokenizers, Jinja interpreter and chat protocol, loading, sampler, device abstraction, transformer | 02, 03, 04, 08 |
 | `src/Engine/Llama3.Kv` | block pool, chained hashing, sequences, sessions, recurrent state slots | 09 |
 | `src/Engine/Llama3.Runtime` | options, device manager, memory estimate and scheduler, execution engine, generation, public facade | 07, 08 |
 | `src/Engine/Llama3.Storage` | journal (segments, records, commit file, group commit, recovery), directory claims, atomic file replacement | 12 |
-| `src/Mind/Llama3.Mind` | user and chat names, the mind's directory and claim, episodes and their record format | 13 |
+| `src/Mind/Llama3.Mind` | user and chat names, the mind's directory, claim and format marker, episodes and their record format, model fingerprints, views | 13 |
 | `src/Backends/Llama3.Backend.CPU` | CPU topology and worker pool, ISA kernels, autotune, CPU backend | 05 |
 | `src/Backends/Llama3.Backend.CUDA` | ILGPU kernels, device layouts, uploads and streaming, CUDA backend and platform | 06 |
 | `src/Hosts/Llama3.CLI` | command line | 10 |
@@ -82,7 +83,7 @@ Llama3.Mind (src/Mind: a conversation's mind on disk) --> Llama3.Storage
 | [10 Command line](10-cli.md) | `llama3` options and behavior |
 | [11 Testing and validation](11-testing-and-validation.md) | test suites, references, golden output, ARM64, deliberate-bug checks |
 | [12 Durable storage](12-durable-storage.md) | `Llama3.Storage`: journal, recovery, directory claims, atomic files |
-| [13 The mind on disk](13-mind.md) | `Llama3.Mind`: names and layout, the claim, episodes |
+| [13 The mind on disk](13-mind.md) | `Llama3.Mind`: names and layout, the claim and format marker, episodes, views, model fingerprints |
 
 ## 6. Glossary
 

@@ -1,7 +1,8 @@
 # The mind on disk
 
 > Block on a conversation's mind as stored state: user and chat names as directory segments, the
-> mind's directory and its claim, and the mind's journal of episodes dated when they were said.
+> mind's directory and its claim, the mind's journal of episodes dated when they were said, the
+> cache of model fingerprints and the views derived per model.
 > Code: `src/Mind/Llama3.Mind`.
 
 ## 1. Layout (`Layout/MindNames.fs`, `Mind.fs`)
@@ -19,6 +20,9 @@ segment by `MindNames.segment`:
   Windows fold case in file names;
 - an empty name, or one holding a lone surrogate (it would encode like another name), is refused.
 
+Beside the users, the root holds `%models/`, the cache of model fingerprints (section 5); `%` keeps
+it apart from every user directory.
+
 Inside a mind:
 
 | Path | Content |
@@ -26,6 +30,7 @@ Inside a mind:
 | `.lock` | the claim (`DirectoryClaim`): one owner at a time, in this process or any other |
 | `format` | the format marker (`MindFormat`): the record format version the mind holds |
 | `journal/` | the mind's journal (block 12): the one truth of the mind |
+| `views/` | views derived from the journal, one directory per model-dependent key (section 4) |
 
 The format marker is 32 bytes (magic `LLMIND01`, version u32, 16 reserved zero bytes, CRC-32 of
 bytes 0..27 at 28). It is written atomically and durably before the journal exists; a build that
@@ -91,3 +96,50 @@ Decoding accepts exactly what encoding produces from a valid clock reading: ever
 range-checked (the instant, and the local time it shows at the offset, within NodaTime's range) and
 the text must be well-formed UTF-8, so a damaged payload is refused, never misread. Format 1 holds
 episode version 1 only: a newer episode version comes with a newer format marker.
+
+## 4. Views (`Views/TokenView.fs`)
+
+A view is a cache derived from the mind's journal for one model: it is rebuilt from the text
+whenever it is missing, damaged, stale or made for another model, and the views of other models
+are never touched. Switching the cortex therefore rebuilds only the caches of the new model, and
+switching back reuses the old ones. The mind owns its views: opening a view returns the one
+instance of its key for as long as the mind is open, and closing the mind closes them.
+
+`TokenView` holds the token ids of each episode under one tokenizer, in `views/tokens-<key>/`: a
+journal (block 12) whose record n derives from the mind's record n and has its kind (the XxHash64
+of the mind record's payload, then for an episode the token ids, little-endian i32). The key
+combines the tokenizer's fingerprint (block 02), `Tokenization.ImplementationVersion` (raised
+whenever an encoder of this build can give other ids), the runtime's major version (its Unicode
+tables) and the ids the tokenizer gives a fixed probe of texts in many scripts, so a tokenizer that
+tokenizes differently under the same metadata gets another view.
+
+| Member | Meaning |
+|---|---|
+| `TokenView.Open(mind, tokenizer, fingerprint, options)` | the mind's instance of the view, or the view on disk when it can be used, or a new empty one in place of what cannot; a view directory that cannot be read for another reason (no handles, no access) raises instead of being removed |
+| `CatchUp()` | tokenizes the mind's records committed since the view last caught up, committing a segment's worth at a time and at the end; returns the LSN covered. Calls are serialized; it is work for the background, not for a turn |
+| `Tokens(lsn)` | an episode's ids: from the view when it covers the LSN and the record reads back, else from the tokenizer (a damaged view record, or a journal a failed catch-up is replacing, is a cache miss); any thread, also during a catch-up |
+| `Key`, `Directory`, `Covered`, `TokenView.KeyOf` | the view's identity and progress |
+
+A catch-up that fails (the tokenizer, a damaged mind record, a record of a kind the mind's format
+does not have) drops what it had not committed and raises; the next one goes on from the last
+commit, and each view record must take the LSN of its mind record. Closing the mind stops a running
+catch-up at its next record (it commits what it did); once its mind is closed a view refuses to
+catch up (`ObjectDisposedException`) and never reopens its files. Opening uses a view only when it
+is not ahead of the mind and its last record still derives from the mind's record of the same LSN
+(an old view under a mind restored from elsewhere is rebuilt).
+
+## 5. Model fingerprints (`Layout/ModelFingerprints.fs`)
+
+`ModelFingerprints.get root files stamps parallelism` gives the content fingerprint of a model
+(`Fingerprint.ofFiles` over `LoadedModel.SourceFiles`) as it was loaded: the files must still match
+`LoadedModel.SourceStamps` before and after they are read, else it raises `IOException` (the
+fingerprint would not name the content in memory). It comes from a cache under `root/%models/` when
+the files are unchanged, so a model's every byte is read again only when one of its files changes
+path, size or modification time. A file rewritten in place with the same size and modification time
+keeps its cached fingerprint: the cache trusts what the file system reports.
+
+One cache file per list of files, named by the SHA-256 of the full paths: magic `LLMODFP1`, file
+count, then per file its path (length and UTF-8), size and modification time (UTC ticks), the
+fingerprint, and CRC-32 of everything before. A cache file that is missing, damaged or describes
+other files is recomputed; one that cannot be written is not an error. Nothing is cached when the
+files change while they are read.

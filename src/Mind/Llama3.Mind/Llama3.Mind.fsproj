@@ -1,15 +1,17 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <Description>A conversation's mind on disk: names and layout under the root, the claim, and the journal of episodes dated when they were said.</Description>
+    <Description>A conversation's mind on disk: names and layout under the root, the claim, the journal of episodes dated when they were said, model fingerprints and views derived per model.</Description>
   </PropertyGroup>
 
   <ItemGroup>
     <Compile Include="AssemblyInfo.fs" />
     <Compile Include="Layout/MindNames.fs" />
     <Compile Include="Layout/MindFormat.fs" />
+    <Compile Include="Layout/ModelFingerprints.fs" />
     <Compile Include="Episodes/Episode.fs" />
     <Compile Include="Mind.fs" />
+    <Compile Include="Views/TokenView.fs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -18,6 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../../Engine/Llama3.Storage/Llama3.Storage.fsproj" />
+    <ProjectReference Include="../../Engine/Llama3.Core/Llama3.Core.fsproj" />
   </ItemGroup>
 
 </Project>

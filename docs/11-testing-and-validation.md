@@ -12,7 +12,7 @@
 | `tests/CudaTests` | every GPU kernel against float64 or CPU references |
 | `tests/KvTests` | `Llama3.Kv`: unit tests and model-based random tests against a simulated device |
 | `tests/StorageTests` | `Llama3.Storage`: the journal (round trips, crashes, corruption, concurrency) and the file helpers |
-| `tests/MindTests` | `Llama3.Mind`: names, the episode codec, minds on disk |
+| `tests/MindTests` | `Llama3.Mind`: names, the episode codec, minds on disk, model fingerprints, token views |
 | `tests/NumericalParityTests` | end to end against `llama3.cu`'s golden output, the NumPy reference and the float64 reference model; every placement |
 | `tests/Shared` | linked into the projects (not referenced): `TestSupport`, `ReferenceModel`, `GgufWriter` |
 
@@ -174,6 +174,36 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   opens and works; a root that is a file is unavailable; damage made while a mind is open is
   reported by reads, never returned; episodes are read from any point and a visitor can stop; eight
   concurrent speakers keep their order and a 2 MB episode reopens whole.
+- **Fingerprints:** the definition is pinned (fixed inputs give fixed values). File fingerprints
+  depend on contents and order only: equal under other names, equal at every parallelism, different
+  for another order, a concatenation, an empty file added, every single flipped byte of a file of
+  many leaves, one byte cut or added, files of leaf-boundary sizes, and another leaf size. A
+  tokenizer fingerprint changes with every tokenizer key (a token's text or boundaries, a type,
+  merges, the pre-tokenizer, a special id, a value's type, a flag, a key added or removed, a key
+  whose name only starts like the template's) and not with the chat templates, other keys or
+  insertion order. Loaded models carry their full source paths; models with one vocabulary and
+  different weights share a tokenizer fingerprint and differ in content; the llama2.c tokenizer
+  fingerprint is that of its file and its vocabulary size (the same file read for another size
+  tokenizes differently and fingerprints differently); loaded models record their files' stamps,
+  taken before each file is read, and a file that changes after that (time or size) is refused; a
+  file that shrinks while it is fingerprinted raises `IOException`, never a wrapper.
+- **Model fingerprint cache and views:** a model's fingerprint is computed once (a forged cached
+  value proves the files are not read again), kept for a file rewritten with the same size and time
+  (documented), and recomputed for another time, size, order or path; files changed since loading
+  (another size, or the same size with another time) are refused; every single-bit change of a cache
+  file, every cut, and a directory in its place still give the right fingerprint. Each tokenizer has
+  its own view, caught up exactly from the mind (uncommitted episodes excluded, more than one
+  segment); switching tokenizers leaves the first view byte for byte as it was and switching back
+  reuses it; the same metadata fingerprint with other merges gets another view; a deleted, damaged,
+  commit-less or garbage view, one ahead of its mind, and one derived from other text are rebuilt
+  and read right. A catch-up that fails midway (records committed before the failure, two pending at
+  it) drops what it did not commit and resumes to exact tokens; readers beside a catch-up get exact
+  tokens; a view stops a running catch-up when its mind closes and refuses to catch up once it is
+  closed and the reopened mind gives a new instance that goes on; the implementation and runtime
+  versions change the key; a view directory that cannot be read raises and is left as it was; a
+  record of a kind the format does not have stops a catch-up before it; one key gives one instance
+  per mind, closed with the mind; a damaged record in the middle of a sealed view segment is a cache
+  miss that still gives the right tokens.
 - **KV bookkeeping:** a simulated device (`tests/KvTests/DeviceModel.fs`) stores in every KV slot
   and state slot the identity of what produced it (the whole token prefix, its namespace and extra
   key). Thousands of random operations (open, prefix hits, single and batched steps with one copy
@@ -200,7 +230,11 @@ corruption rule at the committed LSN, the length check before allocating during 
 checksum and length checks of reads. For `Llama3.Mind` it covers the nanoseconds of the episode
 instant, the UTF-8 check of episode text, the format version check when a mind opens, the
 missing-marker and version-0 rules, the removal of the marker's temporary file, the record check of
-`Verify`, and the case rule of plain names. A test added for an invariant names it.
+`Verify`, the case rule of plain names, the view's tie to the mind and its not-ahead rule, the probe
+in the view key, the modification time in the fingerprint cache, the drop of a failed catch-up's
+pending records, the cache-miss rule of damaged view records, the closed state of views, the
+unknown-kind rule of catch-ups and the versions in the view key; the pinned definition covers the
+chat-template rule and the file framing of fingerprints. A test added for an invariant names it.
 
 ## 6. ARM64
 
