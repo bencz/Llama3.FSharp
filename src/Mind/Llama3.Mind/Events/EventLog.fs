@@ -34,6 +34,11 @@ type EventKind =
     | SessionSaved = 21us
     /// The turn was made durable. A: the durable LSN.
     | Committed = 22us
+    /// Episodes were embedded (EmbeddingView). A: how many; B: the view's prefix after.
+    | Embedded = 24us
+    /// An episode could not be embedded. A: its row; B: 1 when it was stored as a zero vector (its
+    /// text cannot be read or holds nothing to embed), 0 when the catch-up stopped (a file error).
+    | EmbeddingFailed = 25us
     /// The reply's generation stopped. A: why (1 end of turn, 2 token limit, 3 context full,
     /// 4 cancelled); B: the prompt's tokens; C: the tokens the cache holds after it.
     | Stopped = 23us

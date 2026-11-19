@@ -4,6 +4,7 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Threading
+open System.Threading.Tasks
 open NodaTime
 open Llama3
 open Llama3.Core
@@ -17,9 +18,11 @@ type ConversationOptions =
       /// Passed to the chat template as enable_thinking.
       EnableThinking: bool
       /// The clock replies are dated by.
-      Clock: IClock }
+      Clock: IClock
+      /// The view each turn embeds its message into (None: no embeddings).
+      Embeddings: EmbeddingView option }
 
-    static member Default = { SystemPrompt = None; EnableThinking = false; Clock = SystemClock.Instance }
+    static member Default = { SystemPrompt = None; EnableThinking = false; Clock = SystemClock.Instance; Embeddings = None }
 
 /// One turn to take: what the user said, when, on the user's clock, and how to reply.
 type TurnRequest =
@@ -72,6 +75,16 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
     let mutable closed = false
     /// The user episode the conversation owes an answer.
     let mutable pending = pending0
+    /// The background catch-up of the embedding view (one at a time), and what stops it.
+    let mutable background = Task.CompletedTask
+    let mutable stopBackground = new CancellationTokenSource()
+    /// Stops the background catch-up between two episodes and waits for it: a turn has the
+    /// machine. Its failure was already recorded as an event.
+    let quiesce () =
+        stopBackground.Cancel()
+        (try background.Wait() with :? AggregateException -> ())
+        stopBackground.Dispose()
+        stopBackground <- new CancellationTokenSource()
 
     static let toMessage (e: Episode) =
         let role = if e.Speaker = Speaker.User then User else Assistant
@@ -94,6 +107,9 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
     member _.Shown = shownLsns :> IReadOnlyList<uint64>
     /// The tokens the model's cache holds for this conversation.
     member _.CachedTokens = chat.Position
+    /// The embedding view's background catch-up started after the last turn (completed when none
+    /// runs): it embeds the episodes the turns did not (replies, messages said elsewhere).
+    member _.Background = background
     /// The user episode not answered yet, when the mind's last episode is one said after the last
     /// reply (a turn that stopped or crashed before its reply, or a message said by another part)
     /// and it is not suppressed: Answer answers it; a new Turn shows it as said, before its own
@@ -191,6 +207,16 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
     member private this.Respond(turn: uint64, text: string, saidLocal: LocalDateTime, zone: DateTimeZone, settings: GenerationSettings,
                                 userOnToken: (GeneratedToken -> unit) option, cancellation: CancellationToken, began: int64) : TurnOutcome =
         pending <- ValueSome(mind.Episode turn)
+        quiesce ()
+        // The message's embedding, on the turn's path (the view records the time it took). The view
+        // is a cache: a file it cannot write does not fail the turn.
+        match options.Embeddings with
+        | Some view ->
+            try view.EmbedEpisode turn |> ignore
+            with
+            | :? IOException
+            | :? UnauthorizedAccessException -> ()
+        | None -> ()
         this.Refresh turn
         let turnClock =
             match clock with
@@ -266,6 +292,19 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
             | Cancelled -> 4L
         mind.Event(EventKind.Stopped, turn, Diagnostics.Stopwatch.GetElapsedTime began, stopCode, int64 result.PromptTokens, int64 chat.Position)
         let durable = mind.Commit()
+        // The rest of the embeddings in the background, after the turn, until the next turn starts.
+        // A file error stops it (an event records it); the next turn starts another.
+        match options.Embeddings with
+        | Some view ->
+            let token = stopBackground.Token
+            background <-
+                Task.Run(fun () ->
+                    try view.CatchUp token |> ignore
+                    with
+                    | :? ObjectDisposedException
+                    | :? OperationCanceledException
+                    | :? IOException -> ())
+        | None -> ()
         mind.Event(EventKind.Ended, turn, Diagnostics.Stopwatch.GetElapsedTime began, int64 result.GeneratedTokens, int64 result.PromptTokensFed, int64 reply)
         mind.Event(EventKind.Committed, turn, TimeSpan.Zero, int64 durable, 0L, 0L)
         { Turn = turn; Reply = reply; Shown = shown; Result = result }
@@ -339,6 +378,12 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
                 struct (ValueSome shown.Clock, shown.Turn)
             | ValueSome shown -> struct (ValueSome shown.Clock, 0UL)
             | ValueNone -> struct (ValueNone, 0UL)
+        match options.Embeddings with
+        | Some view when not (obj.ReferenceEquals(view.Mind, mind)) -> invalidArg (nameof options) "The embedding view is another mind's"
+        | Some view when obj.ReferenceEquals(view.Embedder, model) ->
+            // The background would embed on the model while a turn generates on it.
+            invalidArg (nameof options) "The embedding view's model is the conversation's model"
+        | _ -> ()
         // The system prompt is part of every rendering (Load), not of the chat.
         let chat = model.CreateChat(enableThinking = options.EnableThinking)
         let lastReply = match last with ValueSome shown -> shown.Reply | ValueNone -> 0UL
@@ -353,6 +398,9 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
         /// Saves the session, then closes the chat.
         member this.Dispose() =
             if not closed then
+                // The background catch-up stops between two episodes and is waited for.
+                quiesce ()
+                stopBackground.Dispose()
                 try if not mind.IsClosed then this.SaveSession() |> ignore
                 finally
                     closed <- true

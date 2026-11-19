@@ -88,10 +88,21 @@ let ``models that cannot embed refuse, and a conversation stays exact after an e
             use model = Llama3.load (options 8) cls
             Assert.Equal(ClsPooling, model.Info.Pooling)
             Assert.Throws<InvalidOperationException>(fun () -> model.Embed "x" |> ignore) |> ignore
-        // Too long for the cache.
-        let _, last = embeddingModel dir 3u
+        // Too long for the cache: refused, or cut to its first tokens and its EOS.
+        let host, last = embeddingModel dir 3u
         use model = Llama3.load (options 8) last
-        Assert.Throws<ContextOverflowException>(fun () -> model.Embed(String.replicate 400 "word ") |> ignore) |> ignore
+        let long = String.replicate 400 "word "
+        Assert.Throws<ContextOverflowException>(fun () -> model.Embed long |> ignore) |> ignore
+        let all = model.EmbeddingTokens long
+        let capacity = model.EmbeddingCapacity
+        let cut = Array.append all.[.. capacity - 2] [| Array.last all |]
+        Assert.Equal(model.Info.Tokenizer.EosId.Value, Array.last cut)
+        let expected = unit (Array.last (ReferenceModel.hiddenStates host cut))
+        let actual = model.Embed(long, truncate = true)
+        Assert.True(Array.forall2 (fun (a: float32) e -> abs (float a - e) < 2e-5) actual expected)
+        // Embeddings from several threads take turns on the model.
+        let parallel' = Array.init 8 (fun i -> Threading.Tasks.Task.Run(fun () -> model.Embed(texts.[i % texts.Length]))) |> Array.map _.Result
+        for i in 0 .. 7 do Assert.True(ReadOnlySpan(parallel'.[i]).SequenceEqual(ReadOnlySpan(model.Embed texts.[i % texts.Length])))
         // The empty text is its EOS alone.
         Assert.Equal<int[]>([| model.Info.Tokenizer.EosId.Value |], model.EmbeddingTokens "")
         Assert.Equal(model.Config.Dim, (model.Embed "").Length)

@@ -33,7 +33,7 @@ Inside a mind:
 | `format` | the format marker (`MindFormat`): the record format version the mind holds |
 | `journal/` | the mind's journal (block 12): the one truth of the mind, episodes and decisions |
 | `snap/episodes.snap` | a snapshot of the episode table (section 6), a cache |
-| `views/` | views derived from the journal, one directory per model-dependent key (section 4) |
+| `views/` | views derived from the journal, one directory per model-dependent key (sections 4 and 10) |
 | `kv/<model fingerprint>.kvs` | the conversation's KV session for one model (section 8, block 08), a cache |
 | `events.bin` | the mind's events (section 9), telemetry |
 
@@ -263,13 +263,16 @@ turn shows from the Shown records (one pass over the journal): the episodes the 
 then its turn and reply (an LSN that names no readable episode is left out). When a Shown record
 after the last rebase is invalid, the chain cannot be trusted: nothing is taken as shown, the next
 turn shows the whole dialogue and its record is a rebase. `ConversationOptions`: the system prompt every rendering starts with,
-`EnableThinking`, and the clock replies are dated by.
+`EnableThinking`, the clock replies are dated by, and the embedding view (section 10) each turn
+embeds its message into, when there is one (a view of the same mind, whose embedding model is not
+the conversation's model: the background would embed on it while a turn generates).
 
 `Turn(request)` takes one turn (`TurnRequest`: the text, when it was said on the user's clock, the
 generation settings, an optional token callback and a cancellation token):
 
 1. the user's episode is recorded and committed: it is durable before the model runs, whatever
-   happens after;
+   happens after; with an embedding view, it is embedded now (its row, whatever rows before it
+   still wait; a file the view cannot write does not fail the turn);
 2. the shown dialogue is brought up to date: committed episodes said since the last turn by other
    parts of the system (also while the last turn generated: they go before its reply) join it at
    their place in journal order unless suppressed, and shown episodes suppressed since leave it.
@@ -287,7 +290,12 @@ generation settings, an optional token callback and a cancellation token):
    Shown record with the change since the previous one, and the turn and reply join the shown
    dialogue; a turn that stopped before (cancellation, a limit) has no reply and no Shown record,
    and its user episode joins the dialogue at the next turn;
-7. everything is committed: two group commits per turn.
+7. everything is committed: two group commits per turn. With an embedding view, a catch-up of
+   the view starts in the background (`Background`), embedding what the turns did not (the
+   replies, messages said elsewhere) until the next turn starts: a turn stops it between two
+   episodes and waits for it (at most one episode) before anything else, and closing the
+   conversation does the same. A file error stops a catch-up (an event records it); the next turn
+   starts another.
 
 A turn's user episode is `Pending` from the moment it is said until its reply is recorded. On
 opening, the mind's last episode is `Pending` when it is a user episode said after the last reply
@@ -331,6 +339,8 @@ turns), the duration and three numbers whose meaning depends on the kind:
 | `Shown` | episodes shown, tokens the cache held before the turn |
 | `Restored` | tokens restored, 0 when restored else why not (1 damaged, 2 foreign, 3 too long, 4 none) |
 | `FirstToken` | the first token's position |
+| `Embedded` | episodes embedded (EmbeddingView), the view's prefix after; on the turn's path its turn is the message |
+| `EmbeddingFailed` | an episode's row, and 1 when it was stored as a zero vector (its text cannot be read or gives no token), 0 when a file error stopped the catch-up |
 | `Stopped` | why generation stopped (1 end of turn, 2 token limit, 3 context full, 4 cancelled), the prompt's tokens, the tokens the cache holds after the turn |
 | `Ended` | reply tokens, prompt tokens fed, the reply's LSN |
 | `SessionSaved` | tokens saved |
@@ -357,3 +367,51 @@ in RAM only (`Persistent` false).
 | `Read(first, count)` | up to `count` intact events of the file from record `first` on, in order, read in chunks (without a file, from the ring) |
 | `ReadAll()` | every intact event of the file, in order (more than an array holds raises: read ranges) |
 | `Count`, `Persistent`, `Path` | events in the log, whether it reaches the file, its path |
+
+## 10. Embeddings (`Views/EmbeddingView.fs`)
+
+`EmbeddingView.Open(mind, embedder, fingerprint, format)` gives the embeddings of a mind's
+episodes under one embedding model (block 08), a view in `views/embeddings-<key>/`; the key
+combines the model's content fingerprint, the format, the dimensions and
+`EmbeddingView.ImplementationVersion`. Like every view it is a cache built from the text, one
+instance per key for as long as the mind is open, closed with it.
+
+| Format | Record per episode |
+|---|---|
+| `Int8` | one signed byte per component and the scale (the largest magnitude / 127) |
+| `Float16` | one IEEE half per component |
+
+`vectors.bin` is a 64-byte header (magic `LLEMBVW1`, version, format, dimensions, record size, the
+prefix, CRC-32 of bytes 0..59) and one fixed-size record per row of the episode table at the row's
+place: the episode's LSN, a CRC-32 of the record, the int8 scale, the tie (the XxHash64 of the
+episode's payload in the journal), the components. `signatures.bin`
+(header `LLEMBSG1`) holds per row a bit per component, set when the stored component is positive.
+The text embedded is the episode's text, its first tokens when it is longer than the model's
+context; an episode whose text cannot be read (damage found after opening) or gives no token is
+stored as a zero vector (it never matches and is not retried), with an `EmbeddingFailed` event.
+
+| Member | Meaning |
+|---|---|
+| `EmbedEpisode(lsn)` | embeds a committed episode now unless it is already (the turn's message), at its row whatever rows before it wait; nothing forced to the device |
+| `CatchUp(cancellation)` | embeds the committed episodes not embedded yet, oldest first, one episode per hold of the lock (a turn's embedding waits for one episode at most), stopping between two when asked or when the mind closes, with a checkpoint every 64 rows and at the end; work for the background |
+| `Covers(row)`, `Prefix` | whether a row is embedded; rows below the prefix all are |
+| `Vector(row)`, `Similarity(query, row)` | the stored vector (dequantized), its dot product with a unit query computed on the record; ValueNone for a row not embedded |
+| `Signatures(first, count, into)` | the signature words (`SignatureWords` per row) of a range of rows, read straight into `into` (zeros past the file) |
+| `Embed(text)` | a query's embedding by the view's model |
+
+Records and signatures are written without forcing them to the device; a checkpoint forces both
+files before it writes the header's prefix (every 64 rows of a catch-up and when the view closes;
+a turn's embedding writes no header), so the prefix vouches for the rows below it. Opening reads
+only the records past it (the work since the last checkpoint) and keeps the intact ones that name
+the mind's rows (the row's LSN, committed, and its payload's tie: two minds numbered alike never
+share records), rewrites their signatures from them, clears the signatures of the rest and cuts the
+signature file to the records. The prefix's last row is checked the same way; a file cut short
+keeps the rows it still holds. A view whose checked records name other episodes than the mind's
+rows, whose prefix is past the mind's rows, or whose header is not the view's (magic, version,
+format, dimensions, CRC), is begun again, empty. A signature file that is not the view's or is
+shorter than the prefix is rebuilt from the records (no embedding again), its header written once
+its rows are on the device. Every vector read checks its record's CRC and LSN, and a record that
+does not read back intact (a power cut, damage) is embedded again from the text first.
+
+Every member is serialized on the view's lock, and the embedding model serializes
+embeddings across views (several minds, or both formats of one, share an embedder).

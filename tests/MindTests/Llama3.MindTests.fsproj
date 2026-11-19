@@ -18,6 +18,7 @@
     <Compile Include="EpisodeTableTests.fs" />
     <Compile Include="ModelFingerprintTests.fs" />
     <Compile Include="TokenViewTests.fs" />
+    <Compile Include="EmbeddingViewTests.fs" />
     <Compile Include="EventLogTests.fs" />
     <Compile Include="ConversationTests.fs" />
     <Compile Include="BenchTests.fs" />

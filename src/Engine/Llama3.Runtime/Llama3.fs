@@ -12,6 +12,8 @@ type Llama3Model internal
     (info: ModelInfo, engine: ExecutionEngine, devices: DeviceManager, backends: IComputeBackend list, resources: IDisposable list) =
     /// Identifies who last wrote the KV cache, so chat sessions know when to replay their history.
     let mutable cacheOwner = 0L
+    /// Serializes embeddings: they share the cache.
+    let embedGate = obj ()
     let mutable disposed = false
     static let mutable nextOwner = 0L
 
@@ -87,20 +89,35 @@ type Llama3Model internal
            | true, Some eos -> yield eos
            | _ -> () |]
 
+    /// Tokens an embedding of <paramref name="text"/> can take: a text longer than the cache keeps
+    /// its first tokens and, when the model adds one, its EOS (BOS stays first).
+    member this.EmbeddingCapacity = min engine.Plan.Capacity engine.Transformer.CacheCapacity
+
     /// The embedding of <paramref name="text"/> by an embedding model (Pooling other than
     /// NoPooling): unit length, Config.Dim components. Uses the model's cache from position 0, so a
-    /// conversation on the same model feeds its dialogue again at its next turn. Raises
-    /// InvalidOperationException for a model that is not an embedding model, and
-    /// ContextOverflowException when the text does not fit the cache.
-    member this.Embed(text: string) : float32[] =
+    /// conversation on the same model feeds its dialogue again at its next turn. Calls are
+    /// serialized on the model (embeddings from several threads take turns); generation is not
+    /// thread-safe and must not run beside them. Raises InvalidOperationException for a model that
+    /// is not an embedding model, and, unless <paramref name="truncate"/> is set,
+    /// ContextOverflowException when the text does not fit the cache; with it, a longer text keeps
+    /// its first EmbeddingCapacity - 1 tokens and then its last one (the EOS the model adds, when it
+    /// adds one).
+    member this.Embed(text: string, ?truncate: bool) : float32[] =
+      lock embedGate (fun () ->
         if info.Pooling = NoPooling then invalidOp $"Model '%s{info.Name}' is not an embedding model"
         let tokens = this.EmbeddingTokens text
-        let capacity = min engine.Plan.Capacity engine.Transformer.CacheCapacity
+        let capacity = this.EmbeddingCapacity
         if tokens.Length = 0 then invalidArg (nameof text) "Nothing to embed"
-        if tokens.Length > capacity then
-            raise (ContextOverflowException $"%d{tokens.Length} tokens do not fit in a context of %d{capacity} tokens")
+        let tokens =
+            if tokens.Length <= capacity then tokens
+            elif defaultArg truncate false then
+                if capacity < 2 then raise (ContextOverflowException $"A context of %d{capacity} tokens cannot hold a cut text")
+                let keep = Array.sub tokens 0 capacity
+                keep.[capacity - 1] <- tokens.[tokens.Length - 1]
+                keep
+            else raise (ContextOverflowException $"%d{tokens.Length} tokens do not fit in a context of %d{capacity} tokens")
         cacheOwner <- this.NewOwner()
-        engine.Transformer.Embed(tokens, info.Pooling)
+        engine.Transformer.Embed(tokens, info.Pooling))
 
     /// Raw forward pass (tests, introspection). Returns a copy of the logits.
     member _.Forward(token: int, position: int) : float32[] =

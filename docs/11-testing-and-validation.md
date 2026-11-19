@@ -220,7 +220,9 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   steps of 1, 3, 8 and 64 rows give the same bits; a model without pooling and a causal model asked
   for CLS pooling refuse, a text longer than the cache overflows, the empty text is its EOS alone,
   and a conversation whose turns are interleaved with embeddings on the same model gives the
-  replies of one that never shared it; a step that fails inside an embedding (a token outside the
+  replies of one that never shared it; a text longer than the cache is refused, or with `truncate`
+  embedded as the reference embeds its first tokens and its EOS; eight embeddings from eight
+  threads equal those made one by one; a step that fails inside an embedding (a token outside the
   vocabulary) leaves the engine giving logits, and rank, CLS and empty inputs are refused before
   anything runs.
 - **KV sessions:** a conversation of four turns, saved after one, two or three turns and restored
@@ -272,6 +274,24 @@ replacement closing a loop) while Verify reports the first of them, and is relea
 even if its last record went bad. Recall queries written as clauses (in any order, repeated,
 intersecting intervals) select what direct calls select over 50000 rows under random filters, and
 allocate the same.
+- **Embedding view:** in both formats every committed episode is embedded once as the model gives
+  it (int8 within half a scale step, float16 within half precision), its signature the sign of
+  what is stored and its similarity to its own text near 1, while a pending episode is never
+  embedded; the turn's message is embedded at its row while older rows wait, and after reopening
+  that row is found again and a catch-up fills the rest around it; a header whose prefix lags (set
+  back to 0) loses nothing, a flipped byte in a record is embedded again when read, and another
+  mind's records copied over a view make it begin again, also from a mind with the same LSNs and
+  other words, with the header intact or its prefix at 0; a catch-up asked to stop does nothing, a
+  text longer than the model's context is embedded from its beginning, one key gives one instance
+  and another format another view; a conversation embeds each turn's message on the turn's path
+  (an event per turn), its background catch-up embeds the replies, and a view of another mind is
+  refused; two views of one embedder catching up at once beside turn-path embeddings and reads
+  give the embeddings a lone model gives, and a catch-up running when its mind closes stops
+  quietly; a deleted signature file is rebuilt from the records, a torn last record leaves the rows
+  before it and is redone, and a header with another magic, CRC, version or a prefix past the
+  mind's rows begins the view again; an episode with no token to embed (a model adding neither BOS
+  nor EOS) is a zero vector with its event, and a conversation whose own model is the view's
+  embedder is refused.
 - **Events:** events round-trip through the file and the RAM ring (reopened with another ring
   size); a torn tail is cut at the last intact record whether it was cut inside a record, grown with
   garbage, zeroed at the end or flipped in its last record, and appends continue right after it; a
@@ -378,7 +398,11 @@ reply; for the cost ruler the answer of a pending turn on resume, the rebuild of
 missing transcript lines, the cut of a torn line, the stop between turns, the resolution of
 relative dates, the session opened by the move, the start boundary of whole words and the
 all-groups rule; the stop codes of the stop event and the rule that a suppressed message is not
-pending; the pinned definition covers the chat-template rule and the file framing
+pending; for the embedding view the read repair of damaged records, the tie of records to
+their episodes' payloads, the committed-only catch-up, the signature from the stored value, the rebuild of a lost
+signature file, the background catch-up of conversations, the serialization of embeddings on
+the model, the rows kept from a file cut short, the zero vector of an empty text and the refusal
+of a conversation's own model as its embedder; the pinned definition covers the chat-template rule and the file framing
 of fingerprints. A test added for an invariant names it.
 
 ## 6. ARM64
