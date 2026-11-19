@@ -11,6 +11,7 @@
     <Compile Include="Cli/Output.fs" />
     <Compile Include="Bench/ReferenceConversation.fs" />
     <Compile Include="Bench/ConversationBench.fs" />
+    <Compile Include="Bench/RecallBench.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

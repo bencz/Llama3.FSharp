@@ -392,6 +392,10 @@ let identity (script: ScriptTurn[]) =
         | None -> add "-"
     $"%016x{hash.GetCurrentHashAsUInt64()}"
 
+/// The first line of a run's script.tsv: the script's identity, its turns and its seed.
+let scriptHeader (script: ScriptTurn[]) (turns: int) (seed: uint64) =
+    $"# reference conversation %s{identity script}: %d{turns} turns, seed %d{seed}"
+
 /// The folded form (Unicode.fold): matching does not depend on case, accents or compatibility forms.
 let normalize (text: string) = Unicode.fold text
 

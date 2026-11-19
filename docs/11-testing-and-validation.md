@@ -379,7 +379,23 @@ allocate the same.
   mind's rows begins the view again; an episode with no token to embed (a model adding neither BOS
   nor EOS) is a zero vector with its event, and a conversation whose own model is the view's
   embedder is refused; a view of a synthetic encoder embeds every row as the encoder does, scores
-  each as the double sum over its stored components, and gives the same bytes after reopening.
+  each as the double sum over its stored components, and gives the same bytes after reopening; the
+  calibration maps its anchors to 0, 0.5, 0.75 and 1, rises everywhere, goes on below the mean down
+  to -1, runs without a reply anchor, refuses anchors that do not rise and leaves out a reply
+  outside (90th percentile, 1); a view calibrates on its own episodes (none with fewer than 16
+  rows, the replies counted from consecutive user and assistant rows, the reply anchor the mean of
+  those pairs, the same result twice, a fixed sample when samples are fewer than pairs), its sampled
+  90th percentile has 84% to 96% of all pairs at or below it and its mean is within four standard
+  errors of the mean of all pairs; only rows the view holds take part (rows embedded ahead of the
+  prefix included, no reply pair across the gap), zero vectors are left out, and the reply sample
+  is drawn from all pairs, not the first ones.
+- **Recall measurement:** the metrics on hand-built similarities (pessimistic ranks with ties, a
+  fact without a vector, all10, the reciprocal rank, calibrated threshold counts, none without a
+  calibration); on a synthetic encoder and the 300-turn script every question is ranked, a second
+  run finds the mind whole, a ruler's replies follow their messages at the rows `messageRow`
+  gives, a run stopped while saying is completed, and another script, other replies, a ruler of
+  another script or with other messages, a missing ruler (not created) and a repeated embedder are
+  refused; the command line of `bench recall` and its refusals.
 - **Events:** events round-trip through the file and the RAM ring (reopened with another ring
   size); a torn tail is cut at the last intact record whether it was cut inside a record, grown with
   garbage, zeroed at the end or flipped in its last record, and appends continue right after it; a
@@ -490,7 +506,10 @@ pending; for the embedding view the read repair of damaged records, the tie of r
 their episodes' payloads, the committed-only catch-up, the signature from the stored value, the rebuild of a lost
 signature file, the background catch-up of conversations, the serialization of embeddings on
 the model, the rows kept from a file cut short, the zero vector of an empty text and the refusal
-of a conversation's own model as its embedder, and the scale in its int8 scores; for the
+of a conversation's own model as its embedder, the scale in its int8 scores, and the anchors of
+its calibration (the reply's value, the 90th percentile, the direction of message-reply pairs, the
+fixed seed, the reservoir, the rows ahead); for the recall measurement the tie rule of ranks, all10,
+the message rows and the check of a reused mind; for the
 instruction-set layer the infinity and NaN mask of half decoding (portable and AVX-512), the scale
 of int8 dots, the strict sign comparison (AVX2), the shift and the floor of AVX-512's sign bits and
 GELU, the mean of its LayerNorm, the second half of its half decoding, the divisor of the portable

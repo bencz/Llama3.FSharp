@@ -91,7 +91,8 @@ let private runBench (model: Llama3Model) (a: CliArgs) (bench: BenchArgs) =
     finally
         Console.CancelKeyPress.RemoveHandler handler
 
-let private run (a: CliArgs) (stdout: TextWriter) =
+/// Runs with the model of -m: a plan, the cost ruler, a chat or one completion.
+let private runModel (a: CliArgs) (stdout: TextWriter) =
     if a.PlanOnly then
         describeModel a
         0
@@ -117,6 +118,18 @@ let private run (a: CliArgs) (stdout: TextWriter) =
                 reportStats model r
                 model.Profile |> Option.iter reportProfile
             0
+
+let private run (a: CliArgs) (stdout: TextWriter) =
+    match a.Bench with
+    | Some bench when bench.Kind = Recall ->
+        Llama3.Cli.Bench.RecallBench.run
+            { Out = bench.Out.Value
+              Turns = bench.Turns
+              ScriptSeed = bench.ScriptSeed
+              Embedders = bench.Embedders
+              Replies = bench.Replies
+              ModelOptions = a.Options }
+    | _ -> runModel a stdout
 
 [<EntryPoint>]
 let main argv =

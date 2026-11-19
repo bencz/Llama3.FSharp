@@ -1,8 +1,9 @@
 # Command line (`llama3`)
 
 > Block on the command-line host: what it runs, its options and how they map to the runtime, its
-> output, and the cost ruler. Code: `src/Hosts/Llama3.CLI` (`Cli/Arguments.fs`, `Cli/Output.fs`,
-> `Bench/ReferenceConversation.fs`, `Bench/ConversationBench.fs`, `Program.fs`).
+> output, the cost ruler and the recall measurement. Code: `src/Hosts/Llama3.CLI`
+> (`Cli/Arguments.fs`, `Cli/Output.fs`, `Bench/ReferenceConversation.fs`,
+> `Bench/ConversationBench.fs`, `Bench/RecallBench.fs`, `Program.fs`).
 
 ## 1. Behavior
 
@@ -123,3 +124,29 @@ the script goes on. Each report is completed on its own: a report without its he
 again, a last line torn by a crash is cut, and the rows and lines it misses are rebuilt from the
 mind's episodes and its events (read once, grouped by turn). A directory that holds another
 script is refused (exit code 2), as is a mind whose turns are not the script's.
+
+## 5. The recall measurement (`bench recall`)
+
+`llama3 bench recall --out <dir> --embedder <gguf> [--embedder <gguf> ...] [--replies <dir>]`
+measures how each embedder finds what a question of the reference conversation (`--turns`,
+`--script-seed`, the same script as the cost ruler's) asks about. It loads no `-m` model: each
+`--embedder` is an encoder (GGUF architecture `bert`, `EncoderEmbedder`) or an embedding model of
+the engine (`Llama3.load` with the command line's model options).
+
+With `--replies`, a cost ruler's output (its `script.tsv` header must be this script's and its
+mind's messages the script's), the replies its mind holds join the messages they answer, a minute
+after each. The run's mind (`<out>/minds`, user `bench`, chat `recall`) holds every message of the
+script at its date, each of the first replies after its message: what it already holds must begin
+that sequence (a run stopped while saying it is completed), and a mind of another script or with
+other replies is refused, as are a missing ruler, a ruler of another script and an `--embedder`
+given twice (exit code 2). Each embedder embeds every episode in a float16 view of that mind
+(kept, so a later run embeds nothing again) and calibrates it (`Calibrate`, block 13).
+
+Every question (a turn with `About`) is then ranked against every episode said before it by the
+similarity of the question's stored vector. A fact's rank is the count of the other episodes at
+or above its similarity (a tie counts against it); a fact without a vector is not found. The
+metrics: recall at 1, 5 and 10 (the first fact among the first k), the share of questions with all
+their facts in the first 10, the mean reciprocal rank of the first fact, and for the calibrated
+thresholds 0.5 to 0.9 the share of facts at or above the threshold and the mean count per question
+of other episodes at or above it (`-` when the embedder could not be calibrated). `recall.tsv`
+holds one row per embedder (its file name, calibration anchors and metrics), also printed.

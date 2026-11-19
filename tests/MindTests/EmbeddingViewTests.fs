@@ -370,3 +370,157 @@ let ``a view of an encoder embeds, scores and reopens like a view of a decoder``
             Assert.True(((view.Vector row).Value = stored.[row]), $"row %d{row} after reopening")
     finally
         Directory.Delete(root, true)
+
+/// The calibration map: each anchor lands on its calibrated value, the map rises everywhere,
+/// goes on below the random mean down to -1, is 1 from 1 on, and without a reply anchor runs from
+/// the 90th percentile straight to 1; anchors that do not rise are refused and a reply outside
+/// (90th percentile, 1) is left out.
+[<Fact>]
+let ``the calibration maps its anchors and rises everywhere`` () =
+    let c = EmbeddingCalibration.Create(0.3, 0.45, ValueSome 0.7, 2048, 40)
+    Assert.Equal(0.0, c.Apply 0.3, 12)
+    Assert.Equal(0.5, c.Apply 0.45, 12)
+    Assert.Equal(0.75, c.Apply 0.7, 12)
+    Assert.Equal(1.0, c.Apply 1.0)
+    Assert.Equal(1.0, c.Apply 1.3)
+    Assert.Equal(-1.0, c.Apply -1.0)
+    Assert.True(Double.IsNaN(c.Apply nan))
+    Assert.Equal(-0.5, c.Apply 0.15, 12)
+    let grid = [| for i in -100 .. 100 -> float i / 100.0 |] |> Array.map c.Apply
+    for i in 1 .. grid.Length - 1 do Assert.True(grid.[i] >= grid.[i - 1])
+    let noReply = EmbeddingCalibration.Create(0.3, 0.45, ValueNone, 2048, 0)
+    Assert.Equal(0.75, noReply.Apply 0.725, 12)
+    Assert.Equal(c.Apply 0.2, noReply.Apply 0.2)
+    for reply in [ 0.45; 0.4; 1.0; nan ] do
+        Assert.Equal(ValueNone, (EmbeddingCalibration.Create(0.3, 0.45, ValueSome reply, 1, 1)).Reply)
+    for random, p90 in [ 0.45, 0.45; 0.5, 0.45; 0.3, 1.0; -1.5, 0.2; nan, 0.4; 0.3, nan ] do
+        Assert.Throws<ArgumentException>(fun () -> EmbeddingCalibration.Create(random, p90, ValueNone, 1, 0) |> ignore) |> ignore
+
+/// An embedder that gives no token to embed for one text (so its episodes are stored as zero
+/// vectors) and passes everything else to the encoder.
+type private Silent(inner: IEmbedder, silence: string) =
+    interface IEmbedder with
+        member _.Name = inner.Name
+        member _.Pooling = inner.Pooling
+        member _.Dimensions = inner.Dimensions
+        member _.EmbeddingCapacity = inner.EmbeddingCapacity
+        member _.EmbeddingTokens(text) = if text = silence then Array.empty else inner.EmbeddingTokens text
+        member _.Embed(text, truncate) = inner.Embed(text, truncate)
+
+/// A mind of <paramref name="count"/> episodes, user and assistant in turn, of random words.
+let private calibrationMind (root: string) (chat: string) (count: int) (text: int -> string) =
+    match Mind.Open(Path.Combine(root, "minds"), "eva", chat) with
+    | Error e -> failwith $"%A{e}"
+    | Ok mind ->
+        for i in 0 .. count - 1 do
+            mind.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), text i, (t0 + Duration.FromMinutes(float i)).InUtc()) |> ignore
+        mind.Commit() |> ignore
+        mind
+
+let private calibrationEncoder (root: string) =
+    let path, _ = SyntheticEncoder.writeEncoder root "calibrated" { SyntheticEncoder.EncoderSpec.Default with DType = GgmlType.Q8_0 }
+    path, EncoderEmbedder.Load(path, { EncoderOptions.Default with CpuThreads = 2 })
+
+let private randomText (seed: int) =
+    let words = [| "a"; "b"; "ab"; "the"; "x"; "c"; "\u4f60\u597d"; "e"; "t"; "h" |]
+    let rng = Random seed
+    fun (_: int) -> String.Join(" ", Array.init (rng.Next(1, 7)) (fun _ -> words.[rng.Next words.Length]))
+
+/// A view calibrates on its own episodes: the random pairs below their 90th percentile, the
+/// message-reply pairs counted from consecutive user and assistant rows, the same result twice,
+/// nothing with fewer than 16 embedded rows; the sampled anchors stand for every pair of rows.
+[<Fact>]
+let ``a view calibrates its embedder on its own episodes`` () =
+    let root = Directory.CreateTempSubdirectory("llama3-calibration-").FullName
+    try
+        let path, encoder = calibrationEncoder root
+        use encoder = encoder
+        let text = randomText 3
+        use mind = calibrationMind root "calibration" 8 text
+        let view = EmbeddingView.Open(mind, encoder, Fingerprint.ofFiles [| path |] 1, EmbeddingFormat.Float16)
+        view.CatchUp() |> ignore
+        Assert.Equal(ValueNone, view.Calibrate())
+        for i in 8 .. 59 do
+            mind.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), text i, (t0 + Duration.FromMinutes(float i)).InUtc()) |> ignore
+        mind.Commit() |> ignore
+        view.CatchUp() |> ignore
+        match view.Calibrate 512 with
+        | ValueNone -> failwith "no calibration with 60 rows"
+        | ValueSome c ->
+            Assert.True(c.Random < c.RandomP90 && c.RandomP90 < 1.0, $"%O{c}")
+            Assert.Equal(512, c.Pairs)
+            Assert.Equal(30, c.Replies)
+            Assert.Equal(ValueSome c, view.Calibrate 512)
+            Assert.Equal(0.0, c.Apply c.Random, 12)
+            Assert.Equal(0.5, c.Apply c.RandomP90, 12)
+            // About 90% of all pairs lie at or below the sampled 90th percentile, and the sampled
+            // mean is within four standard errors of the mean of all pairs.
+            let vectors = Array.init 60 (fun r -> (view.Vector r).Value)
+            let cos (a: float32[]) (b: float32[]) =
+                let dot = Array.fold2 (fun acc (x: float32) y -> acc + float x * float y) 0.0 a b
+                dot / (sqrt (Array.sumBy (fun x -> float x * float x) a) * sqrt (Array.sumBy (fun x -> float x * float x) b))
+            let all = [| for i in 0 .. 59 do for j in 0 .. 59 do if i <> j then yield cos vectors.[i] vectors.[j] |]
+            let below = (all |> Array.filter (fun x -> x <= c.RandomP90) |> Array.length |> float) / float all.Length
+            Assert.True(below > 0.84 && below < 0.96, $"%.3f{below} of all pairs at or below the 90th percentile")
+            let mean = Array.average all
+            let spread = sqrt (all |> Array.averageBy (fun x -> (x - mean) * (x - mean)))
+            Assert.True(abs (c.Random - mean) < 4.0 * spread / sqrt 512.0, $"mean %.4f{c.Random} vs %.4f{mean}")
+            // The message-reply mean is the mean over the 30 consecutive pairs.
+            let replyMean = Array.average [| for u in 0 .. 2 .. 58 -> cos vectors.[u] vectors.[u + 1] |]
+            match c.Reply with
+            | ValueSome r -> Assert.Equal(replyMean, r, 9)
+            | ValueNone -> Assert.False(replyMean > c.RandomP90 && replyMean < 1.0, $"reply %.4f{replyMean} left out")
+        // Fewer samples than pairs: a fixed sample of each, the same twice.
+        match view.Calibrate 16 with
+        | ValueSome c ->
+            Assert.Equal(16, c.Pairs)
+            Assert.Equal(16, c.Replies)
+            Assert.Equal(ValueSome c, view.Calibrate 16)
+        | ValueNone -> failwith "no calibration of 16 samples"
+        Assert.Throws<ArgumentException>(fun () -> view.Calibrate 8 |> ignore) |> ignore
+    finally
+        Directory.Delete(root, true)
+
+/// Only rows the view holds take part: the prefix and the rows embedded ahead of it (the reply
+/// pairs among them counted, none across the gap), and rows stored as zero vectors are left out.
+[<Fact>]
+let ``calibration takes the rows ahead and leaves zero vectors out`` () =
+    let root = Directory.CreateTempSubdirectory("llama3-calibration-ahead-").FullName
+    try
+        let path, encoder = calibrationEncoder root
+        use encoder = encoder
+        let fingerprint = Fingerprint.ofFiles [| path |] 1
+        use mind = calibrationMind root "ahead" 20 (randomText 5)
+        let view = EmbeddingView.Open(mind, encoder, fingerprint, EmbeddingFormat.Float16)
+        view.CatchUp() |> ignore
+        let late = Array.init 40 (fun i -> mind.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), randomText (100 + i) 0, (t0 + Duration.FromMinutes(float (20 + i))).InUtc()))
+        mind.Commit() |> ignore
+        // Rows 50..59 embedded ahead of the prefix (20), as a turn's EmbedEpisode does.
+        for lsn in late.[30..] do Assert.True(view.EmbedEpisode lsn)
+        Assert.Equal(20, view.Prefix)
+        match view.Calibrate 512 with
+        | ValueSome c -> Assert.Equal(10 + 5, c.Replies)
+        | ValueNone -> failwith "no calibration over 30 rows"
+        // Every message silent: no message-reply pair has two vectors.
+        let words = randomText 7
+        use silentMind = calibrationMind root "silent" 60 (fun i -> if i % 2 = 0 then "a b" else words i)
+        let silent = EmbeddingView.Open(silentMind, Silent(encoder, "a b"), fingerprint, EmbeddingFormat.Float16)
+        silent.CatchUp() |> ignore
+        Assert.True((silent.Vector 0).IsNone || (silent.Vector 0).Value |> Array.forall ((=) 0.0f))
+        match silent.Calibrate 64 with
+        | ValueSome c ->
+            Assert.Equal(0, c.Replies)
+            Assert.Equal(ValueNone, c.Reply)
+            Assert.True(c.Pairs >= 16 && c.Pairs <= 64, $"%d{c.Pairs} pairs")
+        | ValueNone -> failwith "no calibration over 30 assistant rows"
+        // The first ten messages silent: a sample of 16 of the 30 reply pairs is drawn from all of
+        // them, not the first 16 (which hold only six pairs with two vectors).
+        let later = randomText 9
+        use partlySilent = calibrationMind root "partly" 60 (fun i -> if i % 2 = 0 && i < 20 then "a b" else later i)
+        let partly = EmbeddingView.Open(partlySilent, Silent(encoder, "a b"), fingerprint, EmbeddingFormat.Float16)
+        partly.CatchUp() |> ignore
+        match partly.Calibrate 16 with
+        | ValueSome c -> Assert.True(c.Replies > 6, $"%d{c.Replies} reply pairs with vectors")
+        | ValueNone -> failwith "no calibration over 50 rows"
+    finally
+        Directory.Delete(root, true)

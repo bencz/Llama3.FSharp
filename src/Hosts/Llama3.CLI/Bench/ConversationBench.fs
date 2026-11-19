@@ -108,10 +108,9 @@ let rec run (model: Llama3Model) (settings: GenerationSettings) (options: BenchO
 
 and private runChecked (model: Llama3Model) (settings: GenerationSettings) (options: BenchOptions) (stop: CancellationToken) =
     let script = build options.Turns options.ScriptSeed
-    let id = identity script
     Directory.CreateDirectory options.Out |> ignore
     let scriptPath = Path.Combine(options.Out, "script.tsv")
-    let header = $"# reference conversation %s{id}: %d{options.Turns} turns, seed %d{options.ScriptSeed}"
+    let header = scriptHeader script options.Turns options.ScriptSeed
     if File.Exists scriptPath && File.ReadLines(scriptPath) |> Seq.head <> header then
         eprintfn $"error: %s{options.Out} holds another script; use another --out"
         2
@@ -177,7 +176,7 @@ and private runChecked (model: Llama3Model) (settings: GenerationSettings) (opti
                     | None -> ""
                 eprintfn
                     $"turn %d{index} %A{script.[index].Kind}: prompt %d{outcome.Result.PromptTokens} tok, fed %d{outcome.Result.PromptTokensFed}, generated %d{outcome.Result.GeneratedTokens}, first token %.0f{(first |> Option.map (fun e -> e.Duration.TotalMilliseconds) |> Option.defaultValue 0.0)} ms, turn %.1f{(ended |> Option.map (fun e -> e.Duration.TotalSeconds) |> Option.defaultValue 0.0)} s%s{probe}"
-            eprintfn $"reference conversation %s{id}: %d{script.Length} turns, %d{replies.Count} answered before this run"
+            eprintfn $"reference conversation %s{identity script}: %d{script.Length} turns, %d{replies.Count} answered before this run"
             let mutable index = replies.Count
             let mutable resumed = users.Count > 0
             let mutable stopped = false

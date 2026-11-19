@@ -404,6 +404,7 @@ stored as a zero vector (it never matches and is not retried), with an `Embeddin
 | `Vector(row)`, `Similarity(query, row)` | the stored vector (`DecodeInt8` or `DecodeHalves`), its dot product with a unit query computed on the record in double (`DotInt8`, `DotHalves`); ValueNone for a row not embedded |
 | `Signatures(first, count, into)` | the signature words (`SignatureWords` per row) of a range of rows, read straight into `into` (zeros past the file) |
 | `Embed(text)` | a query's embedding by the view's model |
+| `Calibrate(samples)` | the embedder's calibration on this view's episodes (below), or ValueNone with fewer than 16 embedded rows or a degenerate sample |
 
 Records and signatures are written without forcing them to the device; a checkpoint forces both
 files before it writes the header's prefix (every 64 rows of a catch-up and when the view closes;
@@ -418,6 +419,23 @@ format, dimensions, CRC), is begun again, empty. A signature file that is not th
 shorter than the prefix is rebuilt from the records (no embedding again), its header written once
 its rows are on the device. Every vector read checks its record's CRC and LSN, and a record that
 does not read back intact (a power cut, damage) is embedded again from the text first.
+
+A cosine means different things to different embedders (unrelated messages sit at different
+levels), so similarities are compared to thresholds only after
+`EmbeddingCalibration` maps them: the mean cosine of random pairs of the view's episodes to 0,
+their 90th percentile to 0.5, the mean cosine of a user message and the reply that follows it to
+0.75 (when that lies between the 90th percentile and 1; otherwise the anchor is left out), and 1
+to 1, linearly between anchors, the first segment going on below the mean down to -1. The
+calibrated values of the anchors are part of the definition; `EmbeddingCalibration.Create` refuses
+anchors that do not rise (-1 <= mean < 90th percentile < 1), so the map rises everywhere.
+`Calibrate` samples up to 2048 random pairs of the rows the view holds (the prefix and the rows
+ahead of it; SplitMix64 from a fixed seed, so the same rows give the same anchors) and as many
+message-reply pairs (consecutive rows of the table, a user's then an assistant's, both held; a
+fixed reservoir sample when there are more). Every episode counts, superseded and suppressed ones
+too (it measures the embedder, not what enters the cortex); rows stored as zero vectors are left
+out. It is background work: its memory is O(samples), one pass over the table finds the reply
+pairs, and the view's lock is taken once per pair, so a turn's embedding waits for one pair at
+most.
 
 Every member is serialized on the view's lock, and the embedding model serializes
 embeddings across views (several minds, or both formats of one, share an embedder).

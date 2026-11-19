@@ -12,6 +12,55 @@ open Llama3
 open Llama3.Core
 open Llama3.Simd
 
+/// A piecewise-linear map from one embedder's cosine to a calibrated score, so one threshold
+/// means the same with every embedder: the mean cosine of random pairs of episodes maps to 0,
+/// their 90th percentile to 0.5, the mean cosine of a user message and the reply that follows it
+/// to 0.75 (when it lies between the 90th percentile and 1; otherwise that anchor is left out),
+/// and 1 to 1. Between anchors the map is linear; below the mean the first segment goes on, down
+/// to -1; it is 1 at and above 1. The calibrated values of the anchors are part of the
+/// definition, the same for every embedder. Invariant (checked by Create): -1 &lt;= Random &lt;
+/// RandomP90 &lt; 1 and RandomP90 &lt; Reply &lt; 1, so the map rises everywhere.
+[<Sealed>]
+type EmbeddingCalibration private (random: float, p90: float, reply: float voption, pairs: int, replies: int) =
+    /// Mean cosine of random pairs of episodes.
+    member _.Random = random
+    /// Their 90th percentile.
+    member _.RandomP90 = p90
+    /// Mean cosine of a user message and its reply, when it is an anchor.
+    member _.Reply = reply
+    /// Random pairs and message-reply pairs sampled.
+    member _.Pairs = pairs
+    member _.Replies = replies
+
+    /// A calibration from its anchors; a reply that is not between the 90th percentile and 1 is
+    /// left out. ArgumentException unless -1 &lt;= random &lt; p90 &lt; 1.
+    static member Create(random: float, p90: float, reply: float voption, pairs: int, replies: int) =
+        if not (random >= -1.0 && random < p90 && p90 < 1.0) then
+            invalidArg (nameof p90) $"The anchors must rise: random %g{random}, 90th percentile %g{p90}"
+        let reply = match reply with ValueSome r when r > p90 && r < 1.0 -> ValueSome r | _ -> ValueNone
+        EmbeddingCalibration(random, p90, reply, pairs, replies)
+
+    /// The calibrated score of <paramref name="cosine"/>.
+    member _.Apply(cosine: float) =
+        let segment (x0: float) (y0: float) (x1: float) (y1: float) (x: float) = y0 + (x - x0) * (y1 - y0) / (x1 - x0)
+        if Double.IsNaN cosine then nan
+        elif cosine >= 1.0 then 1.0
+        elif cosine <= p90 then max -1.0 (segment random 0.0 p90 0.5 cosine)
+        else
+            match reply with
+            | ValueSome r when cosine <= r -> segment p90 0.5 r 0.75 cosine
+            | ValueSome r -> segment r 0.75 1.0 1.0 cosine
+            | ValueNone -> segment p90 0.5 1.0 1.0 cosine
+
+    override _.Equals(other: obj) =
+        match other with
+        | :? EmbeddingCalibration as c -> c.Random = random && c.RandomP90 = p90 && c.Reply = reply && c.Pairs = pairs && c.Replies = replies
+        | _ -> false
+
+    override _.GetHashCode() = HashCode.Combine(random, p90, reply, pairs, replies)
+
+    override _.ToString() = $"calibration (random %g{random}, 90th %g{p90}, reply %A{reply}, %d{pairs} pairs, %d{replies} replies)"
+
 /// How an embedding view stores vectors.
 type EmbeddingFormat =
     /// One signed byte per component and a scale per vector (maximum magnitude / 127).
@@ -262,6 +311,96 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
                 let vector = Array.zeroCreate<float32> dim
                 EmbeddingView.Decode(format, dim, ReadOnlySpan record, Span vector)
                 ValueSome vector)
+
+    /// The calibration of this view's embedder on its own episodes (EmbeddingCalibration): up to
+    /// <paramref name="samples"/> random pairs of embedded rows (SplitMix64 from a fixed seed, so
+    /// the same rows give the same result) and as many user message - reply pairs (consecutive
+    /// rows of the table, a user's then an assistant's; a fixed reservoir sample when there are
+    /// more). Every episode counts, superseded and suppressed ones too (it measures the embedder,
+    /// not what enters the cortex); rows stored as zero vectors are left out. ValueNone with fewer
+    /// than 16 embedded rows or random pairs, or when the 90th percentile is not above the mean
+    /// (or not below 1). Work for the background: memory is O(samples), and the view's lock is
+    /// taken once per pair, so a turn's embedding waits for one pair at most.
+    member this.Calibrate(?samples: int) : EmbeddingCalibration voption =
+        let samples = defaultArg samples 2048
+        if samples < 16 then invalidArg (nameof samples) "At least 16 samples"
+        // The rows embedded now: [0, prefix) and the sorted rows ahead of it.
+        let struct (embedded, aheadRows) =
+            lock gate (fun () ->
+                if closed then raise (ObjectDisposedException "EmbeddingView")
+                let rows = Array.ofSeq ahead
+                Array.sortInPlace rows
+                struct (prefix, rows))
+        let count = embedded + aheadRows.Length
+        let rowAt (k: int) = if k < embedded then k else aheadRows.[k - embedded]
+        let isEmbedded (r: int) = r < embedded || Array.BinarySearch(aheadRows, r) >= 0
+        if count < 16 then ValueNone
+        else
+            let a = Array.zeroCreate<float32> dim
+            let b = Array.zeroCreate<float32> dim
+            let norm (v: float32[]) =
+                let mutable s = 0.0
+                for x in v do s <- s + float x * float x
+                sqrt s
+            let cosine (i: int) (j: int) =
+                lock gate (fun () ->
+                    if closed then raise (ObjectDisposedException "EmbeddingView")
+                    this.Load i
+                    EmbeddingView.Decode(format, dim, ReadOnlySpan record, Span a)
+                    this.Load j
+                    EmbeddingView.Decode(format, dim, ReadOnlySpan record, Span b))
+                let na = norm a
+                let nb = norm b
+                if na = 0.0 || nb = 0.0 then nan
+                else
+                    let mutable d = 0.0
+                    for k in 0 .. dim - 1 do d <- d + float a.[k] * float b.[k]
+                    d / (na * nb)
+            // SplitMix64 from a fixed seed: the same rows give the same pairs.
+            let mutable state = 0x9E3779B97F4A7C15UL
+            let next (bound: int) =
+                state <- state + 0x9E3779B97F4A7C15UL
+                let mutable z = state
+                z <- (z ^^^ (z >>> 30)) * 0xBF58476D1CE4E5B9UL
+                z <- (z ^^^ (z >>> 27)) * 0x94D049BB133111EBUL
+                int ((z ^^^ (z >>> 31)) % uint64 bound)
+            let random = ResizeArray<float>()
+            let mutable attempts = 0
+            while random.Count < samples && attempts < 4 * samples do
+                attempts <- attempts + 1
+                let i = rowAt (next count)
+                let j = rowAt (next count)
+                if i <> j then
+                    let c = cosine i j
+                    if not (Double.IsNaN c) then random.Add c
+            // Message-reply pairs by reservoir sampling over the table, O(samples) memory.
+            let chosen = ResizeArray<struct (int * int)>()
+            let mutable seen = 0
+            let table = mind.Table
+            let last = if aheadRows.Length = 0 then embedded - 1 else max (embedded - 1) aheadRows.[aheadRows.Length - 1]
+            for u in 0 .. last - 1 do
+                let r = u + 1
+                if isEmbedded u && isEmbedded r
+                   && not ((table.State u).Flags.HasFlag EpisodeFlags.Assistant)
+                   && (table.State r).Flags.HasFlag EpisodeFlags.Assistant then
+                    seen <- seen + 1
+                    if chosen.Count < samples then chosen.Add(struct (u, r))
+                    else
+                        let slot = next seen
+                        if slot < samples then chosen.[slot] <- struct (u, r)
+            let replies = [| for struct (u, r) in chosen do
+                                 let c = cosine u r
+                                 if not (Double.IsNaN c) then yield c |]
+            if random.Count < 16 then ValueNone
+            else
+                random.Sort()
+                let mean = Seq.average random
+                // Nearest rank: the smallest value with at least 90% of the sample at or below it.
+                let p90 = random.[max 0 (int (ceil (0.9 * float random.Count)) - 1)]
+                if not (p90 > mean && p90 < 1.0) then ValueNone
+                else
+                    let reply = if replies.Length = 0 then ValueNone else ValueSome(Array.average replies)
+                    ValueSome(EmbeddingCalibration.Create(mean, p90, reply, random.Count, replies.Length))
 
     /// The dot product of <paramref name="query"/> (unit length) with row <paramref name="row"/>'s
     /// stored vector, computed on the record without decoding it; ValueNone when the row is not

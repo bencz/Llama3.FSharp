@@ -7,11 +7,23 @@ open Llama3
 open Llama3.Backend.Cpu
 open Llama3.Simd
 
-/// The cost ruler's options (llama3 bench conversation).
+/// Which bench runs.
+type BenchKind =
+    /// The cost ruler (bench conversation).
+    | Conversation
+    /// The recall measurement (bench recall).
+    | Recall
+
+/// A bench's options (llama3 bench conversation | recall).
 type BenchArgs =
-    { Out: string option
+    { Kind: BenchKind
+      Out: string option
       Turns: int
-      ScriptSeed: uint64 }
+      ScriptSeed: uint64
+      /// bench recall: the embedding models, in order.
+      Embedders: string list
+      /// bench recall: a cost ruler's output whose replies join the messages.
+      Replies: string option }
 
 type CliArgs =
     { Prompt: string option
@@ -45,6 +57,7 @@ let usage =
 
 usage: llama3 [prompt] [options]
        llama3 bench conversation --out <dir> [options]
+       llama3 bench recall --out <dir> --embedder <gguf> [--embedder <gguf>] [options]
 
 model
   -m, --model <path>        .gguf (llama, qwen2, qwen3) or llama2.c .bin   [models/stories15M.bin]
@@ -81,6 +94,12 @@ bench conversation (the cost ruler: the reference conversation through a mind, w
       --turns <n>           user messages in the reference conversation   [300]
       --script-seed <n>     seed of the reference conversation             [0]
                             (greedy unless --temp is given; -n bounds each reply [512])
+
+bench recall (each question of the reference conversation against what was said before it)
+      --out <dir>           the run's directory (mind, recall.tsv); embeddings are kept there
+      --embedder <gguf>     an embedding model (an encoder, or a model with pooling); repeatable
+      --replies <dir>       a bench conversation's --out: its replies join the messages
+      --turns <n>  --script-seed <n>   as for bench conversation (the same script)
 
 info
       --plan                print the execution plan and exit
@@ -208,6 +227,10 @@ let parse (argv: string[]) : Result<Command, string> =
         | "--out" :: v :: rest when a.Bench.IsSome -> go rest { a with Bench = Some { a.Bench.Value with Out = Some v } }
         | "--turns" :: v :: rest when a.Bench.IsSome ->
             next rest (Value.int "--turns" 1 v) (fun n -> { a with Bench = Some { a.Bench.Value with Turns = n } })
+        | "--embedder" :: v :: rest when a.Bench.IsSome && a.Bench.Value.Kind = Recall ->
+            go rest { a with Bench = Some { a.Bench.Value with Embedders = a.Bench.Value.Embedders @ [ v ] } }
+        | "--replies" :: v :: rest when a.Bench.IsSome && a.Bench.Value.Kind = Recall ->
+            go rest { a with Bench = Some { a.Bench.Value with Replies = Some v } }
         | "--script-seed" :: v :: rest when a.Bench.IsSome ->
             match UInt64.TryParse(v, Globalization.NumberStyles.Integer, Globalization.CultureInfo.InvariantCulture) with
             | true, seed -> go rest { a with Bench = Some { a.Bench.Value with ScriptSeed = seed } }
@@ -228,15 +251,23 @@ let parse (argv: string[]) : Result<Command, string> =
           if o.GpuLayers.IsSome && o.ExecutionMode <> Hybrid then "--gpu-layers only applies to --mode hybrid"
           if o.LoadConcurrency.IsSome && o.UseMmap then "--load-concurrency only applies with --no-mmap"
           match a.Bench with
-          | Some b ->
+          | Some b when b.Kind = Conversation ->
               if b.Out.IsNone then "bench conversation needs --out <dir>"
               if a.Prompt.IsSome then "bench conversation takes no prompt"
               if a.Raw || a.Chat || a.PlanOnly then "bench conversation runs the chat template itself: drop --raw/--chat/--plan"
+          | Some b ->
+              if b.Out.IsNone then "bench recall needs --out <dir>"
+              if b.Embedders.IsEmpty then "bench recall needs at least one --embedder <gguf>"
+              if a.Prompt.IsSome then "bench recall takes no prompt"
+              if a.Raw || a.Chat || a.PlanOnly || a.Profile then "bench recall generates nothing: drop --raw/--chat/--plan/--profile"
           | None -> () ]
     let parsed =
         match List.ofArray argv with
-        | "bench" :: "conversation" :: rest -> go rest { defaults with Bench = Some { Out = None; Turns = 300; ScriptSeed = 0UL } }
-        | "bench" :: _ -> Error "bench: the only bench is 'bench conversation'"
+        | "bench" :: "conversation" :: rest ->
+            go rest { defaults with Bench = Some { Kind = Conversation; Out = None; Turns = 300; ScriptSeed = 0UL; Embedders = []; Replies = None } }
+        | "bench" :: "recall" :: rest ->
+            go rest { defaults with Bench = Some { Kind = Recall; Out = None; Turns = 300; ScriptSeed = 0UL; Embedders = []; Replies = None } }
+        | "bench" :: _ -> Error "bench: the benches are 'bench conversation' and 'bench recall'"
         | all -> go all defaults
     match parsed with
     | Ok(Run a) ->

@@ -2,7 +2,8 @@
 /// question comes after what it asks about, dates resolve against the messages that said them, the
 /// zone follows the move, and the clock only moves forward; answers are scored by whole words
 /// without case, accents or compatibility forms; a run interrupted mid-turn resumes where it stopped and gives the
-/// uninterrupted run's replies, and rows the reports missed are rebuilt from the mind's events.
+/// uninterrupted run's replies, and rows the reports missed are rebuilt from the mind's events. The
+/// recall measurement ranks every question and reruns on its mind.
 module Llama3.Tests.BenchTests
 
 open System
@@ -12,6 +13,7 @@ open NodaTime
 open Xunit
 open Llama3
 open Llama3.Core
+open Llama3.Mind
 open Llama3.Cli.Bench
 open Llama3.Cli.Bench.ReferenceConversation
 open Llama3.Tests.GgufWriter
@@ -199,3 +201,172 @@ let ``a run interrupted mid-turn resumes where it stopped and gives the uninterr
         Assert.Equal(2, ConversationBench.run model GenerationSettings.Default { Out = whole; Turns = 300; ScriptSeed = 9UL } CancellationToken.None)
     finally
         Directory.Delete(dir, true)
+
+/// The recall metrics on hand-built similarities: ranks are pessimistic (a tie counts against the
+/// fact), a fact without a vector is not found, the first fact decides recall at k and the
+/// reciprocal rank, all10 needs every fact, and the thresholds count calibrated values; without a
+/// calibration there are no threshold columns.
+[<Fact>]
+let ``recall metrics rank facts pessimistically and count calibrated thresholds`` () =
+    let q1 = { RecallBench.Similarities = [| 0.9; 0.2; 0.95; 0.5 |]; RecallBench.Facts = [| 0 |] }
+    let q2 = { RecallBench.Similarities = [| 0.4; 0.4; 0.4; nan; 0.1 |]; RecallBench.Facts = [| 1; 3 |] }
+    let q3 = { RecallBench.Similarities = Array.init 12 (fun r -> 1.0 - float r / 100.0); RecallBench.Facts = [| 0; 11 |] }
+    let c = EmbeddingCalibration.Create(0.0, 0.5, ValueNone, 100, 0)
+    let m = RecallBench.score (ValueSome c) [| q1; q2; q3 |]
+    // Ranks: q1 fact at 1 (0.95 above); q2 fact 1 at 2 (two ties), fact 3 not found; q3 fact 0 at 0, fact 11 at 11.
+    Assert.Equal(3, m.Questions)
+    Assert.Equal(1.0 / 3.0, m.At1, 12)
+    Assert.Equal(1.0, m.At5, 12)
+    Assert.Equal(1.0, m.At10, 12)
+    Assert.Equal(1.0 / 3.0, m.All10, 12)
+    Assert.Equal((1.0 / 2.0 + 1.0 / 3.0 + 1.0) / 3.0, m.Mrr, 12)
+    // Calibrated: x <= 0.5 -> x, above -> 0.5 + (x - 0.5): the identity here.
+    let facts = m.FactsAbove.Value
+    let others = m.OthersAbove.Value
+    // Facts: 0.9 (q1), 0.4 (q2), 1.0 and 0.89 (q3); five facts, one without a vector.
+    Assert.Equal(3.0 / 5.0, facts.[0], 12)
+    Assert.Equal(3.0 / 5.0, facts.[3], 12)
+    Assert.Equal(2.0 / 5.0, facts.[4], 12)
+    // Others >= 0.5: q1 0.95 and 0.5, q2 none, q3 rows 1..10 (0.99..0.90): 12 over three questions.
+    Assert.Equal(12.0 / 3.0, others.[0], 12)
+    // Others >= 0.9: q1 0.95, q3 0.99..0.90 (ten rows).
+    Assert.Equal(11.0 / 3.0, others.[4], 12)
+    let raw = RecallBench.score ValueNone [| q1; q2; q3 |]
+    Assert.Equal(ValueNone, raw.FactsAbove)
+    Assert.Equal(m.Mrr, raw.Mrr)
+    // Nothing to rank.
+    let empty = RecallBench.score (ValueSome c) [||]
+    Assert.Equal(0, empty.Questions)
+    Assert.Equal(0.0, empty.At1)
+    Assert.Equal(0, RecallBench.messageRow 0 0)
+    Assert.Equal(7, RecallBench.messageRow 0 7)
+    Assert.Equal(14, RecallBench.messageRow 10 7)
+    Assert.Equal(20, RecallBench.messageRow 10 10)
+    Assert.Equal(23, RecallBench.messageRow 10 13)
+
+/// A cost ruler's output for the tests: its script.tsv header and a mind with the first
+/// <paramref name="said"/> messages, the first <paramref name="answered"/> of them answered.
+let private fakeRuler (dir: string) (script: ScriptTurn[]) (turns: int) (said: int) (answered: int) =
+    Directory.CreateDirectory dir |> ignore
+    File.WriteAllLines(Path.Combine(dir, "script.tsv"), [| scriptHeader script turns 0UL |])
+    match Mind.Open(Path.Combine(dir, "minds"), "bench", "reference") with
+    | Ok mind ->
+        use mind = mind
+        for i in 0 .. said - 1 do
+            mind.Say(Speaker.User, script.[i].Text, script.[i].Said) |> ignore
+            if i < answered then mind.Say(Speaker.Assistant, $"reply %d{i}", script.[i].Said.PlusMinutes 1) |> ignore
+        mind.Commit() |> ignore
+    | Error e -> failwith $"%A{e}"
+
+let private measured (out: string) =
+    match Mind.Open(Path.Combine(out, "minds"), "bench", "recall") with
+    | Ok mind ->
+        use mind = mind
+        let all = Collections.Generic.List<Episode>()
+        mind.Episodes(1UL, { new EpisodeVisitor() with
+                               member _.Visit(e) =
+                                   all.Add e
+                                   true })
+        all.ToArray()
+    | Error e -> failwith $"%A{e}"
+
+/// The recall measurement on a synthetic encoder: every question of the script is ranked, a second
+/// run finds its mind whole, a ruler's replies join their messages (each message at the row
+/// messageRow gives), a run stopped while saying is completed, and another script, other replies,
+/// a missing ruler and a repeated embedder are refused without touching what exists.
+[<Fact>]
+let ``the recall measurement ranks every question and reruns on the same mind`` () =
+    let root = Directory.CreateTempSubdirectory("llama3-recall-").FullName
+    try
+        let path, _ = SyntheticEncoder.writeEncoder root "recall" { SyntheticEncoder.EncoderSpec.Default with DType = GgmlType.Q8_0; Positions = 512 }
+        let script = ReferenceConversation.build 300 0UL
+        let out = Path.Combine(root, "out")
+        let options: RecallBench.RecallOptions =
+            { Out = out; Turns = 300; ScriptSeed = 0UL; Embedders = [ path ]; Replies = None; ModelOptions = ModelOptions.Default }
+        Assert.Equal(0, RecallBench.run options)
+        let lines = File.ReadAllLines(Path.Combine(out, "recall.tsv"))
+        Assert.Equal(2, lines.Length)
+        let header = columns lines.[0]
+        let row = columns lines.[1]
+        Assert.Equal(header.Length, row.Length)
+        Assert.Equal("recall", row.[0])
+        let questions = script |> Array.filter (fun t -> not t.About.IsEmpty) |> Array.length
+        Assert.Equal(string questions, row.[1])
+        for k in 5 .. row.Length - 1 do
+            if row.[k] <> "-" then
+                let v = Double.Parse(row.[k], Globalization.CultureInfo.InvariantCulture)
+                Assert.True(v >= 0.0 && (header.[k].StartsWith "others" || v <= 1.0), $"%s{header.[k]} = %s{row.[k]}")
+        Assert.Equal(0, RecallBench.run options)
+        Assert.Equal<string[]>(script |> Array.map _.Text, measured out |> Array.map _.Text)
+        // Another script on the same mind, and a repeated embedder: refused, the mind unchanged.
+        Assert.Equal(2, RecallBench.run { options with Turns = 310 })
+        Assert.Equal(2, RecallBench.run { options with Embedders = [ path; path ] })
+        Assert.Equal(300, (measured out).Length)
+        // A ruler's replies: each message at messageRow, its reply after it.
+        let ruler = Path.Combine(root, "ruler")
+        fakeRuler ruler script 300 40 37
+        let withReplies = { options with Out = Path.Combine(root, "replies"); Replies = Some ruler }
+        Assert.Equal(0, RecallBench.run withReplies)
+        let episodes = measured withReplies.Out
+        Assert.Equal(337, episodes.Length)
+        for t in script do
+            let e = episodes.[RecallBench.messageRow 37 t.Index]
+            Assert.Equal(Speaker.User, e.Speaker)
+            Assert.Equal(t.Text, e.Text)
+            if t.Index < 37 then Assert.Equal($"reply %d{t.Index}", episodes.[RecallBench.messageRow 37 t.Index + 1].Text)
+        // The same mind without the replies (or with others) is another measurement.
+        Assert.Equal(2, RecallBench.run { withReplies with Replies = None })
+        // A run stopped while saying: what it said is completed.
+        let partial = Path.Combine(root, "partial")
+        match Mind.Open(Path.Combine(partial, "minds"), "bench", "recall") with
+        | Ok mind ->
+            use mind = mind
+            for t in script.[.. 9] do mind.Say(Speaker.User, t.Text, t.Said) |> ignore
+            mind.Commit() |> ignore
+        | Error e -> failwith $"%A{e}"
+        Assert.Equal(0, RecallBench.run { options with Out = partial })
+        Assert.Equal(300, (measured partial).Length)
+        // A ruler of another script, a ruler whose mind is not the script's, a missing ruler.
+        let other = Path.Combine(root, "other")
+        fakeRuler other (ReferenceConversation.build 300 1UL) 300 3 3
+        Assert.Equal(2, RecallBench.run { options with Out = Path.Combine(root, "o1"); Replies = Some other })
+        let forged = Path.Combine(root, "forged")
+        fakeRuler forged script 300 0 0
+        match Mind.Open(Path.Combine(forged, "minds"), "bench", "reference") with
+        | Ok mind ->
+            use mind = mind
+            mind.Say(Speaker.User, "not the script", ReferenceConversation.start) |> ignore
+            mind.Commit() |> ignore
+        | Error e -> failwith $"%A{e}"
+        Assert.Equal(2, RecallBench.run { options with Out = Path.Combine(root, "o2"); Replies = Some forged })
+        let missing = Path.Combine(root, "missing")
+        Assert.Equal(2, RecallBench.run { options with Out = Path.Combine(root, "o3"); Replies = Some missing })
+        Assert.False(Directory.Exists missing)
+    finally
+        Directory.Delete(root, true)
+
+/// The command line of the benches: bench recall takes repeated --embedder and --replies, needs
+/// --out and an embedder, refuses a prompt and generation flags; bench conversation takes neither
+/// recall option.
+[<Fact>]
+let ``bench recall parses its options and refuses what it cannot mean`` () =
+    match Llama3.Cli.Arguments.parse [| "bench"; "recall"; "--out"; "o"; "--embedder"; "a.gguf"; "--embedder"; "b.gguf"; "--replies"; "r"; "--turns"; "40" |] with
+    | Ok(Llama3.Cli.Arguments.Run a) ->
+        let b = a.Bench.Value
+        Assert.Equal(Llama3.Cli.Arguments.Recall, b.Kind)
+        Assert.Equal<string list>([ "a.gguf"; "b.gguf" ], b.Embedders)
+        Assert.Equal(Some "r", b.Replies)
+        Assert.Equal(Some "o", b.Out)
+        Assert.Equal(40, b.Turns)
+    | other -> failwith $"%A{other}"
+    let refused (argv: string[]) (fragment: string) =
+        match Llama3.Cli.Arguments.parse argv with
+        | Error e -> Assert.Contains(fragment, e)
+        | other -> failwith $"%A{argv} parsed as %A{other}"
+    refused [| "bench"; "recall"; "--embedder"; "a.gguf" |] "needs --out"
+    refused [| "bench"; "recall"; "--out"; "o" |] "--embedder"
+    refused [| "bench"; "recall"; "--out"; "o"; "--embedder"; "a"; "hello" |] "no prompt"
+    refused [| "bench"; "recall"; "--out"; "o"; "--embedder"; "a"; "--chat" |] "generates nothing"
+    refused [| "bench"; "conversation"; "--out"; "o"; "--embedder"; "a" |] "--embedder"
+    refused [| "bench"; "conversation"; "--out"; "o"; "--replies"; "r" |] "--replies"
+    refused [| "bench"; "other" |] "bench recall"
