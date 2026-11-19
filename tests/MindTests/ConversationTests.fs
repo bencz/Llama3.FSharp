@@ -252,7 +252,7 @@ let ``a turn records its events in order, and closing records the saved session`
     let events = mind.Events.Recent 64
     let kinds = events |> Array.map _.Kind |> Array.filter (fun k -> k <> EventKind.Opened && k <> EventKind.Snapshot)
     Assert.Equal<EventKind[]>(
-        [| EventKind.TurnBegan; EventKind.Restored; EventKind.Shown; EventKind.FirstToken; EventKind.Ended; EventKind.Committed; EventKind.SessionSaved |],
+        [| EventKind.TurnBegan; EventKind.Restored; EventKind.Shown; EventKind.FirstToken; EventKind.Stopped; EventKind.Ended; EventKind.Committed; EventKind.SessionSaved |],
         kinds)
     for e in events do
         if e.Kind <> EventKind.Opened && e.Kind <> EventKind.Snapshot && e.Kind <> EventKind.SessionSaved then
@@ -262,6 +262,10 @@ let ``a turn records its events in order, and closing records the saved session`
     Assert.Equal(int64 turn.Reply, ended.C)
     let saved = events |> Array.find (fun e -> e.Kind = EventKind.SessionSaved)
     Assert.Equal(int64 turn.Result.FinalPosition, saved.A)
+    let stopped = events |> Array.find (fun e -> e.Kind = EventKind.Stopped)
+    Assert.Equal((match turn.Result.StopReason with EndOfTurn -> 1L | TokenLimit -> 2L | ContextFull -> 3L | Cancelled -> 4L), stopped.A)
+    Assert.Equal(int64 turn.Result.PromptTokens, stopped.B)
+    Assert.Equal(saved.A, stopped.C)
     // They are in the mind's event file too, after it is closed and reopened.
     (mind :> IDisposable).Dispose()
     use again = f.Mind "events"
@@ -389,3 +393,45 @@ let ``a broken chain of Shown records is rebased by the next turn`` () =
     use model = f.Load 16
     use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
     Assert.Equal<uint64[]>(live, Seq.toArray c.Shown)
+
+[<Fact>]
+let ``a message left unanswered is answered after reopening, as the uninterrupted turn`` () =
+    use f = new Fixture(false)
+    let refReplies, refFed, _ = uninterrupted f "reference"
+    do
+        use mind = f.Mind "pending"
+        use model = f.Load 16
+        use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+        Assert.Equal(ValueNone, c.Pending)
+        Assert.Throws<InvalidOperationException>(fun () -> c.Answer(greedy 6) |> ignore) |> ignore
+        c.Turn(request 0 texts.[0]) |> ignore
+        use cancelled = new CancellationTokenSource()
+        cancelled.Cancel()
+        let stopped = c.Turn({ request 1 texts.[1] with Cancellation = cancelled.Token })
+        Assert.Equal(stopped.Turn, (c.Pending |> ValueOption.map _.Lsn |> ValueOption.defaultValue 0UL))
+    // Reopened (a new process): the message still waits, and is answered as it would have been.
+    use mind = f.Mind "pending"
+    use model = f.Load 16
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    Assert.Equal(texts.[1], (c.Pending |> ValueOption.map _.Text |> ValueOption.defaultValue ""))
+    let answered = c.Answer(greedy 6)
+    Assert.Equal(ValueNone, c.Pending)
+    Assert.Equal(refReplies.[1], answered.Result.Text)
+    Assert.Equal(refFed.[1], answered.Result.PromptTokensFed)
+    let rest = texts |> List.indexed |> List.skip 2 |> List.map (fun (i, t) -> c.Turn(request i t))
+    Assert.Equal<string list>(refReplies |> List.skip 2, rest |> List.map _.Result.Text)
+    Assert.Equal<int list>(refFed |> List.skip 2, rest |> List.map _.Result.PromptTokensFed)
+    Assert.Equal(Ok(), mind.Verify())
+    // A pending message that is suppressed waits no more, live and after reopening.
+    use other = f.Mind "suppressed-pending"
+    use c2 = Conversation.Open(other, model, f.Fingerprint, f.Options)
+    use cancelled = new CancellationTokenSource()
+    cancelled.Cancel()
+    let stopped = c2.Turn({ request 0 "uma mensagem retirada" with Cancellation = cancelled.Token })
+    Assert.True(c2.Pending.IsSome)
+    other.Decide(Decision.Suppress stopped.Turn, t0 + Duration.FromDays 30.0) |> ignore
+    other.Commit() |> ignore
+    Assert.Equal(ValueNone, c2.Pending)
+    Assert.Throws<InvalidOperationException>(fun () -> c2.Answer(greedy 6) |> ignore) |> ignore
+    use again = Conversation.Open(other, model, f.Fingerprint, f.Options)
+    Assert.Equal(ValueNone, again.Pending)

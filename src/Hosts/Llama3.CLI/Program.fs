@@ -64,6 +64,33 @@ let runChat (model: Llama3Model) (a: CliArgs) (firstMessage: string option) (std
 let private describeModel (a: CliArgs) =
     eprintf "%s" ((Llama3.plan a.Options a.Model).Describe())
 
+/// The cost ruler (bench conversation): greedy unless a sampling option is given, replies bounded
+/// by --max-tokens (512 by default). The first Ctrl+C stops after the turn in flight; a second one
+/// ends the process at once, as a crash would (the turn's message is answered when the run resumes).
+let private runBench (model: Llama3Model) (a: CliArgs) (bench: BenchArgs) =
+    let settings = settingsFor model a
+    let sampled = a.Temperature.IsSome || a.TopK.IsSome || a.TopP.IsSome || a.MinP.IsSome || a.RepeatPenalty.IsSome || a.Seed.IsSome
+    let settings =
+        { settings with
+            Sampling = (if sampled then settings.Sampling else SamplingSettings.Greedy)
+            MaxNewTokens = defaultArg a.MaxTokens 512 }
+    use stop = new CancellationTokenSource()
+    let handler =
+        ConsoleCancelEventHandler(fun _ e ->
+            if not stop.IsCancellationRequested then
+                e.Cancel <- true
+                eprintfn "\nstopping after this turn (Ctrl+C again to stop now)"
+                stop.Cancel())
+    Console.CancelKeyPress.AddHandler handler
+    try
+        Llama3.Cli.Bench.ConversationBench.run
+            model
+            settings
+            { Out = bench.Out.Value; Turns = bench.Turns; ScriptSeed = bench.ScriptSeed }
+            stop.Token
+    finally
+        Console.CancelKeyPress.RemoveHandler handler
+
 let private run (a: CliArgs) (stdout: TextWriter) =
     if a.PlanOnly then
         describeModel a
@@ -77,16 +104,19 @@ let private run (a: CliArgs) (stdout: TextWriter) =
         for backend in model.Backends do eprintfn $"  backend: %s{backend}"
         if a.Profile then model.Profile <- Some(ForwardProfile())
         model.Info.ProtocolError |> Option.iter (fun e -> eprintfn $"  chat template unusable (raw completion only): %s{e}")
-        if a.Chat || (a.Prompt.IsNone && model.Info.Protocol.IsSome && not a.Raw) then
-            runChat model a a.Prompt stdout
-        else
-            let prompt = defaultArg a.Prompt "I have a dream"
-            let printer = TokenPrinter(stdout)
-            let r = model.GenerateStream(prompt, settingsFor model a, printer.Print)
-            printer.Finish()
-            reportStats model r
-            model.Profile |> Option.iter reportProfile
-        0
+        match a.Bench with
+        | Some bench -> runBench model a bench
+        | None ->
+            if a.Chat || (a.Prompt.IsNone && model.Info.Protocol.IsSome && not a.Raw) then
+                runChat model a a.Prompt stdout
+            else
+                let prompt = defaultArg a.Prompt "I have a dream"
+                let printer = TokenPrinter(stdout)
+                let r = model.GenerateStream(prompt, settingsFor model a, printer.Print)
+                printer.Finish()
+                reportStats model r
+                model.Profile |> Option.iter reportProfile
+            0
 
 [<EntryPoint>]
 let main argv =

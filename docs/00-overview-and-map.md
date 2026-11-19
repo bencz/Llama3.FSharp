@@ -26,7 +26,7 @@ multi-GPU placement, and weight streaming from pinned host memory. It started as
 ## 3. Layers
 
 ```
-Llama3.CLI ----------------> Llama3.Runtime ----------> Llama3.Backend.CPU  --+
+Llama3.CLI (+ Llama3.Mind) -> Llama3.Runtime ----------> Llama3.Backend.CPU  --+
 (src/Hosts)                  (planning, execution,  +-> Llama3.Backend.CUDA --+--> Llama3.Core
                               generation, facade)   |                                (formats, model,
                                                     +---------------------------------> tokenizers,
@@ -63,7 +63,7 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 | `src/Mind/Llama3.Mind` | user and chat names, the mind's directory, claim and format marker, episodes, decisions and Shown records and their formats, the episode table, its snapshot and recall, model fingerprints, views, events, the conversation | 13 |
 | `src/Backends/Llama3.Backend.CPU` | CPU topology and worker pool, ISA kernels, autotune, CPU backend | 05 |
 | `src/Backends/Llama3.Backend.CUDA` | ILGPU kernels, device layouts, uploads and streaming, CUDA backend and platform | 06 |
-| `src/Hosts/Llama3.CLI` | command line | 10 |
+| `src/Hosts/Llama3.CLI` | command line; the cost ruler (`bench conversation`) | 10 |
 | `tests/` | CpuTests, CudaTests, KvTests, NumericalParityTests, StorageTests, MindTests, Shared | 11 |
 | `tools/` | NumPy float64 reference for Qwen3, ARM64 test script | 11 |
 | `models/` | the llama2.c golden checkpoint and its tokenizer (GGUF models live outside the repository) | 02, 11 |

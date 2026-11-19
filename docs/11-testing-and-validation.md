@@ -12,7 +12,7 @@
 | `tests/CudaTests` | every GPU kernel against float64 or CPU references |
 | `tests/KvTests` | `Llama3.Kv`: unit tests and model-based random tests against a simulated device |
 | `tests/StorageTests` | `Llama3.Storage`: the journal (round trips, crashes, corruption, concurrency) and the file helpers |
-| `tests/MindTests` | `Llama3.Mind`: names, the episode and Shown codecs, minds on disk, decisions, the episode table and recall, model fingerprints, token views, events, the conversation |
+| `tests/MindTests` | `Llama3.Mind`: names, the episode and Shown codecs, minds on disk, decisions, the episode table and recall, model fingerprints, token views, events, the conversation; the cost ruler of the CLI |
 | `tests/NumericalParityTests` | end to end against `llama3.cu`'s golden output, the NumPy reference and the float64 reference model; every placement |
 | `tests/Shared` | linked into the projects (not referenced): `TestSupport`, `ReferenceModel`, `GgufWriter` |
 
@@ -265,7 +265,26 @@ allocate the same.
   cancelled before its prompt reached the model keeps the user's episode, durable, shown at the
   next turn; a turn records its events in order and they read back from the file after reopening;
   turns written as clauses build the request a record builds, drive a conversation, refuse a turn
-  without `says`, and allocate what building the records by hand allocates.
+  without `says`, and allocate what building the records by hand allocates; a message left
+  unanswered by a cancelled turn is `Pending`, still after reopening, and `Answer` gives the
+  uninterrupted turn's reply feeding what it fed, the later turns following exactly (answering with
+  nothing pending is refused), and a pending message that is suppressed waits no more, live and
+  after reopening; a turn's stop event gives why it stopped, the prompt's tokens and the cache's.
+- **Cost ruler:** the reference conversation is the same for a seed (its identity pinned) and
+  changes with the seed or the length; too few turns name the minimum; for three seeds and
+  lengths every question comes after the turns it names, which tell (facts, updates, late facts),
+  late facts are asked three to five turns after, one question is asked three times ending the
+  conversation, histories name a fact and its update, the zone is Sao Paulo before the move and
+  Lisbon from it on (the move a later day on the new clock), the clock only moves forward and
+  subjects do not repeat within a round; asked dates are the dates of the messages that told them
+  (yesterday and this morning) in every written form, and the next day is wrong. Scoring needs whole
+  words (not inside "busy" or "minibus"), stems match longer words, every group must be named,
+  case does not count and accents do. A run whose first message was said but not answered (a crash
+  mid-turn) does nothing while a stop is requested, then resumes and gives the uninterrupted run's
+  transcript and token counts, its first row marked resumed; every finish is why generation
+  stopped (`length` only at the token limit) and every row has prompt tokens and cache bytes; rows
+  lost with a torn last line, and transcript lines lost alone, are rebuilt from the mind's events
+  equal to the originals; a directory of another script is refused.
 - **Model fingerprint cache and views:** a model's fingerprint is computed once (a forged cached
   value proves the files are not read again), kept for a file rewritten with the same size and time
   (documented), and recomputed for another time, size, order or path; files changed since loading
@@ -321,7 +340,12 @@ no-commit rule of closing, the tie of episode encoding version 2 to format 3, th
 of Shown records, the cut of a torn event tail, and in the conversation the restore before the
 first turn, the reply in the reopened dialogue, the turn and reply in the next Shown change, the
 removal of suppressed episodes (also pending ones), the scan of episodes said during a turn, the
-rebase of a broken chain, and the unbuffered writes of the event log; the pinned definition covers the chat-template rule and the file framing
+rebase of a broken chain, the unbuffered writes of the event log and the end of Pending at a
+reply; for the cost ruler the answer of a pending turn on resume, the rebuild of missing rows and of
+missing transcript lines, the cut of a torn line, the stop between turns, the resolution of
+relative dates, the session opened by the move, the start boundary of whole words and the
+all-groups rule; the stop codes of the stop event and the rule that a suppressed message is not
+pending; the pinned definition covers the chat-template rule and the file framing
 of fingerprints. A test added for an invariant names it.
 
 ## 6. ARM64

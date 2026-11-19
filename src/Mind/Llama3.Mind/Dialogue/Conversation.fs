@@ -58,7 +58,7 @@ type TurnOutcome =
 [<Sealed>]
 type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerprint, options: ConversationOptions, chat: ChatSession,
                            shownLsns: List<uint64>, shownRows: List<int>, shownMessages: List<ChatMessage>,
-                           added0: List<uint64>, rebase0: bool, clock0: DateTime voption, seen0: uint64) =
+                           added0: List<uint64>, rebase0: bool, clock0: DateTime voption, seen0: uint64, pending0: Episode voption) =
     /// Episodes joined since the last Shown record (increasing) and those that left it.
     let added = added0
     let removed = List<uint64>()
@@ -70,6 +70,8 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
     let mutable seen = seen0
     let mutable restoreTried = false
     let mutable closed = false
+    /// The user episode the conversation owes an answer.
+    let mutable pending = pending0
 
     static let toMessage (e: Episode) =
         let role = if e.Speaker = Speaker.User then User else Assistant
@@ -92,6 +94,14 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
     member _.Shown = shownLsns :> IReadOnlyList<uint64>
     /// The tokens the model's cache holds for this conversation.
     member _.CachedTokens = chat.Position
+    /// The user episode not answered yet, when the mind's last episode is one said after the last
+    /// reply (a turn that stopped or crashed before its reply, or a message said by another part)
+    /// and it is not suppressed: Answer answers it; a new Turn shows it as said, before its own
+    /// message.
+    member _.Pending =
+        match pending with
+        | ValueSome e when (mind.Table.State(mind.Table.RowOf e.Lsn)).Flags.HasFlag EpisodeFlags.Suppressed -> ValueNone
+        | p -> p
 
     /// Brings the shown dialogue up to <paramref name="before"/> (exclusive): committed episodes
     /// said since the last turn (also while it generated) join it at their place in journal order
@@ -151,19 +161,42 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
 
     /// Takes a turn: see the type. Raises what the chat raises (ContextOverflowException when the
     /// dialogue does not fit the context); the user's episode is recorded and durable whatever
-    /// happens after it.
+    /// happens after it, and stays Pending until a reply is recorded.
     member this.Turn(request: TurnRequest) : TurnOutcome =
         if closed then raise (ObjectDisposedException "Conversation")
         let began = Diagnostics.Stopwatch.GetTimestamp()
         let turn = mind.Say(Speaker.User, request.Text, request.Said)
         mind.Commit() |> ignore
         mind.Event(EventKind.TurnBegan, turn, Diagnostics.Stopwatch.GetElapsedTime began, int64 turn, 0L, 0L)
+        this.Respond(turn, request.Text, request.Said.LocalDateTime, request.Said.Zone, request.Settings, request.OnToken, request.Cancellation, began)
+
+    /// Answers the Pending user episode, as the turn that said it would have: see Turn. Raises
+    /// InvalidOperationException when nothing is pending.
+    member this.Answer(settings: GenerationSettings, ?onToken: GeneratedToken -> unit, ?cancellation: CancellationToken) : TurnOutcome =
+        if closed then raise (ObjectDisposedException "Conversation")
+        match this.Pending with
+        | ValueNone -> invalidOp "No user episode waits for an answer"
+        | ValueSome e ->
+            let began = Diagnostics.Stopwatch.GetTimestamp()
+            mind.Event(EventKind.TurnBegan, e.Lsn, TimeSpan.Zero, int64 e.Lsn, 0L, 0L)
+            // The speaker's zone when the tzdb still knows it, else the offset the clock showed.
+            let zone =
+                match DateTimeZoneProviders.Tzdb.GetZoneOrNull e.ZoneId with
+                | null -> DateTimeZone.ForOffset e.Offset
+                | z -> z
+            this.Respond(e.Lsn, e.Text, e.Local.LocalDateTime, zone, settings, onToken, defaultArg cancellation CancellationToken.None, began)
+
+    /// Shows the dialogue, feeds and generates the reply to user episode <paramref name="turn"/>,
+    /// and records the reply and what was shown.
+    member private this.Respond(turn: uint64, text: string, saidLocal: LocalDateTime, zone: DateTimeZone, settings: GenerationSettings,
+                                userOnToken: (GeneratedToken -> unit) option, cancellation: CancellationToken, began: int64) : TurnOutcome =
+        pending <- ValueSome(mind.Episode turn)
         this.Refresh turn
         let turnClock =
             match clock with
             | ValueSome c -> c
             | ValueNone ->
-                let c = request.Said.LocalDateTime.ToDateTimeUnspecified()
+                let c = saidLocal.ToDateTimeUnspecified()
                 clock <- ValueSome c
                 c
         let system = options.SystemPrompt |> Option.map (fun s -> ChatMessage.Create(System, s)) |> Option.toList
@@ -187,15 +220,15 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
             if first then
                 first <- false
                 mind.Event(EventKind.FirstToken, turn, Diagnostics.Stopwatch.GetElapsedTime began, int64 t.Position, 0L, 0L)
-            match request.OnToken with
+            match userOnToken with
             | Some f -> f t
             | None -> ()
-        let result = chat.Send(request.Text, request.Settings, onToken, request.Cancellation)
+        let result = chat.Send(text, settings, onToken, cancellation)
         let struct (reply, shown) =
             if chat.Messages.Count = before + 2 then
                 let user = chat.Messages.[before]
                 let answer = chat.Messages.[before + 1]
-                let said = options.Clock.GetCurrentInstant().InZone request.Said.Zone
+                let said = options.Clock.GetCurrentInstant().InZone zone
                 let reply =
                     mind.Say(Speaker.Assistant, answer.Content, said,
                              ?reasoning = answer.Reasoning,
@@ -222,8 +255,16 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
                 // Episodes said while the turn generated (between it and the reply) join at the
                 // next turn.
                 seen <- turn
+                pending <- ValueNone
                 struct (reply, shown)
             else struct (0UL, 0UL)
+        let stopCode =
+            match result.StopReason with
+            | EndOfTurn -> 1L
+            | TokenLimit -> 2L
+            | ContextFull -> 3L
+            | Cancelled -> 4L
+        mind.Event(EventKind.Stopped, turn, Diagnostics.Stopwatch.GetElapsedTime began, stopCode, int64 result.PromptTokens, int64 chat.Position)
         let durable = mind.Commit()
         mind.Event(EventKind.Ended, turn, Diagnostics.Stopwatch.GetElapsedTime began, int64 result.GeneratedTokens, int64 result.PromptTokensFed, int64 reply)
         mind.Event(EventKind.Committed, turn, TimeSpan.Zero, int64 durable, 0L, 0L)
@@ -254,6 +295,7 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
         let speaker = Mind.SpeakerIn table
         let format = mind.Format
         let episodes = Dictionary<uint64, Episode>()
+        let mutable lastEpisode = ValueNone
         let shownSet = SortedSet<uint64>()
         let mutable last = ValueNone
         // A Shown record that is not valid breaks the chain of changes until the next rebase.
@@ -262,7 +304,9 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
                               member _.Visit(lsn, kind, payload) =
                                   if kind = MindRecord.Episode then
                                       if MindRecord.isKnown format kind && (Mind.EpisodeProblem(format, payload)).IsNone then
-                                          episodes.[lsn] <- EpisodeCodec.decode lsn payload
+                                          let e = EpisodeCodec.decode lsn payload
+                                          episodes.[lsn] <- e
+                                          lastEpisode <- ValueSome e
                                   elif kind = MindRecord.Shown then
                                       match ShownCodec.decode payload with
                                       | Ok shown when (Mind.RecordProblem(format, lsn, kind, payload, speaker)).IsNone ->
@@ -297,7 +341,13 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
             | ValueNone -> struct (ValueNone, 0UL)
         // The system prompt is part of every rendering (Load), not of the chat.
         let chat = model.CreateChat(enableThinking = options.EnableThinking)
-        new Conversation(mind, model, fingerprint, options, chat, shownLsns, shownRows, shownMessages, added, broken, clock, seen)
+        let lastReply = match last with ValueSome shown -> shown.Reply | ValueNone -> 0UL
+        let pending =
+            match lastEpisode with
+            | ValueSome e when e.Speaker = Speaker.User && e.Lsn > lastReply && (Mind.SpeakerIn table e.Lsn).IsSome
+                               && not ((table.State(table.RowOf e.Lsn)).Flags.HasFlag EpisodeFlags.Suppressed) -> ValueSome e
+            | _ -> ValueNone
+        new Conversation(mind, model, fingerprint, options, chat, shownLsns, shownRows, shownMessages, added, broken, clock, seen, pending)
 
     interface IDisposable with
         /// Saves the session, then closes the chat.

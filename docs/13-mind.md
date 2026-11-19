@@ -281,12 +281,21 @@ generation settings, an optional token callback and a cancellation token):
    `kv/<fingerprint>.kvs` (block 08); a missing, damaged or foreign file only means the dialogue is
    fed whole;
 5. the chat sends the message, feeding only the tokens the cache does not hold;
-6. when the whole prompt reached the model, the reply is recorded as an assistant episode (with its
+6. when the whole prompt reached the model, the reply is recorded (a reply cut by cancellation
+   too: it was shown) as an assistant episode (with its
    reasoning and markup as the chat rendered them, dated by the clock in the user's zone) and a
    Shown record with the change since the previous one, and the turn and reply join the shown
    dialogue; a turn that stopped before (cancellation, a limit) has no reply and no Shown record,
    and its user episode joins the dialogue at the next turn;
 7. everything is committed: two group commits per turn.
+
+A turn's user episode is `Pending` from the moment it is said until its reply is recorded. On
+opening, the mind's last episode is `Pending` when it is a user episode said after the last reply
+(a turn that stopped or crashed before its reply, or a message said by another part). A
+suppressed episode is never `Pending`.
+`Answer(settings)` answers it as the turn that said it would have (in the speaker's zone, the tzdb
+id or else the offset the clock showed), without saying it again; a new `Turn` instead shows it as
+said, before its own message.
 
 `TurnOutcome` gives the turn's and the reply's LSNs, the Shown record's LSN (0 without a reply) and
 the generation result. `SaveSession()` writes the session file when the cache still holds the
@@ -322,6 +331,7 @@ turns), the duration and three numbers whose meaning depends on the kind:
 | `Shown` | episodes shown, tokens the cache held before the turn |
 | `Restored` | tokens restored, 0 when restored else why not (1 damaged, 2 foreign, 3 too long, 4 none) |
 | `FirstToken` | the first token's position |
+| `Stopped` | why generation stopped (1 end of turn, 2 token limit, 3 context full, 4 cancelled), the prompt's tokens, the tokens the cache holds after the turn |
 | `Ended` | reply tokens, prompt tokens fed, the reply's LSN |
 | `SessionSaved` | tokens saved |
 | `Committed` | the durable LSN |

@@ -34,6 +34,9 @@ type EventKind =
     | SessionSaved = 21us
     /// The turn was made durable. A: the durable LSN.
     | Committed = 22us
+    /// The reply's generation stopped. A: why (1 end of turn, 2 token limit, 3 context full,
+    /// 4 cancelled); B: the prompt's tokens; C: the tokens the cache holds after it.
+    | Stopped = 23us
 
 /// One event: what happened, when, in which turn, how long it took and its numbers.
 [<Struct>]

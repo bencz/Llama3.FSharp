@@ -9,11 +9,14 @@
   <ItemGroup>
     <Compile Include="Cli/Arguments.fs" />
     <Compile Include="Cli/Output.fs" />
+    <Compile Include="Bench/ReferenceConversation.fs" />
+    <Compile Include="Bench/ConversationBench.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\Engine\Llama3.Runtime\Llama3.Runtime.fsproj" />
+    <ProjectReference Include="..\..\Mind\Llama3.Mind\Llama3.Mind.fsproj" />
   </ItemGroup>
 
 </Project>

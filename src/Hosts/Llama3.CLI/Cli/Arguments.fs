@@ -6,6 +6,12 @@ open System.IO
 open Llama3
 open Llama3.Backend.Cpu
 
+/// The cost ruler's options (llama3 bench conversation).
+type BenchArgs =
+    { Out: string option
+      Turns: int
+      ScriptSeed: uint64 }
+
 type CliArgs =
     { Prompt: string option
       Model: string
@@ -24,7 +30,9 @@ type CliArgs =
       Chat: bool
       PlanOnly: bool
       Profile: bool
-      ListDevices: bool }
+      ListDevices: bool
+      /// Set by "bench conversation".
+      Bench: BenchArgs option }
 
 /// Outcome of parsing the command line.
 type Command =
@@ -35,6 +43,7 @@ let usage =
     """llama3: Llama/Qwen inference runtime in F# (CPU, CUDA, hybrid)
 
 usage: llama3 [prompt] [options]
+       llama3 bench conversation --out <dir> [options]
 
 model
   -m, --model <path>        .gguf (llama, qwen2, qwen3) or llama2.c .bin   [models/stories15M.bin]
@@ -65,6 +74,12 @@ generation
       --think               enable_thinking for the chat template (hybrid reasoning models)
       --raw                 do not apply the chat template
       --chat                interactive multi-turn chat (the prompt, if any, is the first message)
+
+bench conversation (the cost ruler: the reference conversation through a mind, whole history)
+      --out <dir>           the run's directory (mind, script, turns.tsv, transcript.tsv); resumes
+      --turns <n>           user messages in the reference conversation   [300]
+      --script-seed <n>     seed of the reference conversation             [0]
+                            (greedy unless --temp is given; -n bounds each reply [512])
 
 info
       --plan                print the execution plan and exit
@@ -118,7 +133,8 @@ let parse (argv: string[]) : Result<Command, string> =
           Chat = false
           PlanOnly = false
           Profile = false
-          ListDevices = false }
+          ListDevices = false
+          Bench = None }
     let mutable deviceFlags = []
     let rec go (args: string list) (a: CliArgs) : Result<Command, string> =
         let o = a.Options
@@ -188,6 +204,13 @@ let parse (argv: string[]) : Result<Command, string> =
         | "--plan" :: rest -> go rest { a with PlanOnly = true }
         | "--profile" :: rest -> go rest { a with Profile = true }
         | "--devices" :: rest -> go rest { a with ListDevices = true }
+        | "--out" :: v :: rest when a.Bench.IsSome -> go rest { a with Bench = Some { a.Bench.Value with Out = Some v } }
+        | "--turns" :: v :: rest when a.Bench.IsSome ->
+            next rest (Value.int "--turns" 1 v) (fun n -> { a with Bench = Some { a.Bench.Value with Turns = n } })
+        | "--script-seed" :: v :: rest when a.Bench.IsSome ->
+            match UInt64.TryParse(v, Globalization.NumberStyles.Integer, Globalization.CultureInfo.InvariantCulture) with
+            | true, seed -> go rest { a with Bench = Some { a.Bench.Value with ScriptSeed = seed } }
+            | _ -> Error $"--script-seed: '%s{v}' is not a non-negative integer"
         | [ flag ] when flag.StartsWith "-" && flag.Length > 1 -> Error $"option '%s{flag}' is unknown or needs a value"
         | flag :: _ when flag.StartsWith "-" && flag.Length > 1 -> Error $"unknown option '%s{flag}'"
         | prompt :: rest when a.Prompt.IsNone -> go rest { a with Prompt = Some prompt }
@@ -202,8 +225,19 @@ let parse (argv: string[]) : Result<Command, string> =
           if a.Raw && a.Chat then "--raw disables the chat template that --chat needs"
           if a.PlanOnly && (a.Chat || a.Profile) then "--plan exits before generating: drop --chat/--profile"
           if o.GpuLayers.IsSome && o.ExecutionMode <> Hybrid then "--gpu-layers only applies to --mode hybrid"
-          if o.LoadConcurrency.IsSome && o.UseMmap then "--load-concurrency only applies with --no-mmap" ]
-    match go (List.ofArray argv) defaults with
+          if o.LoadConcurrency.IsSome && o.UseMmap then "--load-concurrency only applies with --no-mmap"
+          match a.Bench with
+          | Some b ->
+              if b.Out.IsNone then "bench conversation needs --out <dir>"
+              if a.Prompt.IsSome then "bench conversation takes no prompt"
+              if a.Raw || a.Chat || a.PlanOnly then "bench conversation runs the chat template itself: drop --raw/--chat/--plan"
+          | None -> () ]
+    let parsed =
+        match List.ofArray argv with
+        | "bench" :: "conversation" :: rest -> go rest { defaults with Bench = Some { Out = None; Turns = 300; ScriptSeed = 0UL } }
+        | "bench" :: _ -> Error "bench: the only bench is 'bench conversation'"
+        | all -> go all defaults
+    match parsed with
     | Ok(Run a) ->
         match conflicts a with
         | [] -> Ok(Run a)

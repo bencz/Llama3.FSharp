@@ -20,6 +20,7 @@
     <Compile Include="TokenViewTests.fs" />
     <Compile Include="EventLogTests.fs" />
     <Compile Include="ConversationTests.fs" />
+    <Compile Include="BenchTests.fs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -34,6 +35,7 @@
     <ProjectReference Include="../../src/Engine/Llama3.Storage/Llama3.Storage.fsproj" />
     <ProjectReference Include="../../src/Engine/Llama3.Core/Llama3.Core.fsproj" />
     <ProjectReference Include="../../src/Engine/Llama3.Runtime/Llama3.Runtime.fsproj" />
+    <ProjectReference Include="../../src/Hosts/Llama3.CLI/Llama3.CLI.fsproj" />
   </ItemGroup>
 
 </Project>

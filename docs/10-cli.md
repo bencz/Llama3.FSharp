@@ -1,7 +1,8 @@
 # Command line (`llama3`)
 
-> Block on the command-line host: what it runs, its options and how they map to the runtime, and
-> its output. Code: `src/Hosts/Llama3.CLI` (`Cli/Arguments.fs`, `Cli/Output.fs`, `Program.fs`).
+> Block on the command-line host: what it runs, its options and how they map to the runtime, its
+> output, and the cost ruler. Code: `src/Hosts/Llama3.CLI` (`Cli/Arguments.fs`, `Cli/Output.fs`,
+> `Bench/ReferenceConversation.fs`, `Bench/ConversationBench.fs`, `Program.fs`).
 
 ## 1. Behavior
 
@@ -13,6 +14,7 @@ $L "Explain AI" -m ~/models/Qwen3-0.6B-Q8_0.gguf
 $L -m model.gguf --chat                    # interactive chat
 $L -m model.gguf --gpu-mem 1500 --plan     # placement plan only
 $L --devices
+$L bench conversation -m model.gguf --out ~/colmeia-data/bench/run   # the cost ruler (section 4)
 ```
 
 - With `--plan`, the plan is printed and the program exits (the file is only mapped).
@@ -50,6 +52,7 @@ $L --devices
 | | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--seed` | `SamplingSettings` fields |
 | | `-s, --system <text>`, `--think`, `--raw`, `--chat` | system prompt, thinking, no chat template, interactive chat |
 | info | `--plan`, `--profile`, `--devices`, `-h, --help` | |
+| bench | `bench conversation`, `--out <dir>`, `--turns <n>` (300), `--script-seed <n>` (0) | the cost ruler (section 4) |
 
 Unset generation options keep the model's defaults (`Legacy` for llama2.c, otherwise `Default`
 with the model's recommended sampling from `general.sampling.*`).
@@ -59,7 +62,63 @@ with the model's recommended sampling from `general.sampling.*`).
 Every value is parsed into its type, and a failure names the option and the offending text.
 Contradictory combinations are rejected together, for example `--device` with `--gpus`, `--mode cpu`
 with GPUs selected, `--mode gpu` with `--gpus none`, `--raw` with `--chat`, `--plan` with `--chat`
-or `--profile`, `--gpu-layers` outside hybrid mode, `--load-concurrency` without `--no-mmap`.
+or `--profile`, `--gpu-layers` outside hybrid mode, `--load-concurrency` without `--no-mmap`,
+`bench conversation` without `--out`, with a prompt, or with `--raw`, `--chat` or `--plan`; the
+bench options are accepted only after `bench conversation`, and `bench` names no other bench.
 Argument errors print the usage and exit with code 2. Runtime errors print the exception message
 (the base exception of an `AggregateException`) and exit with code 1; `LLAMA3_DEBUG=1` adds the
 stack trace.
+
+## 4. The cost ruler (`bench conversation`)
+
+`llama3 bench conversation` runs the reference conversation through a mind's `Conversation`
+(block 13), which shows the whole dialogue every turn: the baseline a bounded working memory has
+to flatten. Replies are greedy unless a sampling option (`--temp`, `--top-k`, `--top-p`, `--min-p`,
+`--repeat-penalty`, `--seed`) is given, and each is bounded by `-n` (512 by default); the run stops
+when a turn does not fit `--ctx`. The first Ctrl+C stops the run after the turn in flight, so every
+recorded reply is whole; a second one ends the process at once, as a crash would.
+
+The reference conversation (`ReferenceConversation.build turns seed`) is the same for a seed and a
+length, whatever the runtime (its generator is SplitMix64), and is identified by an XxHash64 of its
+turns. A fictional user tells facts about her life between unrelated questions whose answers are
+long, changes some facts, tells some with relative dates ("yesterday", "this morning"), moves from
+Curitiba (`America/Sao_Paulo`) to Lisbon (`Europe/Lisbon`), and is then asked about everything:
+
+| Kind | Turn |
+|---|---|
+| `Fact`, `LateFact` | tells a fact; late facts are asked about three to five turns after |
+| `Update` | changes a fact told before (the move among them) |
+| `Filler` | an unrelated question; in the conversation's order, every subject once per round, each round in another form |
+| `Ask` | asks about a fact or its current value |
+| `History` | asks for every value a fact has had (all of them must be named) |
+| `When` | asks for the date of something told with a relative date, resolved against the date of the message that told it |
+| `Repeat` | the same question as an earlier one, twice at the end |
+
+Facts take the first 70% of the first part and updates its last 30%; the second part asks every
+question, each followed by an unrelated one, with the late facts anchored anywhere in it at least
+seven turns apart. Every question names the turns it asks about. The
+clock is fixed: sessions of 3 to 10 messages minutes apart, 1 to 9 days between sessions,
+starting at 08:00 to 21:59 local time, kept as an instant so changing zones never moves it back;
+the move opens a session in the new zone. Too few turns for the story raise an error naming the
+minimum.
+
+An answer is right when every group of the question's expected words has one of its alternatives
+as whole words (a trailing `*` marks a stem), without regard to case; accents count (the build runs
+in invariant globalization mode, where the runtime does not normalize Unicode). Words of a value
+that changed are reported, not scored.
+
+The run's directory holds:
+
+| File | Content |
+|---|---|
+| `script.tsv` | the conversation: its identity, then every turn with its kind, time, text, expected words, outdated words and the turns it asks about |
+| `minds/` | the mind (user `bench`, chat `reference`) and the model fingerprint cache |
+| `turns.tsv` | per answered turn, from the mind's events: kind, time, prompt tokens, tokens the cache held before, tokens fed, tokens generated, why generation stopped (`stop` at the end of the turn, `length` at the token limit, `context`, `cancelled`), time to the first token and of the turn (they start when the turn begins, so they include recording the message and rendering the dialogue; empty without a first token), the bytes of keys and values the cache holds after the turn (float32 caches), the probe's result and whether the answer mentions an outdated value, and `1` on the first turn of a resumed run |
+| `transcript.tsv` | per answered turn: the message and the reply (tabs, newlines and backslashes escaped) |
+
+The mind is the truth of a run. Running again in the same directory resumes: a message said but
+not answered (a crash or a second Ctrl+C mid-turn) is answered first (`Conversation.Answer`), then
+the script goes on. Each report is completed on its own: a report without its header is begun
+again, a last line torn by a crash is cut, and the rows and lines it misses are rebuilt from the
+mind's episodes and its events (read once, grouped by turn). A directory that holds another
+script is refused (exit code 2), as is a mind whose turns are not the script's.
