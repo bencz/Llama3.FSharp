@@ -9,6 +9,7 @@ open System.Diagnostics
 open System.IO
 open System.Security.Cryptography
 open System.Threading.Tasks
+open System.Buffers.Binary
 open NodaTime
 open NodaTime.TimeZones
 open Xunit
@@ -230,7 +231,7 @@ let private forge (mindPath: string) (kind: uint32) (payload: byte[]) =
     | Error e -> failwith $"%A{e}"
 
 [<Fact>]
-let ``damaged and unknown records refuse the open and change nothing`` () =
+let ``invalid records are found by verification and reads, never returned`` () =
     let make (name: string) =
         let root = tempRoot ()
         let m = openOk root "frank" name
@@ -243,29 +244,118 @@ let ``damaged and unknown records refuse the open and change nothing`` () =
         let bytes = Array.zeroCreate<byte> (EpisodeCodec.encodedSize "UTC" "x")
         EpisodeCodec.encode (Span bytes) Speaker.User (Instant.FromUnixTimeSeconds 0L) "UTC" Offset.Zero "x"
         bytes
+    // Intact on disk (valid checksums), invalid for format 1: a newer build would have raised the
+    // format marker before writing any of these.
     let cases =
-        [ "unknown kind", 99u, good, (function Unsupported(2UL, 99u, _) -> true | _ -> false)
-          "newer version", MindRecord.Episode, (let b = Array.copy good in b.[0] <- 9uy; b), (function Unsupported(2UL, 1u, _) -> true | _ -> false)
-          "version zero", MindRecord.Episode, (let b = Array.copy good in b.[0] <- 0uy; b), (function InvalidRecord(2UL, _) -> true | _ -> false)
-          "bad text", MindRecord.Episode, Array.append good [| 0xFFuy |], (function InvalidRecord(2UL, _) -> true | _ -> false)
-          "empty payload", MindRecord.Episode, [||], (function InvalidRecord(2UL, _) -> true | _ -> false) ]
-    for name, kind, payload, expected in cases do
-        let root, path = make (name.Replace(' ', '-'))
+        [ "unknown kind", 99u, good
+          "episode version 9", MindRecord.Episode, (let b = Array.copy good in b.[0] <- 9uy; b)
+          "episode version 0", MindRecord.Episode, (let b = Array.copy good in b.[0] <- 0uy; b)
+          "bad text", MindRecord.Episode, Array.append good [| 0xFFuy |]
+          "empty payload", MindRecord.Episode, [||] ]
+    for name, kind, payload in cases do
+        let chat = name.Replace(' ', '-')
+        let root, path = make chat
         try
             forge path kind payload
+            // A third, valid episode after the invalid one.
+            do
+                let m = openOk root "frank" chat
+                m.Say(Speaker.Assistant, "depois", at "UTC" 2026 1 1 0 2) |> ignore
+                m.Commit() |> ignore
+                close m
+            let m = openOk root "frank" chat
+            try
+                match m.Verify() with
+                | Error(InvalidRecord(2UL, _)) -> ()
+                | other -> failwith $"%s{name}: verification found %A{other}"
+                Assert.ThrowsAny<InvalidDataException>(fun () -> m.Episode 2UL |> ignore) |> ignore
+                Assert.ThrowsAny<InvalidDataException>(fun () -> episodes m |> ignore) |> ignore
+                Assert.Equal("verdade", (m.Episode 1UL).Text)
+                Assert.Equal("depois", (m.Episode 3UL).Text)
+                let from3 = Collect()
+                m.Episodes(3UL, from3)
+                Assert.Equal<string[]>([| "depois" |], from3.Items |> Seq.map _.Text |> Seq.toArray)
+            finally
+                close m
+        finally
+            Directory.Delete(root, true)
+
+[<Fact>]
+let ``a mind of a newer format, or with a damaged or missing marker, is refused unchanged`` () =
+    let root = tempRoot ()
+    try
+        let path =
+            let m = openOk root "kate" "chat"
+            m.Say(Speaker.User, "ola", at "UTC" 2026 3 3 3 3) |> ignore
+            m.Commit() |> ignore
+            let p = m.Path
+            close m
+            p
+        let format = Path.Combine(path, MindFormat.FileName)
+        let original = File.ReadAllBytes format
+        Assert.Equal(Ok MindFormat.Version, MindFormat.decode (ReadOnlySpan original))
+        let refused (name: string) (prepare: unit -> unit) (expected: MindError -> bool) =
+            prepare ()
             let before = snapshot path
-            match Mind.Open(root, "frank", name.Replace(' ', '-')) with
+            match Mind.Open(root, "kate", "chat") with
             | Ok m ->
                 close m
                 failwith $"%s{name}: opened"
             | Error e -> Assert.True(expected e, $"%s{name}: %A{e}")
             Assert.Equal<(string * string)[]>(before, snapshot path)
-            // The claim was released: the directory can be taken again.
             match DirectoryClaim.Acquire path with
             | Ok c -> (c :> IDisposable).Dispose()
             | Error e -> failwith $"%s{name}: the claim leaked (%A{e})"
-        finally
-            Directory.Delete(root, true)
+            File.WriteAllBytes(format, original)
+        refused "newer format" (fun () -> File.WriteAllBytes(format, MindFormat.encode (MindFormat.Version + 1u))) (function NewerFormat(_, 2u) -> true | _ -> false)
+        refused "damaged marker" (fun () -> let b = Array.copy original in b.[9] <- b.[9] ^^^ 1uy; File.WriteAllBytes(format, b)) (function Corrupt _ -> true | _ -> false)
+        refused "cut marker" (fun () -> File.WriteAllBytes(format, original.[.. 30])) (function Corrupt _ -> true | _ -> false)
+        refused "empty marker" (fun () -> File.WriteAllBytes(format, [||])) (function Corrupt _ -> true | _ -> false)
+        refused "reserved bytes set" (fun () ->
+            let b = Array.copy original
+            b.[20] <- 1uy
+            BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 28, 4), System.IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, 0, 28)))
+            File.WriteAllBytes(format, b)) (function Corrupt _ -> true | _ -> false)
+        refused "missing marker" (fun () -> File.Delete format) (function Corrupt _ -> true | _ -> false)
+        refused "version zero" (fun () -> File.WriteAllBytes(format, MindFormat.encode 0u)) (function Corrupt _ -> true | _ -> false)
+        // An older version is read (there is none before 1 yet; 1 itself reopens).
+        let m = openOk root "kate" "chat"
+        Assert.Equal("ola", (m.Episode 1UL).Text)
+        Assert.Equal(Ok(), m.Verify())
+        close m
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``opening a long conversation reads only its last segment`` () =
+    let root = tempRoot ()
+    try
+        let options = { SegmentBytes = 32L <<< 10 }
+        let count = 20000
+        do
+            match Mind.Open(root, "leo", "years", options) with
+            | Error e -> failwith $"%A{e}"
+            | Ok m ->
+                let start = Instant.FromUtc(2020, 1, 1, 0, 0)
+                for i in 0 .. count - 1 do
+                    m.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), $"mensagem %d{i}", start.Plus(Duration.FromHours(float i)).InZone(tz "America/Sao_Paulo")) |> ignore
+                    if i % 2 = 1 then m.Commit() |> ignore
+                m.Commit() |> ignore
+                close m
+        match Mind.Open(root, "leo", "years", options) with
+        | Error e -> failwith $"%A{e}"
+        | Ok m ->
+            try
+                Assert.True(m.Recovery.Segments > 20, $"%d{m.Recovery.Segments} segments")
+                Assert.Equal(m.Recovery.Segments - 1, m.Recovery.IndexedSegments)
+                Assert.True(m.Recovery.WalkedBytes <= options.SegmentBytes)
+                Assert.Equal("mensagem 0", (m.Episode 1UL).Text)
+                Assert.Equal($"mensagem %d{count - 1}", (m.Episode(uint64 count)).Text)
+                Assert.Equal(Ok(), m.Verify())
+            finally
+                close m
+    finally
+        Directory.Delete(root, true)
 
 [<Fact>]
 let ``concurrent speakers keep their own order and large conversations reopen whole`` () =
@@ -378,5 +468,44 @@ let ``episodes can be read from any point and a visitor can stop`` () =
             Assert.Empty past.Items
         finally
             close m
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``a crash at any step of creating a mind leaves a mind that opens`` () =
+    let root = tempRoot ()
+    try
+        // Each state a crash can leave while a mind is created: the directory and its lock only;
+        // the marker with its temporary file left; the marker without a journal; the marker and an
+        // empty journal.
+        let prepare (chat: string) (step: int) =
+            let m = openOk root "mia" chat
+            let path = m.Path
+            close m
+            Directory.Delete(Path.Combine(path, Mind.JournalDirectory), true)
+            let format = Path.Combine(path, MindFormat.FileName)
+            match step with
+            | 0 -> File.Delete format
+            | 1 ->
+                // The marker replaced, its temporary file not yet gone.
+                File.WriteAllBytes(format + ".tmp", MindFormat.encode MindFormat.Version)
+            | 2 -> ()
+            | _ -> Directory.CreateDirectory(Path.Combine(path, Mind.JournalDirectory)) |> ignore
+            path
+        for step in 0 .. 3 do
+            let chat = $"passo-%d{step}"
+            let path = prepare chat step
+            let m = openOk root "mia" chat
+            try
+                Assert.Equal(0UL, m.DurableLsn)
+                m.Say(Speaker.User, "primeira", at "UTC" 2026 4 4 4 4) |> ignore
+                m.Commit() |> ignore
+            finally
+                close m
+            Assert.Empty(Directory.GetFiles(path, "*.tmp"))
+            let again = openOk root "mia" chat
+            Assert.Equal("primeira", (again.Episode 1UL).Text)
+            Assert.Equal(Ok(), again.Verify())
+            close again
     finally
         Directory.Delete(root, true)

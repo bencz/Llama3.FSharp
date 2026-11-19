@@ -16,12 +16,13 @@ is a source of truth: anything else a store keeps is rebuilt from it.
 | `Commit()` | makes every appended record durable; returns the durable LSN |
 | `Scan(fromLsn, visitor)` | visits committed records in order, until the visitor returns false |
 | `Read(lsn)` | the kind and payload of one committed record |
-| `LastLsn`, `DurableLsn`, `Recovery`, `Commits`, `Flushes` | state, what opening found, and commit statistics |
+| `Verify()`, `Verify(check)` | reads and verifies every committed record, passing each to `check` when given (its false stops the pass); `Error(Corrupt ...)` names the file and offset of the first damage |
+| `LastLsn`, `DurableLsn`, `Recovery`, `Commits`, `Flushes` | state, what opening found and read (`IndexedSegments`, `WalkedBytes`), and commit statistics |
 
 Every member may be called from any thread. Readers see committed records only, and every read
 checks the record's checksum and its length against the space it has (exactly up to the next
 record, or to its segment's committed end when the next record is in another segment): damage that
-appears on disk after opening raises `InvalidDataException`, it is never returned. A read takes one
+on disk raises `InvalidDataException`, it is never returned. A read takes one
 read call when the next record's offset is known; a scan reads 1 MiB blocks. A failed write
 poisons the journal: it accepts nothing more, so a hole is never left in the log.
 
@@ -29,8 +30,10 @@ poisons the journal: it accepts nothing more, so a hole is never left in the log
 
 - `SegmentBytes` lies between one header plus one record (88 bytes) and 1 GiB; a record holds at
   most 1 GiB, so even a segment holding one maximal record stays below 2 GiB.
-- The location of each record is packed in 64 bits (segment ordinal 33 bits, byte offset 31 bits),
-  eight bytes per record in memory.
+- Where each record starts is kept per segment (four bytes per record, in chunks that never
+  move). A sealed segment's offsets are loaded on its first read and then kept: memory holds the
+  segments read since opening (all of them after a full scan or `Verify`). A record is found by a
+  binary search over segment first LSNs.
 
 ### Files
 
@@ -44,6 +47,22 @@ All integers are little endian.
 - **Records**: CRC-32 u32, length u32 (header plus payload), kind u32, flags u32 (zero), LSN u64,
   the payload, zero padding. The CRC covers every byte after it up to the end of the payload, so a
   record cannot be cut, lengthened, renumbered or moved without detection.
+- **Indexes** `%016x.idx`, one per sealed segment: a cache of where each of its records starts. A
+  64-byte header (magic `LLJIDX01`, version, first LSN, record count, the segment length it
+  describes, CRC-32 of the offsets, the last record's offset and first 8 bytes (its CRC and length),
+  CRC-32 of the header), then one u32 offset per record. The last record's bytes, read from the
+  segment at opening (8 bytes per segment), tie the index to the segment's content: an index left
+  from an earlier content of the same length does not match them. Written after the commit that
+  makes a sealed segment's last record durable, outside the commit locks, streamed in pooled blocks
+  to a temporary file renamed without flushing; a failure to write it never fails the commit: an
+  index that is missing, damaged, does not describe its segment, or whose offsets are not a valid
+  chain (the first right after the header, increasing, aligned, ending at the last record) is
+  ignored and rebuilt from its segment. An index is protected against accidental damage and stale
+  content, not against forgery: when a read through an index finds damage, the segment is walked
+  once, and if the walk gives other offsets the table is replaced, the index rewritten (by the
+  reader that replaced it) and the read retried. Damage a scan's visitor meets while reading other
+  records is the visitor's: it never heals the segment being scanned. `Verify` follows each record
+  from the segment header on, so it is the authority.
 - **Commit file** `commit`: two 32-byte slots written alternately, each at the start of its own 4
   KiB block (magic `LLJCMT01`, generation, committed LSN, CRC-32). The intact slot with the highest
   generation names the last LSN made durable; a slot torn by a crash leaves the other one.
@@ -60,17 +79,26 @@ and last writes and flushes the commit slot. Appends go on meanwhile into fresh 
 
 ### Recovery
 
-Opening reads the commit file, flushes it (the slot it trusts may have reached only the page
-cache before a crash), and keeps exactly the records it vouches for. It walks the segments
-in LSN order in 4 MiB blocks (a record larger than the block gets one of its own), checking each
-record's checksum and LSN; a stated length that does not fit the segment is corruption, found
-before anything is allocated for it:
+Opening reads the commit file, flushes it (the slot it trusts may have reached only the page cache
+before a crash), and keeps exactly the records it vouches for. Its cost grows with the number of
+segments, not with their bytes: it reads the header of every segment, the index header of every
+sealed segment and the 8 bytes of its last record, and walks only the last segment (and any sealed
+segment whose index is missing, stale, or whose record count does not chain exactly to the next
+segment's first LSN), in 4 MiB blocks (a record larger than the block gets one of its own), checking
+each record's checksum and LSN; a stated length that does not fit the segment is corruption, found
+before anything is allocated for it.
 
-- damage or a missing record or segment at or before the committed LSN is **corruption**: `Open`
-  returns `Corrupt` with the file and byte offset, and nothing on disk is changed;
-- every byte after the committed LSN was written by a commit that never returned (it may even be
-  intact, in a page the device never received): the segment is cut there, later segments are
-  deleted and the directory is flushed. A commit that did not return promises nothing.
+- A missing segment (a gap in first LSNs, or segments that end before the committed LSN), a damaged
+  segment header, and damage or a cut in a walked segment at or before the committed LSN are
+  **corruption**: `Open` returns `Corrupt` with the file and byte offset, and nothing committed is
+  changed.
+- Every byte after the committed LSN was written by a commit that never returned (it may even be
+  intact, in a page the device never received): the segment is cut there, its index (now stale)
+  is deleted, later segments are deleted (each index before its segment) and the directory is
+  flushed. Temporary files a crash left are removed. A commit
+  that did not return promises nothing.
+- Damage inside an indexed sealed segment is not looked for at opening: every read verifies the
+  records it returns, and `Verify` reads everything (a host runs it as background work).
 
 A missing commit file next to existing segments, or two damaged slots, is corruption. Recovery is
 idempotent: a crash during it leaves a state it handles again the same way.

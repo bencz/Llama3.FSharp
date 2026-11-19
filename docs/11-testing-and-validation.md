@@ -118,27 +118,39 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   Qwen3-0.6B (NumericalParityTests), a chat continued on its cache equals the same chat replayed
   from scratch after another generation overwrote the cache.
 - **Journal:** records of every size around the alignment boundaries, empty ones, ones larger than a
-  segment and larger than the read block, and 70000 more (past one chunk of the location index)
-  round-trip by scan and by LSN; uncommitted records are invisible and vanish on reopening; segment
-  sizes outside the limits are refused. A crash is simulated at every byte of every segment (headers
-  included) with the commit file of four points of the history, with later segments either removed
-  or partly left behind: the journal opens with exactly the committed records, continues and
-  reopens, and refuses (as corruption) exactly when a committed record is not whole. Damaged
-  committed data (a flipped bit in a sealed or the last segment, a damaged header, a missing middle
-  or last segment, a missing commit file, both slots damaged, a committed segment cut short) is
-  refused with every file byte for byte as it was, and a damaged length is refused without
-  allocating for it; records larger than the 4 MiB recovery block reopen and a cut one is refused; a
-  journal whose every segment lies past the commit starts over cleanly. Damage made on disk after
-  opening, including a record forged with a valid checksum whose length overlaps the next record,
-  runs past the committed end, or falls short of the end of its closed segment, is reported by
-  reads and scans, never returned. A torn newest commit
-  slot falls back to the older one (and its later records are cut); zeros and garbage after the last
-  commit are discarded; every single-bit change of a record and every cut is detected. Eight threads
-  appending and committing share flushes and every record survives in each thread's order; readers
-  beside a writer always see whole committed records; disposing during commits loses no returned
-  commit; sessions separated by crashes between a commit's records and its commit slot keep exactly
-  what was committed. Claims refuse a second holder, in this process and in another one
-  (`flock(1)`), until released; file replacement leaves no temporary file.
+  segment and larger than the read block, and 70000 more (past several chunks of a segment's
+  offsets) round-trip by scan and by LSN; uncommitted records are invisible and vanish on reopening;
+  segment sizes outside the limits are refused. A crash is simulated at every byte of every segment
+  (headers included) with the commit file of four points of the history, with later segments either
+  removed or partly left behind, and with the segments' indexes present or not: the journal opens
+  with exactly the committed records, continues and reopens, and refuses (as corruption) exactly
+  when a committed record is not whole. Damaged committed data found at opening (a flipped bit in
+  the last segment or in a sealed segment without index, a damaged header, a missing middle or last
+  segment, a missing commit file, both slots damaged, a committed segment cut short, also behind its
+  index) is refused with every file byte for byte as it was, a flipped bit in an indexed sealed
+  segment is found by `Verify` at its file and offset and by reads of that record while its
+  neighbours still read, and a damaged length is refused without allocating for it; records larger
+  than the 4 MiB recovery block reopen and a cut one is refused; a journal whose every segment lies
+  past the commit starts over cleanly. Damage made on disk after opening, including a record forged
+  with a valid checksum whose length overlaps the next record, runs past the committed end, or falls
+  short of the end of its closed segment, is reported by reads and scans, never returned. A torn
+  newest commit slot falls back to the older one (and its later records are cut); zeros and garbage
+  after the last commit are discarded; every single-bit change of a record and every cut is
+  detected. Eight threads appending and committing share flushes and every record survives in each
+  thread's order; readers beside a writer always see whole committed records; disposing during
+  commits loses no returned commit; sessions separated by crashes between a commit's records and its
+  commit slot keep exactly what was committed. A journal of 60000 records in more than 40 segments
+  opens through the indexes of every sealed segment, reading only the last segment; indexes deleted,
+  damaged in the header or in the offsets, or describing another length are walked or rebuilt (and
+  used again on the next opening), an index forged with valid checksums and shifted offsets is
+  healed by the first read or scan that meets it (the segment walked, the table replaced, every
+  record read right), and one whose offsets are no valid chain is refused and the segment walked; an
+  index left from an earlier content of the same length (a segment cut by recovery, refilled and
+  sealed again) is not trusted. Damage a scan's visitor meets elsewhere, while the scanned segment's
+  index is a lie, reaches the caller with every record visited once and the segment unhealed.
+  Indexes that cannot be written (a directory in their place) never fail a commit, and leftover
+  temporary files are removed when the journal opens. Claims refuse a second holder, in this process
+  and in another one (`flock(1)`), until released; file replacement leaves no temporary file.
 - **Mind:** plain names are kept and every other one (uppercase, dots, separators, device names,
   NUL, every script) is hashed to `%` and 64 hex digits; empty names and lone surrogates are
   refused; case and Unicode form make different names; 50000 random names of thirteen scripts map to
@@ -151,11 +163,17 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   commit did not return vanishes whole; a mind has one owner (in this process and in another one)
   while other minds of the same user or chat name stay independent; hostile names stay inside the
   root; text or zones (from a custom provider) that cannot be stored append nothing and Windows ids
-  with spaces are stored; a flipped journal byte, invalid records and records of a newer build
-  (unknown kind or episode version) refuse the open with every file unchanged and the claim
-  released; a root that is a file is unavailable; damage made while a mind is open is reported by
-  reads, never returned; episodes are read from any point and a visitor can stop; eight concurrent
-  speakers keep their order and a 2 MB episode reopens whole.
+  with spaces are stored; a flipped byte in the journal's last segment refuses the open; a format
+  marker of a newer version, of version 0, damaged, cut, empty, with reserved bytes set or missing
+  next to a journal refuses the open with every file unchanged and the claim released; records
+  intact on disk but invalid for the format (unknown kind, another episode version, bad text, empty)
+  are found by `Verify` at their LSN and by reads, while the episodes around them still read; a
+  conversation of 20000 episodes in more than 20 segments opens through the indexes, reading only
+  its last segment; every state a crash can leave while a mind is created (its directory and lock
+  only, the marker with its temporary file left, the marker without a journal, an empty journal)
+  opens and works; a root that is a file is unavailable; damage made while a mind is open is
+  reported by reads, never returned; episodes are read from any point and a visitor can stop; eight
+  concurrent speakers keep their order and a 2 MB episode reopens whole.
 - **KV bookkeeping:** a simulated device (`tests/KvTests/DeviceModel.fs`) stores in every KV slot
   and state slot the identity of what produced it (the whole token prefix, its namespace and extra
   key). Thousands of random operations (open, prefix hits, single and batched steps with one copy
@@ -175,11 +193,14 @@ registered blocks, the last prompt token never being covered by a prefix hit, na
 keys, the priority rule, the session budget, the parent registration checked by lookups, chain
 re-registration after eviction, orphan eviction, the order and credit rules of reclaim, checkpoint
 release under pressure and the failure memo. For `Llama3.Storage` it covers the record checksum on
-recovery, the corruption rule at the committed LSN, the length check before allocating during
-recovery, and the checksum and length checks of reads. For `Llama3.Mind` it covers the
-nanoseconds of the episode instant, the UTF-8 check of episode text, the record check when a mind
-opens, the rule that a newer episode version is unsupported rather than damaged, and the case
-rule of plain names. A test added for an invariant names it.
+recovery, the validation of index offsets, the index tie to the last record, the writing of indexes
+by commits, healing through a walked table, visitor damage never healing, index write failures
+staying inside the index, the removal of leftovers, the last segment always being walked, the
+corruption rule at the committed LSN, the length check before allocating during recovery, and the
+checksum and length checks of reads. For `Llama3.Mind` it covers the nanoseconds of the episode
+instant, the UTF-8 check of episode text, the format version check when a mind opens, the
+missing-marker and version-0 rules, the removal of the marker's temporary file, the record check of
+`Verify`, and the case rule of plain names. A test added for an invariant names it.
 
 ## 6. ARM64
 

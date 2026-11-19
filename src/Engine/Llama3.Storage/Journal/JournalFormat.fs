@@ -21,11 +21,21 @@ open System.IO.Hashing
 /// u64, committed LSN u64, reserved u32, CRC-32 of bytes 0..27 at 28. The slot with the highest
 /// valid generation holds the last LSN made durable.
 ///
+/// Segment index file <c>%016x.idx</c> (named like its segment): a cache of where each record of a
+/// sealed segment starts, so opening never reads a sealed segment. A 64-byte header: magic u64,
+/// version u32, first LSN u64 at 16, record count u64 at 24, the segment length it describes u64 at
+/// 32, CRC-32 of the offsets u32 at 40, the last record's offset u32 at 44 and its first 8 bytes
+/// (its CRC and length) at 48, CRC-32 of bytes 0..59 at 60; then one u32 offset per record. The
+/// last record's bytes tie the index to the segment's content: an index left from an earlier
+/// content of the same length does not match them. An index that is missing, damaged or does not
+/// describe the segment is ignored and rebuilt from it.
+///
 /// Checksums are CRC-32 (IEEE) from System.IO.Hashing, vectorized with carry-less multiply.
 module JournalFormat =
 
     let SegmentMagic = BinaryPrimitives.ReadUInt64LittleEndian("LLJRNL01"B)
     let CommitMagic = BinaryPrimitives.ReadUInt64LittleEndian("LLJCMT01"B)
+    let IndexMagic = BinaryPrimitives.ReadUInt64LittleEndian("LLJIDX01"B)
 
     [<Literal>]
     let Version = 1u
@@ -35,6 +45,9 @@ module JournalFormat =
 
     [<Literal>]
     let RecordHeaderSize = 24
+
+    [<Literal>]
+    let IndexHeaderSize = 64
 
     [<Literal>]
     let CommitSlotSize = 32
@@ -59,6 +72,8 @@ module JournalFormat =
     let inline paddedSize (payload: int) = (RecordHeaderSize + payload + 7) &&& ~~~7
 
     let segmentName (firstLsn: uint64) = $"%016x{firstLsn}.seg"
+
+    let indexName (firstLsn: uint64) = $"%016x{firstLsn}.idx"
 
     /// The first LSN a segment file name states, when the name is a segment name.
     let tryParseSegmentName (name: string) =
@@ -139,3 +154,34 @@ module JournalFormat =
         elif BinaryPrimitives.ReadUInt64LittleEndian src <> CommitMagic then ValueNone
         elif BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 28) <> Crc32.HashToUInt32(src.Slice(0, 28)) then ValueNone
         else ValueSome(struct (BinaryPrimitives.ReadUInt64LittleEndian(src.Slice 8), BinaryPrimitives.ReadUInt64LittleEndian(src.Slice 16)))
+
+    /// Writes an index header for <paramref name="count"/> records of the segment starting at
+    /// <paramref name="firstLsn"/>, <paramref name="covered"/> bytes long, whose offsets have CRC
+    /// <paramref name="bodyCrc"/>.
+    let writeIndexHeader (dest: Span<byte>) (firstLsn: uint64) (count: uint64) (covered: int64) (bodyCrc: uint32) (lastOffset: uint32) (lastHead: uint64) =
+        dest.Slice(0, IndexHeaderSize).Clear()
+        BinaryPrimitives.WriteUInt64LittleEndian(dest, IndexMagic)
+        BinaryPrimitives.WriteUInt32LittleEndian(dest.Slice 8, Version)
+        BinaryPrimitives.WriteUInt64LittleEndian(dest.Slice 16, firstLsn)
+        BinaryPrimitives.WriteUInt64LittleEndian(dest.Slice 24, count)
+        BinaryPrimitives.WriteInt64LittleEndian(dest.Slice 32, covered)
+        BinaryPrimitives.WriteUInt32LittleEndian(dest.Slice 40, bodyCrc)
+        BinaryPrimitives.WriteUInt32LittleEndian(dest.Slice 44, lastOffset)
+        BinaryPrimitives.WriteUInt64LittleEndian(dest.Slice 48, lastHead)
+        BinaryPrimitives.WriteUInt32LittleEndian(dest.Slice 60, Crc32.HashToUInt32(Span<byte>.op_Implicit (dest.Slice(0, 60))))
+
+    /// An index header's first LSN, record count, covered length, offsets CRC, last record offset and
+    /// last record head, when the header is intact.
+    let tryReadIndexHeader (src: ReadOnlySpan<byte>) =
+        if src.Length < IndexHeaderSize then ValueNone
+        elif BinaryPrimitives.ReadUInt64LittleEndian src <> IndexMagic then ValueNone
+        elif BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 8) <> Version then ValueNone
+        elif BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 60) <> Crc32.HashToUInt32(src.Slice(0, 60)) then ValueNone
+        else
+            ValueSome(
+                struct (BinaryPrimitives.ReadUInt64LittleEndian(src.Slice 16),
+                        BinaryPrimitives.ReadUInt64LittleEndian(src.Slice 24),
+                        BinaryPrimitives.ReadInt64LittleEndian(src.Slice 32),
+                        BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 40),
+                        BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 44),
+                        BinaryPrimitives.ReadUInt64LittleEndian(src.Slice 48)))

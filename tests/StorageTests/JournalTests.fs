@@ -10,6 +10,7 @@ open System.IO
 open System.Security.Cryptography
 open System.Threading
 open System.Threading.Tasks
+open System.Buffers.Binary
 open Xunit
 open Llama3.Storage
 
@@ -110,7 +111,7 @@ let ``scans cross read blocks, records larger than a block and tens of thousands
     try
         let options = { SegmentBytes = 8L <<< 20 }
         // Records that straddle the 1 MiB read block, two larger than it, then 70000 small ones
-        // (past one chunk of the location index).
+        // (past several chunks of a segment's offsets).
         let sizes = [| yield! Array.replicate 9 300000; 3 <<< 20; 1500000; yield! Array.replicate 70000 13 |]
         do
             let j = openOk dir options
@@ -227,7 +228,11 @@ let ``a crash at any byte of any segment keeps exactly the committed records`` (
                     Directory.CreateDirectory work |> ignore
                     let kept = Array.init files.Length (fun t -> t <= s || (cut % 3L = 0L && rng.Next 3 > 0))
                     for t in 0 .. files.Length - 1 do
-                        if kept.[t] then File.Copy(files.[t], Path.Combine(work, Path.GetFileName files.[t]))
+                        if kept.[t] then
+                            File.Copy(files.[t], Path.Combine(work, Path.GetFileName files.[t]))
+                            // Indexes are caches: with or without them every outcome is the same.
+                            let index = Path.ChangeExtension(files.[t], ".idx")
+                            if cut % 2L = 1L && File.Exists index then File.Copy(index, Path.Combine(work, Path.GetFileName index))
                     File.WriteAllBytes(Path.Combine(work, "commit"), commitBytes)
                     do
                         use stream = new FileStream(Path.Combine(work, Path.GetFileName files.[s]), FileMode.Open)
@@ -294,7 +299,13 @@ let ``damaged committed data is refused and nothing on disk is changed`` () =
             let at = if offset < 0L then int64 bytes.Length + offset else offset
             bytes.[int at] <- bytes.[int at] ^^^ 0x40uy
             File.WriteAllBytes(path, bytes)
-        damage "sealed record" (flip files.[1] 100L)
+        // Without its index a sealed segment is walked at opening, and its damage found there.
+        damage "sealed record without index" (fun w ->
+            flip files.[1] 100L w
+            File.Delete(Path.Combine(w, Path.GetFileName(Path.ChangeExtension(files.[1], ".idx")))))
+        damage "sealed record past its index" (fun w ->
+            use s = new FileStream(Path.Combine(w, Path.GetFileName files.[1]), FileMode.Open)
+            s.SetLength(s.Length - 8L))
         damage "sealed header" (flip files.[1] 20L)
         damage "last segment record" (flip files.[files.Length - 1] 80L)
         damage "last committed byte" (flip files.[files.Length - 1] -30L)
@@ -700,5 +711,289 @@ let ``a damaged committed length is corruption, found without allocating for it`
         | other -> failwith $"a damaged length was not refused: %A{other}"
         let allocated = GC.GetAllocatedBytesForCurrentThread() - before
         Assert.True(allocated < (64L <<< 20), $"opening allocated %d{allocated} bytes for a damaged length")
+    finally
+        Directory.Delete(dir, true)
+
+[<Fact>]
+let ``damage in an indexed sealed segment is found by verification and reads, never returned`` () =
+    let dir = tempDir ()
+    try
+        let options = { SegmentBytes = 512L }
+        let records, _ = history dir options
+        let files = segmentFiles dir
+        Assert.True(File.Exists(Path.ChangeExtension(files.[1], ".idx")), "a sealed segment has no index")
+        // A payload byte of the first record of the second segment.
+        let firstLsn = Convert.ToUInt64(Path.GetFileNameWithoutExtension files.[1], 16)
+        let bytes = File.ReadAllBytes files.[1]
+        bytes.[64 + 24] <- bytes.[64 + 24] ^^^ 0x20uy
+        File.WriteAllBytes(files.[1], bytes)
+        let j = openOk dir options
+        try
+            Assert.Equal(uint64 records.Length, j.DurableLsn)
+            match j.Verify() with
+            | Error(Corrupt(file, offset, _)) ->
+                Assert.Equal(files.[1], file)
+                Assert.Equal(64L, offset)
+            | other -> failwith $"verification missed the damage: %A{other}"
+            Assert.Throws<InvalidDataException>(fun () -> j.Read firstLsn |> ignore) |> ignore
+            let struct (_, p) = j.Read(firstLsn + 1UL)
+            Assert.Equal<byte[]>(records.[int firstLsn], p)
+            let struct (_, p0) = j.Read 1UL
+            Assert.Equal<byte[]>(records.[0], p0)
+        finally
+            close j
+    finally
+        Directory.Delete(dir, true)
+
+[<Fact>]
+let ``opening reads only indexes and the last segment, and bad indexes are rebuilt`` () =
+    let dir = tempDir ()
+    try
+        let options = { SegmentBytes = 64L <<< 10 }
+        let count = 60000
+        let payloadOf (lsn: uint64) = payloadFor (int lsn) (int (lsn % 61UL))
+        do
+            let j = openOk dir options
+            for lsn in 1UL .. uint64 count do
+                j.Append(3u, ReadOnlySpan(payloadOf lsn)) |> ignore
+                if lsn % 1000UL = 0UL then j.Commit() |> ignore
+            j.Commit() |> ignore
+            close j
+        let files = segmentFiles dir
+        Assert.True(files.Length > 40, $"%d{files.Length} segments")
+        let check (expectIndexed: int) (maxWalked: int64) =
+            let j = openOk dir options
+            try
+                Assert.Equal(uint64 count, j.DurableLsn)
+                Assert.Equal(files.Length, j.Recovery.Segments)
+                Assert.Equal(expectIndexed, j.Recovery.IndexedSegments)
+                Assert.True(j.Recovery.WalkedBytes <= maxWalked, $"walked %d{j.Recovery.WalkedBytes} bytes")
+                // Random reads in every segment, then everything in order.
+                let rng = Random 4
+                for _ in 1 .. 3000 do
+                    let lsn = uint64 (rng.Next(1, count + 1))
+                    let struct (_, p) = j.Read lsn
+                    Assert.Equal<byte[]>(payloadOf lsn, p)
+                let mutable n = 0UL
+                j.Scan(1UL, { new RecordVisitor() with
+                                member _.Visit(lsn, _, p) =
+                                    n <- n + 1UL
+                                    if lsn <> n || not (p.SequenceEqual(ReadOnlySpan(payloadOf lsn))) then failwith $"record %d{lsn}"
+                                    true })
+                Assert.Equal(uint64 count, n)
+                Assert.Equal(Ok(), j.Verify())
+            finally
+                close j
+        // Every sealed segment through its index; only the last one is read.
+        check (files.Length - 1) options.SegmentBytes
+        // Indexes deleted, damaged in the header, damaged in the offsets, forged with valid
+        // checksums but offsets that do not match the records, and left from another length.
+        let indexOf (i: int) = Path.ChangeExtension(files.[i], ".idx")
+        File.Delete(indexOf 0)
+        do
+            let b = File.ReadAllBytes(indexOf 3)
+            b.[24] <- b.[24] ^^^ 1uy
+            File.WriteAllBytes(indexOf 3, b)
+        do
+            let b = File.ReadAllBytes(indexOf 5)
+            b.[b.Length - 3] <- b.[b.Length - 3] ^^^ 1uy
+            File.WriteAllBytes(indexOf 5, b)
+        let forged7 =
+            let b = File.ReadAllBytes(indexOf 7)
+            let body = b.AsSpan(JournalFormat.IndexHeaderSize)
+            // Shift the second offset by 8 and fix both checksums: a well-formed lie.
+            BinaryPrimitives.WriteUInt32LittleEndian(body.Slice 4, BinaryPrimitives.ReadUInt32LittleEndian(body.Slice 4) + 8u)
+            let bodyCrc = System.IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, JournalFormat.IndexHeaderSize, b.Length - JournalFormat.IndexHeaderSize))
+            let struct (first, n, covered, _, lastOffset, lastHead) = (JournalFormat.tryReadIndexHeader (ReadOnlySpan b)).Value
+            JournalFormat.writeIndexHeader (Span b) first n covered bodyCrc lastOffset lastHead
+            File.WriteAllBytes(indexOf 7, b)
+            b
+        // Forged with valid checksums, offsets that are no valid chain (the first one past the
+        // header): refused when loaded, and the segment walked instead.
+        do
+            let b = File.ReadAllBytes(indexOf 11)
+            let body = b.AsSpan(JournalFormat.IndexHeaderSize)
+            BinaryPrimitives.WriteUInt32LittleEndian(body, 72u)
+            let bodyCrc = System.IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, JournalFormat.IndexHeaderSize, b.Length - JournalFormat.IndexHeaderSize))
+            let struct (first, n, covered, _, lastOffset, lastHead) = (JournalFormat.tryReadIndexHeader (ReadOnlySpan b)).Value
+            JournalFormat.writeIndexHeader (Span b) first n covered bodyCrc lastOffset lastHead
+            File.WriteAllBytes(indexOf 11, b)
+        do
+            let b = File.ReadAllBytes(indexOf 9)
+            let struct (first, n, covered, bodyCrc, lastOffset, lastHead) = (JournalFormat.tryReadIndexHeader (ReadOnlySpan b)).Value
+            JournalFormat.writeIndexHeader (Span b) first n (covered + 8L) bodyCrc lastOffset lastHead
+            File.WriteAllBytes(indexOf 9, b)
+        // Deleted, header-damaged and other-length indexes are walked at opening (3 segments) and
+        // rewritten; the body-damaged one is rebuilt when first read; the one whose chain is no
+        // valid chain is refused when loaded; the well-formed lie passes its checks, so the first
+        // read through it finds damage, walks the segment, finds other offsets and heals: every
+        // record still reads right.
+        do
+            let j = openOk dir options
+            try
+                Assert.Equal(files.Length - 4, j.Recovery.IndexedSegments)
+                Assert.True(j.Recovery.WalkedBytes <= 4L * options.SegmentBytes)
+                let firstOf7 = Convert.ToUInt64(Path.GetFileNameWithoutExtension files.[7], 16)
+                for lsn in [ firstOf7 + 1UL; firstOf7 ] do
+                    let struct (_, p) = j.Read lsn
+                    Assert.Equal<byte[]>(payloadOf lsn, p)
+                let firstOf11 = Convert.ToUInt64(Path.GetFileNameWithoutExtension files.[11], 16)
+                let struct (_, p11) = j.Read firstOf11
+                Assert.Equal<byte[]>(payloadOf firstOf11, p11)
+            finally
+                close j
+        // Everything was rebuilt: back to reading indexes only, and right.
+        check (files.Length - 1) options.SegmentBytes
+        // A scan that meets the lie heals the same way.
+        do
+            File.WriteAllBytes(indexOf 7, forged7)
+            let j = openOk dir options
+            try
+                let mutable n = 0UL
+                j.Scan(1UL, { new RecordVisitor() with
+                                member _.Visit(lsn, _, p) =
+                                    n <- n + 1UL
+                                    if lsn <> n || not (p.SequenceEqual(ReadOnlySpan(payloadOf lsn))) then failwith $"record %d{lsn}"
+                                    true })
+                Assert.Equal(uint64 count, n)
+            finally
+                close j
+        check (files.Length - 1) options.SegmentBytes
+    finally
+        Directory.Delete(dir, true)
+
+[<Fact>]
+let ``an index left from an earlier content of the same length is not trusted`` () =
+    let dir = tempDir ()
+    try
+        let options = { SegmentBytes = 512L }
+        let first = Path.Combine(dir, JournalFormat.segmentName 1UL)
+        let index = Path.ChangeExtension(first, ".idx")
+        let commit = Path.Combine(dir, JournalFormat.CommitFileName)
+        // Seven records of 64 bytes fill the first segment to 512 bytes; the eighth seals it.
+        let before =
+            let j = openOk dir options
+            for i in 0 .. 2 do j.Append(1u, ReadOnlySpan(payloadFor i 40)) |> ignore
+            j.Commit() |> ignore
+            let before = File.ReadAllBytes commit
+            for i in 3 .. 7 do j.Append(1u, ReadOnlySpan(payloadFor i 40)) |> ignore
+            j.Commit() |> ignore
+            close j
+            before
+        Assert.True(File.Exists index)
+        let stale = File.ReadAllBytes index
+        // A crash had kept only the first three records: the first segment is cut and active again.
+        File.WriteAllBytes(commit, before)
+        do
+            let j = openOk dir options
+            Assert.Equal(3UL, j.DurableLsn)
+            // Two records of 128 bytes take it back to 512 bytes with another content; a third seals it.
+            for i in 10 .. 12 do j.Append(2u, ReadOnlySpan(payloadFor i 104)) |> ignore
+            j.Commit() |> ignore
+            close j
+        Assert.Equal(512L, FileInfo(first).Length)
+        // The old index is back, as a crash before the new one was written would leave it.
+        File.WriteAllBytes(index, stale)
+        let j = openOk dir options
+        try
+            Assert.Equal(0, j.Recovery.IndexedSegments)
+            Assert.Equal(6UL, j.DurableLsn)
+            let read = all j
+            let expected = Array.append [| for i in 0 .. 2 -> payloadFor i 40 |] [| for i in 10 .. 12 -> payloadFor i 104 |]
+            Assert.Equal<byte[][]>(expected, read |> Array.map (fun (struct (_, _, p)) -> p))
+        finally
+            close j
+    finally
+        Directory.Delete(dir, true)
+
+[<Fact>]
+let ``indexes that cannot be written never fail a commit, and leftovers are cleaned`` () =
+    let dir = tempDir ()
+    try
+        let options = { SegmentBytes = 512L }
+        // Seven 64-byte records per segment: segments start at LSN 1, 8, 15, ... Directories in
+        // place of their index files make every index write fail.
+        let blocked = [ for k in 0 .. 9 -> Path.Combine(dir, JournalFormat.indexName (uint64 (1 + 7 * k))) ]
+        for b in blocked do Directory.CreateDirectory b |> ignore
+        do
+            let j = openOk dir options
+            for i in 0 .. 59 do
+                j.Append(1u, ReadOnlySpan(payloadFor i 40)) |> ignore
+                Assert.Equal(uint64 (i + 1), j.Commit())
+            close j
+        for b in blocked do Assert.True(Directory.Exists b)
+        Assert.Empty(Directory.GetFiles(dir, "*.tmp"))
+        // Leftovers of a crash in the middle of writes.
+        File.WriteAllBytes(Path.Combine(dir, JournalFormat.indexName 8UL + ".tmp"), [| 1uy; 2uy |])
+        File.WriteAllBytes(Path.Combine(dir, JournalFormat.CommitFileName + ".tmp"), [| 3uy |])
+        do
+            let j = openOk dir options
+            Assert.Equal(0, j.Recovery.IndexedSegments)
+            Assert.Equal(60UL, j.DurableLsn)
+            all j |> Array.iteri (fun i (struct (_, _, p)) -> Assert.Equal<byte[]>(payloadFor i 40, p))
+            close j
+        Assert.Empty(Directory.GetFiles(dir, "*.tmp"))
+        // Unblocked: the next opening writes the indexes, and the one after uses them.
+        for b in blocked do Directory.Delete b
+        close (openOk dir options)
+        let j = openOk dir options
+        Assert.Equal((segmentFiles dir).Length - 1, j.Recovery.IndexedSegments)
+        close j
+    finally
+        Directory.Delete(dir, true)
+
+[<Fact>]
+let ``damage a visitor meets elsewhere never heals the scanned segment or repeats a visit`` () =
+    let dir = tempDir ()
+    try
+        let options = { SegmentBytes = 512L }
+        // Seven 64-byte records per segment: segment 2 holds LSN 8 to 14, segment 6 holds 36 to 42.
+        do
+            let j = openOk dir options
+            for i in 0 .. 59 do j.Append(1u, ReadOnlySpan(payloadFor i 40)) |> ignore
+            j.Commit() |> ignore
+            close j
+        let segment2 = Path.Combine(dir, JournalFormat.segmentName 8UL)
+        let index2 = Path.ChangeExtension(segment2, ".idx")
+        // A well-formed lie in segment 2's index: the fourth offset moved by 8, checksums fixed.
+        do
+            let b = File.ReadAllBytes index2
+            let body = b.AsSpan(JournalFormat.IndexHeaderSize)
+            BinaryPrimitives.WriteUInt32LittleEndian(body.Slice 12, BinaryPrimitives.ReadUInt32LittleEndian(body.Slice 12) + 8u)
+            let bodyCrc = System.IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, JournalFormat.IndexHeaderSize, b.Length - JournalFormat.IndexHeaderSize))
+            let struct (first, n, covered, _, lastOffset, lastHead) = (JournalFormat.tryReadIndexHeader (ReadOnlySpan b)).Value
+            JournalFormat.writeIndexHeader (Span b) first n covered bodyCrc lastOffset lastHead
+            File.WriteAllBytes(index2, b)
+        // Record 40 damaged in its payload.
+        do
+            let segment6 = Path.Combine(dir, JournalFormat.segmentName 36UL)
+            let b = File.ReadAllBytes segment6
+            let at = 64 + 4 * 64 + 30
+            b.[at] <- b.[at] ^^^ 0x10uy
+            File.WriteAllBytes(segment6, b)
+        let j = openOk dir options
+        try
+            let visits = List<uint64>()
+            let scan () =
+                j.Scan(1UL, { new RecordVisitor() with
+                                member _.Visit(lsn, _, _) =
+                                    visits.Add lsn
+                                    if lsn = 9UL then j.Read 40UL |> ignore
+                                    true })
+            Assert.Throws<InvalidDataException>(fun () -> scan ()) |> ignore
+            Assert.Equal<uint64[]>([| 1UL .. 9UL |], visits.ToArray())
+            // The lie is still there to be healed by the scan's own reads: every record but 40 reads.
+            visits.Clear()
+            Assert.Throws<InvalidDataException>(fun () ->
+                j.Scan(1UL, { new RecordVisitor() with member _.Visit(lsn, _, _) = visits.Add lsn; true })) |> ignore
+            Assert.Equal<uint64[]>([| 1UL .. 39UL |], visits.ToArray())
+            for lsn in 8UL .. 14UL do
+                let struct (_, p) = j.Read lsn
+                Assert.Equal<byte[]>(payloadFor (int lsn - 1) 40, p)
+            match j.Verify() with
+            | Error(Corrupt(file, _, _)) -> Assert.EndsWith(JournalFormat.segmentName 36UL, file)
+            | other -> failwith $"%A{other}"
+        finally
+            close j
     finally
         Directory.Delete(dir, true)

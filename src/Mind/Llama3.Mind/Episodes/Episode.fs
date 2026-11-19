@@ -96,10 +96,6 @@ module internal EpisodeCodec =
     let private minSeconds = Instant.MinValue.ToUnixTimeSeconds()
     let private maxSeconds = Instant.MaxValue.ToUnixTimeSeconds()
 
-    /// Whether <paramref name="src"/> is an episode of a later version than this build reads:
-    /// truth written by a newer build, not damage.
-    let isNewerVersion (src: ReadOnlySpan<byte>) = src.Length > 0 && src.[0] > Version
-
     /// Why <paramref name="src"/> is not an encoded episode of this version, if it is not.
     /// Allocates nothing when the payload is valid.
     let problem (src: ReadOnlySpan<byte>) =

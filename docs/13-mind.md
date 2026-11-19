@@ -24,25 +24,34 @@ Inside a mind:
 | Path | Content |
 |---|---|
 | `.lock` | the claim (`DirectoryClaim`): one owner at a time, in this process or any other |
+| `format` | the format marker (`MindFormat`): the record format version the mind holds |
 | `journal/` | the mind's journal (block 12): the one truth of the mind |
+
+The format marker is 32 bytes (magic `LLMIND01`, version u32, 16 reserved zero bytes, CRC-32 of
+bytes 0..27 at 28). It is written atomically and durably before the journal exists; a build that
+writes records an older build cannot read raises it before writing them. This build reads and
+writes version 1: episodes of episode version 1.
 
 ## 2. The mind (`Mind.fs`)
 
 | Member | Meaning |
 |---|---|
-| `Mind.Open(root, user, chat, options)` | claims and opens the mind, creating it when missing; `Error` with `InvalidName`, `Busy` (another owner has it), `Unavailable`, `Corrupt` (the journal is damaged on disk), `InvalidRecord` or `Unsupported` |
+| `Mind.Open(root, user, chat, options)` | claims and opens the mind, creating it when missing; `Error` with `InvalidName`, `Busy` (another owner has it), `Unavailable`, `Corrupt` (its files are damaged on disk) or `NewerFormat` |
 | `Say(speaker, text, said)` | buffers an episode and returns its LSN; nothing is durable yet |
 | `Commit()` | makes everything said so far durable at once: one group commit per turn |
 | `Episode(lsn)`, `Episodes(fromLsn, visitor)` | committed episodes, one or in order |
-| `Path`, `User`, `Chat`, `LastLsn`, `DurableLsn` | identity and journal state |
+| `Verify()` | reads and verifies every committed record in one pass (checksums and lengths, and that each is a valid record of the format); the first problem as `Corrupt` or `InvalidRecord` |
+| `Path`, `User`, `Chat`, `LastLsn`, `DurableLsn`, `Recovery` | identity, journal state and what opening the journal read |
 
-Opening checks every committed record before the mind is handed out. A record that is intact on disk
-but is not a valid episode is `InvalidRecord`; a record a newer build wrote (an unknown kind, or a
-later episode version) is `Unsupported`. Either way the mind is not opened, nothing committed is
-changed and the claim is released. Opening reads the whole journal (recovery, then this check), so
-its cost grows with the conversation. A turn is durable whole or not at all: the episodes of a turn
-whose commit did not return are cut on the next open (block 12). Every member may be called from any
-thread.
+Opening reads no record but those of the journal's last segment: it removes temporary files a crash
+left, checks the format marker and opens the journal, whose cost grows with its number of segments,
+not with their bytes (block 12). A marker above this build's version is `NewerFormat`; a damaged
+marker, one naming version 0, or a missing one next to a journal, is `Corrupt`. Either way the mind
+is not opened, nothing is changed and the claim is released. Records are verified when they are
+read: a damaged episode, or a record of no kind of the format, raises `InvalidDataException` from
+`Episode` and `Episodes` and is never returned; `Verify` reads everything and is run by a host as
+background work. A turn is durable whole or not at all: the episodes of a turn whose commit did not
+return are cut on the next open (block 12). Every member may be called from any thread.
 
 ## 3. Episodes (`Episodes/Episode.fs`)
 
@@ -80,5 +89,5 @@ Journal record kind 1 (`MindRecord.Episode`), little endian:
 
 Decoding accepts exactly what encoding produces from a valid clock reading: every field is
 range-checked (the instant, and the local time it shows at the offset, within NodaTime's range) and
-the text must be well-formed UTF-8, so a damaged payload is refused, never misread. A version above
-1 is a newer build's episode, not damage.
+the text must be well-formed UTF-8, so a damaged payload is refused, never misread. Format 1 holds
+episode version 1 only: a newer episode version comes with a newer format marker.

@@ -6,28 +6,31 @@ open System.IO
 open NodaTime
 open Llama3.Storage
 
-/// Why a mind could not be opened.
+/// Why a mind could not be opened, or what verifying it found.
 type MindError =
     /// A user or chat name that cannot name a directory.
     | InvalidName of name: string * reason: string
     /// Another owner (this process or another one) has the mind open.
     | Busy of path: string
     | Unavailable of path: string * reason: string
-    /// The mind's journal is damaged on disk: the file, the byte offset and what was found.
-    /// Nothing committed was changed.
+    /// The mind's files are damaged on disk: the file, the byte offset and what was found. Nothing
+    /// committed was changed.
     | Corrupt of file: string * offset: int64 * reason: string
-    /// Committed record <c>lsn</c> is not a valid record of its kind (or could not be read back).
+    /// Committed record <c>lsn</c> is intact on disk but is not a valid record of the mind's format.
     | InvalidRecord of lsn: uint64 * reason: string
-    /// A record this build cannot read because a newer build wrote it (an unknown kind, or a later
-    /// version of a known one). Opening refuses instead of skipping truth it cannot read.
-    | Unsupported of lsn: uint64 * kind: uint32 * reason: string
+    /// The mind holds records of a newer format than this build reads (MindFormat.Version): a
+    /// newer build wrote it. Opening refuses instead of misreading or extending it.
+    | NewerFormat of path: string * version: uint32
 
-/// The kinds of record in a mind's journal.
+/// The kinds of record in a mind's journal (format version 1).
 module MindRecord =
 
     /// An episode (EpisodeCodec).
     [<Literal>]
     let Episode = 1u
+
+    /// Whether this build knows <paramref name="kind"/>.
+    let isKnown (kind: uint32) = kind = Episode
 
 /// Receives episodes in order; returning false stops the scan.
 [<AbstractClass>]
@@ -35,11 +38,13 @@ type EpisodeVisitor() =
     abstract Visit: episode: Episode -> bool
 
 /// One conversation's mind on disk: the directory <c>root/user/chat</c>, claimed for as long as the
-/// mind is open, holding the mind's journal (the one truth: episodes, and later every other kind
-/// of record a mind keeps) in <c>journal/</c>.
+/// mind is open, holding its format marker (MindFormat) and the mind's journal (the one truth:
+/// episodes, and later every other kind of record a mind keeps) in <c>journal/</c>.
 ///
-/// Say buffers an episode; Commit makes everything said so far durable at once (one group commit
-/// per turn). Every member may be called from any thread.
+/// Opening reads no record but the last segment's: it checks the format marker and opens the journal,
+/// whose cost grows with its number of segments, not with their bytes. Records are verified when they are read, and
+/// Verify checks them all. Say buffers an episode; Commit makes everything said so far durable at
+/// once (one group commit per turn). Every member may be called from any thread.
 [<Sealed>]
 type Mind private (path: string, user: string, chat: string, claim: DirectoryClaim, journal: Journal) =
 
@@ -54,6 +59,8 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     member _.DurableLsn = journal.DurableLsn
     /// The last LSN appended, durable or not.
     member _.LastLsn = journal.LastLsn
+    /// What opening the mind's journal found and read.
+    member _.Recovery = journal.Recovery
 
     /// Records that <paramref name="speaker"/> said <paramref name="text"/> at <paramref name="said"/>,
     /// on the speaker's clock; returns the episode's LSN. Not durable until a Commit covers it.
@@ -76,9 +83,12 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     /// Makes everything said so far durable; returns the durable LSN.
     member _.Commit() : uint64 = journal.Commit()
 
-    /// The committed episode <paramref name="lsn"/>.
+    /// The committed episode <paramref name="lsn"/>. Raises ArgumentException when the record is of
+    /// another known kind, InvalidDataException when it is damaged or of no kind of the format.
     member _.Episode(lsn: uint64) : Episode =
         let struct (kind, payload) = journal.Read lsn
+        if not (MindRecord.isKnown kind) then
+            raise (InvalidDataException $"Record %d{lsn} of '%s{path}' is of no known kind (%d{kind})")
         if kind <> MindRecord.Episode then
             raise (ArgumentException($"Record %d{lsn} is not an episode", nameof lsn))
         match EpisodeCodec.problem (ReadOnlySpan payload) with
@@ -86,19 +96,44 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
         | ValueNone -> EpisodeCodec.decode lsn (ReadOnlySpan payload)
 
     /// Calls <paramref name="visitor"/> for every committed episode from <paramref name="fromLsn"/>
-    /// on, in order, until it returns false.
+    /// on, in order, until it returns false; records of other known kinds are passed over, damaged
+    /// ones raise InvalidDataException.
     member _.Episodes(fromLsn: uint64, visitor: EpisodeVisitor) =
         journal.Scan(fromLsn, { new RecordVisitor() with
                                   member _.Visit(lsn, kind, payload) =
-                                      if kind <> MindRecord.Episode then true
+                                      if not (MindRecord.isKnown kind) then
+                                          raise (InvalidDataException $"Record %d{lsn} of '%s{path}' is of no known kind (%d{kind})")
+                                      elif kind <> MindRecord.Episode then true
                                       else
                                           match EpisodeCodec.problem payload with
                                           | ValueSome reason -> raise (InvalidDataException $"Episode %d{lsn} of '%s{path}' is damaged: %s{reason}")
                                           | ValueNone -> visitor.Visit(EpisodeCodec.decode lsn payload) })
 
+    /// Reads and verifies every committed record, in one pass: the journal's checksums and lengths
+    /// (Journal.Verify) and that each record is a valid record of the mind's format. Returns the
+    /// first problem found. Its cost grows with the conversation: a host runs it as background work.
+    member _.Verify() : Result<unit, MindError> =
+        let mutable failure = None
+        let check =
+            { new RecordVisitor() with
+                member _.Visit(lsn, kind, payload) =
+                    if not (MindRecord.isKnown kind) then
+                        failure <- Some(InvalidRecord(lsn, $"no record kind %d{kind} in format %d{MindFormat.Version}"))
+                    else
+                        match EpisodeCodec.problem payload with
+                        | ValueSome reason -> failure <- Some(InvalidRecord(lsn, reason))
+                        | ValueNone -> ()
+                    failure.IsNone }
+        match journal.Verify check, failure with
+        | Error(JournalError.Corrupt(file, offset, reason)), _ -> Error(Corrupt(file, offset, reason))
+        | Error(JournalError.Unreadable(p, reason)), _ -> Error(Unavailable(p, reason))
+        | Ok(), Some e -> Error e
+        | Ok(), None -> Ok()
+
     /// Opens (creating when missing) the mind of chat <paramref name="chat"/> of user
-    /// <paramref name="user"/> under <paramref name="root"/>, and claims it. Every committed record
-    /// is checked before the mind is handed out: a damaged or unknown one refuses the open.
+    /// <paramref name="user"/> under <paramref name="root"/>, and claims it. A mind written by a newer
+    /// build (a format marker above MindFormat.Version) is refused, as is a damaged or missing
+    /// marker next to a journal; nothing is changed and the claim is released.
     static member Open(root: string, user: string, chat: string, ?options: JournalOptions) : Result<Mind, MindError> =
         match MindNames.segment user, MindNames.segment chat with
         | Error reason, _ -> Error(InvalidName(user, reason))
@@ -110,44 +145,37 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
             | Error(ClaimError.Unavailable(p, reason)) -> Error(Unavailable(p, reason))
             | Ok claim ->
                 let journalPath = Path.Combine(path, Mind.JournalDirectory)
+                let formatPath = Path.Combine(path, MindFormat.FileName)
                 let opened =
-                  try
-                    match Journal.Open(journalPath, defaultArg options JournalOptions.Default) with
-                    | Error(JournalError.Corrupt(file, offset, reason)) -> Error(Corrupt(file, offset, reason))
-                    | Error(JournalError.Unreadable(p, reason)) -> Error(Unavailable(p, reason))
-                    | Ok journal ->
-                        let mutable failure = None
-                        // The record the scan reached: where a read that fails failed.
-                        let mutable reached = 1UL
-                        try
-                            try
-                                journal.Scan(1UL, { new RecordVisitor() with
-                                                      member _.Visit(lsn, kind, payload) =
-                                                          reached <- lsn
-                                                          if kind <> MindRecord.Episode then
-                                                              failure <- Some(Unsupported(lsn, kind, "unknown record kind"))
-                                                          elif EpisodeCodec.isNewerVersion payload then
-                                                              failure <- Some(Unsupported(lsn, kind, $"episode version %d{payload.[0]}"))
-                                                          else
-                                                              match EpisodeCodec.problem payload with
-                                                              | ValueSome reason -> failure <- Some(InvalidRecord(lsn, reason))
-                                                              | ValueNone -> ()
-                                                          reached <- lsn + 1UL
-                                                          failure.IsNone })
-                            with
-                            | :? InvalidDataException as ex -> failure <- Some(InvalidRecord(reached, ex.Message))
-                            | :? IOException as ex -> failure <- Some(Unavailable(journalPath, ex.Message))
-                        with _ ->
-                            (journal :> IDisposable).Dispose()
-                            reraise ()
-                        match failure with
-                        | Some e ->
-                            (journal :> IDisposable).Dispose()
-                            Error e
-                        | None -> Ok(new Mind(path, user, chat, claim, journal))
-                  with _ ->
-                    (claim :> IDisposable).Dispose()
-                    reraise ()
+                    try
+                        // A crash inside an atomic replacement of the marker leaves its temporary file.
+                        for t in Directory.GetFiles(path, "*.tmp") do File.Delete t
+                        let format =
+                            if File.Exists formatPath then
+                                match MindFormat.decode (ReadOnlySpan(File.ReadAllBytes formatPath)) with
+                                | Error reason -> Error(Corrupt(formatPath, 0L, reason))
+                                | Ok version when version > MindFormat.Version -> Error(NewerFormat(path, version))
+                                | Ok 0u -> Error(Corrupt(formatPath, 0L, "the format file names version 0"))
+                                | Ok _ -> Ok()
+                            elif Directory.Exists journalPath then
+                                Error(Corrupt(formatPath, 0L, "the format file is missing but the journal exists"))
+                            else
+                                // A new mind: the marker is durable before the journal exists.
+                                MindFormat.create path
+                                Ok()
+                        match format with
+                        | Error e -> Error e
+                        | Ok() ->
+                            match Journal.Open(journalPath, defaultArg options JournalOptions.Default) with
+                            | Error(JournalError.Corrupt(file, offset, reason)) -> Error(Corrupt(file, offset, reason))
+                            | Error(JournalError.Unreadable(p, reason)) -> Error(Unavailable(p, reason))
+                            | Ok journal -> Ok(new Mind(path, user, chat, claim, journal))
+                    with
+                    | :? IOException as ex -> Error(Unavailable(path, ex.Message))
+                    | :? UnauthorizedAccessException as ex -> Error(Unavailable(path, ex.Message))
+                    | _ ->
+                        (claim :> IDisposable).Dispose()
+                        reraise ()
                 match opened with
                 | Error _ -> (claim :> IDisposable).Dispose()
                 | Ok _ -> ()
