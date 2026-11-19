@@ -45,8 +45,9 @@ Feeds the given tokens from a start position, then samples until a stop conditio
   control and user-defined tokens the model writes are recorded as character ranges of the answer
   and thinking text (`TextMarkup`, `ThinkingMarkup`), so a chat session renders them as the same
   tokens on the next turn;
-- the result (`GenerationResult`) carries the answer text, the thinking text, the prompt tokens
-  given and fed, the generated tokens, the prompt time (feeding the prompt, the step that yields
+- the result (`GenerationResult`) carries the answer text, the thinking text, the prompt's tokens
+  (for a chat turn, the whole rendered conversation, its cached part included) and those fed, the
+  generated tokens, the prompt time (feeding the prompt, the step that yields
   the first logits included) and the generation time (from the first sampled token), the stop
   reason and the final position. The prompt rate is the tokens fed over the prompt time; the
   decode rate is the tokens generated after the first over the generation time.

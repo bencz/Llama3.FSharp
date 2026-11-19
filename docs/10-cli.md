@@ -29,8 +29,9 @@ $L bench conversation -m model.gguf --out ~/colmeia-data/bench/run   # the cost 
 - Otherwise one prompt is generated (default "I have a dream").
 - Generated text goes to standard output as UTF-8; reasoning tokens are rendered dimmed when the
   output is a terminal. Statistics go to standard error: for llama2.c models the same line as
-  `llama3.cu` (token count and tokens per second), otherwise prompt and generation tokens and rates
-  and the stop reason. `--profile` adds the per-phase table.
+  `llama3.cu` (token count and tokens per second), otherwise the prompt's tokens (with those fed,
+  when a chat turn reused cached ones) and the rate of those fed, the generated tokens and their
+  rate, and the stop reason. `--profile` adds the per-phase table.
 
 ## 2. Options
 

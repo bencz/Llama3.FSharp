@@ -212,7 +212,8 @@ and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol
                     ContentMarkup = reply.TextMarkup
                     ReasoningMarkup = reply.ThinkingMarkup }
             )
-        outcome.Result
+        // The turn's prompt is the whole rendered conversation; the run was given its uncached part.
+        { outcome.Result with PromptTokens = tokens.Length }
 
     interface IDisposable with
         member _.Dispose() =

@@ -157,6 +157,12 @@ let ``a run interrupted mid-turn resumes where it stopped and gives the uninterr
         Assert.Equal("1", (rows parts).[0].[13])
         Assert.All((rows parts).[1..], fun c -> Assert.Equal("", c.[13]))
         // The finish is why generation stopped; the cache holds the prompt and the reply.
+        // The prompt is the whole rendered dialogue: it grows every turn, and past the first turn
+        // most of it is already cached.
+        let prompts = rows whole |> Array.map (fun c -> int c.[3])
+        for k in 1 .. prompts.Length - 1 do
+            Assert.True(prompts.[k] > prompts.[k - 1], $"turn %d{k}")
+            Assert.True(prompts.[k] > int (rows whole).[k].[5], $"turn %d{k}")
         for c in rows whole do
             Assert.Contains(c.[7], [ "stop"; "length" ])
             if c.[7] = "length" then Assert.Equal("6", c.[6])

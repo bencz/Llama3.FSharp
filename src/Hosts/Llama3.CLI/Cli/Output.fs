@@ -33,8 +33,10 @@ let reportStats (model: Llama3Model) (r: GenerationResult) =
         let rate = if elapsed.TotalSeconds > 0.0 then float (total - 2) / elapsed.TotalSeconds else 0.0
         eprintfn $"Token count: %d{total}, elapsed: %f{elapsed.TotalSeconds}s, %d{int rate} tokens/s"
     | _ ->
+        // A chat turn's prompt is the whole conversation; the rate is over the tokens fed.
+        let fed = if r.PromptTokensFed <> r.PromptTokens then $" (%d{r.PromptTokensFed} fed)" else ""
         eprintfn
-            $"[prompt %d{r.PromptTokens} tok, %.1f{r.PromptTokensPerSecond} tok/s | generated %d{r.GeneratedTokens} tok, %.2f{r.TokensPerSecond} tok/s | %A{r.StopReason}]"
+            $"[prompt %d{r.PromptTokens} tok%s{fed}, %.1f{r.PromptTokensPerSecond} tok/s | generated %d{r.GeneratedTokens} tok, %.2f{r.TokensPerSecond} tok/s | %A{r.StopReason}]"
 
 let reportProfile (profile: ForwardProfile) =
     let rows = profile.PerToken()

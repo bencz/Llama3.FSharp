@@ -75,9 +75,11 @@ type GenerationResult =
       TextMarkup: (int * int) list
       /// The same for Thinking.
       ThinkingMarkup: (int * int) list
-      /// Tokens of the prompt given to the run.
+      /// Tokens of the prompt; for a chat turn, of the whole rendered conversation, cached part
+      /// included.
       PromptTokens: int
-      /// Prompt tokens that reached the model (all of them unless the run stopped while feeding).
+      /// Prompt tokens fed to the model by this run (all the uncached ones unless it stopped while
+      /// feeding).
       PromptTokensFed: int
       GeneratedTokens: int
       /// Feeding the prompt, the step holding its last token (which yields the first logits)
