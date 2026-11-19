@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Independent NumPy reference forward pass for Qwen3 GGUF checkpoints (F32 or Q8_0 weights).
+"""Independent NumPy reference forward pass for Qwen3 GGUF checkpoints (F32, F16 or Q8_0 weights).
 
 Written from the Hugging Face Qwen3 definition (rotate_half RoPE, per-head q/k RMSNorm, GQA,
-SwiGLU), in float64, with a self-contained GGUF reader (Q8_0 blocks: an f16 scale and 32 int8
-values, dequantized exactly). It shares no code with the F# runtime and is used to produce the
+SwiGLU), in float64, with a self-contained GGUF reader (F16 values; Q8_0 blocks: an f16 scale and
+32 int8 values, dequantized exactly). It shares no code with the F# runtime and is used to produce the
 golden logits and embeddings consumed by tests/NumericalParityTests.
 
 usage: qwen3_reference.py MODEL.gguf OUTPUT.json TOKEN [TOKEN ...]
@@ -76,6 +76,8 @@ def read_gguf(path):
         count = int(np.prod(dims))
         if dtype == 0:
             flat = np.asarray(mm[base + offset: base + offset + 4 * count].view(np.float32), dtype=np.float64)
+        elif dtype == 1:
+            flat = np.asarray(mm[base + offset: base + offset + 2 * count].view("<f2"), dtype=np.float64)
         elif dtype == 8:
             # Q8_0: blocks of 34 bytes, an f16 scale then 32 int8 values.
             blocks = count // 32
@@ -84,7 +86,7 @@ def read_gguf(path):
             values = raw[:, 2:].copy().view(np.int8).astype(np.float64)
             flat = (values * scales).reshape(count)
         else:
-            raise AssertionError(f"{name}: type {dtype} is not supported by the reference (F32, Q8_0)")
+            raise AssertionError(f"{name}: type {dtype} is not supported by the reference (F32, F16, Q8_0)")
         # ggml dims are fastest-first: a weight W(out, in) has dims [in, out].
         return flat.reshape(list(reversed(dims)))
 

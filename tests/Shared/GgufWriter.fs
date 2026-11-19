@@ -14,6 +14,8 @@ type MetaValue =
     | Str of string
     | Strs of string[]
     | I32s of int[]
+    | F32s of float32[]
+    | U8s of byte[]
 
 let private alignment = 32L
 
@@ -46,6 +48,16 @@ let private writeValue (w: BinaryWriter) (value: MetaValue) =
         w.Write 5u
         w.Write(uint64 items.Length)
         for v in items do w.Write v
+    | F32s items ->
+        w.Write 9u
+        w.Write 6u
+        w.Write(uint64 items.Length)
+        for v in items do w.Write v
+    | U8s items ->
+        w.Write 9u
+        w.Write 0u
+        w.Write(uint64 items.Length)
+        w.Write items
 
 /// One GGUF file: metadata, tensor directory, aligned payloads.
 let writeFile (path: string) (metadata: (string * MetaValue) list) (tensors: (string * HostTensor) list) =

@@ -323,3 +323,50 @@ let ``an episode with nothing to embed is a zero vector, and a conversation's mo
     // The embedding model as the conversation's own model: the background would run beside turns.
     Assert.Throws<ArgumentException>(fun () ->
         Conversation.Open(mind, embedder, Fingerprint.ofFiles [| bare |] 1, { ConversationOptions.Default with Embeddings = Some view }) |> ignore) |> ignore
+
+/// A view of an encoder served on the CPU (bge-m3's kind): every row is the encoder's embedding
+/// as stored, its score the double sum over the stored components, its signature their signs;
+/// reopened, the rows are the same bytes.
+[<Theory>]
+[<InlineData(EmbeddingFormat.Int8)>]
+[<InlineData(EmbeddingFormat.Float16)>]
+let ``a view of an encoder embeds, scores and reopens like a view of a decoder`` (format: EmbeddingFormat) =
+    let root = Directory.CreateTempSubdirectory("llama3-embview-encoder-").FullName
+    try
+        let path, _ = SyntheticEncoder.writeEncoder root "encoder" { SyntheticEncoder.EncoderSpec.Default with DType = GgmlType.Q8_0 }
+        use encoder = EncoderEmbedder.Load(path, { EncoderOptions.Default with CpuThreads = 2 })
+        let fingerprint = Fingerprint.ofFiles [| path |] 1
+        let openMind () =
+            match Mind.Open(Path.Combine(root, "minds"), "eva", $"encoder-%A{format}") with
+            | Ok m -> m
+            | Error e -> failwith $"%A{e}"
+        let stored =
+            use mind = openMind ()
+            texts |> Array.iteri (fun i t -> say mind i t |> ignore)
+            mind.Commit() |> ignore
+            let view = EmbeddingView.Open(mind, encoder, fingerprint, format)
+            Assert.Equal(texts.Length, view.CatchUp())
+            let words = view.SignatureWords
+            let signatures = Array.zeroCreate<uint64> (texts.Length * words)
+            view.Signatures(0, texts.Length, signatures)
+            [| for row in 0 .. texts.Length - 1 ->
+                let exact = encoder.Embed(texts.[row], true)
+                let vector = (view.Vector row).Value
+                let step = (exact |> Array.map abs |> Array.max) / 127.0f
+                for i in 0 .. exact.Length - 1 do
+                    let tolerance = if format = EmbeddingFormat.Int8 then step / 2.0f + 1e-6f else abs exact.[i] * 1e-3f + 1e-7f
+                    Assert.True(abs (vector.[i] - exact.[i]) <= tolerance, $"row %d{row} [%d{i}]: %g{vector.[i]} vs %g{exact.[i]}")
+                    Assert.Equal(vector.[i] > 0.0f, (signatures.[row * words + (i >>> 6)] >>> (i &&& 63)) &&& 1UL = 1UL)
+                let score = (view.Similarity(exact, row)).Value
+                let direct = Array.fold2 (fun acc (q: float32) (c: float32) -> acc + float q * float c) 0.0 exact vector
+                Assert.True(abs (score - direct) <= 1e-12, $"%g{score} vs %g{direct}")
+                Assert.True(abs (score - 1.0) < (if format = EmbeddingFormat.Int8 then 0.02 else 1e-3), $"%g{score}")
+                vector |]
+        use mind = openMind ()
+        let view = EmbeddingView.Open(mind, encoder, fingerprint, format)
+        Assert.Equal(texts.Length, view.Prefix)
+        Assert.Equal(0, view.CatchUp())
+        for row in 0 .. texts.Length - 1 do
+            Assert.True(((view.Vector row).Value = stored.[row]), $"row %d{row} after reopening")
+    finally
+        Directory.Delete(root, true)

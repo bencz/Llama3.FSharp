@@ -10,6 +10,7 @@ open System.Threading
 open Microsoft.Win32.SafeHandles
 open Llama3
 open Llama3.Core
+open Llama3.Simd
 
 /// How an embedding view stores vectors.
 type EmbeddingFormat =
@@ -35,24 +36,28 @@ type EmbeddingFormat =
 /// again from the text first. Every member is serialized on the view's lock; the embedding model
 /// serializes embeddings across views.
 [<Sealed>]
-type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, embedder: Llama3Model, format: EmbeddingFormat, dim: int,
+type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, embedder: IEmbedder, format: EmbeddingFormat, dim: int,
                             vectors: SafeFileHandle, signatures: SafeFileHandle, prefix0: int, ahead0: HashSet<int>) =
     static let HeaderSize = 64
     static let VectorMagic = BinaryPrimitives.ReadUInt64LittleEndian("LLEMBVW1"B)
     static let SignatureMagic = BinaryPrimitives.ReadUInt64LittleEndian("LLEMBSG1"B)
     let gate = obj ()
     let recordSize = EmbeddingView.RecordSize(format, dim)
-    let signatureWords = (dim + 63) / 64
+    let signatureWords = ((dim + 63) >>> 6)
     let signatureSize = 8 * signatureWords
     let record = Array.zeroCreate<byte> recordSize
     let signature = Array.zeroCreate<uint64> signatureWords
     let signatureBytes = Array.zeroCreate<byte> signatureSize
+    let components = Array.zeroCreate<float32> dim
     /// Rows [0, prefix) are filled; ahead holds the filled rows at or past it.
     let mutable prefix = prefix0
     let ahead = ahead0
     /// The prefix the header says (forced to the device with the rows below it).
     let mutable checkpointed = prefix0
     let mutable closed = false
+
+    /// The span kernels of the widest instruction-set family this CPU runs (Llama3.Simd).
+    static member internal Kernels = SimdKernels.Best()
 
     /// The embedding implementation: raised when the engine can embed a text differently.
     static member ImplementationVersion = 1
@@ -117,10 +122,9 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
             checkpointed <- prefix
 
     /// The record bytes of <paramref name="vector"/> for <paramref name="lsn"/>, and its signature.
-    static member internal Encode(format: EmbeddingFormat, lsn: uint64, tie: uint64, vector: float32[], into: byte[], signature: uint64[]) =
+    static member internal Encode(format: EmbeddingFormat, lsn: uint64, tie: uint64, vector: float32[], into: byte[], signature: uint64[], scratch: float32[]) =
         let dim = vector.Length
         Array.Clear(into)
-        Array.Clear(signature)
         BinaryPrimitives.WriteUInt64LittleEndian(Span(into, 0, 8), lsn)
         BinaryPrimitives.WriteUInt64LittleEndian(Span(into, 16, 8), tie)
         match format with
@@ -132,12 +136,12 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
             for i in 0 .. dim - 1 do
                 let q = if scale > 0.0f then int (MathF.Round(vector.[i] / scale)) |> max -127 |> min 127 else 0
                 into.[24 + i] <- byte (sbyte q)
-                if q > 0 then signature.[i >>> 6] <- signature.[i >>> 6] ||| (1UL <<< (i &&& 63))
         | _ ->
             for i in 0 .. dim - 1 do
-                let h = Half.op_Explicit vector.[i]
-                BinaryPrimitives.WriteHalfLittleEndian(Span(into, 24 + 2 * i, 2), h)
-                if float32 h > 0.0f then signature.[i >>> 6] <- signature.[i >>> 6] ||| (1UL <<< (i &&& 63))
+                BinaryPrimitives.WriteHalfLittleEndian(Span(into, 24 + 2 * i, 2), Half.op_Explicit vector.[i])
+        // The signature is the sign of the stored components, as SignatureOf reads it back.
+        EmbeddingView.Decode(format, dim, ReadOnlySpan into, Span(scratch, 0, dim))
+        EmbeddingView.Kernels.PositiveBits(ReadOnlySpan(scratch, 0, dim), Span signature)
         let crc = Crc32()
         crc.Append(ReadOnlySpan(into, 0, 8))
         crc.Append(ReadOnlySpan(into, 12, into.Length - 12))
@@ -153,19 +157,20 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
                 lsn,
                 BinaryPrimitives.ReadUInt64LittleEndian(bytes.Slice 16))
 
-    /// The component <paramref name="i"/> a record holds, as stored.
-    static member inline internal Component(format: EmbeddingFormat, bytes: ReadOnlySpan<byte>, scale: float32, i: int) =
-        if format = EmbeddingFormat.Int8 then float32 (sbyte bytes.[24 + i]) * scale
-        else float32 (BinaryPrimitives.ReadHalfLittleEndian(bytes.Slice(24 + 2 * i)))
+    /// The components a record holds, as stored, into <paramref name="destination"/> (Decode.int8
+    /// or Decode.halves).
+    static member internal Decode(format: EmbeddingFormat, dim: int, bytes: ReadOnlySpan<byte>, destination: Span<float32>) =
+        if format = EmbeddingFormat.Int8 then
+            EmbeddingView.Kernels.DecodeInt8(MemoryMarshal.Cast<byte, sbyte>(bytes.Slice(24, dim)), BinaryPrimitives.ReadSingleLittleEndian(bytes.Slice 12), destination)
+        else EmbeddingView.Kernels.DecodeHalves(bytes.Slice(24, 2 * dim), destination)
 
-    /// The signature of a record's stored components into <paramref name="into"/> (little-endian words).
-    static member internal SignatureOf(format: EmbeddingFormat, dim: int, bytes: ReadOnlySpan<byte>, into: Span<byte>) =
-        into.Clear()
-        let scale = BinaryPrimitives.ReadSingleLittleEndian(bytes.Slice 12)
-        for i in 0 .. dim - 1 do
-            if EmbeddingView.Component(format, bytes, scale, i) > 0.0f then
-                let at = 8 * (i >>> 6) + ((i &&& 63) >>> 3)
-                into.[at] <- into.[at] ||| (1uy <<< (i &&& 7))
+    /// The signature of a record's stored components into <paramref name="into"/> (little-endian
+    /// words as bytes); <paramref name="scratch"/> and <paramref name="words"/> hold dim values and
+    /// ((dim + 63) >>> 6) words.
+    static member internal SignatureOf(format: EmbeddingFormat, dim: int, bytes: ReadOnlySpan<byte>, into: Span<byte>, scratch: float32[], words: uint64[]) =
+        EmbeddingView.Decode(format, dim, bytes, Span(scratch, 0, dim))
+        EmbeddingView.Kernels.PositiveBits(ReadOnlySpan(scratch, 0, dim), Span words)
+        for w in 0 .. words.Length - 1 do BinaryPrimitives.WriteUInt64LittleEndian(into.Slice(8 * w, 8), words.[w])
 
     /// Embeds row <paramref name="row"/> (episode <paramref name="lsn"/>) and writes its record and
     /// signature. Gate held.
@@ -178,9 +183,9 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
                 mind.Event(EventKind.EmbeddingFailed, lsn, TimeSpan.Zero, int64 row, 1L, 0L)
                 Array.zeroCreate<float32> dim
             match (try ValueSome((mind.DecodeEpisode(lsn, kind, ReadOnlySpan payload)).Text) with :? InvalidDataException -> ValueNone) with
-            | ValueSome text when (embedder.EmbeddingTokens text).Length > 0 -> embedder.Embed(text, truncate = true)
+            | ValueSome text when (embedder.EmbeddingTokens text).Length > 0 -> embedder.Embed(text, true)
             | _ -> zero ()
-        EmbeddingView.Encode(format, lsn, XxHash64.HashToUInt64(ReadOnlySpan payload), vector, record, signature)
+        EmbeddingView.Encode(format, lsn, XxHash64.HashToUInt64(ReadOnlySpan payload), vector, record, signature, components)
         for w in 0 .. signatureWords - 1 do BinaryPrimitives.WriteUInt64LittleEndian(Span(signatureBytes, 8 * w, 8), signature.[w])
         RandomAccess.Write(signatures, ReadOnlySpan signatureBytes, int64 HeaderSize + int64 row * int64 signatureSize)
         RandomAccess.Write(vectors, ReadOnlySpan record, int64 HeaderSize + int64 row * int64 recordSize)
@@ -254,8 +259,9 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
             if not (row < prefix || ahead.Contains row) then ValueNone
             else
                 this.Load row
-                let scale = BinaryPrimitives.ReadSingleLittleEndian(ReadOnlySpan(record, 12, 4))
-                ValueSome(Array.init dim (fun i -> EmbeddingView.Component(format, ReadOnlySpan record, scale, i))))
+                let vector = Array.zeroCreate<float32> dim
+                EmbeddingView.Decode(format, dim, ReadOnlySpan record, Span vector)
+                ValueSome vector)
 
     /// The dot product of <paramref name="query"/> (unit length) with row <paramref name="row"/>'s
     /// stored vector, computed on the record without decoding it; ValueNone when the row is not
@@ -268,10 +274,9 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
             else
                 this.Load row
                 let bytes = ReadOnlySpan record
-                let scale = BinaryPrimitives.ReadSingleLittleEndian(bytes.Slice 12)
-                let mutable s = 0.0
-                for i in 0 .. dim - 1 do s <- s + float query.[i] * float (EmbeddingView.Component(format, bytes, scale, i))
-                ValueSome s)
+                if format = EmbeddingFormat.Int8 then
+                    ValueSome(EmbeddingView.Kernels.DotInt8(ReadOnlySpan query, MemoryMarshal.Cast<byte, sbyte>(bytes.Slice(24, dim)), BinaryPrimitives.ReadSingleLittleEndian(bytes.Slice 12)))
+                else ValueSome(EmbeddingView.Kernels.DotHalves(ReadOnlySpan query, bytes.Slice(24, 2 * dim))))
 
     /// The signatures of rows [<paramref name="first"/>, first + count) into
     /// <paramref name="into"/> (SignatureWords per row, row after row), read straight into it; rows
@@ -286,15 +291,15 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
                 for w in 0 .. count * signatureWords - 1 do into.[w] <- BinaryPrimitives.ReverseEndianness into.[w])
 
     /// The embedding of <paramref name="text"/> by the view's model (a query).
-    member _.Embed(text: string) = embedder.Embed(text, truncate = true)
+    member _.Embed(text: string) = embedder.Embed(text, true)
 
     /// Opens the view of <paramref name="embedder"/> (content fingerprint
     /// <paramref name="fingerprint"/>) over <paramref name="mind"/> in <paramref name="format"/>: the
     /// instance the mind holds for that key, or the view on disk when it can be used, or a new empty
     /// one in place of what cannot.
-    static member Open(mind: Mind, embedder: Llama3Model, fingerprint: Fingerprint, format: EmbeddingFormat) : EmbeddingView =
-        if embedder.Info.Pooling = NoPooling then invalidArg (nameof embedder) "Not an embedding model"
-        let dim = embedder.Config.Dim
+    static member Open(mind: Mind, embedder: IEmbedder, fingerprint: Fingerprint, format: EmbeddingFormat) : EmbeddingView =
+        if embedder.Pooling = NoPooling || embedder.Pooling = RankPooling then invalidArg (nameof embedder) "Not an embedding model"
+        let dim = embedder.Dimensions
         let key = EmbeddingView.KeyOf(fingerprint, format, dim)
         let directory = Path.Combine(mind.Path, TokenView.ViewsDirectory, $"embeddings-%O{key}")
         mind.View(directory, fun () ->
@@ -362,13 +367,15 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
                     && ReadOnlySpan(sigHeader).SequenceEqual(ReadOnlySpan(EmbeddingView.SignatureHeader dim))
                     && RandomAccess.GetLength signatures >= int64 HeaderSize + int64 claimed * int64 signatureSize
                 let sigBits = Array.zeroCreate<byte> signatureSize
+                let sigScratch = Array.zeroCreate<float32> dim
+                let sigWords = Array.zeroCreate<uint64> (((dim + 63) >>> 6))
                 let from = if signatureOk then claimed else 0
                 // Rows the vectors do not hold have no signature.
                 RandomAccess.SetLength(signatures, int64 HeaderSize + int64 rows * int64 signatureSize)
                 for row in from .. rows - 1 do
                     let struct (intact, _, _) = read row
                     if intact && (row < prefix || ahead.Contains row) then
-                        EmbeddingView.SignatureOf(format, dim, ReadOnlySpan record, Span sigBits)
+                        EmbeddingView.SignatureOf(format, dim, ReadOnlySpan record, Span sigBits, sigScratch, sigWords)
                     else Array.Clear sigBits
                     RandomAccess.Write(signatures, ReadOnlySpan sigBits, int64 HeaderSize + int64 row * int64 signatureSize)
                 // A rebuilt file is trusted only once its rows are on the device.

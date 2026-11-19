@@ -371,7 +371,8 @@ in RAM only (`Persistent` false).
 ## 10. Embeddings (`Views/EmbeddingView.fs`)
 
 `EmbeddingView.Open(mind, embedder, fingerprint, format)` gives the embeddings of a mind's
-episodes under one embedding model (block 08), a view in `views/embeddings-<key>/`; the key
+episodes under one embedder (an `IEmbedder`, block 08: an embedding model of the host or an
+encoder such as bge-m3 on the CPU), a view in `views/embeddings-<key>/`; the key
 combines the model's content fingerprint, the format, the dimensions and
 `EmbeddingView.ImplementationVersion`. Like every view it is a cache built from the text, one
 instance per key for as long as the mind is open, closed with it.
@@ -385,7 +386,9 @@ instance per key for as long as the mind is open, closed with it.
 prefix, CRC-32 of bytes 0..59) and one fixed-size record per row of the episode table at the row's
 place: the episode's LSN, a CRC-32 of the record, the int8 scale, the tie (the XxHash64 of the
 episode's payload in the journal), the components. `signatures.bin`
-(header `LLEMBSG1`) holds per row a bit per component, set when the stored component is positive.
+(header `LLEMBSG1`) holds per row a bit per component, set when the stored component is positive
+(the record is decoded and its signs packed by the `VectorKernels` of the CPU's widest family,
+`SimdKernels.Best()`, block 05, when it is written and when a signature is rebuilt).
 The text embedded is the episode's text, its first tokens when it is longer than the model's
 context; an episode whose text cannot be read (damage found after opening) or gives no token is
 stored as a zero vector (it never matches and is not retried), with an `EmbeddingFailed` event.
@@ -395,7 +398,7 @@ stored as a zero vector (it never matches and is not retried), with an `Embeddin
 | `EmbedEpisode(lsn)` | embeds a committed episode now unless it is already (the turn's message), at its row whatever rows before it wait; nothing forced to the device |
 | `CatchUp(cancellation)` | embeds the committed episodes not embedded yet, oldest first, one episode per hold of the lock (a turn's embedding waits for one episode at most), stopping between two when asked or when the mind closes, with a checkpoint every 64 rows and at the end; work for the background |
 | `Covers(row)`, `Prefix` | whether a row is embedded; rows below the prefix all are |
-| `Vector(row)`, `Similarity(query, row)` | the stored vector (dequantized), its dot product with a unit query computed on the record; ValueNone for a row not embedded |
+| `Vector(row)`, `Similarity(query, row)` | the stored vector (`DecodeInt8` or `DecodeHalves`), its dot product with a unit query computed on the record in double (`DotInt8`, `DotHalves`); ValueNone for a row not embedded |
 | `Signatures(first, count, into)` | the signature words (`SignatureWords` per row) of a range of rows, read straight into `into` (zeros past the file) |
 | `Embed(text)` | a query's embedding by the view's model |
 

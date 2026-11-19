@@ -1,4 +1,4 @@
-namespace Llama3.Backend.Cpu
+namespace Llama3.Simd
 
 open System
 open System.Buffers.Binary
@@ -6,7 +6,6 @@ open System.Runtime.CompilerServices
 open System.Runtime.InteropServices
 open System.Runtime.Intrinsics
 open System.Runtime.Intrinsics.Arm
-open Llama3.Core
 
 /// ARM64 AdvSimd (NEON) kernels. Every quantized value fits in a signed byte (Q8_0 in [-127,127],
 /// Q4_K nibbles in [0,15], Q6_K in [0,63]), so all formats use one signed int8 dot primitive:
@@ -14,7 +13,7 @@ open Llama3.Core
 ///   - otherwise SMULL/SMULL2 + SADALP (widening multiply, pairwise accumulate).
 /// Only instantiate when <c>CpuFeatures.isSupported ArmNeon</c>.
 [<Sealed>]
-type NeonKernels() =
+type NeonWeightKernels(vector: VectorKernels) =
     static let mask0F = Vector128.Create(0x0Fuy)
     static let mask30 = Vector128.Create(0x30uy)
 
@@ -25,7 +24,7 @@ type NeonKernels() =
     static let loadS (data: sbyte[]) (offset: int) = Vector128.LoadUnsafe(&data.[offset])
 
     [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
-    static let half (row: ReadOnlySpan<byte>) (o: int) = Numerics.halfToSingle (uint16 row.[o] ||| (uint16 row.[o + 1] <<< 8))
+    static let half (row: ReadOnlySpan<byte>) (o: int) = HalfLanes.scalar (uint16 row.[o] ||| (uint16 row.[o + 1] <<< 8))
 
     /// acc[i] += sum_{k<4} a[4i+k]*b[4i+k]  (16 signed bytes -> 4 int32 lanes).
     [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
@@ -40,28 +39,6 @@ type NeonKernels() =
     [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
     static let q6Step (acc: Vector128<float32>) (q: Vector128<byte>) (x: Vector128<sbyte>) (factor: float32) =
         AdvSimd.FusedMultiplyAdd(acc, AdvSimd.ConvertToSingle(dot16 Vector128<int>.Zero (q.AsSByte()) x), Vector128.Create factor)
-
-    static member Dot(a: ReadOnlySpan<float32>, b: ReadOnlySpan<float32>) : float32 =
-        let n = a.Length
-        let mutable i = 0
-        let mutable acc0 = Vector128<float32>.Zero
-        let mutable acc1 = Vector128<float32>.Zero
-        let mutable acc2 = Vector128<float32>.Zero
-        let mutable acc3 = Vector128<float32>.Zero
-        while i + 16 <= n do
-            acc0 <- AdvSimd.FusedMultiplyAdd(acc0, Vector128.Create<float32>(a.Slice(i, 4)), Vector128.Create<float32>(b.Slice(i, 4)))
-            acc1 <- AdvSimd.FusedMultiplyAdd(acc1, Vector128.Create<float32>(a.Slice(i + 4, 4)), Vector128.Create<float32>(b.Slice(i + 4, 4)))
-            acc2 <- AdvSimd.FusedMultiplyAdd(acc2, Vector128.Create<float32>(a.Slice(i + 8, 4)), Vector128.Create<float32>(b.Slice(i + 8, 4)))
-            acc3 <- AdvSimd.FusedMultiplyAdd(acc3, Vector128.Create<float32>(a.Slice(i + 12, 4)), Vector128.Create<float32>(b.Slice(i + 12, 4)))
-            i <- i + 16
-        while i + 4 <= n do
-            acc0 <- AdvSimd.FusedMultiplyAdd(acc0, Vector128.Create<float32>(a.Slice(i, 4)), Vector128.Create<float32>(b.Slice(i, 4)))
-            i <- i + 4
-        let mutable result = Vector128.Sum((acc0 + acc1) + (acc2 + acc3))
-        while i < n do
-            result <- result + a.[i] * b.[i]
-            i <- i + 1
-        result
 
     /// Q8_0 against up to four activation rows: the block's weight vectors are loaded once, then
     /// every row runs exactly the operations a single row runs.
@@ -124,8 +101,8 @@ type NeonKernels() =
             let dmin = half row (o + 2)
             let scaleBytes = row.Slice(o + 4, 12)
             for p in 0 .. 3 do
-                let struct (sc0, m0) = Dequantize.scaleMinK4 (2 * p) scaleBytes
-                let struct (sc1, m1) = Dequantize.scaleMinK4 (2 * p + 1) scaleBytes
+                let struct (sc0, m0) = Q4KScales.scaleMin (2 * p) scaleBytes
+                let struct (sc1, m1) = Q4KScales.scaleMin (2 * p + 1) scaleBytes
                 let e = sb * 256 + p * 64
                 let blk = e / 32
                 let v0 = load row (o + 16 + p * 32)
@@ -265,17 +242,17 @@ type NeonKernels() =
 
     static member Q8_0(row: ReadOnlySpan<byte>, blocks: int, xq: QuantizedActivations) =
         KernelGuards.check row blocks 34 32 xq
-        let struct (r, _, _, _) = NeonKernels.Q8Core(row, blocks, xq, xq, xq, xq, 1)
+        let struct (r, _, _, _) = NeonWeightKernels.Q8Core(row, blocks, xq, xq, xq, xq, 1)
         r
 
     static member Q4_K(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations) =
         KernelGuards.check row superBlocks 144 256 xq
-        let struct (r, _, _, _) = NeonKernels.Q4Core(row, superBlocks, xq, xq, xq, xq, 1)
+        let struct (r, _, _, _) = NeonWeightKernels.Q4Core(row, superBlocks, xq, xq, xq, xq, 1)
         r
 
     static member Q6_K(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations) =
         KernelGuards.check row superBlocks 210 256 xq
-        let struct (r, _, _, _) = NeonKernels.Q6Core(row, superBlocks, xq, xq, xq, xq, 1)
+        let struct (r, _, _, _) = NeonWeightKernels.Q6Core(row, superBlocks, xq, xq, xq, xq, 1)
         r
 
     static member Q8_0Rows(row: ReadOnlySpan<byte>, blocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
@@ -284,10 +261,10 @@ type NeonKernels() =
         // per-row branch remains in the hot loop.
         let struct (r0, r1, r2, r3) =
             match count with
-            | 4 -> NeonKernels.Q8Core(row, blocks, x0, x1, x2, x3, 4)
-            | 3 -> NeonKernels.Q8Core(row, blocks, x0, x1, x2, x3, 3)
-            | 2 -> NeonKernels.Q8Core(row, blocks, x0, x1, x2, x3, 2)
-            | _ -> NeonKernels.Q8Core(row, blocks, x0, x1, x2, x3, 1)
+            | 4 -> NeonWeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 4)
+            | 3 -> NeonWeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 3)
+            | 2 -> NeonWeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 2)
+            | _ -> NeonWeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 1)
         KernelGuards.store results count r0 r1 r2 r3
 
     static member Q4_KRows(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
@@ -296,10 +273,10 @@ type NeonKernels() =
         // per-row branch remains in the hot loop.
         let struct (r0, r1, r2, r3) =
             match count with
-            | 4 -> NeonKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 4)
-            | 3 -> NeonKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 3)
-            | 2 -> NeonKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 2)
-            | _ -> NeonKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 1)
+            | 4 -> NeonWeightKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 4)
+            | 3 -> NeonWeightKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 3)
+            | 2 -> NeonWeightKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 2)
+            | _ -> NeonWeightKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 1)
         KernelGuards.store results count r0 r1 r2 r3
 
     static member Q6_KRows(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
@@ -308,20 +285,19 @@ type NeonKernels() =
         // per-row branch remains in the hot loop.
         let struct (r0, r1, r2, r3) =
             match count with
-            | 4 -> NeonKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 4)
-            | 3 -> NeonKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 3)
-            | 2 -> NeonKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 2)
-            | _ -> NeonKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 1)
+            | 4 -> NeonWeightKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 4)
+            | 3 -> NeonWeightKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 3)
+            | 2 -> NeonWeightKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 2)
+            | _ -> NeonWeightKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 1)
         KernelGuards.store results count r0 r1 r2 r3
 
-    interface ICpuKernels with
+    interface IWeightKernels with
         member _.Isa = ArmNeon
         member _.Description = $"ARM64 %s{CpuFeatures.describe ()}"
-        member _.DotF32(a, b) = NeonKernels.Dot(a, b)
-        member _.Axpy(alpha, x, y) = PortableKernels.AxpyImpl(alpha, x, y)
-        member _.DotQ8_0(row, blocks, xq) = NeonKernels.Q8_0(row, blocks, xq)
-        member _.DotQ4_K(row, superBlocks, xq) = NeonKernels.Q4_K(row, superBlocks, xq)
-        member _.DotQ6_K(row, superBlocks, xq) = NeonKernels.Q6_K(row, superBlocks, xq)
-        member _.DotQ8_0Rows(row, blocks, xq, first, count, results) = NeonKernels.Q8_0Rows(row, blocks, xq, first, count, results)
-        member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = NeonKernels.Q4_KRows(row, superBlocks, xq, first, count, results)
-        member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = NeonKernels.Q6_KRows(row, superBlocks, xq, first, count, results)
+        member _.Vector = vector
+        member _.DotQ8_0(row, blocks, xq) = NeonWeightKernels.Q8_0(row, blocks, xq)
+        member _.DotQ4_K(row, superBlocks, xq) = NeonWeightKernels.Q4_K(row, superBlocks, xq)
+        member _.DotQ6_K(row, superBlocks, xq) = NeonWeightKernels.Q6_K(row, superBlocks, xq)
+        member _.DotQ8_0Rows(row, blocks, xq, first, count, results) = NeonWeightKernels.Q8_0Rows(row, blocks, xq, first, count, results)
+        member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = NeonWeightKernels.Q4_KRows(row, superBlocks, xq, first, count, results)
+        member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = NeonWeightKernels.Q6_KRows(row, superBlocks, xq, first, count, results)

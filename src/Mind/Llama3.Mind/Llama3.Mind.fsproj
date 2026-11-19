@@ -26,6 +26,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../../Engine/Llama3.Simd/Llama3.Simd.fsproj" />
     <ProjectReference Include="../../Engine/Llama3.Storage/Llama3.Storage.fsproj" />
     <ProjectReference Include="../../Engine/Llama3.Core/Llama3.Core.fsproj" />
     <ProjectReference Include="../../Engine/Llama3.Runtime/Llama3.Runtime.fsproj" />

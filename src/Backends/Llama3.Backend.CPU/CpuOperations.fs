@@ -5,6 +5,7 @@ open System.Collections.Generic
 open System.IO
 open System.Threading
 open Llama3.Core
+open Llama3.Simd
 
 type CpuOptions =
     { /// Worker threads for matrix-vector products (0 = physical cores, see CpuTopology).
@@ -148,11 +149,13 @@ type CpuBackend(options: CpuOptions) =
     let workers = new CpuWorkerPool(threads)
     let kernels =
         match options.Isa with
-        | Some isa -> CpuKernels.forIsa isa
+        | Some isa -> SimdKernels.weightsForIsa isa
         | None -> Autotune.best threads
     /// Below this many multiply-adds a job runs on the calling thread: the fork-join cost grows
     /// with the worker count, so the threshold scales with it.
     let parallelThreshold = 32_768L * int64 threads
+    /// The span kernels of the same family (Llama3.Simd).
+    let vector = kernels.Vector
 
     /// Quantized activations, one per input row of the current job (grown on demand, reused).
     let mutable quantRows = Array.empty<QuantizedActivations>
@@ -382,13 +385,13 @@ type CpuBackend(options: CpuOptions) =
         let scores = Span<float32>(Scratch.Scores length, 0, length)
         for pos in 0 .. length - 1 do
             let block = pool.Data.[attTables.[table + (pos >>> shift)]]
-            scores.[pos] <- kernels.DotF32(qh, ReadOnlySpan<float32>(block, keyTile + (pos &&& mask) * headDim, headDim)) / scale
-        CpuKernels.softmax scores
+            scores.[pos] <- vector.DotF32(qh, ReadOnlySpan<float32>(block, keyTile + (pos &&& mask) * headDim, headDim)) / scale
+        vector.Softmax scores
         let oh = Span<float32>(attOutput.Data, t * (attOutput :> IBuffer).Columns + h * headDim, headDim)
         oh.Clear()
         for pos in 0 .. length - 1 do
             let block = pool.Data.[attTables.[table + (pos >>> shift)]]
-            kernels.Axpy(scores.[pos], ReadOnlySpan<float32>(block, valueTile + (pos &&& mask) * headDim, headDim), oh)
+            vector.Axpy(scores.[pos], ReadOnlySpan<float32>(block, valueTile + (pos &&& mask) * headDim, headDim), oh)
 
     let attentionJob = { new IChunkJob with member _.Execute job = attentionHead job }
 
@@ -419,9 +422,147 @@ type CpuBackend(options: CpuOptions) =
             ropeTables.Add(struct (spec.Theta, spec.HeadDim, (match spec.FreqFactors with Some f -> ValueSome f | None -> ValueNone), table))
             table
 
+    // Dense attention job state (set per call, read by the pool's chunks = rows x heads).
+    let mutable denseOutput = Unchecked.defaultof<CpuBuffer>
+    let mutable denseQ = Unchecked.defaultof<CpuBuffer>
+    let mutable denseK = Unchecked.defaultof<CpuBuffer>
+    let mutable denseV = Unchecked.defaultof<CpuBuffer>
+    let mutable denseRows = 0
+    let mutable denseHeads = 0
+    let mutable denseHeadDim = 0
+
+    /// One (row, head) of dense bidirectional attention: scores against every row of the step,
+    /// softmax, value mix.
+    let denseHead (job: int) =
+        let t = job / denseHeads
+        let h = job - t * denseHeads
+        let d = denseHeadDim
+        let scale = MathF.Sqrt(float32 d)
+        let qCols = (denseQ :> IBuffer).Columns
+        let kCols = (denseK :> IBuffer).Columns
+        let vCols = (denseV :> IBuffer).Columns
+        let qh = ReadOnlySpan<float32>(denseQ.Data, t * qCols + h * d, d)
+        let scores = Span<float32>(Scratch.Scores denseRows, 0, denseRows)
+        for j in 0 .. denseRows - 1 do
+            scores.[j] <- vector.DotF32(qh, ReadOnlySpan<float32>(denseK.Data, j * kCols + h * d, d)) / scale
+        vector.Softmax scores
+        let oh = Span<float32>(denseOutput.Data, t * (denseOutput :> IBuffer).Columns + h * d, d)
+        oh.Clear()
+        for j in 0 .. denseRows - 1 do
+            vector.Axpy(scores.[j], ReadOnlySpan<float32>(denseV.Data, j * vCols + h * d, d), oh)
+
+    let denseJob = { new IChunkJob with member _.Execute job = denseHead job }
+
+    // Row-wise encoder job state (LayerNorm and GELU, chunks of rows on the pool).
+    let mutable rowsOutput = Unchecked.defaultof<CpuBuffer>
+    let mutable rowsInput = Unchecked.defaultof<CpuBuffer>
+    let mutable rowsWeight = Unchecked.defaultof<HostTensor>
+    let mutable rowsBias = Unchecked.defaultof<HostTensor>
+    let mutable rowsEps = 0.0f
+    let mutable rowsCount = 0
+    let mutable rowsPerChunk = 1
+    let mutable rowsGelu = false
+
+    let rowChunk (chunk: int) =
+        let first = chunk * rowsPerChunk
+        let last = min rowsCount (first + rowsPerChunk) - 1
+        for t in first .. last do
+            if rowsGelu then vector.Gelu(rowsInput.Row t)
+            else
+                let n = (rowsInput :> IBuffer).Columns
+                vector.LayerNorm(
+                    (rowsOutput.Row t).Slice(0, n), Span<float32>.op_Implicit (rowsInput.Row t),
+                    rowsWeight.AsSingles().Slice(0, n), rowsBias.AsSingles().Slice(0, n), rowsEps)
+
+    let rowJob = { new IChunkJob with member _.Execute chunk = rowChunk chunk }
+
+    /// Runs <c>rowChunk</c> over <paramref name="rows"/> rows of <paramref name="columns"/> values:
+    /// one chunk per worker share, none smaller than the parallel threshold's worth of values.
+    let runRows (rows: int) (columns: int) =
+        let perRow = max 1L (int64 columns * 16L)
+        let byWork = int (min (int64 rows) (max 1L (int64 rows * perRow / (parallelThreshold / int64 threads))))
+        let chunks = max 1 (min byWork (4 * threads))
+        rowsPerChunk <- (rows + chunks - 1) / chunks
+        rowsCount <- rows
+        workers.Run(rowJob, (rows + rowsPerChunk - 1) / rowsPerChunk)
+
     member _.Threads = threads
     member _.Kernels = kernels
     member _.Options = options
+
+    /// LayerNorm over each of the first <paramref name="rows"/> rows of <paramref name="x"/> into
+    /// <paramref name="output"/>: (x - mean) / sqrt(variance + eps) * weight + bias, the mean and
+    /// variance accumulated in double precision. Encoders (block 05).
+    member _.LayerNorm(output: IBuffer, x: IBuffer, rows: int, weight: IWeight, bias: IWeight, eps: float32) =
+        rowsOf x rows "LayerNorm"
+        rowsOf output rows "LayerNorm"
+        if output.Columns < x.Columns then invalidArg (nameof output) "LayerNorm: output rows shorter than input rows"
+        let w = (cpuWeight weight).Tensor
+        let b = (cpuWeight bias).Tensor
+        if w.Type <> GgmlType.F32 || b.Type <> GgmlType.F32 || w.Rows * w.Columns < x.Columns || b.Rows * b.Columns < x.Columns then
+            invalidArg (nameof weight) "LayerNorm: weight and bias are F32 vectors as long as the rows"
+        if rows > 0 then
+            claim ()
+            try
+                rowsOutput <- buffer output
+                rowsInput <- buffer x
+                rowsWeight <- w
+                rowsBias <- b
+                rowsEps <- eps
+                rowsGelu <- false
+                runRows rows x.Columns
+            finally
+                rowsOutput <- Unchecked.defaultof<_>
+                rowsInput <- Unchecked.defaultof<_>
+                rowsWeight <- Unchecked.defaultof<_>
+                rowsBias <- Unchecked.defaultof<_>
+                release ()
+
+    /// GELU of every value of the first <paramref name="rows"/> rows of <paramref name="x"/>, in
+    /// place: x * Phi(x) (VectorKernels.Gelu), rows in chunks on the worker pool.
+    member _.Gelu(x: IBuffer, rows: int) =
+        rowsOf x rows "Gelu"
+        if rows > 0 then
+            claim ()
+            try
+                rowsInput <- buffer x
+                rowsGelu <- true
+                runRows rows x.Columns
+            finally
+                rowsInput <- Unchecked.defaultof<_>
+                release ()
+
+    /// Bidirectional attention over the first <paramref name="rows"/> rows: for each row and head,
+    /// softmax(q k^T / sqrt headDim) over every row's key, then the mix of their values, into
+    /// <paramref name="output"/>. Rows times heads chunks on the worker pool.
+    member _.DenseAttention(output: IBuffer, q: IBuffer, k: IBuffer, v: IBuffer, rows: int, heads: int, headDim: int) =
+        if heads <= 0 || headDim <= 0 then invalidArg (nameof heads) $"DenseAttention: %d{heads} heads of %d{headDim}"
+        let check (b: IBuffer) (what: string) =
+            rowsOf b rows "DenseAttention"
+            if b.Columns < heads * headDim then invalidArg what $"DenseAttention: %s{what} rows are shorter than %d{heads} heads of %d{headDim}"
+        check output "output"
+        check q "q"
+        check k "k"
+        check v "v"
+        claim ()
+        try
+            denseOutput <- buffer output
+            denseQ <- buffer q
+            denseK <- buffer k
+            denseV <- buffer v
+            denseRows <- rows
+            denseHeads <- heads
+            denseHeadDim <- headDim
+            // Below the parallel threshold the (row, head) jobs run on the calling thread.
+            if int64 rows * int64 rows * int64 (heads * headDim) < parallelThreshold then
+                for job in 0 .. rows * heads - 1 do denseHead job
+            else workers.Run(denseJob, rows * heads)
+        finally
+            denseOutput <- Unchecked.defaultof<_>
+            denseQ <- Unchecked.defaultof<_>
+            denseK <- Unchecked.defaultof<_>
+            denseV <- Unchecked.defaultof<_>
+            release ()
     /// Built once: the profiler reads it at every phase boundary.
     member val private DisplayName = $"CPU (%d{threads} threads, %s{kernels.Description})"
 
@@ -479,7 +620,7 @@ type CpuBackend(options: CpuOptions) =
             if output.Columns < x.Columns then invalidArg (nameof output) "RmsNorm: output rows shorter than input rows"
             let w = singles weight
             for t in 0 .. rows - 1 do
-                CpuKernels.rmsNorm kernels ((ob.Row t).Slice(0, x.Columns)) (Span<float32>.op_Implicit (xb.Row t)) w eps
+                vector.RmsNorm((ob.Row t).Slice(0, x.Columns), Span<float32>.op_Implicit (xb.Row t), w, eps)
 
         member _.HeadRmsNorm(x, rows, weight, numHeads, headDim, eps) =
             let xb = buffer x
@@ -490,7 +631,7 @@ type CpuBackend(options: CpuOptions) =
                 let row = xb.Row t
                 for h in 0 .. numHeads - 1 do
                     let span = row.Slice(h * headDim, headDim)
-                    CpuKernels.rmsNorm kernels span (Span<float32>.op_Implicit span) w eps
+                    vector.RmsNorm(span, Span<float32>.op_Implicit span, w, eps)
 
         member _.MatMul(output, x, rows, weight) =
             claim ()
@@ -524,7 +665,7 @@ type CpuBackend(options: CpuOptions) =
             rowsOf other rows "Add"
             if other.Columns <> target.Columns then invalidArg (nameof other) "Add: operand rows differ in width"
             let n = rows * target.Columns
-            CpuKernels.add (Span((buffer target).Data, 0, n)) (ReadOnlySpan((buffer other).Data, 0, n))
+            vector.Add(Span((buffer target).Data, 0, n), ReadOnlySpan((buffer other).Data, 0, n))
 
         member _.AddBias(target, rows, bias) =
             let tb = buffer target
@@ -532,14 +673,14 @@ type CpuBackend(options: CpuOptions) =
             let b = singles bias
             if b.Length < target.Columns then invalidArg (nameof bias) $"Bias '%s{bias.Name}' is shorter than the rows"
             for t in 0 .. rows - 1 do
-                CpuKernels.add (tb.Row t) (b.Slice(0, target.Columns))
+                vector.Add(tb.Row t, b.Slice(0, target.Columns))
 
         member _.SwiGlu(gate, up, rows) =
             rowsOf gate rows "SwiGlu"
             rowsOf up rows "SwiGlu"
             if up.Columns <> gate.Columns then invalidArg (nameof up) "SwiGlu: gate and up rows differ in width"
             let n = rows * gate.Columns
-            CpuKernels.swiGlu (Span((buffer gate).Data, 0, n)) (ReadOnlySpan((buffer up).Data, 0, n))
+            vector.SwiGlu(Span((buffer gate).Data, 0, n), ReadOnlySpan((buffer up).Data, 0, n))
 
         member _.Rope(q, k, rows, positions, spec) =
             let qb = buffer q
@@ -562,8 +703,8 @@ type CpuBackend(options: CpuOptions) =
                     ropeSin.[j] <- MathF.Sin angle
                 let cos = ReadOnlySpan<float32>(ropeCos, 0, half)
                 let sin = ReadOnlySpan<float32>(ropeSin, 0, half)
-                CpuKernels.applyRope ((qb.Row t).Slice(0, spec.NumHeads * spec.HeadDim)) spec.NumHeads spec.HeadDim spec.Mode cos sin
-                CpuKernels.applyRope ((kb.Row t).Slice(0, spec.NumKvHeads * spec.HeadDim)) spec.NumKvHeads spec.HeadDim spec.Mode cos sin
+                vector.Rope((qb.Row t).Slice(0, spec.NumHeads * spec.HeadDim), spec.NumHeads, spec.HeadDim, (spec.Mode = NeoX), cos, sin)
+                vector.Rope((kb.Row t).Slice(0, spec.NumKvHeads * spec.HeadDim), spec.NumKvHeads, spec.HeadDim, (spec.Mode = NeoX), cos, sin)
 
         member _.WriteKv(pool, layer, k, v, rows, slots) =
             let p = kvPool pool
@@ -729,7 +870,7 @@ type CpuBackend(options: CpuOptions) =
             for t in 0 .. rows - 1 do
                 let row = tb.Row t
                 for r in 0 .. ranks - 1 do
-                    kernels.Axpy(wb.Data.[t * weights.Columns + r], ReadOnlySpan<float32>(xb.Data, (t * ranks + r) * x.Columns, width), row)
+                    vector.Axpy(wb.Data.[t * weights.Columns + r], ReadOnlySpan<float32>(xb.Data, (t * ranks + r) * x.Columns, width), row)
 
         member _.Synchronize() = ()
         member _.Dispose() = (workers :> IDisposable).Dispose()

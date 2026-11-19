@@ -12,7 +12,10 @@
     <Compile Include="../Shared/TestSupport.fs" Link="TestSupport.fs" />
     <Compile Include="../Shared/ReferenceModel.fs" Link="ReferenceModel.fs" />
     <Compile Include="../Shared/GgufWriter.fs" Link="GgufWriter.fs" />
+    <Compile Include="../Shared/SyntheticEncoder.fs" Link="SyntheticEncoder.fs" />
     <Compile Include="KernelTests.fs" />
+    <Compile Include="SimdTests.fs" />
+    <Compile Include="EncoderTests.fs" />
     <Compile Include="FormatTests.fs" />
     <Compile Include="FingerprintTests.fs" />
     <Compile Include="TextTests.fs" />

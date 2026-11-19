@@ -12,6 +12,7 @@
     <Compile Include="Tensors/Dequantize.fs" />
     <Compile Include="Model/ModelConfig.fs" />
     <Compile Include="Model/HostModel.fs" />
+    <Compile Include="Model/EncoderModel.fs" />
     <Compile Include="Formats/Gguf.fs" />
     <Compile Include="Identity/Fingerprint.fs" />
     <Compile Include="Tokenization/Tokenizer.fs" />
@@ -20,12 +21,14 @@
     <Compile Include="Text/Segmentation.fs" />
     <Compile Include="Tokenization/SentencePieceTokenizer.fs" />
     <Compile Include="Tokenization/BpeTokenizer.fs" />
+    <Compile Include="Tokenization/UnigramTokenizer.fs" />
     <Compile Include="Protocol/JinjaValue.fs" />
     <Compile Include="Protocol/JinjaSyntax.fs" />
     <Compile Include="Protocol/JinjaRuntime.fs" />
     <Compile Include="Protocol/ModelProtocol.fs" />
     <Compile Include="Sampling/Sampler.fs" />
     <Compile Include="Loading/ModelLoader.fs" />
+    <Compile Include="Loading/EncoderLoader.fs" />
     <Compile Include="Compute/Backend.fs" />
     <Compile Include="Inference/MoeRouting.fs" />
     <Compile Include="Inference/Attention.fs" />
@@ -34,6 +37,10 @@
 
   <ItemGroup>
     <PackageReference Include="System.IO.Hashing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Llama3.Simd/Llama3.Simd.fsproj" />
   </ItemGroup>
 
 </Project>

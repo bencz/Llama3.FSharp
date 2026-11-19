@@ -380,7 +380,7 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
             | ValueNone -> struct (ValueNone, 0UL)
         match options.Embeddings with
         | Some view when not (obj.ReferenceEquals(view.Mind, mind)) -> invalidArg (nameof options) "The embedding view is another mind's"
-        | Some view when obj.ReferenceEquals(view.Embedder, model) ->
+        | Some view when obj.ReferenceEquals(box view.Embedder, box model) ->
             // The background would embed on the model while a turn generates on it.
             invalidArg (nameof options) "The embedding view's model is the conversation's model"
         | _ -> ()

@@ -4,6 +4,7 @@ open System
 open Llama3
 open Llama3.Core
 open Llama3.Backend.Cpu
+open Llama3.Simd
 open Llama3.Backend.Cuda
 
 /// A GPU visible to the runtime.

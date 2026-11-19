@@ -134,6 +134,14 @@ type Llama3Model internal
             invalidOp $"Model '%s{info.Name}' has no usable chat template%s{reason}"
         | Some protocol -> new ChatSession(this, protocol, systemPrompt, defaultArg enableThinking false)
 
+    interface IEmbedder with
+        member _.Name = info.Name
+        member _.Pooling = info.Pooling
+        member _.Dimensions = info.Config.Dim
+        member this.EmbeddingCapacity = this.EmbeddingCapacity
+        member this.EmbeddingTokens text = this.EmbeddingTokens text
+        member this.Embed(text, truncate) = this.Embed(text, truncate)
+
     interface IDisposable with
         member _.Dispose() =
             if not disposed then

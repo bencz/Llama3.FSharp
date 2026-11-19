@@ -6,6 +6,7 @@ open System.Text.Json
 open Xunit
 open Llama3
 open Llama3.Backend.Cpu
+open Llama3.Simd
 open Llama3.Core
 open Llama3.Tests.TestSupport
 
@@ -140,7 +141,7 @@ let ``Qwen3 Q8_0: the integer CPU path stays close to the exact path at every po
         [| for pos in 0 .. r.Tokens.Length - 1 -> model.Forward(r.Tokens.[pos], pos) |]
     let exact = run cpuExact
     let quantized = run { ModelOptions.Default with ExecutionMode = CpuOnly }
-    let plain = run { ModelOptions.Default with ExecutionMode = CpuOnly; CpuOutliers = Llama3.Backend.Cpu.OutlierPolicy.Off }
+    let plain = run { ModelOptions.Default with ExecutionMode = CpuOnly; CpuOutliers = OutlierPolicy.Off }
     let errors = Array.map2 relativeError quantized exact
     let plainErrors = Array.map2 relativeError plain exact
     let listing = String.Join(", ", Array.map2 (fun (a: float32) (b: float32) -> $"%.4f{a}/%.4f{b}") errors plainErrors)
@@ -231,3 +232,42 @@ let ``Qwen3-Embedding matches the NumPy float64 reference`` (configuration: stri
         let actual = model.Embed r.Text
         let worst = Array.fold2 (fun acc (a: float32) e -> max acc (abs (float a - e))) 0.0 actual r.Embedding
         Assert.True(worst < tolerance, $"%s{configuration} '%s{r.Text}': max difference %g{worst}")
+
+// ------------------------------------------------------------------------------------------------
+// bge-m3: the unigram tokenizer against llama.cpp, the encoder against bert_reference.py
+// ------------------------------------------------------------------------------------------------
+
+/// Every text of the corpus (scripts, compatibility forms the character map folds, runs of spaces,
+/// tabs and newlines, controls, emoji, rare characters, random mixtures) gets the ids llama.cpp's
+/// llama-tokenize gives (CLS and SEP around them).
+[<Fact>]
+let ``the bge-m3 unigram tokenizer gives llama.cpp's ids`` () =
+    let path = requireModel (bgeM3 ())
+    let tokenizer = UnigramTokenizer.FromGguf(GgufFile.Open path)
+    let file = Path.Combine(repoRoot, "tests", "NumericalParityTests", "data", "bge-m3-q8_0.tokens.json")
+    use doc = JsonDocument.Parse(File.ReadAllText file)
+    let mutable cases = 0
+    for c in doc.RootElement.GetProperty("cases").EnumerateArray() do
+        let text = c.GetProperty("text").GetString()
+        let expected = [| for i in c.GetProperty("ids").EnumerateArray() -> i.GetInt32() |]
+        Assert.Equal<int[]>(expected, Array.concat [ [| 0 |]; tokenizer.EncodeIds text; [| 2 |] ])
+        cases <- cases + 1
+    Assert.True(cases > 200)
+
+/// The exact path matches the float64 reference to float32 rounding; int8 activations stay close.
+[<Theory>]
+[<InlineData(false, 1e-6)>]
+[<InlineData(true, 3e-3)>]
+let ``the bge-m3 encoder matches the NumPy float64 reference`` (quantized: bool, tolerance: float) =
+    let path = requireModel (bgeM3 ())
+    use encoder = EncoderEmbedder.Load(path, { EncoderOptions.Default with QuantizedActivations = quantized })
+    let file = Path.Combine(repoRoot, "tests", "NumericalParityTests", "data", "bge-m3-q8_0.reference.json")
+    use doc = JsonDocument.Parse(File.ReadAllText file)
+    for e in doc.RootElement.GetProperty("entries").EnumerateArray() do
+        let text = e.GetProperty("text").GetString()
+        let tokens = [| for t in e.GetProperty("tokens").EnumerateArray() -> t.GetInt32() |]
+        let reference = [| for v in e.GetProperty("embedding").EnumerateArray() -> v.GetDouble() |]
+        Assert.Equal<int[]>(tokens, encoder.EmbeddingTokens text)
+        let actual = encoder.Embed text
+        let worst = Array.fold2 (fun acc (a: float32) r -> max acc (abs (float a - r))) 0.0 actual reference
+        Assert.True(worst < tolerance, $"'%s{text}' (int8 %b{quantized}): max difference %g{worst}")

@@ -4,20 +4,21 @@ open System
 open Xunit
 open Llama3.Core
 open Llama3.Backend.Cpu
+open Llama3.Simd
 open Llama3.Tests.TestSupport
 
 /// Every ISA implementation runnable on this machine (Portable always; AVX2 / NEON when present).
 let isas () =
     let data = TheoryData<string>()
-    for k in CpuKernels.available () do data.Add(sprintf "%A" k.Isa)
+    for k in SimdKernels.availableWeights () do data.Add(sprintf "%A" k.Isa)
     data
 
 let private kernelsFor (name: string) =
-    CpuKernels.available () |> List.find (fun k -> sprintf "%A" k.Isa = name)
+    SimdKernels.availableWeights () |> List.find (fun k -> sprintf "%A" k.Isa = name)
 
 let quantCases () =
     let data = TheoryData<string, GgmlType, int>()
-    for k in CpuKernels.available () do
+    for k in SimdKernels.availableWeights () do
         for t in [ GgmlType.Q8_0; GgmlType.Q4_K; GgmlType.Q6_K ] do
             for cols in [ 256; 768; 2560 ] do
                 data.Add(sprintf "%A" k.Isa, t, cols)
@@ -63,7 +64,7 @@ let ``float dot product matches float64 for awkward lengths`` (isa: string) =
         let a = randomVector rng n
         let b = randomVector rng n
         let expected = Array.fold2 (fun acc x y -> acc + float x * float y) 0.0 a b
-        let actual = k.DotF32(ReadOnlySpan a, ReadOnlySpan b)
+        let actual = k.Vector.DotF32(ReadOnlySpan a, ReadOnlySpan b)
         Assert.True(abs (float actual - expected) < 1e-4 * (1.0 + abs expected), $"%s{isa} n=%d{n}: %g{actual} vs %g{expected}")
 
 [<Theory; MemberData(nameof quantCases)>]
@@ -101,7 +102,7 @@ let ``rope pairs dimensions according to the mode`` (neox: bool) =
     let cos = Array.init 4 (fun j -> MathF.Cos(float32 (j + 1)))
     let sin = Array.init 4 (fun j -> MathF.Sin(float32 (j + 1)))
     let rotated = Array.copy v
-    CpuKernels.applyRope (Span rotated) 1 headDim (if neox then NeoX else Interleaved) (ReadOnlySpan cos) (ReadOnlySpan sin)
+    (SimdKernels.forIsa Portable).Rope(Span rotated, 1, headDim, neox, ReadOnlySpan cos, ReadOnlySpan sin)
     for j in 0 .. 3 do
         let i0, i1 = if neox then j, j + 4 else 2 * j, 2 * j + 1
         Assert.Equal(v.[i0] * cos.[j] - v.[i1] * sin.[j], rotated.[i0], 5)
@@ -117,7 +118,7 @@ let ``bf16 rows match the float64 reference (vector body and scalar tail)`` (col
     let w = randomTensor rng GgmlType.BF16 7 cols
     let x = randomVector rng cols
     let expected = referenceMatVec w x
-    let k = CpuKernels.available () |> List.head
+    let k = SimdKernels.availableWeights () |> List.head
     let scratch = Array.zeroCreate<float32> 256
     let actual = Array.init 7 (fun r -> CpuKernels.dotRow k w r (ReadOnlySpan x) ValueNone (Span scratch))
     Assert.True(relativeError actual expected < 2e-5f)
@@ -224,7 +225,7 @@ let ``matrix products split over activation rows equal the single-row dots`` (qu
 [<Fact>]
 let ``multi-row integer dots equal the single-row dots on every ISA`` () =
     let rng = Random 77
-    for k in CpuKernels.available () do
+    for k in SimdKernels.availableWeights () do
         // Q8_0 with an odd block count (33) reaches the AVX-512 tail.
         for dtype, cols in [ GgmlType.Q8_0, 1056; GgmlType.Q4_K, 1024; GgmlType.Q6_K, 1024 ] do
             let xs =
@@ -307,7 +308,7 @@ let ``dominant outliers leave their block and are added back in float`` () =
     // The outlier dominates each dot; compare the rest of its block, which plain int8 rounds away.
     // With the policy each row is off by the ordinary int8 noise only, and in total the error is
     // a small fraction of the plain path's.
-    for k in CpuKernels.available () do
+    for k in SimdKernels.availableWeights () do
         for dtype in [ GgmlType.Q8_0; GgmlType.Q4_K; GgmlType.Q6_K ] do
             let w = randomTensor rng dtype 8 cols
             let scratch = Array.zeroCreate<float32> 256

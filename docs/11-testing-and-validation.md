@@ -8,13 +8,13 @@
 
 | Project | Content |
 |---|---|
-| `tests/CpuTests` | formats and dequantization, CPU kernels per ISA, loader, runtime (sampler, planner, generation), chat protocol, chat sessions |
+| `tests/CpuTests` | formats and dequantization, the instruction-set layer per family (span and weight kernels), the encoder kernels, the unigram tokenizer and the encoder, loader, runtime (sampler, planner, generation), chat protocol, chat sessions |
 | `tests/CudaTests` | every GPU kernel against float64 or CPU references |
 | `tests/KvTests` | `Llama3.Kv`: unit tests and model-based random tests against a simulated device |
 | `tests/StorageTests` | `Llama3.Storage`: the journal (round trips, crashes, corruption, concurrency) and the file helpers |
 | `tests/MindTests` | `Llama3.Mind`: names, the episode and Shown codecs, minds on disk, decisions, the episode table and recall, model fingerprints, token views, events, the conversation; the cost ruler of the CLI |
 | `tests/NumericalParityTests` | end to end against `llama3.cu`'s golden output, the NumPy reference and the float64 reference model; every placement |
-| `tests/Shared` | linked into the projects (not referenced): `TestSupport`, `ReferenceModel`, `GgufWriter` |
+| `tests/Shared` | linked into the projects (not referenced): `TestSupport`, `ReferenceModel`, `GgufWriter`, `SyntheticEncoder` |
 
 All use xUnit v3 on Microsoft.Testing.Platform (`dotnet test --solution Llama3.FSharp.slnx -c
 Release`). `NumericalParityTests` disables test parallelization (large models, one GPU).
@@ -45,6 +45,22 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
 - **float64 reference model** (`tests/Shared/ReferenceModel.fs`): synthetic dense and MoE models and
   a forward pass written from the model definition (pre-norm decoder, GQA, RoPE in both modes, QK
   norm, SwiGLU, softmax then top-k then renormalized MoE routing).
+- **NumPy float64 encoder reference** (`tools/reference/bert_reference.py`): a forward pass of GGUF
+  `bert` encoders written from the Hugging Face BERT definition (exact erf GELU, CLS pooling), with
+  qwen3_reference's GGUF reader (F32, F16 and Q8_0). For bge-m3 Q8_0 the engine must embed six
+  texts (English, Portuguese, Chinese, Arabic, full-width forms, the empty text) within 1e-6 on the
+  exact path and 3e-3 with int8 activations; `tests/NumericalParityTests/data` keeps its
+  embeddings and the ids `llama-tokenize --no-parse-special --no-escape` gives for 201 texts (scripts, compatibility
+  forms the character map folds, runs of spaces, tabs and newlines, controls, emoji, rare
+  characters, random mixtures), which the unigram tokenizer must give too.
+- **float64 encoder reference** (`tests/Shared/SyntheticEncoder.fs`): synthetic unigram
+  vocabularies, precompiled character maps built as SentencePiece lays them out (XOR-compressed
+  double array in whole 256-unit blocks), synthetic `bert` encoders (single or split files, two
+  token types or one stored as a vector) and their forward pass written from the definition, with
+  an erf far more exact than the 2e-7 the tests allow. `tests/CpuTests/data/unigram-llama-ids.json`
+  holds the ids `llama-tokenize --no-parse-special --no-escape` gives for 300 texts over its oracle
+  vocabulary (user-defined pieces, one a prefix of another, and a character map), in the four
+  combinations of the space flags.
 
 ## 4. What is checked
 
@@ -214,6 +230,50 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   sentence while partial UTF-8 bytes and control tokens do not; runs of 400000 regional
   indicators, marks, spaces after a period and digits before a lowercase letter give the right
   boundaries in linear time.
+- **Instruction-set layer:** every family the machine runs (theories over `SimdKernels.available`;
+  the ARM64 run adds NEON) against references and against the portable implementation as the
+  `VectorKernels` contract says: every one of the 65536 halves decodes to the single .NET gives
+  (NaN: the same sign and payload), in the vector body and in the tail; int8 components are the
+  single product with the scale for every value and scale (zero, negative, subnormal, huge); dot
+  products with halves and int8 are within the bound of any order of double additions of the
+  exact terms, also for magnitudes from 1e-6 to 1e4 with cancelling signs; sign bits are the scalar
+  comparison for zeros of both signs, NaN of both signs, infinities and subnormals, clear past the
+  last value and blind to later words; GELU stays within 2e-7 relative of the exact GELU from -40
+  to 40, on random values and on tiny ones, its tail within the fit of its vector body,
+  infinities, NaN and the far tails as defined, -infinity at every lane of a full body; LayerNorm
+  matches the float64 formula for rows with offsets up to 3e5 and gives the bias for a constant
+  row, also in place; the float dot, Axpy and RMSNorm match float64; the decoders and sign bits
+  give the portable bits and Add, Softmax, SwiGlu, RoPE (both pairings) and the bf16 dot are the
+  portable code; every member refuses short spans before it writes anything; the detected family
+  is the widest, others are refused, and each family's weight kernels carry its own vector kernels.
+  Lengths cover empty, one value, every vector width and its neighbors and long rows.
+- **Encoder:** the backend's LayerNorm and GELU on the pool equal the row kernels for 1 to 300
+  rows on one and four threads and leave later rows alone; dense attention matches float64 within
+  the rounding of its scores (also with scores near 2000), is equal on one and three threads, and
+  neither reads rows past the step (filled with NaN and 1e30) nor writes columns past the heads;
+  shapes are checked. The unigram tokenizer gives llama.cpp's ids for the 300 recorded texts,
+  follows its space rules in the four combinations of prefix and merging and its defaults when the
+  flags are missing, gives the segmentation an exhaustive search finds (after splitting at the
+  user-defined pieces, longest first) for over 500 texts on 25 random vocabularies (normal,
+  user-defined, unused and control pieces, a two-byte letter, unknown code points), keeps the last
+  of two equal pieces, scores the unknown token exactly the lowest normal score minus 10, splits
+  user-defined pieces out and keeps a prefix of one outside the character map, merges unknown code
+  points in a row (a lone surrogate included), replaces the longest key of a character map built
+  here, deletes, folds widths and feeds the space rules, turns an orphan byte into U+FFFD, accepts
+  a last replacement without its NUL, refuses damaged maps (a size not in whole units or past the
+  data, a root outside the units, a value past the strings) and vocabularies it cannot read, and
+  decodes normal pieces with spaces and user-defined ones as they are. The synthetic encoder matches the float64 reference within 3e-6 for
+  F32 and Q8_0 weights, CLS, mean and last pooling, with two token types, one stored as a vector
+  and none, and within 2e-2 with int8 activations; an encoder split in three files gives the bits
+  of the whole one, `isEncoder` tells encoders from decoders, llama2.c checkpoints and a file cut
+  short, tensors whose shapes disagree with the metadata (feed-forward width, embedding width,
+  layer count) are refused, and the exact path matches the reference on every family; an embedding is the same bits after longer and shorter texts, on one or
+  four threads and from 32 concurrent callers; a text past the positions is refused, or cut to its
+  first tokens and its SEP (also under a smaller `ContextLength`); tokens outside the vocabulary,
+  an empty token list and a context of 0 are refused; a disposed encoder refuses; CLS and SEP follow
+  the vocabulary's flags and llama.cpp's defaults without them; a causal model, another architecture, no or rank pooling, heads that do
+  not divide the width, no heads, a missing tensor, width, pooling or epsilon and a vocabulary of
+  another size are refused.
 - **Embeddings:** a synthetic model written with an embedding model's metadata embeds four texts
   (English, accents and ideographs, one letter, a long one) as the float64 reference does, by the
   last token and by the mean, at unit length, its tokens the encoded text and the tokenizer's EOS;
@@ -291,7 +351,8 @@ allocate the same.
   before it and is redone, and a header with another magic, CRC, version or a prefix past the
   mind's rows begins the view again; an episode with no token to embed (a model adding neither BOS
   nor EOS) is a zero vector with its event, and a conversation whose own model is the view's
-  embedder is refused.
+  embedder is refused; a view of a synthetic encoder embeds every row as the encoder does, scores
+  each as the double sum over its stored components, and gives the same bytes after reopening.
 - **Events:** events round-trip through the file and the RAM ring (reopened with another ring
   size); a torn tail is cut at the last intact record whether it was cut inside a record, grown with
   garbage, zeroed at the end or flipped in its last record, and appends continue right after it; a
@@ -402,7 +463,17 @@ pending; for the embedding view the read repair of damaged records, the tie of r
 their episodes' payloads, the committed-only catch-up, the signature from the stored value, the rebuild of a lost
 signature file, the background catch-up of conversations, the serialization of embeddings on
 the model, the rows kept from a file cut short, the zero vector of an empty text and the refusal
-of a conversation's own model as its embedder; the pinned definition covers the chat-template rule and the file framing
+of a conversation's own model as its embedder, and the scale in its int8 scores; for the
+instruction-set layer the infinity and NaN mask of half decoding (portable and AVX-512), the scale
+of int8 dots, the strict sign comparison (AVX2), the shift and the floor of AVX-512's sign bits and
+GELU, the mean of its LayerNorm, the second half of its half decoding, the divisor of the portable
+LayerNorm variance, the bias correction of the VNNI Q8_0 dot and the pairing of each family's weight
+and vector kernels; for the encoder the step's rows in dense attention (also as the encoder passes
+them, and on the calling thread), the attention scale, the last row of a row chunk, the token-type
+row, the head of a cut text, the shape checks and the files of a split encoder; for the unigram
+tokenizer the merge of unknown tokens, the zero score of user-defined pieces, the longest
+character-map key, the unknown penalty, the split at user-defined pieces and its longest-first
+order, the prefix rule of the normalizer and the last of two equal pieces; the pinned definition covers the chat-template rule and the file framing
 of fingerprints. A test added for an invariant names it.
 
 ## 6. ARM64

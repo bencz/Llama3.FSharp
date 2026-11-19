@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <Description>The instruction-set layer every project shares: ISA families and detection; span kernels (float dots, activations, normalizations, decoders and dots of stored vectors, sign bits) and the integer kernels of the ggml weight formats with int8 activations, each with a portable implementation and AVX2, AVX-512 and NEON implementations.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Isa/CpuIsa.fs" />
+    <Compile Include="Lanes/HalfLanes.fs" />
+    <Compile Include="Lanes/Erfc.fs" />
+    <Compile Include="Contracts/VectorKernels.fs" />
+    <Compile Include="Contracts/QuantizedActivations.fs" />
+    <Compile Include="Contracts/Q4KScales.fs" />
+    <Compile Include="Contracts/IWeightKernels.fs" />
+    <Compile Include="Portable/PortableVectorKernels.fs" />
+    <Compile Include="Portable/PortableWeightKernels.fs" />
+    <Compile Include="X86/Avx2VectorKernels.fs" />
+    <Compile Include="X86/Avx2WeightKernels.fs" />
+    <Compile Include="X86/Avx512VectorKernels.fs" />
+    <Compile Include="X86/Avx512VnniWeightKernels.fs" />
+    <Compile Include="Arm/NeonVectorKernels.fs" />
+    <Compile Include="Arm/NeonWeightKernels.fs" />
+    <Compile Include="Dispatch/SimdKernels.fs" />
+  </ItemGroup>
+
+</Project>

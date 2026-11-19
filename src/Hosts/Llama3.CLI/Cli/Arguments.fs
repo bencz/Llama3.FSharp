@@ -5,6 +5,7 @@ open System
 open System.IO
 open Llama3
 open Llama3.Backend.Cpu
+open Llama3.Simd
 
 /// The cost ruler's options (llama3 bench conversation).
 type BenchArgs =

@@ -3,7 +3,7 @@
 > Block on producing text: the decode loop shared by single prompts and chats, the transactional
 > chat session and its sessions in files, the thinking channel, stop conditions and the sampler.
 > Code: `src/Engine/Llama3.Runtime/Generation/Generation.fs`, `src/Engine/Llama3.Runtime/Llama3.fs`,
-> `src/Engine/Llama3.Runtime/Sessions/KvSession.fs`,
+> `src/Engine/Llama3.Runtime/Sessions/KvSession.fs`, `src/Engine/Llama3.Runtime/Embedding/`,
 > `src/Engine/Llama3.Core/Sampling/Sampler.fs`.
 
 ## 1. Settings
@@ -81,6 +81,26 @@ pooling, or with a pooling a causal model cannot embed with (CLS, rank), raises
 `InvalidOperationException`; a text longer than the cache raises `ContextOverflowException`
 (without `truncate`, or when the cache holds fewer than two tokens), and
 an empty text of a model that adds neither BOS nor EOS raises `ArgumentException`.
+
+`IEmbedder` (`Embedding/Embedder.fs`) is what reads text into vectors for the rest of the system:
+`Name`, `Pooling`, `Dimensions`, `EmbeddingCapacity`, `EmbeddingTokens` and `Embed(text,
+truncate)`, with the contract above. `Llama3Model` implements it, and so does `EncoderEmbedder`
+(`Embedding/EncoderEmbedder.fs`), a bidirectional encoder (block 02) served on a CPU backend of its
+own (`EncoderOptions`: `CpuThreads`, `QuantizedActivations`, `Outliers`, `CpuIsa`, and
+`ContextLength`, at least 1 and at most the position table; a load that fails releases the
+backend and the mappings). Its tokens are CLS and SEP around the encoded text as the vocabulary's
+flags say (`add_bos_token`, default false, and `add_eos_token`, default true, as llama.cpp reads
+them); each token's row is its token, position and first token-type
+embeddings summed (token plus type, then position, the BERT definition's order), then a
+LayerNorm; each layer runs the biased Q, K and V projections, dense
+attention of every token over every token, the biased output projection, LayerNorm over that plus
+the layer's input, the biased up projection, GELU, the biased down projection and LayerNorm over
+that plus its input (block 05); the result is pooled as the model says, in double precision, and
+scaled to unit length. `EmbedTokens` embeds given tokens (each in the vocabulary, at most the
+capacity). Working buffers grow to the longest text (doubling, at most the capacity) and are
+reused; only a step's rows are read,
+so an embedding does not depend on earlier texts or on the thread count. Calls are serialized;
+a disposed encoder raises `ObjectDisposedException`.
 
 ## 4. Chat sessions (`ChatSession`)
 

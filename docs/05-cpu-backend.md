@@ -1,32 +1,79 @@
 # CPU backend
 
-> Block on `Llama3.Backend.CPU`: instruction-set dispatch, integer kernels with quantized
-> activations, kernel selection by measurement, the worker pool and the topology that sizes it.
-> Code: `src/Backends/Llama3.Backend.CPU`.
+> Block on the CPU's instruction-set layer and the CPU backend. `Llama3.Simd` holds everything
+> written per instruction set (detection, span kernels, the integer kernels of the ggml weight
+> formats, quantized activations); `Llama3.Backend.CPU` holds what does not depend on it (kernel
+> selection by tensor format and by measurement, the worker pool and the topology that sizes it,
+> the backend's operations, the encoder kernels).
+> Code: `src/Engine/Llama3.Simd`, `src/Backends/Llama3.Backend.CPU`.
 
 ## 1. Layout
+
+`Llama3.Simd` (depends on nothing; Core, the CPU backend and the mind use it):
+
+| Folder | Content |
+|---|---|
+| `Isa/` | `CpuIsa` (the families), `CpuFeatures` (`isSupported`, `detect`, `describe`, `all`) |
+| `Lanes/` | `HalfLanes` (IEEE half to single at every width), `Erfc` (the erfc polynomial over any width, GELU of one double) |
+| `Contracts/` | `VectorKernels` (span kernels), `IWeightKernels` (weight formats), `QuantizedActivations`, `OutlierPolicy`, `KernelGuards`, `Q4KScales` |
+| `Portable/` | `PortableVectorKernels`, `PortableWeightKernels`: the reference implementations |
+| `X86/` | `Avx2VectorKernels`, `Avx2WeightKernels`, `Avx512VectorKernels`, `Avx512VnniWeightKernels` |
+| `Arm/` | `NeonVectorKernels`, `NeonWeightKernels` |
+| `Dispatch/` | `SimdKernels`: `forIsa`, `available`, `Best()` (span kernels), `weightsForIsa`, `availableWeights` (weight kernels); one instance per family |
+
+`Llama3.Backend.CPU`:
 
 | Folder | Content |
 |---|---|
 | `Platform/` | `CpuTopology` (physical cores), `CpuWorkerPool` (fork-join pool) |
-| `Isa/Contracts/` | `CpuIsa`, `ICpuKernels`, `CpuFeatures`, `QuantizedActivations`, `Q4KScales`, `KernelGuards` |
-| `Isa/Portable/`, `Isa/X86/`, `Isa/Arm/` | one `ICpuKernels` per instruction set |
-| `Kernels/` | `CpuKernels` (dispatch, row dot, element-wise ops), `Autotune` |
+| `Kernels/` | `CpuKernels` (a row's dot by tensor format, RMSNorm, RoPE), `Autotune` (`TunedKernels`) |
 | `CpuOperations.fs` | `CpuBackend` (`IComputeBackend`), `CpuBuffer`, `CpuIndexBuffer`, `CpuWeight`, `CpuKvPool`, `CpuOptions` |
 
 ## 2. Instruction sets
 
-`CpuIsa` names the implementations: `Portable` (`Vector<T>` float path, scalar integer path, runs
-anywhere), `X86Avx2` (AVX2 and FMA; AVX-512F widens the float path when present), `X86Avx512Vnni`
+`CpuIsa` names the families: `Portable` (`Vector<T>` float path, scalar integer path, runs
+anywhere), `X86Avx2` (AVX2 and FMA; AVX-512F widens the float dot when present), `X86Avx512Vnni`
 (AVX-512 F/BW with VNNI `vpdpbusd`) and `ArmNeon` (AdvSimd; `SDOT` when the CPU has DotProd).
-`CpuFeatures.isSupported` checks each at run time; `CpuFeatures.describe` lists the detected
-features (AVX2, FMA, AVX-512 F/BW, VNNI variants, AVX10, NEON, DotProd).
+`CpuFeatures.isSupported` checks each at run time, `CpuFeatures.detect` gives the widest the CPU
+runs and `CpuFeatures.describe` lists the detected features (AVX2, FMA, AVX-512 F/BW, VNNI
+variants, AVX10, NEON, DotProd). Each family has two implementations, built once by
+`SimdKernels` and shared:
 
-`ICpuKernels` holds only the hot loops: `DotF32`, `Axpy`, `DotQ8_0`, `DotQ4_K`, `DotQ6_K`, and
-the multi-row integer dots `DotQ8_0Rows`, `DotQ4_KRows`, `DotQ6_KRows`. The quantized dots take
-one weight row as a span of raw ggml blocks (managed or memory-mapped) and validate the row and
-activation lengths before any unchecked vector load (`KernelGuards.check`, `KernelGuards.rows`).
-Everything else in the backend is written once on top of this interface.
+- `VectorKernels`, the span kernels: `DotF32`, `Axpy`, `Add`, `Softmax`, `SwiGlu`, `RmsNorm`,
+  `Rope`, `DotBF16`, `Gelu`, `LayerNorm`, `DecodeHalves`, `DecodeInt8`, `DotHalves`, `DotInt8`,
+  `PositiveBits`. Every member checks its lengths before it reads or writes anything. The portable
+  implementation computes all of them; each family inherits it and overrides what its
+  instructions do better, so what a family specializes is its list of overrides:
+
+  | Family | Overrides |
+  |---|---|
+  | `X86Avx2` | `DotF32` (four FMA chains, AVX-512F when present), `PositiveBits` (eight lanes per `vmovmskps`) |
+  | `X86Avx512Vnni` | those of AVX2, and at 512 bits (the .NET default keeps `Vector<T>` at 256): `Gelu` (eight doubles per operation), `LayerNorm`, `DecodeHalves` and `DotHalves` (sixteen halves per conversion), `DecodeInt8` and `DotInt8` (sixty-four values per load), `PositiveBits` (sixteen per mask) |
+  | `ArmNeon` | `DotF32` (four FMLA chains), `PositiveBits` (masks ANDed with the weights 1, 2, 4, 8 shifted by 0, 4, 8, 12 bits and reduced by one `ADDV`, since `ExtractMostSignificantBits` is emulated on ARM) |
+
+  Contracts across families: `DecodeHalves`, `DecodeInt8` and `PositiveBits` give the same bits;
+  `DotHalves` and `DotInt8` sum exact double terms (the product of two singles is exact in
+  double), so families differ only in the order of the additions; `DotF32`, `Axpy` and
+  `LayerNorm` (mean and variance in double) differ by rounding order; `Gelu` is within 2e-7
+  relative of the exact GELU everywhere (the erfc fit, the rounding, the vector exponential);
+  `Add`, `Softmax`, `SwiGlu`, `RmsNorm`'s scaling (its sum of squares is the family's `DotF32`),
+  `Rope` and `DotBF16` are the portable code on every family (the decoder's golden output depends
+  on their evaluation order). Halves are converted by bits (`HalfLanes`), with no subnormal
+  operand (an Intel core without DAZ pays a microcode assist for one): the exponent and mantissa
+  shifted into place and the exponent rebiased by an integer add; infinities and NaN get the rest
+  of the all-ones exponent (payload kept); zeros and subnormals get the hidden bit and 2^-14
+  subtracted as a float (both operands normal, the difference exact); masks select, the sign is
+  ORed back. Core's `Numerics.halfBitsToSingle` is the same scalar conversion. GELU is x * erfc(-x / sqrt 2) / 2
+  in double, erfc by the Numerical Recipes Chebyshev fit (relative error below 1.2e-7, so the
+  negative tail keeps single precision) with the vector `Exp` on the lanes; values below -60
+  give -0 and NaN stays NaN. .NET exposes no native half conversion (no F16C, no FP16), so every
+  family converts by bits at its own width.
+- `IWeightKernels`, the integer dots of the ggml weight formats: `DotQ8_0`, `DotQ4_K`, `DotQ6_K`
+  and the multi-row `DotQ8_0Rows`, `DotQ4_KRows`, `DotQ6_KRows`, plus `Vector`, the family's
+  `VectorKernels`. The quantized dots take one weight row as a span of raw ggml blocks (managed
+  or memory-mapped) and validate the row and activation lengths before any unchecked vector load
+  (`KernelGuards.check`, `KernelGuards.rows`). The CPU backend is written once on top of this
+  interface.
 
 A multi-row dot takes one weight row against up to `KernelGuards.RowsPerDot` (4) quantized
 activation rows: the weights are loaded and unpacked (nibbles, 6-bit planes, scales, mins) once,
@@ -61,7 +108,7 @@ by `Dequantize.element` (one specialized decoder per format). The single-row and
 the correction in the same order, so a row gives the same bits alone or batched. The outlier arrays
 start small and grow only when a row needs more. The integer path then stays within a few percent of
 exact float; `OutlierPolicy.Off` disables it. `QuantizedActivations = false` (`--exact-cpu`) selects
-the exact path, which decodes 256 elements at a time and uses `DotF32`. BF16 rows are widened with a
+the exact path, which decodes 256 elements at a time and uses `Vector.DotF32`. BF16 rows are widened with a
 16-bit shift and use a vector float dot.
 
 ## 4. Kernel selection (`Kernels/Autotune.fs`)
@@ -72,7 +119,8 @@ this machine: every candidate sweeps a synthetic weight set larger than typical 
 cost is the best of three runs after a warm-up. Candidates within 10% of the fastest are resolved
 by a fixed preference (AVX-512 VNNI, AVX2, NEON, portable), so the choice does not flip on noise.
 Results are cached per thread count for the process. The portable path competes only when no
-vector instruction set exists. `TunedKernels` routes each operation to its winner.
+vector instruction set exists. `TunedKernels` routes each format to its winner; its `Vector` is
+the span kernels of the family that won the F32 dot.
 
 ## 5. Worker pool (`Platform/CpuWorkerPool.fs`)
 
@@ -126,6 +174,16 @@ none, 32 KiB and 256 KiB are assumed (no larger than typical current cores).
   buffer grown in powers of two to the longest context), softmax, then the value mix, in the same
   order as for a single token. RoPE inverse frequencies are computed once per (theta, head size,
   factors weight).
+- Encoder kernels (members of `CpuBackend`, used by `EncoderEmbedder`): `LayerNorm(output, x, rows,
+  weight, bias, eps)` and `Gelu(x, rows)` run the family's `Vector.LayerNorm` and `Vector.Gelu`
+  row by row, in chunks of rows on the worker pool (up to four per thread, sized so that a chunk
+  holds at least the per-thread share of the parallel threshold, counting a value as 16
+  multiply-adds); `DenseAttention(output, q, k, v, rows, heads, headDim)` is one job per (row,
+  head): scores of the row's query against the keys of every row of the step, divided by
+  sqrt(headDim), softmax, the value mix, on the calling thread below the parallel threshold
+  (rows^2 * heads * headDim multiply-adds). Each reads only the first `rows` rows (dense attention
+  also only the first `heads * headDim` columns of buffers that may be wider), and every output is
+  computed alone, so the results do not depend on the thread count.
 - `MemoryInfo` reports `MemAvailable` and `MemTotal` from `/proc/meminfo` on Linux.
 - The backend is not reentrant: concurrent steps on one instance are detected and rejected. The
   guard is a claim/release pair around the shared job state, so it allocates nothing.

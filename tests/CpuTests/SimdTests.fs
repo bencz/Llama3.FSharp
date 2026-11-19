@@ -1,0 +1,309 @@
+/// The span kernels of Llama3.Simd, every instruction-set family this machine runs: each against
+/// scalar and float64 references, and against the portable implementation as the VectorKernels
+/// contract says (the same bits for the decoders and sign bits, the portable code itself for Add,
+/// Softmax and SwiGlu). Every half decodes exactly; int8 components are the scalar product; dots
+/// are within the bound of any order of double additions of the exact terms; sign bits are the
+/// scalar comparison (zeros, NaN, infinities included); GELU stays within its erfc fit of the
+/// exact GELU over its whole range; LayerNorm, the float dot and Axpy match float64. Lengths cover
+/// empty, a single value, every vector width and its neighbors and long rows, so the vector bodies
+/// and the scalar tails are both exercised.
+module Llama3.Tests.SimdTests
+
+open System
+open System.Buffers.Binary
+open Xunit
+open Llama3.Simd
+open Llama3.Tests.SyntheticEncoder
+
+/// Every family this machine runs.
+let isas () =
+    let data = TheoryData<string>()
+    for k in SimdKernels.available () do data.Add(sprintf "%A" k.Isa)
+    data
+
+let private kernelsFor (name: string) = SimdKernels.available () |> List.find (fun k -> sprintf "%A" k.Isa = name)
+
+let private portable = SimdKernels.forIsa Portable
+
+/// Empty, one, every width (4, 8, 16, 32, 64 lanes) and its neighbors, long rows.
+let private lengths = [ 0; 1; 3; 4; 5; 7; 8; 9; 15; 16; 17; 31; 32; 33; 63; 64; 65; 130; 1024; 1031 ]
+
+let private sameBits (expected: float32[]) (actual: float32[]) (what: string) =
+    Assert.Equal(expected.Length, actual.Length)
+    for i in 0 .. expected.Length - 1 do
+        if BitConverter.SingleToUInt32Bits expected.[i] <> BitConverter.SingleToUInt32Bits actual.[i] then
+            Assert.Fail($"%s{what} [%d{i}]: %g{actual.[i]}, expected %g{expected.[i]}")
+
+[<Theory; MemberData(nameof isas)>]
+let ``every half decodes exactly, in the vector body and in the tail`` (isa: string) =
+    let k = kernelsFor isa
+    let bytes = Array.zeroCreate<byte> (2 * 65536)
+    for h in 0 .. 65535 do BinaryPrimitives.WriteUInt16LittleEndian(Span(bytes, 2 * h, 2), uint16 h)
+    // An odd length leaves a tail for the scalar path.
+    for count in [ 65536; 65535; 65517 ] do
+        let decoded = Array.zeroCreate<float32> count
+        k.DecodeHalves(ReadOnlySpan bytes, Span decoded)
+        for h in 0 .. count - 1 do
+            let expected = float32 (BitConverter.UInt16BitsToHalf(uint16 h))
+            let bits = BitConverter.SingleToUInt32Bits decoded.[h]
+            Assert.Equal(BitConverter.SingleToUInt32Bits(HalfLanes.scalar (uint16 h)), bits)
+            if Single.IsNaN expected then
+                Assert.True(Single.IsNaN decoded.[h], $"%04x{h}")
+                // Sign and payload are kept.
+                Assert.Equal(uint32 h &&& 0x8000u, (bits >>> 16) &&& 0x8000u)
+                Assert.Equal(uint32 h &&& 0x3FFu, (bits >>> 13) &&& 0x3FFu)
+            elif BitConverter.SingleToUInt32Bits expected <> bits then
+                Assert.Fail($"%04x{h}: %g{decoded.[h]} vs %g{expected}")
+
+[<Theory; MemberData(nameof isas)>]
+let ``int8 components are the single-precision product with the scale`` (isa: string) =
+    let k = kernelsFor isa
+    let rng = Random 3
+    for scale in [ 1.0f; 0.0037f; 0.0f; -2.5f; 1e-40f; 3e38f ] do
+        for n in lengths @ [ 256 ] do
+            let values = Array.init n (fun i -> if n = 256 then sbyte (i - 128) else sbyte (rng.Next(-128, 128)))
+            let decoded = Array.create n nanf
+            k.DecodeInt8(ReadOnlySpan values, scale, Span decoded)
+            sameBits (Array.map (fun (v: sbyte) -> float32 v * scale) values) decoded $"%A{isa} scale %g{scale} n %d{n}"
+
+[<Theory; MemberData(nameof isas)>]
+let ``sources shorter than their destination are refused`` (isa: string) =
+    let k = kernelsFor isa
+    Assert.Throws<ArgumentException>(fun () -> k.DecodeHalves(ReadOnlySpan(Array.zeroCreate<byte> 5), Span(Array.zeroCreate<float32> 3))) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> k.DecodeInt8(ReadOnlySpan(Array.zeroCreate<sbyte> 2), 1.0f, Span(Array.zeroCreate<float32> 3))) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> k.DotHalves(ReadOnlySpan(Array.zeroCreate<float32> 3), ReadOnlySpan(Array.zeroCreate<byte> 4)) |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> k.DotInt8(ReadOnlySpan(Array.zeroCreate<float32> 3), ReadOnlySpan(Array.zeroCreate<sbyte> 2), 1.0f) |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> k.PositiveBits(ReadOnlySpan(Array.zeroCreate<float32> 65), Span(Array.zeroCreate<uint64> 1))) |> ignore
+
+/// The double sum of exact terms; the bound covers any order of n double additions.
+let private assertSum (terms: float[]) (actual: float) (what: string) =
+    let exact = Array.sum terms
+    let magnitude = terms |> Array.sumBy abs
+    let bound = float (terms.Length + 1) * 2.3e-16 * magnitude + 1e-300
+    Assert.True(abs (actual - exact) <= bound, $"%s{what}: %g{actual} vs %g{exact} (bound %g{bound})")
+
+[<Theory; MemberData(nameof isas)>]
+let ``dot products with halves and int8 equal the double sum of exact terms`` (isa: string) =
+    let k = kernelsFor isa
+    let rng = Random 11
+    for n in lengths do
+        for wide in [ false; true ] do
+            // Wide: magnitudes from 1e-6 to 1e4 with cancelling signs.
+            let value () = if wide then float32 ((rng.NextDouble() - 0.5) * Math.Pow(10.0, rng.NextDouble() * 10.0 - 6.0)) else float32 (rng.NextDouble() * 2.0 - 1.0)
+            let query = Array.init n (fun _ -> value ())
+            let halves = Array.init n (fun _ -> Half.op_Explicit(float32 (rng.NextDouble() * 4.0 - 2.0)))
+            let bytes = Array.zeroCreate<byte> (2 * n)
+            for i in 0 .. n - 1 do BinaryPrimitives.WriteHalfLittleEndian(Span(bytes, 2 * i, 2), halves.[i])
+            assertSum (Array.init n (fun i -> float query.[i] * float (float32 halves.[i]))) (k.DotHalves(ReadOnlySpan query, ReadOnlySpan bytes)) $"halves n %d{n}"
+            let values = Array.init n (fun _ -> sbyte (rng.Next(-128, 128)))
+            let scale = float32 (rng.NextDouble() * 0.05)
+            assertSum (Array.init n (fun i -> float query.[i] * float (float32 values.[i] * scale))) (k.DotInt8(ReadOnlySpan query, ReadOnlySpan values, scale)) $"int8 n %d{n}"
+
+[<Theory; MemberData(nameof isas)>]
+let ``sign bits are the scalar comparison and leave later words alone`` (isa: string) =
+    let k = kernelsFor isa
+    let rng = Random 5
+    let specials = [| 0.0f; -0.0f; nanf; -nanf; infinityf; -infinityf; Single.Epsilon; -Single.Epsilon; 1e-30f; -1e-30f |]
+    for n in lengths do
+        for _ in 1 .. 3 do
+            let values = Array.init n (fun _ -> if rng.Next 3 = 0 then specials.[rng.Next specials.Length] else float32 (rng.NextDouble() - 0.5))
+            let used = (n + 63) >>> 6
+            let into = Array.create (used + 2) UInt64.MaxValue
+            k.PositiveBits(ReadOnlySpan values, Span into)
+            for i in 0 .. n - 1 do
+                Assert.Equal(values.[i] > 0.0f, (into.[i >>> 6] >>> (i &&& 63)) &&& 1UL = 1UL)
+            // Bits past n in the last used word are clear; words past the used ones are untouched.
+            if n &&& 63 <> 0 then Assert.Equal(0UL, into.[used - 1] >>> (n &&& 63))
+            Assert.Equal(UInt64.MaxValue, into.[used])
+            Assert.Equal(UInt64.MaxValue, into.[used + 1])
+
+[<Theory; MemberData(nameof isas)>]
+let ``GELU stays within the erfc fit of the exact GELU over its whole range`` (isa: string) =
+    let k = kernelsFor isa
+    let rng = Random 13
+    let grid = [| for i in -8000 .. 8000 -> float32 i / 200.0f |]
+    let random = Array.init 4099 (fun _ -> float32 ((rng.NextDouble() - 0.5) * 20.0))
+    let tiny = [| 1e-30f; -1e-30f; Single.Epsilon; -Single.Epsilon; 1e-6f; -1e-6f; 0.0f |]
+    let values = Array.concat [ grid; random; tiny ]
+    let actual = Array.copy values
+    k.Gelu(Span actual)
+    for i in 0 .. values.Length - 1 do
+        let expected = geluExact (float values.[i])
+        // Relative error of the fit (1.2e-7) plus the rounding to single precision.
+        let bound = 2.0e-7 * abs expected + 1.5e-45
+        Assert.True(abs (float actual.[i] - expected) <= bound, $"%s{isa} gelu(%g{values.[i]}) = %g{actual.[i]}, exact %g{expected}")
+    // The scalar tail is within the fit of the vector body.
+    for v in Array.truncate 2000 random do
+        let one = [| v |]
+        k.Gelu(Span one)
+        let body = Array.create 64 v
+        k.Gelu(Span body)
+        Assert.True(abs (one.[0] - body.[0]) <= abs body.[0] * 2.4e-7f + 1e-45f, $"%g{v}: %g{one.[0]} vs %g{body.[0]}")
+
+[<Theory; MemberData(nameof isas)>]
+let ``GELU of the extremes: infinities, NaN and the far tails`` (isa: string) =
+    let k = kernelsFor isa
+    let values = [| infinityf; -infinityf; nanf; -100.0f; -61.0f; -59.0f; 100.0f; Single.MaxValue; -Single.MaxValue |]
+    // Through the vector body (padded to every width) and through the tail.
+    for padded in [ false; true ] do
+        let x = if padded then Array.append values (Array.zeroCreate 64) else Array.copy values
+        if padded then k.Gelu(Span x)
+        else
+            for i in 0 .. x.Length - 1 do
+                let one = [| x.[i] |]
+                k.Gelu(Span one)
+                x.[i] <- one.[0]
+        let check () =
+            Assert.Equal(infinityf, x.[0])
+            Assert.True(x.[1] = 0.0f && Single.IsNegative x.[1], $"%g{x.[1]}")
+            Assert.True(Single.IsNaN x.[2])
+            Assert.Equal(0.0f, x.[3])
+            Assert.Equal(0.0f, x.[4])
+            Assert.True(abs (float x.[5] - geluExact -59.0) <= 1e-45)
+            Assert.Equal(100.0f, x.[6])
+            Assert.Equal(Single.MaxValue, x.[7])
+        check ()
+    // Every position of a full vector body, so no lane escapes the floor.
+    for at in 0 .. 63 do
+        let x = Array.zeroCreate<float32> 64
+        x.[at] <- -infinityf
+        k.Gelu(Span x)
+        Assert.True(x.[at] = 0.0f && Single.IsNegative x.[at], $"%s{isa} lane %d{at}: %g{x.[at]}")
+
+[<Theory; MemberData(nameof isas)>]
+let ``LayerNorm matches the float64 formula, offsets and constant rows included`` (isa: string) =
+    let k = kernelsFor isa
+    let rng = Random 17
+    for n in lengths |> List.filter (fun n -> n > 0) do
+        for offset in [ 0.0; 1e4; -3e5 ] do
+            let x = Array.init n (fun _ -> float32 (offset + rng.NextDouble() * 2.0 - 1.0))
+            let w = Array.init n (fun _ -> float32 (rng.NextDouble() + 0.5))
+            let b = Array.init n (fun _ -> float32 (rng.NextDouble() - 0.5))
+            let o = Array.zeroCreate<float32> n
+            k.LayerNorm(Span o, ReadOnlySpan x, ReadOnlySpan w, ReadOnlySpan b, 1e-5f)
+            let mean = (x |> Array.sumBy float) / float n
+            let variance = (x |> Array.sumBy (fun v -> (float v - mean) ** 2.0)) / float n
+            for i in 0 .. n - 1 do
+                let expected = (float x.[i] - mean) / sqrt (variance + float 1e-5f) * float w.[i] + float b.[i]
+                Assert.True(abs (float o.[i] - expected) <= 4e-7 * (abs expected + 1.0), $"%s{isa} n %d{n} offset %g{offset} [%d{i}]: %g{o.[i]} vs %g{expected}")
+    // A constant row normalizes to the bias; the output may be the input.
+    for n in [ 37; 64 ] do
+        let c = Array.create n 3.25f
+        let bias = Array.init n float32
+        k.LayerNorm(Span c, ReadOnlySpan(Array.copy c), ReadOnlySpan(Array.create n 2.0f), ReadOnlySpan bias, 1e-5f)
+        sameBits bias c $"%s{isa} constant row"
+
+[<Theory; MemberData(nameof isas)>]
+let ``the float dot and Axpy match float64`` (isa: string) =
+    let k = kernelsFor isa
+    let rng = Random 19
+    for n in lengths do
+        let a = Array.init n (fun _ -> float32 (rng.NextDouble() * 2.0 - 1.0))
+        let b = Array.init n (fun _ -> float32 (rng.NextDouble() * 2.0 - 1.0))
+        let exact = Array.fold2 (fun acc (x: float32) (y: float32) -> acc + float x * float y) 0.0 a b
+        let magnitude = Array.fold2 (fun acc (x: float32) (y: float32) -> acc + abs (float x * float y)) 0.0 a b
+        let dot = float (k.DotF32(ReadOnlySpan a, ReadOnlySpan b))
+        Assert.True(abs (dot - exact) <= float (n + 1) * 1.2e-7 * magnitude + 1e-30, $"%s{isa} dot n %d{n}: %g{dot} vs %g{exact}")
+        let y = Array.init n (fun _ -> float32 (rng.NextDouble()))
+        let expected = Array.init n (fun i -> float y.[i] + 0.37 * float a.[i])
+        k.Axpy(0.37f, ReadOnlySpan a, Span y)
+        for i in 0 .. n - 1 do Assert.True(abs (float y.[i] - expected.[i]) <= 2.4e-7 * (abs expected.[i] + 1.0))
+
+[<Theory; MemberData(nameof isas)>]
+let ``decoders and sign bits give the portable bits, and Add, Softmax and SwiGlu are the portable code`` (isa: string) =
+    let k = kernelsFor isa
+    let rng = Random 23
+    for n in lengths do
+        let halves = Array.init (2 * n) (fun _ -> byte (rng.Next 256))
+        let mine, theirs = Array.zeroCreate<float32> n, Array.zeroCreate<float32> n
+        k.DecodeHalves(ReadOnlySpan halves, Span mine)
+        portable.DecodeHalves(ReadOnlySpan halves, Span theirs)
+        sameBits theirs mine "halves"
+        let values = Array.init n (fun _ -> sbyte (rng.Next(-128, 128)))
+        k.DecodeInt8(ReadOnlySpan values, 0.013f, Span mine)
+        portable.DecodeInt8(ReadOnlySpan values, 0.013f, Span theirs)
+        sameBits theirs mine "int8"
+        let floats = Array.init n (fun _ -> float32 (rng.NextDouble() - 0.5))
+        let bitsMine, bitsTheirs = Array.zeroCreate<uint64> 17, Array.zeroCreate<uint64> 17
+        k.PositiveBits(ReadOnlySpan floats, Span bitsMine)
+        portable.PositiveBits(ReadOnlySpan floats, Span bitsTheirs)
+        Assert.Equal<uint64[]>(bitsTheirs, bitsMine)
+        if n > 0 then
+            let run (kernels: VectorKernels) =
+                let t = Array.copy floats
+                kernels.Add(Span t, ReadOnlySpan floats)
+                let s = Array.copy floats
+                kernels.Softmax(Span s)
+                let g = Array.copy floats
+                kernels.SwiGlu(Span g, ReadOnlySpan floats)
+                t, s, g
+            let t1, s1, g1 = run k
+            let t2, s2, g2 = run portable
+            sameBits t2 t1 "add"
+            sameBits s2 s1 "softmax"
+            sameBits g2 g1 "swiglu"
+
+[<Fact>]
+let ``the detected family is the widest this CPU runs, and others are refused`` () =
+    let best = SimdKernels.Best()
+    Assert.Equal(CpuFeatures.detect (), best.Isa)
+    Assert.Same(best, SimdKernels.forIsa best.Isa)
+    for isa in CpuFeatures.all do
+        if not (CpuFeatures.isSupported isa) then
+            Assert.Throws<PlatformNotSupportedException>(fun () -> SimdKernels.forIsa isa |> ignore) |> ignore
+
+[<Theory; MemberData(nameof isas)>]
+let ``the weight kernels of a family carry that family's vector kernels`` (isa: string) =
+    let vector = kernelsFor isa
+    let weights = SimdKernels.availableWeights () |> List.find (fun k -> sprintf "%A" k.Isa = isa)
+    Assert.Equal(vector.Isa, weights.Isa)
+    Assert.Same(vector, weights.Vector)
+    Assert.Same(weights, SimdKernels.weightsForIsa weights.Isa)
+
+[<Theory; MemberData(nameof isas)>]
+let ``every member refuses short spans before it writes anything`` (isa: string) =
+    let k = kernelsFor isa
+    let refuses (write: float32[] -> unit) =
+        let target = Array.init 40 (fun i -> float32 i)
+        Assert.ThrowsAny<ArgumentException>(fun () -> write target) |> ignore
+        Assert.True(target |> Array.mapi (fun i v -> v = float32 i) |> Array.forall id, $"%s{isa}: written before refusing")
+    let short = Array.create 39 1.0f
+    Assert.ThrowsAny<ArgumentException>(fun () -> k.DotF32(ReadOnlySpan(Array.zeroCreate<float32> 40), ReadOnlySpan short) |> ignore) |> ignore
+    refuses (fun t -> k.Axpy(1.0f, ReadOnlySpan(Array.zeroCreate<float32> 41), Span t))
+    refuses (fun t -> k.Add(Span t, ReadOnlySpan short))
+    refuses (fun t -> k.SwiGlu(Span t, ReadOnlySpan short))
+    refuses (fun t -> k.LayerNorm(Span t, ReadOnlySpan(Array.zeroCreate<float32> 40), ReadOnlySpan short, ReadOnlySpan(Array.zeroCreate<float32> 40), 1e-5f))
+    refuses (fun t -> k.LayerNorm(Span(t, 0, 39), ReadOnlySpan(Array.zeroCreate<float32> 40), ReadOnlySpan(Array.zeroCreate<float32> 40), ReadOnlySpan(Array.zeroCreate<float32> 40), 1e-5f))
+    refuses (fun t -> k.RmsNorm(Span t, ReadOnlySpan(Array.zeroCreate<float32> 40), ReadOnlySpan short, 1e-5f))
+    refuses (fun t -> k.Rope(Span t, 3, 16, true, ReadOnlySpan(Array.zeroCreate<float32> 8), ReadOnlySpan(Array.zeroCreate<float32> 8)))
+    refuses (fun t -> k.Rope(Span t, 2, 16, false, ReadOnlySpan(Array.zeroCreate<float32> 7), ReadOnlySpan(Array.zeroCreate<float32> 8)))
+    refuses (fun t -> k.DecodeHalves(ReadOnlySpan(Array.zeroCreate<byte> 79), Span t))
+    Assert.ThrowsAny<ArgumentException>(fun () -> k.DotBF16(ReadOnlySpan(Array.zeroCreate<byte> 79), ReadOnlySpan(Array.zeroCreate<float32> 40)) |> ignore) |> ignore
+    // An empty softmax does nothing.
+    k.Softmax(Span(Array.empty<float32>))
+
+[<Theory; MemberData(nameof isas)>]
+let ``RMSNorm matches float64, and RoPE and the bf16 dot are the portable code`` (isa: string) =
+    let k = kernelsFor isa
+    let rng = Random 29
+    for n in lengths |> List.filter (fun n -> n > 0) do
+        let x = Array.init n (fun _ -> float32 (rng.NextDouble() * 4.0 - 2.0))
+        let w = Array.init n (fun _ -> float32 (rng.NextDouble() + 0.5))
+        let o = Array.zeroCreate<float32> n
+        k.RmsNorm(Span o, ReadOnlySpan x, ReadOnlySpan w, 1e-5f)
+        let inv = 1.0 / sqrt ((x |> Array.sumBy (fun v -> float v * float v)) / float n + 1e-5)
+        for i in 0 .. n - 1 do
+            let e = float w.[i] * float x.[i] * inv
+            Assert.True(abs (float o.[i] - e) <= 6e-7 * (abs e + 1e-3), $"%s{isa} rmsnorm n %d{n} [%d{i}]: %g{o.[i]} vs %g{e}")
+        let bf16 = Array.init (2 * n) (fun _ -> byte (rng.Next 256))
+        // Bit 6 of the high byte clear: exponents below 128, finite values of either sign.
+        for i in 0 .. n - 1 do bf16.[2 * i + 1] <- bf16.[2 * i + 1] &&& 0xBFuy
+        Assert.Equal(BitConverter.SingleToUInt32Bits(portable.DotBF16(ReadOnlySpan bf16, ReadOnlySpan x)), BitConverter.SingleToUInt32Bits(k.DotBF16(ReadOnlySpan bf16, ReadOnlySpan x)))
+    for neox in [ false; true ] do
+        let v = Array.init 96 (fun _ -> float32 (rng.NextDouble() - 0.5))
+        let cos = Array.init 16 (fun _ -> float32 (rng.NextDouble()))
+        let sin = Array.init 16 (fun _ -> float32 (rng.NextDouble()))
+        let mine, theirs = Array.copy v, Array.copy v
+        k.Rope(Span mine, 3, 32, neox, ReadOnlySpan cos, ReadOnlySpan sin)
+        portable.Rope(Span theirs, 3, 32, neox, ReadOnlySpan cos, ReadOnlySpan sin)
+        sameBits theirs mine "rope"

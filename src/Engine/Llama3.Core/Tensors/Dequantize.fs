@@ -7,14 +7,8 @@ open System.Runtime.InteropServices
 module Dequantize =
     open Numerics
 
-    /// Q4_K scale/min extraction (<c>get_scale_min_k4</c>): 8 six-bit scales and mins packed in 12 bytes.
-    let inline scaleMinK4 (j: int) (scales: ReadOnlySpan<byte>) : struct (int * int) =
-        if j < 4 then
-            struct (int (scales.[j] &&& 63uy), int (scales.[j + 4] &&& 63uy))
-        else
-            let d = int (scales.[j + 4] &&& 0xFuy) ||| (int (scales.[j - 4] >>> 6) <<< 4)
-            let m = int (scales.[j + 4] >>> 4) ||| (int (scales.[j] >>> 6) <<< 4)
-            struct (d, m)
+    /// Q4_K scale/min extraction (<c>get_scale_min_k4</c>, Llama3.Simd's Q4KScales.scaleMin).
+    let inline scaleMinK4 (j: int) (scales: ReadOnlySpan<byte>) : struct (int * int) = Llama3.Simd.Q4KScales.scaleMin j scales
 
     let blockQ8_0 (src: ReadOnlySpan<byte>) (dst: Span<float32>) =
         let d = readHalf src 0

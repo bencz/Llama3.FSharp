@@ -4,19 +4,20 @@ open System
 open System.Collections.Concurrent
 open System.Diagnostics
 open Llama3.Core
+open Llama3.Simd
 
 /// Routes every operation to the implementation selected for it on this machine.
 [<Sealed>]
-type TunedKernels(f32: ICpuKernels, q8_0: ICpuKernels, q4_K: ICpuKernels, q6_K: ICpuKernels) =
-    let name (k: ICpuKernels) = sprintf "%A" k.Isa
+type TunedKernels(f32: IWeightKernels, q8_0: IWeightKernels, q4_K: IWeightKernels, q6_K: IWeightKernels) =
+    let name (k: IWeightKernels) = sprintf "%A" k.Isa
 
-    interface ICpuKernels with
+    interface IWeightKernels with
         /// A tuned set mixes ISAs; this reports the one serving the Q4_K path (the most common format).
         member _.Isa = q4_K.Isa
         member _.Description =
             $"autotuned (F32=%s{name f32}, Q8_0=%s{name q8_0}, Q4_K=%s{name q4_K}, Q6_K=%s{name q6_K}; %s{CpuFeatures.describe ()})"
-        member _.DotF32(a, b) = f32.DotF32(a, b)
-        member _.Axpy(alpha, x, y) = f32.Axpy(alpha, x, y)
+        /// The float kernels of the family that won the F32 dot.
+        member _.Vector = f32.Vector
         member _.DotQ8_0(row, blocks, xq) = q8_0.DotQ8_0(row, blocks, xq)
         member _.DotQ4_K(row, superBlocks, xq) = q4_K.DotQ4_K(row, superBlocks, xq)
         member _.DotQ6_K(row, superBlocks, xq) = q6_K.DotQ6_K(row, superBlocks, xq)
@@ -81,7 +82,7 @@ module Autotune =
     [<Sealed>]
     type private Sweep(data: byte[], rows: int, rowBytes: int, dtype: GgmlType, x: float32[], xq: QuantizedActivations) =
         let sinks = Array.zeroCreate<float32> (Numerics.divUp rows RowsPerChunk)
-        member val Kernels = Unchecked.defaultof<ICpuKernels> with get, set
+        member val Kernels = Unchecked.defaultof<IWeightKernels> with get, set
         member _.Chunks = sinks.Length
         member _.Sink = Array.sum sinks
         interface IChunkJob with
@@ -96,11 +97,11 @@ module Autotune =
                           | GgmlType.Q8_0 -> k.DotQ8_0(row, Columns / 32, xq)
                           | GgmlType.Q4_K -> k.DotQ4_K(row, Columns / 256, xq)
                           | GgmlType.Q6_K -> k.DotQ6_K(row, Columns / 256, xq)
-                          | _ -> k.DotF32(Runtime.InteropServices.MemoryMarshal.Cast<byte, float32> row, ReadOnlySpan x)
+                          | _ -> k.Vector.DotF32(Runtime.InteropServices.MemoryMarshal.Cast<byte, float32> row, ReadOnlySpan x)
                 sinks.[chunk] <- s
 
-    let private tune (threads: int) : ICpuKernels =
-        let all = CpuKernels.available ()
+    let private tune (threads: int) : IWeightKernels =
+        let all = SimdKernels.availableWeights ()
         // The portable path is only a contender when no vector ISA exists.
         let candidates =
             match all |> List.filter (fun k -> k.Isa <> Portable) with
@@ -117,7 +118,7 @@ module Autotune =
             let select (dtype: GgmlType) =
                 let data, rows, rowBytes = synthetic dtype
                 let sweep = Sweep(data, rows, rowBytes, dtype, x, xq)
-                let cost (k: ICpuKernels) =
+                let cost (k: IWeightKernels) =
                     sweep.Kernels <- k
                     pool.Run(sweep, sweep.Chunks) // warm-up: pages, caches, JIT
                     let mutable best = Int64.MaxValue
@@ -132,9 +133,9 @@ module Autotune =
                 |> List.filter (fun (_, t) -> t <= fastest * Margin)
                 |> List.minBy (fun (k, _) -> preference k.Isa)
                 |> fst
-            TunedKernels(select GgmlType.F32, select GgmlType.Q8_0, select GgmlType.Q4_K, select GgmlType.Q6_K) :> ICpuKernels
+            TunedKernels(select GgmlType.F32, select GgmlType.Q8_0, select GgmlType.Q4_K, select GgmlType.Q6_K) :> IWeightKernels
 
-    let private cache = ConcurrentDictionary<int, Lazy<ICpuKernels>>()
+    let private cache = ConcurrentDictionary<int, Lazy<IWeightKernels>>()
 
     /// Kernels tuned for <paramref name="threads"/> workers (measured once per process and count).
-    let best (threads: int) : ICpuKernels = cache.GetOrAdd(threads, fun t -> lazy (tune t)).Value
+    let best (threads: int) : IWeightKernels = cache.GetOrAdd(threads, fun t -> lazy (tune t)).Value

@@ -182,12 +182,13 @@ PLAN, REVIEW REPORT OR RECORD OF USER/AGENT DECISIONS.**
   a concurrency level. Derive from the machine (topology, measured free memory, device
   capabilities) or make it configurable; the code must scale from this workstation to 256-core and
   multi-GPU hosts.
-- **Portable CPU code.** Kernels are dispatched by instruction set (`Isa/Contracts`,
-  `Isa/Portable`, `Isa/X86`, `Isa/Arm`); every ISA path keeps the portable `Vector<T>` fallback and
-  is validated on ARM64 with `tools/test-arm64.sh`.
+- **Portable CPU code.** Everything written per instruction set lives in `Llama3.Simd`
+  (`Isa`, `Lanes`, `Contracts`, `Portable`, `X86`, `Arm`, `Dispatch`); each family inherits the portable
+  `Vector<T>` implementation and overrides what its instructions do better, and every path is
+  validated on ARM64 with `tools/test-arm64.sh`.
 - **No F# nullable reference types** (`| null` annotations). Use options and value options; handle
   null only at interop boundaries.
-- **Organization by responsibility.** `src/Engine` (Core, Kv, Runtime, Storage),
+- **Organization by responsibility.** `src/Engine` (Core, Kv, Runtime, Simd, Storage),
   `src/Backends` (CPU, CUDA), `src/Hosts` (CLI), `src/Mind` (Mind, on `colmeia` only), each
   project split into responsibility folders, mirrored as solution folders in
   `Llama3.FSharp.slnx`. Before adding a file, decide which domain and folder it belongs to.

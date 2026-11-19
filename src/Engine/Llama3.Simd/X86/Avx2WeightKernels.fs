@@ -1,4 +1,4 @@
-namespace Llama3.Backend.Cpu
+namespace Llama3.Simd
 
 open System
 open System.Buffers.Binary
@@ -6,7 +6,6 @@ open System.Runtime.CompilerServices
 open System.Runtime.InteropServices
 open System.Runtime.Intrinsics
 open System.Runtime.Intrinsics.X86
-open Llama3.Core
 
 /// x86-64 AVX2 + FMA kernels. Integer dot products follow llama.cpp's scheme:
 ///   VPMADDUBSW (u8 x s8 -> s16 pairs) -> VPMADDWD (* 1 or * scale -> s32) -> CVTDQ2PS -> VFMADD.
@@ -14,7 +13,7 @@ open Llama3.Core
 /// with the pre-scaled activation sums of <see cref="QuantizedActivations"/>.
 /// Only instantiate when <c>CpuFeatures.isSupported X86Avx2</c>.
 [<Sealed>]
-type Avx2Kernels() =
+type Avx2WeightKernels(vector: VectorKernels) =
     static let ones16 = Vector256.Create(1s)
     static let mask0F = Vector256.Create(0x0Fuy)
     static let mask30 = Vector256.Create(0x30uy)
@@ -29,7 +28,7 @@ type Avx2Kernels() =
     static let loadF (data: float32[]) (offset: int) = Vector256.LoadUnsafe(&data.[offset])
 
     [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
-    static let half (row: ReadOnlySpan<byte>) (o: int) = Numerics.halfToSingle (uint16 row.[o] ||| (uint16 row.[o + 1] <<< 8))
+    static let half (row: ReadOnlySpan<byte>) (o: int) = HalfLanes.scalar (uint16 row.[o] ||| (uint16 row.[o + 1] <<< 8))
 
     /// 32 six-bit values * 32 activation quants, weighted by two int8 scales (one per 16 lanes).
     [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
@@ -37,44 +36,6 @@ type Avx2Kernels() =
         let scaleVec = Vector256.Create(Vector128.Create sa, Vector128.Create sb)
         let p32 = Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(q, xv), scaleVec)
         Fma.MultiplyAdd(Avx.ConvertToVector256Single p32, Vector256.Create factor, acc)
-
-    static member Dot(a: ReadOnlySpan<float32>, b: ReadOnlySpan<float32>) : float32 =
-        let n = a.Length
-        let mutable i = 0
-        let mutable result = 0.0f
-        if Avx512F.IsSupported && n >= 64 then
-            let mutable acc0 = Vector512<float32>.Zero
-            let mutable acc1 = Vector512<float32>.Zero
-            let mutable acc2 = Vector512<float32>.Zero
-            let mutable acc3 = Vector512<float32>.Zero
-            while i + 64 <= n do
-                acc0 <- Avx512F.FusedMultiplyAdd(Vector512.Create<float32>(a.Slice(i, 16)), Vector512.Create<float32>(b.Slice(i, 16)), acc0)
-                acc1 <- Avx512F.FusedMultiplyAdd(Vector512.Create<float32>(a.Slice(i + 16, 16)), Vector512.Create<float32>(b.Slice(i + 16, 16)), acc1)
-                acc2 <- Avx512F.FusedMultiplyAdd(Vector512.Create<float32>(a.Slice(i + 32, 16)), Vector512.Create<float32>(b.Slice(i + 32, 16)), acc2)
-                acc3 <- Avx512F.FusedMultiplyAdd(Vector512.Create<float32>(a.Slice(i + 48, 16)), Vector512.Create<float32>(b.Slice(i + 48, 16)), acc3)
-                i <- i + 64
-            result <- Vector512.Sum((acc0 + acc1) + (acc2 + acc3))
-        else if n >= 32 then
-            let mutable acc0 = Vector256<float32>.Zero
-            let mutable acc1 = Vector256<float32>.Zero
-            let mutable acc2 = Vector256<float32>.Zero
-            let mutable acc3 = Vector256<float32>.Zero
-            while i + 32 <= n do
-                acc0 <- Fma.MultiplyAdd(Vector256.Create<float32>(a.Slice(i, 8)), Vector256.Create<float32>(b.Slice(i, 8)), acc0)
-                acc1 <- Fma.MultiplyAdd(Vector256.Create<float32>(a.Slice(i + 8, 8)), Vector256.Create<float32>(b.Slice(i + 8, 8)), acc1)
-                acc2 <- Fma.MultiplyAdd(Vector256.Create<float32>(a.Slice(i + 16, 8)), Vector256.Create<float32>(b.Slice(i + 16, 8)), acc2)
-                acc3 <- Fma.MultiplyAdd(Vector256.Create<float32>(a.Slice(i + 24, 8)), Vector256.Create<float32>(b.Slice(i + 24, 8)), acc3)
-                i <- i + 32
-            result <- Vector256.Sum((acc0 + acc1) + (acc2 + acc3))
-        let mutable acc = Vector256<float32>.Zero
-        while i + 8 <= n do
-            acc <- Fma.MultiplyAdd(Vector256.Create<float32>(a.Slice(i, 8)), Vector256.Create<float32>(b.Slice(i, 8)), acc)
-            i <- i + 8
-        result <- result + Vector256.Sum acc
-        while i < n do
-            result <- result + a.[i] * b.[i]
-            i <- i + 1
-        result
 
     /// Q8_0 against up to four activation rows: each block's weights are loaded (and |w| taken)
     /// once, then every row runs exactly the operations a single row runs.
@@ -249,17 +210,17 @@ type Avx2Kernels() =
 
     static member Q8_0(row: ReadOnlySpan<byte>, blocks: int, xq: QuantizedActivations) =
         KernelGuards.check row blocks 34 32 xq
-        let struct (r, _, _, _) = Avx2Kernels.Q8Core(row, blocks, xq, xq, xq, xq, 1)
+        let struct (r, _, _, _) = Avx2WeightKernels.Q8Core(row, blocks, xq, xq, xq, xq, 1)
         r
 
     static member Q4_K(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations) =
         KernelGuards.check row superBlocks 144 256 xq
-        let struct (r, _, _, _) = Avx2Kernels.Q4Core(row, superBlocks, xq, xq, xq, xq, 1)
+        let struct (r, _, _, _) = Avx2WeightKernels.Q4Core(row, superBlocks, xq, xq, xq, xq, 1)
         r
 
     static member Q6_K(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations) =
         KernelGuards.check row superBlocks 210 256 xq
-        let struct (r, _, _, _) = Avx2Kernels.Q6Core(row, superBlocks, xq, xq, xq, xq, 1)
+        let struct (r, _, _, _) = Avx2WeightKernels.Q6Core(row, superBlocks, xq, xq, xq, xq, 1)
         r
 
     static member Q8_0Rows(row: ReadOnlySpan<byte>, blocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
@@ -268,10 +229,10 @@ type Avx2Kernels() =
         // per-row branch remains in the hot loop.
         let struct (r0, r1, r2, r3) =
             match count with
-            | 4 -> Avx2Kernels.Q8Core(row, blocks, x0, x1, x2, x3, 4)
-            | 3 -> Avx2Kernels.Q8Core(row, blocks, x0, x1, x2, x3, 3)
-            | 2 -> Avx2Kernels.Q8Core(row, blocks, x0, x1, x2, x3, 2)
-            | _ -> Avx2Kernels.Q8Core(row, blocks, x0, x1, x2, x3, 1)
+            | 4 -> Avx2WeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 4)
+            | 3 -> Avx2WeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 3)
+            | 2 -> Avx2WeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 2)
+            | _ -> Avx2WeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 1)
         KernelGuards.store results count r0 r1 r2 r3
 
     static member Q4_KRows(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
@@ -280,10 +241,10 @@ type Avx2Kernels() =
         // per-row branch remains in the hot loop.
         let struct (r0, r1, r2, r3) =
             match count with
-            | 4 -> Avx2Kernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 4)
-            | 3 -> Avx2Kernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 3)
-            | 2 -> Avx2Kernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 2)
-            | _ -> Avx2Kernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 1)
+            | 4 -> Avx2WeightKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 4)
+            | 3 -> Avx2WeightKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 3)
+            | 2 -> Avx2WeightKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 2)
+            | _ -> Avx2WeightKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 1)
         KernelGuards.store results count r0 r1 r2 r3
 
     static member Q6_KRows(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
@@ -292,20 +253,19 @@ type Avx2Kernels() =
         // per-row branch remains in the hot loop.
         let struct (r0, r1, r2, r3) =
             match count with
-            | 4 -> Avx2Kernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 4)
-            | 3 -> Avx2Kernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 3)
-            | 2 -> Avx2Kernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 2)
-            | _ -> Avx2Kernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 1)
+            | 4 -> Avx2WeightKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 4)
+            | 3 -> Avx2WeightKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 3)
+            | 2 -> Avx2WeightKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 2)
+            | _ -> Avx2WeightKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 1)
         KernelGuards.store results count r0 r1 r2 r3
 
-    interface ICpuKernels with
+    interface IWeightKernels with
         member _.Isa = X86Avx2
         member _.Description = $"x86-64 %s{CpuFeatures.describe ()}"
-        member _.DotF32(a, b) = Avx2Kernels.Dot(a, b)
-        member _.Axpy(alpha, x, y) = PortableKernels.AxpyImpl(alpha, x, y)
-        member _.DotQ8_0(row, blocks, xq) = Avx2Kernels.Q8_0(row, blocks, xq)
-        member _.DotQ4_K(row, superBlocks, xq) = Avx2Kernels.Q4_K(row, superBlocks, xq)
-        member _.DotQ6_K(row, superBlocks, xq) = Avx2Kernels.Q6_K(row, superBlocks, xq)
-        member _.DotQ8_0Rows(row, blocks, xq, first, count, results) = Avx2Kernels.Q8_0Rows(row, blocks, xq, first, count, results)
-        member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = Avx2Kernels.Q4_KRows(row, superBlocks, xq, first, count, results)
-        member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = Avx2Kernels.Q6_KRows(row, superBlocks, xq, first, count, results)
+        member _.Vector = vector
+        member _.DotQ8_0(row, blocks, xq) = Avx2WeightKernels.Q8_0(row, blocks, xq)
+        member _.DotQ4_K(row, superBlocks, xq) = Avx2WeightKernels.Q4_K(row, superBlocks, xq)
+        member _.DotQ6_K(row, superBlocks, xq) = Avx2WeightKernels.Q6_K(row, superBlocks, xq)
+        member _.DotQ8_0Rows(row, blocks, xq, first, count, results) = Avx2WeightKernels.Q8_0Rows(row, blocks, xq, first, count, results)
+        member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = Avx2WeightKernels.Q4_KRows(row, superBlocks, xq, first, count, results)
+        member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = Avx2WeightKernels.Q6_KRows(row, superBlocks, xq, first, count, results)

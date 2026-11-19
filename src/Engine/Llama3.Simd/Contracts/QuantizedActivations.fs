@@ -1,4 +1,4 @@
-namespace Llama3.Backend.Cpu
+namespace Llama3.Simd
 
 open System
 open System.Numerics

@@ -1,6 +1,7 @@
 namespace Llama3
 
 open Llama3.Backend.Cpu
+open Llama3.Simd
 
 /// Where inference runs.
 type ExecutionMode =

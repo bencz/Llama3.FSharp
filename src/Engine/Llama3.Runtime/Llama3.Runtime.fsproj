@@ -12,7 +12,9 @@
     <Compile Include="Execution/ExecutionEngine.fs" />
     <Compile Include="Sessions/KvSession.fs" />
     <Compile Include="Generation/Generation.fs" />
+    <Compile Include="Embedding/Embedder.fs" />
     <Compile Include="Llama3.fs" />
+    <Compile Include="Embedding/EncoderEmbedder.fs" />
   </ItemGroup>
 
   <ItemGroup>

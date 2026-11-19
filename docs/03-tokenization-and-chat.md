@@ -1,7 +1,7 @@
 # Tokenization and chat protocol
 
 > Block on text to token ids and back: the tokenizer interface, byte-level BPE (GGUF models),
-> SentencePiece (llama2.c), the model's chat protocol (its own chat template, rendered by a Jinja
+> SentencePiece (llama2.c) and unigram vocabularies (GGUF encoders), the model's chat protocol (its own chat template, rendered by a Jinja
 > interpreter and probed for its control tokens), UTF-8 streaming, and text by Unicode data
 > (properties, folding, word and sentence boundaries, sentence ends in a vocabulary).
 > Code: `src/Engine/Llama3.Core/Tokenization`, `src/Engine/Llama3.Core/Protocol`,
@@ -73,6 +73,48 @@ first id. It gets those ids in O(n log n) instead of the reference's O(n^2) resc
   candidate whose symbols changed or went away since it was queued is skipped when it surfaces;
 - working memory rented from the shared pools for each call and returned, so a long text holds
   nothing afterwards: in steady state encoding allocates only its result.
+
+### Unigram vocabularies (`UnigramTokenizer.fs`)
+
+`UnigramTokenizer.FromGguf gguf` reads a SentencePiece unigram vocabulary from GGUF
+(`tokenizer.ggml.model` "t5": bge-m3 and other XLM-RoBERTa and T5 conversions) and gives the ids
+llama.cpp gives for plain text (no special-token parsing). Pieces, scores (`tokenizer.ggml.scores`)
+and kinds (`token_type`) come from the file; the unknown token (`unknown_token_id`) is required,
+BOS and EOS are optional, and every id must be in the vocabulary. `add_space_prefix` and
+`remove_extra_whitespaces` default to false, as llama.cpp reads them. A vocabulary without normal
+pieces is refused. A piece text present twice means its last id, as llama.cpp's trie keeps it.
+
+Encoding (`EncodeIds`) has three steps, as llama.cpp's:
+
+1. The text's UTF-8 bytes are split at the user-defined pieces: the longest pieces first (equal
+   lengths by id), each at its leftmost occurrences in the text not yet split off, by a vectorized
+   search per piece (O(user-defined pieces x bytes)). A found piece is its own token.
+2. Each fragment left is normalized on its own (`Normalize` normalizes a text as one fragment),
+   walking its bytes:
+   - a prefix of a user-defined piece (as far as their byte trie goes, a whole piece or not) is
+     kept as it is;
+   - otherwise the longest key of the precompiled character map (`precompiled_charsmap`: a u32
+     size, the XOR-compressed compact double array of the keys, then the NUL-terminated
+     replacements; the last one may end at the end of the data, and at least one byte of
+     strings is required) is replaced by its string, which is not normalized again; a lookup
+     outside the array or a replacement outside the strings raises `InvalidDataException`;
+   - otherwise one UTF-8 sequence is copied, its length read from the lead byte's high nibble
+     (llama.cpp's table, packed in one 64-bit constant); a byte that starts none (left by a key
+     that was part of a sequence) becomes U+FFFD;
+   - spaces become U+2581: with `remove_extra_whitespaces`, spaces are dropped and each word
+     starts with one U+2581; without it, every space is a U+2581 and `add_space_prefix` puts one
+     U+2581 before the fragment's first word.
+3. A Viterbi pass over the normalized fragment, one UTF-8 sequence at a time: from each position,
+   every normal, user-defined or unused piece found in a byte trie (CSR children with binary
+   search, a direct 256-entry root) extends the best score of the position it ends at (sums in
+   double precision; a user-defined piece scores 0); a code point no piece equals as a whole gets
+   the unknown token, scored as the lowest normal score minus 10 (computed in single precision,
+   as llama.cpp computes it). The path is read back from the end and unknown tokens in a row
+   become one.
+
+Decoding gives a normal piece's text with U+2581 as a space, a user-defined piece's text as it is
+(llama.cpp's `token_to_piece`), and nothing for other kinds; `TryGetSpecial` finds control and
+user-defined pieces by text (the last of two equal texts).
 
 ## 4. Chat protocol (`Protocol/`)
 

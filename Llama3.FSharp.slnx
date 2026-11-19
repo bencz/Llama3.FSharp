@@ -4,6 +4,7 @@
     <Project Path="src/Engine/Llama3.Core/Llama3.Core.fsproj" />
     <Project Path="src/Engine/Llama3.Kv/Llama3.Kv.fsproj" />
     <Project Path="src/Engine/Llama3.Runtime/Llama3.Runtime.fsproj" />
+    <Project Path="src/Engine/Llama3.Simd/Llama3.Simd.fsproj" />
     <Project Path="src/Engine/Llama3.Storage/Llama3.Storage.fsproj" />
   </Folder>
   <Folder Name="/src/Mind/">
@@ -27,6 +28,7 @@
   <Folder Name="/tools/">
     <File Path="tools/test-arm64.sh" />
     <File Path="tools/reference/qwen3_reference.py" />
+    <File Path="tools/reference/bert_reference.py" />
   </Folder>
   <Folder Name="/Solution Items/">
     <File Path="Directory.Build.props" />

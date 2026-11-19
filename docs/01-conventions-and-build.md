@@ -62,8 +62,9 @@ documented, tested and its gains measured. The specific rules:
 - Solution folders mirror the directories: `src/Engine`, `src/Backends`, `src/Hosts`, `tests`,
   `tools`, `docs`; `Solution Items` holds the build files, `README.md` and `AGENTS.md`.
 - Each project is split by responsibility (for example `Numerics`, `Storage`, `Tensors`,
-  `Formats`, `Tokenization`, `Loading`, `Inference` in Core; `Platform`, `Isa/Contracts`,
-  `Isa/Portable`, `Isa/X86`, `Isa/Arm`, `Kernels` in the CPU backend; `Kernels`, `Memory` in CUDA;
+  `Formats`, `Tokenization`, `Loading`, `Inference` in Core; `Isa`, `Lanes`, `Contracts`,
+  `Portable`, `X86`, `Arm`, `Dispatch` in Simd; `Platform`, `Kernels` in the CPU backend;
+  `Kernels`, `Memory` in CUDA;
   `Configuration`, `Devices`, `Planning`, `Execution`, `Generation` in Runtime).
 - F# compile order follows dependencies; a new file is placed in the folder of its domain and in
   the matching position of the `.fsproj`.

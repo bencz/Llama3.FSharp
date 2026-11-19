@@ -1,61 +1,17 @@
-namespace Llama3.Backend.Cpu
+namespace Llama3.Simd
 
 open System
 open System.Buffers.Binary
 open System.Numerics
 open System.Runtime.CompilerServices
 open System.Runtime.InteropServices
-open Llama3.Core
 
-/// Architecture-neutral kernels: Vector&lt;T&gt; (sized by the JIT to the machine: 128-bit on
-/// NEON/SSE, 256-bit on AVX2, 512-bit with AVX-512) for float math and exact scalar integer math
-/// for quantized rows. Also serves as the oracle the ISA-specific kernels are tested against.
+/// Architecture-neutral weight kernels: exact scalar integer math for quantized rows. Also the
+/// oracle the ISA-specific weight kernels are tested against.
 [<Sealed>]
-type PortableKernels() =
+type PortableWeightKernels(vector: VectorKernels) =
 
-    static member Dot(a: ReadOnlySpan<float32>, b: ReadOnlySpan<float32>) : float32 =
-        let n = a.Length
-        let w = Vector<float32>.Count
-        let mutable i = 0
-        let mutable result = 0.0f
-        if Vector.IsHardwareAccelerated && n >= 4 * w then
-            let mutable acc0 = Vector<float32>.Zero
-            let mutable acc1 = Vector<float32>.Zero
-            let mutable acc2 = Vector<float32>.Zero
-            let mutable acc3 = Vector<float32>.Zero
-            while i + 4 * w <= n do
-                acc0 <- Vector.FusedMultiplyAdd(Vector<float32>(a.Slice(i, w)), Vector<float32>(b.Slice(i, w)), acc0)
-                acc1 <- Vector.FusedMultiplyAdd(Vector<float32>(a.Slice(i + w, w)), Vector<float32>(b.Slice(i + w, w)), acc1)
-                acc2 <- Vector.FusedMultiplyAdd(Vector<float32>(a.Slice(i + 2 * w, w)), Vector<float32>(b.Slice(i + 2 * w, w)), acc2)
-                acc3 <- Vector.FusedMultiplyAdd(Vector<float32>(a.Slice(i + 3 * w, w)), Vector<float32>(b.Slice(i + 3 * w, w)), acc3)
-                i <- i + 4 * w
-            result <- Vector.Sum((acc0 + acc1) + (acc2 + acc3))
-        if Vector.IsHardwareAccelerated then
-            let mutable acc = Vector<float32>.Zero
-            while i + w <= n do
-                acc <- Vector.FusedMultiplyAdd(Vector<float32>(a.Slice(i, w)), Vector<float32>(b.Slice(i, w)), acc)
-                i <- i + w
-            result <- result + Vector.Sum acc
-        while i < n do
-            result <- result + a.[i] * b.[i]
-            i <- i + 1
-        result
-
-    static member AxpyImpl(alpha: float32, x: ReadOnlySpan<float32>, y: Span<float32>) =
-        let n = x.Length
-        let w = Vector<float32>.Count
-        let mutable i = 0
-        if Vector.IsHardwareAccelerated then
-            let va = Vector<float32>(alpha)
-            while i + w <= n do
-                let target = y.Slice(i, w)
-                Vector.FusedMultiplyAdd(va, Vector<float32>(x.Slice(i, w)), Vector<float32>(Span<float32>.op_Implicit target)).CopyTo(target)
-                i <- i + w
-        while i < n do
-            y.[i] <- y.[i] + alpha * x.[i]
-            i <- i + 1
-
-    static member Half(row: ReadOnlySpan<byte>, o: int) = Numerics.halfToSingle (uint16 row.[o] ||| (uint16 row.[o + 1] <<< 8))
+    static member Half(row: ReadOnlySpan<byte>, o: int) = HalfLanes.scalar (uint16 row.[o] ||| (uint16 row.[o + 1] <<< 8))
 
     /// Q8_0 against up to four activation rows (exact integer sums; each weight byte is read once).
     static member inline private Q8Core
@@ -88,7 +44,7 @@ type PortableKernels() =
                     i2 <- i2 + w * int xq2.[b * 32 + i]
                 if count > 3 then
                     i3 <- i3 + w * int xq3.[b * 32 + i]
-            let dw = PortableKernels.Half(row, o)
+            let dw = PortableWeightKernels.Half(row, o)
             a0 <- a0 + float32 i0 * dw * xd0.[b]
             if count > 1 then
                 a1 <- a1 + float32 i1 * dw * xd1.[b]
@@ -120,12 +76,12 @@ type PortableKernels() =
         let mutable a3 = 0.0f
         for sb in 0 .. superBlocks - 1 do
             let o = sb * 144
-            let d = PortableKernels.Half(row, o)
-            let dmin = PortableKernels.Half(row, o + 2)
+            let d = PortableWeightKernels.Half(row, o)
+            let dmin = PortableWeightKernels.Half(row, o + 2)
             let scales = row.Slice(o + 4, 12)
             for p in 0 .. 3 do
-                let struct (sc0, m0) = Dequantize.scaleMinK4 (2 * p) scales
-                let struct (sc1, m1) = Dequantize.scaleMinK4 (2 * p + 1) scales
+                let struct (sc0, m0) = Q4KScales.scaleMin (2 * p) scales
+                let struct (sc1, m1) = Q4KScales.scaleMin (2 * p + 1) scales
                 let e = sb * 256 + p * 64
                 let blk = e / 32
                 let mutable l0 = 0
@@ -194,7 +150,7 @@ type PortableKernels() =
         let mutable a3 = 0.0f
         for sb in 0 .. superBlocks - 1 do
             let o = sb * 210
-            let d = PortableKernels.Half(row, o + 208)
+            let d = PortableWeightKernels.Half(row, o + 208)
             for n in 0 .. 1 do
                 let qlOff = o + n * 64
                 let qhOff = o + 128 + n * 32
@@ -241,17 +197,17 @@ type PortableKernels() =
 
     static member Q8_0(row: ReadOnlySpan<byte>, blocks: int, xq: QuantizedActivations) =
         KernelGuards.check row blocks 34 32 xq
-        let struct (r, _, _, _) = PortableKernels.Q8Core(row, blocks, xq, xq, xq, xq, 1)
+        let struct (r, _, _, _) = PortableWeightKernels.Q8Core(row, blocks, xq, xq, xq, xq, 1)
         r
 
     static member Q4_K(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations) =
         KernelGuards.check row superBlocks 144 256 xq
-        let struct (r, _, _, _) = PortableKernels.Q4Core(row, superBlocks, xq, xq, xq, xq, 1)
+        let struct (r, _, _, _) = PortableWeightKernels.Q4Core(row, superBlocks, xq, xq, xq, xq, 1)
         r
 
     static member Q6_K(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations) =
         KernelGuards.check row superBlocks 210 256 xq
-        let struct (r, _, _, _) = PortableKernels.Q6Core(row, superBlocks, xq, xq, xq, xq, 1)
+        let struct (r, _, _, _) = PortableWeightKernels.Q6Core(row, superBlocks, xq, xq, xq, xq, 1)
         r
 
     static member Q8_0Rows(row: ReadOnlySpan<byte>, blocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
@@ -260,10 +216,10 @@ type PortableKernels() =
         // per-row branch remains in the hot loop.
         let struct (r0, r1, r2, r3) =
             match count with
-            | 4 -> PortableKernels.Q8Core(row, blocks, x0, x1, x2, x3, 4)
-            | 3 -> PortableKernels.Q8Core(row, blocks, x0, x1, x2, x3, 3)
-            | 2 -> PortableKernels.Q8Core(row, blocks, x0, x1, x2, x3, 2)
-            | _ -> PortableKernels.Q8Core(row, blocks, x0, x1, x2, x3, 1)
+            | 4 -> PortableWeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 4)
+            | 3 -> PortableWeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 3)
+            | 2 -> PortableWeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 2)
+            | _ -> PortableWeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 1)
         KernelGuards.store results count r0 r1 r2 r3
 
     static member Q4_KRows(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
@@ -272,10 +228,10 @@ type PortableKernels() =
         // per-row branch remains in the hot loop.
         let struct (r0, r1, r2, r3) =
             match count with
-            | 4 -> PortableKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 4)
-            | 3 -> PortableKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 3)
-            | 2 -> PortableKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 2)
-            | _ -> PortableKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 1)
+            | 4 -> PortableWeightKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 4)
+            | 3 -> PortableWeightKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 3)
+            | 2 -> PortableWeightKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 2)
+            | _ -> PortableWeightKernels.Q4Core(row, superBlocks, x0, x1, x2, x3, 1)
         KernelGuards.store results count r0 r1 r2 r3
 
     static member Q6_KRows(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
@@ -284,20 +240,19 @@ type PortableKernels() =
         // per-row branch remains in the hot loop.
         let struct (r0, r1, r2, r3) =
             match count with
-            | 4 -> PortableKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 4)
-            | 3 -> PortableKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 3)
-            | 2 -> PortableKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 2)
-            | _ -> PortableKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 1)
+            | 4 -> PortableWeightKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 4)
+            | 3 -> PortableWeightKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 3)
+            | 2 -> PortableWeightKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 2)
+            | _ -> PortableWeightKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 1)
         KernelGuards.store results count r0 r1 r2 r3
 
-    interface ICpuKernels with
+    interface IWeightKernels with
         member _.Isa = Portable
         member _.Description = $"portable (Vector<T> %d{Vector<byte>.Count * 8}-bit + scalar int8)"
-        member _.DotF32(a, b) = PortableKernels.Dot(a, b)
-        member _.Axpy(alpha, x, y) = PortableKernels.AxpyImpl(alpha, x, y)
-        member _.DotQ8_0(row, blocks, xq) = PortableKernels.Q8_0(row, blocks, xq)
-        member _.DotQ4_K(row, superBlocks, xq) = PortableKernels.Q4_K(row, superBlocks, xq)
-        member _.DotQ6_K(row, superBlocks, xq) = PortableKernels.Q6_K(row, superBlocks, xq)
-        member _.DotQ8_0Rows(row, blocks, xq, first, count, results) = PortableKernels.Q8_0Rows(row, blocks, xq, first, count, results)
-        member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = PortableKernels.Q4_KRows(row, superBlocks, xq, first, count, results)
-        member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = PortableKernels.Q6_KRows(row, superBlocks, xq, first, count, results)
+        member _.Vector = vector
+        member _.DotQ8_0(row, blocks, xq) = PortableWeightKernels.Q8_0(row, blocks, xq)
+        member _.DotQ4_K(row, superBlocks, xq) = PortableWeightKernels.Q4_K(row, superBlocks, xq)
+        member _.DotQ6_K(row, superBlocks, xq) = PortableWeightKernels.Q6_K(row, superBlocks, xq)
+        member _.DotQ8_0Rows(row, blocks, xq, first, count, results) = PortableWeightKernels.Q8_0Rows(row, blocks, xq, first, count, results)
+        member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = PortableWeightKernels.Q4_KRows(row, superBlocks, xq, first, count, results)
+        member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = PortableWeightKernels.Q6_KRows(row, superBlocks, xq, first, count, results)

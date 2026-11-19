@@ -33,7 +33,8 @@ Llama3.CLI (+ Llama3.Mind) -> Llama3.Runtime ----------> Llama3.Backend.CPU  --+
                                                                                          transformer,
 Llama3.Kv (paged KV bookkeeping, depends on nothing)                                     device abstraction)
 Llama3.Storage (journal, directory claims, atomic files; depends on nothing)
-Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage, Llama3.Core
+Llama3.Simd (instruction-set layer; depends on nothing) <-- Llama3.Core (so every project), Llama3.Backend.CPU, Llama3.Mind
+Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage, Llama3.Simd, Llama3.Core
 ```
 
 - `Llama3.Core` knows no device: it defines `IComputeBackend` and runs the transformer as a
@@ -47,6 +48,10 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
   table of the paged pools).
 - `Llama3.Storage` keeps durable state: the crash-safe append-only journal, directory claims and
   atomic file replacement.
+- `Llama3.Simd` is the instruction-set layer: the ISA families and their detection, the span
+  kernels every project uses (float dots, activations, normalizations, decoders and dots of stored
+  vectors, sign bits) and the integer kernels of the ggml weight formats with quantized
+  activations, each family in its folder. It depends on nothing.
 - `Llama3.Mind` is a conversation's mind: names and layout under the root, the claim, the journal
   of episodes dated when they were said (NodaTime), decisions and what each turn showed, the
   episode table and recall, the cache of model fingerprints, the views derived per model from the
@@ -56,16 +61,17 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 
 | Path | Content | Doc |
 |---|---|---|
-| `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, GGUF, fingerprints, tokenizers, text by Unicode data, Jinja interpreter and chat protocol, loading, sampler, device abstraction, transformer | 02, 03, 04, 08 |
+| `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, encoder model, GGUF, fingerprints, tokenizers (BPE, SentencePiece, unigram), text by Unicode data, Jinja interpreter and chat protocol, loading (decoders, encoders), sampler, device abstraction, transformer | 02, 03, 04, 08 |
 | `src/Engine/Llama3.Kv` | block pool, chained hashing, sequences, sessions, recurrent state slots | 09 |
-| `src/Engine/Llama3.Runtime` | options, device manager, memory estimate and scheduler, execution engine, generation, public facade | 07, 08 |
+| `src/Engine/Llama3.Runtime` | options, device manager, memory estimate and scheduler, execution engine, generation, public facade, embedders (`IEmbedder`, `EncoderEmbedder`) | 07, 08 |
+| `src/Engine/Llama3.Simd` | ISA families and detection, lanes, span kernels and weight-format kernels per family (portable, x86, ARM), dispatch | 05 |
 | `src/Engine/Llama3.Storage` | journal (segments, records, commit file, group commit, recovery), directory claims, atomic file replacement | 12 |
 | `src/Mind/Llama3.Mind` | user and chat names, the mind's directory, claim and format marker, episodes, decisions and Shown records and their formats, the episode table, its snapshot and recall, model fingerprints, views, events, the conversation | 13 |
-| `src/Backends/Llama3.Backend.CPU` | CPU topology and worker pool, ISA kernels, autotune, CPU backend | 05 |
+| `src/Backends/Llama3.Backend.CPU` | CPU topology and worker pool, row dots by tensor format, autotune, CPU backend, encoder kernels | 05 |
 | `src/Backends/Llama3.Backend.CUDA` | ILGPU kernels, device layouts, uploads and streaming, CUDA backend and platform | 06 |
 | `src/Hosts/Llama3.CLI` | command line; the cost ruler (`bench conversation`) | 10 |
 | `tests/` | CpuTests, CudaTests, KvTests, NumericalParityTests, StorageTests, MindTests, Shared | 11 |
-| `tools/` | NumPy float64 reference for Qwen3, ARM64 test script, the Unicode data generator | 03, 11 |
+| `tools/` | NumPy float64 references for Qwen3 and for bidirectional encoders (bert), ARM64 test script, the Unicode data generator | 03, 11 |
 | `models/` | the llama2.c golden checkpoint and its tokenizer (GGUF models live outside the repository) | 02, 11 |
 
 ## 5. Documentation blocks
@@ -76,7 +82,7 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 | [02 Models, formats and loading](02-models-formats-and-loading.md) | GGUF, llama2.c, memory mapping, splits, validation, tensor formats |
 | [03 Tokenization and chat protocol](03-tokenization-and-chat.md) | byte-level BPE, SentencePiece, Jinja interpreter and chat protocol, UTF-8 streaming, text by Unicode data |
 | [04 Transformer and device abstraction](04-transformer-and-device-abstraction.md) | `IComputeBackend` over the rows of a step, paged KV pools, steps and stages, batched MoE, observers, profiler |
-| [05 CPU backend](05-cpu-backend.md) | ISA kernels, int8 activations, autotune, worker pool, topology |
+| [05 CPU backend](05-cpu-backend.md) | the instruction-set layer (`Llama3.Simd`: families, span and weight kernels, int8 activations), autotune, worker pool, topology, encoder kernels |
 | [06 CUDA backend](06-cuda-backend.md) | ILGPU kernels, device layouts, uploads, weight streaming |
 | [07 Runtime planning and execution](07-runtime-planning-and-execution.md) | options, devices, memory estimate, placement plans, execution engine, facade |
 | [08 Generation, sessions and sampling](08-generation-sessions-and-sampling.md) | decode loop, chat sessions, sampler, thinking channel |

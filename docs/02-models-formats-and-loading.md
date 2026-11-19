@@ -1,7 +1,8 @@
 # Models, formats and loading
 
-> Block on how a model file becomes a `LoadedModel`: file formats, memory mapping, split files,
-> validation, the host tensor representation, the model configuration and fingerprints.
+> Block on how a model file becomes a `LoadedModel` (or, for an encoder, a `LoadedEncoder`): file
+> formats, memory mapping, split files, validation, the host tensor representation, the model
+> configuration and fingerprints.
 > Code: `src/Engine/Llama3.Core/{Storage,Tensors,Model,Formats,Identity,Loading}`.
 
 ## 1. Entry point
@@ -132,6 +133,35 @@ separate `tokenizer.bin` next to the checkpoint (or the path given). Stop token:
 (`HostAttention` with optional biases and QK norms; `HostFfn` with a `Dense` or `Moe` block), the
 final norm, the classifier (`TiedEmbeddings` when it is the embedding object) and optional RoPE
 frequency factors. A MoE expert is a row range of the stacked tensor viewed as 2-D.
+
+### Encoders (`Model/EncoderModel.fs`, `Loading/EncoderLoader.fs`)
+
+`EncoderLoader.load path` reads a bidirectional encoder of GGUF architecture `bert` (BERT and
+XLM-RoBERTa conversions such as bge-m3) from its file or split files, its tensors mapped, into a
+`LoadedEncoder`: name, source files and stamps (checked again at the end, as for decoders), the
+`EncoderModel`, the tokenizer (`UnigramTokenizer`, vocabulary model `t5`, block 03), its
+fingerprint, `AddBos` and `AddEos` (`tokenizer.ggml.add_bos_token`, default false, and
+`add_eos_token`, default true, as llama.cpp reads them for unigram vocabularies, when the
+vocabulary has the token) and the mappings. `EncoderLoader.isEncoder path` tells such
+a file apart (false for a file that is not GGUF, is cut short or is damaged).
+
+| `EncoderConfig` field | GGUF key |
+|---|---|
+| `Dim`, `HiddenDim`, `NumLayers`, `NumHeads` | `bert.embedding_length`, `feed_forward_length`, `block_count`, `attention.head_count` |
+| `HeadDim` | `Dim / NumHeads` (at least one head, and it must divide) |
+| `VocabSize`, `ContextLength` | rows of `token_embd.weight` (the vocabulary must have as many tokens) and of `position_embd.weight` |
+| `NormEps` | `bert.attention.layer_norm_epsilon` (required) |
+| `Pooling` | `bert.pooling_type` (required); an encoder embeds with CLS, mean or last-token pooling |
+
+Tensors: `token_embd`, `position_embd`, the optional `token_types` (its row 0 is added), the
+LayerNorm `token_embd_norm` (weight and bias), and per layer `attn_q`, `attn_k`, `attn_v`,
+`attn_output` with biases, `attn_output_norm`, `ffn_up` and `ffn_down` with biases and
+`layer_output_norm`. Matrices go through `TensorConversion.toComputeFormat` and vectors through
+`toSingleVector`, as for decoders. Every tensor's shape is checked against the configuration
+(`ModelValidation`: the projections Dim x Dim, `ffn_up` HiddenDim x Dim, `ffn_down` Dim x
+HiddenDim, every bias and norm as long as its rows, the embedding tables Dim wide and decodable).
+A causal `bert` (`bert.attention.causal` true), another architecture, a missing key or tensor, a
+shape that disagrees and a bad configuration are refused.
 
 ## 7. Fingerprints (`Identity/Fingerprint.fs`)
 
