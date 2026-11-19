@@ -15,9 +15,10 @@ the GGUF magic goes to `loadGguf`; anything else must be a llama2.c checkpoint. 
 | `Name`, `SourcePath` | `general.name` (or the file name) and the path |
 | `Model` | the `HostModel` (config, tensors per layer, embedding, classifier, RoPE factors) |
 | `Tokenizer` | an `ITokenizer` (byte-level BPE for GGUF, SentencePiece for llama2.c) |
-| `ChatTemplate` | detected from `tokenizer.chat_template` (see [03](03-tokenization-and-chat.md)) |
+| `Protocol`, `ProtocolError` | the chat protocol from `tokenizer.chat_template` (see [03](03-tokenization-and-chat.md)), or why the template could not be used |
 | `AddBos` | prepend BOS to raw prompts |
 | `StopTokens` | sampling any of them ends generation |
+| `Sampling` | the model's recommended sampling: `general.sampling.temp`, `top_k`, `top_p`, `min_p`, `penalty_repeat`, `penalty_last_n` (-1: the whole context) over `SamplingSettings.Default` |
 | `Resources` | the file mappings that back the tensors; disposed after every consumer of the weights |
 
 `LoadOptions` controls how payloads are brought in: `UseMmap` (map the files, the default),
@@ -87,9 +88,15 @@ configuration and fails at load time instead of later on a device.
 
 ### Stop tokens, BOS
 
-Stop tokens are the EOS id, `tokenizer.ggml.eot_token_id`, and whichever of `<|im_end|>`,
-`<|endoftext|>`, `<|eot_id|>`, `<|end_of_text|>`, `<|eom_id|>` the vocabulary defines as special
-tokens. `AddBos` follows `tokenizer.ggml.add_bos_token` (default: true for `llama`).
+Stop tokens (`ModelLoader.stopTokens`, from `StopMetadata` and the chat protocol) come from
+metadata and the chat template only: the EOS id, `tokenizer.ggml.eot_token_id`,
+`tokenizer.ggml.eom_token_id`, the padding id when it is a control token, the token that closes an
+assistant turn, the tokens that structure turns (a model that opens a new turn has finished its
+own), and every control token the chat template never writes (end-of-text and other markers
+outside the conversation format; without a template, every control token). Control tokens the
+template writes that are not turn structure (tool-call or channel markers) are output, and so are
+the reasoning and tool-call delimiters. `AddBos` follows `tokenizer.ggml.add_bos_token` (default:
+true for `llama`).
 
 ## 4. llama2.c checkpoints
 

@@ -12,13 +12,32 @@ type LoadedModel =
       SourcePath: string
       Model: HostModel
       Tokenizer: ITokenizer
-      ChatTemplate: ChatTemplate option
+      /// The conversation protocol from the model's chat template (None: no template).
+      Protocol: ModelProtocol option
+      /// Why the chat template could not be used, when it is present but unusable.
+      ProtocolError: string option
       /// Prepend BOS when encoding a raw (non-chat) prompt.
       AddBos: bool
       /// Sampling any of these ends generation.
       StopTokens: Set<int>
+      /// The model's recommended sampling (general.sampling.*), or the generic default.
+      Sampling: SamplingSettings
       /// Memory mappings backing the tensors; dispose after every consumer of the weights.
       Resources: IDisposable list }
+
+/// The token ids a GGUF file declares about the end of generation.
+type StopMetadata =
+    { EndOfTurn: int option
+      EndOfMessage: int option
+      Padding: int option }
+
+    static member None = { EndOfTurn = None; EndOfMessage = None; Padding = None }
+
+    static member Of(gguf: GgufFile) =
+        let id key = gguf.TryGetInt key |> Option.map int
+        { EndOfTurn = id "tokenizer.ggml.eot_token_id"
+          EndOfMessage = id "tokenizer.ggml.eom_token_id"
+          Padding = id "tokenizer.ggml.padding_token_id" }
 
 /// How tensor payloads are brought into memory.
 type LoadOptions =
@@ -191,10 +210,12 @@ module ModelLoader =
           SourcePath = checkpointPath
           Model = model
           Tokenizer = SentencePieceTokenizer.Load(tokenizerPath, vocab)
-          ChatTemplate = None
+          Protocol = None
+          ProtocolError = None
           AddBos = true
           // llama3.cu stops when the model emits BOS (=1), which delimits stories.
           StopTokens = Set.singleton 1
+          Sampling = SamplingSettings.Default
           Resources = [] }
 
     // ------------------------------------------------------------------------------------------
@@ -286,6 +307,60 @@ module ModelLoader =
         |> Array.choose (fun name ->
             files |> Array.tryFindIndex (fun f -> (f.TryFindTensor name).IsSome)
             |> Option.map (fun i -> (files.[i].TryFindTensor name).Value, i))
+
+    /// The conversation protocol of a GGUF model: its chat template with the special-token texts
+    /// Hugging Face passes to every template (bos_token, eos_token, unk_token, pad_token). Returns
+    /// the error instead when the template is present but cannot be parsed or probed.
+    let chatProtocol (gguf: GgufFile) (tokenizer: ITokenizer) : ModelProtocol option * string option =
+        let tokens = match gguf.TryGet "tokenizer.ggml.tokens" with Some(GStringArray t) -> t | _ -> Array.empty
+        let constants =
+            [ for name, key in
+                  [ "bos_token", "tokenizer.ggml.bos_token_id"
+                    "eos_token", "tokenizer.ggml.eos_token_id"
+                    "unk_token", "tokenizer.ggml.unknown_token_id"
+                    "pad_token", "tokenizer.ggml.padding_token_id" ] do
+                  match gguf.TryGetInt key with
+                  | Some id when id >= 0L && id < int64 tokens.Length -> yield name, tokens.[int id]
+                  | _ -> () ]
+        match gguf.TryGetString "tokenizer.chat_template" with
+        | None -> None, None
+        | Some source ->
+            try Some(ModelProtocol.Create(source, tokenizer, constants)), None
+            with :? Jinja.TemplateException as ex -> None, Some ex.Message
+
+    /// Tokens that end generation, from metadata and the chat template only: EOS, the end-of-turn
+    /// and end-of-message ids, the padding id when it is a control token, the token that closes
+    /// an assistant turn, the tokens that structure turns (a model that opens a new turn has
+    /// finished its own), and every control token the chat template never writes (end-of-text
+    /// and other markers outside the conversation format). Control tokens the template writes
+    /// that are not turn structure (tool-call and channel markers) are output, and so are the
+    /// reasoning and tool-call delimiters.
+    let stopTokens (tokenizer: ITokenizer) (metadata: StopMetadata) (protocol: ModelProtocol option) : Set<int> =
+        let delimiters =
+            match protocol with
+            | Some p ->
+                [ for d in Option.toList p.Thinking @ Option.toList p.ToolCall do
+                      yield d.Open
+                      yield d.Close ]
+            | None -> []
+            |> Set.ofList
+        let inVocabulary t = t >= 0 && t < tokenizer.VocabSize
+        let isControl t = tokenizer.Kind t = TokenKind.Control
+        [ yield! Option.toList tokenizer.EosId
+          yield! Option.toList metadata.EndOfTurn
+          yield! Option.toList metadata.EndOfMessage
+          yield! metadata.Padding |> Option.filter (fun t -> inVocabulary t && isControl t) |> Option.toList
+          match protocol with
+          | Some p ->
+              yield! Option.toList p.EndOfTurn
+              yield! p.Structural
+              for t in 0 .. tokenizer.VocabSize - 1 do
+                  if isControl t && not (p.Mentioned.Contains t) then yield t
+          | None ->
+              for t in 0 .. tokenizer.VocabSize - 1 do
+                  if isControl t then yield t ]
+        |> List.filter (fun t -> t >= 0 && t < tokenizer.VocabSize && not (delimiters.Contains t))
+        |> Set.ofList
 
     /// Loads a GGUF model (single or split). With mmap every tensor is a view of its file and the
     /// kernel prefetches the files asynchronously; otherwise payloads are read with bounded
@@ -388,14 +463,20 @@ module ModelLoader =
                       Output = output
                       RopeFreqFactors = optVector "rope_freqs.weight" }
 
-            let chat = gguf.TryGetString "tokenizer.chat_template" |> Option.bind ChatTemplate.TryDetect
-            let stopTokens =
-                [ yield! Option.toList itok.EosId
-                  yield! gguf.TryGetInt "tokenizer.ggml.eot_token_id" |> Option.map int |> Option.toList
-                  for s in [ "<|im_end|>"; "<|endoftext|>"; "<|eot_id|>"; "<|end_of_text|>"; "<|eom_id|>" ] do
-                      yield! itok.TryGetSpecial s |> Option.toList ]
-                |> List.filter (fun t -> t >= 0 && t < config.VocabSize)
-                |> Set.ofList
+            let protocol, protocolError = chatProtocol gguf itok
+            let stopTokens = stopTokens itok (StopMetadata.Of gguf) protocol |> Set.filter (fun t -> t < config.VocabSize)
+            let sampling =
+                let d = SamplingSettings.Default
+                let f key fallback = gguf.TryGetFloat key |> Option.map float32 |> Option.defaultValue fallback
+                let i key fallback = gguf.TryGetInt key |> Option.map int |> Option.defaultValue fallback
+                { d with
+                    Temperature = f "general.sampling.temp" d.Temperature
+                    TopK = i "general.sampling.top_k" d.TopK
+                    TopP = f "general.sampling.top_p" d.TopP
+                    MinP = f "general.sampling.min_p" d.MinP
+                    RepetitionPenalty = f "general.sampling.penalty_repeat" d.RepetitionPenalty
+                    // llama.cpp's -1 is the whole context.
+                    RepetitionWindow = (match i "general.sampling.penalty_last_n" d.RepetitionWindow with n when n < 0 -> Int32.MaxValue | n -> n) }
             let addBos =
                 gguf.TryGetBool "tokenizer.ggml.add_bos_token"
                 |> Option.defaultValue (config.Architecture = Llama)
@@ -404,9 +485,11 @@ module ModelLoader =
               SourcePath = path
               Model = model
               Tokenizer = tokenizer
-              ChatTemplate = chat
+              Protocol = protocol
+              ProtocolError = protocolError
               AddBos = addBos && itok.BosId.IsSome
               StopTokens = stopTokens
+              Sampling = sampling
               Resources = List.ofSeq resources }
         with _ ->
             for r in resources do r.Dispose()

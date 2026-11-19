@@ -8,8 +8,8 @@ open System.Threading
 open Llama3.Core
 open Llama3.Runtime
 
-/// Output stream a token belongs to. Reasoning models wrap their chain of thought in
-/// &lt;think&gt;...&lt;/think&gt;; those tokens are routed to <c>Thinking</c>.
+/// Output stream a token belongs to. Tokens between the reasoning delimiters the model's
+/// protocol discovered are routed to <c>Thinking</c>.
 type TokenChannel =
     | Answer
     | Thinking
@@ -38,7 +38,7 @@ type GenerationSettings =
       MaxTotalTokens: int option
       Sampling: SamplingSettings
       SystemPrompt: string option
-      /// Let hybrid reasoning models think before answering (Qwen3 enable_thinking).
+      /// Passed to the chat template as enable_thinking (hybrid reasoning models).
       EnableThinking: bool
       /// None = use the model's chat template when it has one.
       UseChatTemplate: bool option
@@ -51,7 +51,7 @@ type GenerationSettings =
     static member Default =
         { MaxNewTokens = 512
           MaxTotalTokens = None
-          Sampling = SamplingSettings.Chat
+          Sampling = SamplingSettings.Default
           SystemPrompt = None
           EnableThinking = false
           UseChatTemplate = None
@@ -71,6 +71,10 @@ type GenerationSettings =
 type GenerationResult =
     { Text: string
       Thinking: string
+      /// Character ranges [start, end) of Text the model wrote as control or user-defined tokens.
+      TextMarkup: (int * int) list
+      /// The same for Thinking.
+      ThinkingMarkup: (int * int) list
       /// Tokens of the prompt given to the run.
       PromptTokens: int
       /// Prompt tokens that reached the model (all of them unless the run stopped while feeding).
@@ -105,9 +109,14 @@ type ModelInfo =
       SourcePath: string
       Config: ModelConfig
       Tokenizer: ITokenizer
-      ChatTemplate: ChatTemplate option
+      /// The conversation protocol from the chat template (None: raw completion only).
+      Protocol: ModelProtocol option
+      /// Why a chat template present in the model could not be used.
+      ProtocolError: string option
       AddBos: bool
       StopTokens: Set<int>
+      /// The model's recommended sampling.
+      Sampling: SamplingSettings
       ThinkOpen: int option
       ThinkClose: int option }
 
@@ -116,13 +125,28 @@ module internal Decoding =
 
     type Outcome =
         { Result: GenerationResult
-          /// Last sampled token, not yet fed to the model (fed lazily by the next turn).
-          Pending: int option
           /// How many of the input tokens reached the model (all of them unless the run stopped
           /// while still feeding the prompt: cancellation or a full context).
           Fed: int }
 
         member o.PromptComplete(input: int[]) = o.Fed = input.Length
+
+    /// The checks <c>run</c> makes before feeding anything (callers that must not change state
+    /// on a rejected call run them first).
+    let validate (engine: ExecutionEngine) (startPosition: int) (count: int) (settings: GenerationSettings) =
+        if count = 0 then invalidArg "tokens" "At least one token must be fed"
+        if settings.MaxNewTokens <= 0 then
+            raise (ArgumentOutOfRangeException("MaxNewTokens", settings.MaxNewTokens, "must be positive"))
+        match settings.MaxTotalTokens with
+        | Some m when m <= 0 -> raise (ArgumentOutOfRangeException("MaxTotalTokens", m, "must be positive"))
+        | _ -> ()
+        let capacity = engine.Plan.Capacity
+        // One slot stays free for the first sampled token.
+        if startPosition + count >= capacity then
+            raise (
+                ContextOverflowException
+                    $"%d{count} tokens starting at position %d{startPosition} do not fit in a context of %d{capacity} tokens"
+            )
 
     /// Feeds <paramref name="tokens"/> starting at <paramref name="startPosition"/> and then samples
     /// until a stop condition. <paramref name="history"/> receives every token fed to the model.
@@ -136,19 +160,8 @@ module internal Decoding =
         (cancellation: CancellationToken)
         (history: List<int>)
         : Outcome =
-        if tokens.Length = 0 then invalidArg (nameof tokens) "At least one token must be fed"
-        if settings.MaxNewTokens <= 0 then
-            raise (ArgumentOutOfRangeException("MaxNewTokens", settings.MaxNewTokens, "must be positive"))
-        match settings.MaxTotalTokens with
-        | Some m when m <= 0 -> raise (ArgumentOutOfRangeException("MaxTotalTokens", m, "must be positive"))
-        | _ -> ()
+        validate engine startPosition tokens.Length settings
         let capacity = engine.Plan.Capacity
-        // One slot stays free for the token sampled last (fed by the next turn).
-        if startPosition + tokens.Length >= capacity then
-            raise (
-                ContextOverflowException
-                    $"%d{tokens.Length} tokens starting at position %d{startPosition} do not fit in a context of %d{capacity} tokens"
-            )
         let limit =
             match settings.MaxTotalTokens with
             | Some m -> min m capacity
@@ -157,13 +170,44 @@ module internal Decoding =
         let utf8 = Utf8StreamDecoder()
         let answer = StringBuilder()
         let thinking = StringBuilder()
-        let mutable channel = Answer
+        let answerMarkup = ResizeArray<int * int>()
+        let thinkingMarkup = ResizeArray<int * int>()
+        // A prompt that leaves reasoning open (a generation prompt ending with the reasoning
+        // opener) starts the output on the thinking channel. The cached prefix counts too; when
+        // the prompt is echoed, the echoed delimiters switch the channel themselves, so the
+        // channel starts from the state before the echoed tokens.
+        let channelAfter (prefix: int seq) (fed: int[]) =
+            match info.ThinkOpen, info.ThinkClose with
+            | Some o, Some c ->
+                let isDelimiter t = t = o || t = c
+                match Array.tryFindBack isDelimiter fed with
+                | Some t -> if t = o then Thinking else Answer
+                | None ->
+                    match Seq.tryFindBack isDelimiter prefix with
+                    | Some t when t = o -> Thinking
+                    | _ -> Answer
+            | _ -> Answer
+        let mutable channel =
+            if settings.EchoPrompt then channelAfter history (Array.truncate 1 tokens)
+            else channelAfter history tokens
         let emit (previous: int) (next: int) (position: int) (isPrompt: bool) =
             if Some next = info.ThinkOpen then channel <- Thinking
             elif Some next = info.ThinkClose then channel <- Answer
             else
-                let text = utf8.Push(info.Tokenizer.Decode(previous, next))
-                (if channel = Thinking then thinking else answer).Append(text) |> ignore
+                let kind = info.Tokenizer.Kind next
+                // Control tokens decode to nothing; one the model writes as output (it is not a
+                // stop token) keeps its text, so it can render as the same token again.
+                let bytes =
+                    if kind = TokenKind.Control && not isPrompt then Text.Encoding.UTF8.GetBytes(info.Tokenizer.TokenText next)
+                    else info.Tokenizer.Decode(previous, next)
+                let text = utf8.Push bytes
+                // Echoed prompt tokens reach the stream only; the result holds the generated text.
+                if not isPrompt then
+                    let target, markup = if channel = Thinking then thinking, thinkingMarkup else answer, answerMarkup
+                    match kind with
+                    | TokenKind.Control | TokenKind.UserDefined when text.Length > 0 -> markup.Add((target.Length, target.Length + text.Length))
+                    | _ -> ()
+                    target.Append(text) |> ignore
                 onToken { Token = next; Text = text; Channel = channel; Position = position; IsPrompt = isPrompt }
 
         let stopwatch = Stopwatch.StartNew()
@@ -172,7 +216,6 @@ module internal Decoding =
         let mutable index = 0
         let mutable generated = 0
         let mutable stop = None
-        let mutable pending = None
         let mutable lastToken = tokens.[0]
         let mutable logits = ValueNone
         let stopReason () = if limit < capacity then TokenLimit else ContextFull
@@ -182,10 +225,8 @@ module internal Decoding =
         while stop.IsNone && index < tokens.Length do
             if cancellation.IsCancellationRequested then
                 stop <- Some Cancelled
-                pending <- Some tokens.[index]
             elif position >= limit - 1 then
                 stop <- Some(stopReason ())
-                pending <- Some tokens.[index]
             else
                 let count = min stepTokens (min (tokens.Length - index) (limit - 1 - position))
                 let last = index + count = tokens.Length
@@ -210,21 +251,17 @@ module internal Decoding =
                     generated <- generated + 1
                     if info.StopTokens.Contains next then
                         stop <- Some EndOfTurn
-                        pending <- Some next
                     else
                         emit token next position false
                         lastToken <- next
                         token <- next
                         if generated >= settings.MaxNewTokens then
                             stop <- Some TokenLimit
-                            pending <- Some token
                 | ValueNone ->
                     if cancellation.IsCancellationRequested then
                         stop <- Some Cancelled
-                        pending <- Some token
                     elif position >= limit - 1 then
                         stop <- Some(stopReason ())
-                        pending <- Some token
                     else
                         available <- engine.Forward(token, position, true)
                         history.Add token
@@ -238,6 +275,8 @@ module internal Decoding =
         { Result =
             { Text = answer.ToString()
               Thinking = thinking.ToString()
+              TextMarkup = List.ofSeq answerMarkup
+              ThinkingMarkup = List.ofSeq thinkingMarkup
               PromptTokens = tokens.Length
               PromptTokensFed = fed
               GeneratedTokens = generated
@@ -245,5 +284,4 @@ module internal Decoding =
               GenerationTime = stopwatch.Elapsed
               StopReason = stop.Value
               FinalPosition = position }
-          Pending = pending
           Fed = fed }

@@ -32,7 +32,7 @@ let ``top-k 1 and top-p near 0 degenerate to argmax`` () =
 let ``seeded sampling is reproducible`` () =
     let logits = Array.init 500 (fun i -> float32 (i % 17))
     let run () =
-        let s = Sampler({ SamplingSettings.Chat with Seed = Some 42 })
+        let s = Sampler({ SamplingSettings.Default with Seed = Some 42 })
         [ for _ in 1 .. 20 -> s.Sample(Array.copy logits, List<int>()) ]
     Assert.Equal<int list>(run (), run ())
 
@@ -282,7 +282,7 @@ let ``forward passes and sampling allocate nothing in steady state`` (quantized:
           Notes = [] }
     use cpu = new CpuBackend({ CpuOptions.Default with Threads = 1; QuantizedActivations = quantized })
     use engine = ExecutionEngine.Create(model, plan, cpu, Array.empty)
-    let sampler = Sampler({ SamplingSettings.Chat with Seed = Some 7; RepetitionPenalty = 1.1f })
+    let sampler = Sampler({ SamplingSettings.Default with Seed = Some 7; RepetitionPenalty = 1.1f })
     let history = ResizeArray<int>(plan.Capacity)
     let token = ref 1
     let step (position: int) =

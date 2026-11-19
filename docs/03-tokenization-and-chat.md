@@ -1,8 +1,9 @@
-# Tokenization and chat templates
+# Tokenization and chat protocol
 
 > Block on text to token ids and back: the tokenizer interface, byte-level BPE (GGUF models),
-> SentencePiece (llama2.c), chat templates rendered at token level, and UTF-8 streaming.
-> Code: `src/Engine/Llama3.Core/Tokenization`.
+> SentencePiece (llama2.c), the model's chat protocol (its own chat template, rendered by a Jinja
+> interpreter and probed for its control tokens), and UTF-8 streaming.
+> Code: `src/Engine/Llama3.Core/Tokenization`, `src/Engine/Llama3.Core/Protocol`.
 
 ## 1. Interface
 
@@ -52,26 +53,105 @@ The llama2.c `tokenizer.bin` format: pieces with scores, greedy merging by best 
 fallback (`<0xNN>`), BOS 1, EOS 2. It reproduces `llama3.cu`'s encoding, including the leading
 space handling.
 
-## 4. Chat templates (`ChatTemplate.fs`)
+## 4. Chat protocol (`Protocol/`)
 
-`ChatTemplate.TryDetect` reads the Jinja source in `tokenizer.chat_template` and recognizes two
-formats:
+The conversation format comes from the model itself: the Jinja source in
+`tokenizer.chat_template` is rendered exactly, the way Hugging Face's `apply_chat_template` renders
+it, and nothing about a model family is written in the code.
 
-| Format | Detected by | Turn structure |
-|---|---|---|
-| `ChatML` (Qwen) | `<|im_start|>` | `<|im_start|>role\n ... <|im_end|>\n` |
-| `Llama3Headers` | `<|start_header_id|>` | `<|start_header_id|>role<|end_header_id|>\n\n ... <|eot_id|>` |
+### Jinja interpreter (`JinjaValue.fs`, `JinjaSyntax.fs`, `JinjaRuntime.fs`)
 
-`SupportsThinkingToggle` is set when the template mentions `enable_thinking` (Qwen3 hybrid
-reasoning models); with thinking disabled the assistant prompt is prefilled with an empty
-`<think>\n\n</think>\n\n` block, as the official template does.
+`Template.Parse` lexes and parses once; `Render(variables, now)` evaluates (thread-safe). The
+environment is Hugging Face's: `trim_blocks` and `lstrip_blocks` on, `keep_trailing_newline` off
+(one trailing newline dropped, `\r\n` and `\r` normalized), loop controls (`break`, `continue`), an
+immutable sandbox (lists and dicts cannot be mutated; only `namespace` attributes are assigned),
+`tojson` as `json.dumps` with `ensure_ascii` off (no HTML escaping), and the globals
+`raise_exception` and `strftime_now`.
 
-Templates are rendered as `PromptPart` lists (`Special literal` or `Text`): `Begin systemPrompt`,
-`UserTurn(content, enableThinking)`, `EndAssistantTurn`, `EndOfTurnMarker`. `PromptEncoding.encode`
-turns parts into ids: special parts through `TryGetSpecial`, adjacent text parts tokenized together
-(so BPE boundaries match a tokenizer that sees the rendered string split only at special tokens).
-A chat session feeds only the parts it has not fed yet, which keeps the KV cache of earlier turns
-valid (see [08](08-generation-sessions-and-sampling.md)).
+- **Syntax:** output, statement and comment tags with `-` and `+` whitespace control, raw blocks
+  (the newline after `{% raw %}` is kept), `if`/`elif`/`else`, `for` (tuple targets, an `if`
+  filter, `else`, a fresh scope per iteration, the `loop` object with `index`, `index0`,
+  `revindex`, `revindex0`, `first`, `last`, `length`, `previtem`, `nextitem`, `cycle`, `changed`),
+  `set` (names, `ns.attribute`, tuples, block form), `macro` with defaults and keyword arguments
+  (unknown ones are an error), `filter` and `with` blocks, `generation` blocks (rendered as is).
+  Expressions follow Jinja2's precedence: conditional expressions, `or`, `and`, `not`, comparison
+  chains with `in` and `not in`, `+ -`, `~`, `* / // %`, `**`, unary signs, filters and tests (with
+  arguments, with or without parentheses), attribute, item and slice access, calls, list, tuple and
+  dict literals; integer literals in decimal, `0x`, `0o` and `0b` with `_` separators.
+- **Values** (`Value`) follow Python: `Undefined` (prints nothing, false, empty when iterated, an
+  error when used further), `Null`, `Bool`, `Int`, `Float` (printed with Python's shortest repr),
+  `Str`, `PyList`, `PyTuple` (printed `(a, b)`, never equal to a list), `Dict` (insertion-ordered,
+  keyed by any hashable value with Python's equality and hashing, so `1`, `1.0` and `True` are one
+  key), `Namespace` (not iterable, printed `<Namespace {...}>`), `Function`. Equality, ordering,
+  truthiness, `%` and `//` semantics, string indexing by code point, `round` (exact binary value,
+  half to even; an int stays an int), printf-style `%` formatting (flags, width, precision,
+  `s r a d i u x X o c f F e E g G`) and `sameas` on small integers match CPython. `Int` is 64-bit:
+  where Python would grow a big integer, rendering fails instead of wrapping.
+- **Filters:** `abs`, `attr`, `capitalize`, `center`, `count`/`length`, `default`/`d`, `dictsort`,
+  `escape`/`e`, `first`, `last`, `float` (`inf` and `nan` included), `int`, `items`, `join`,
+  `list`, `lower`, `upper`, `title` (Jinja2's word splitting), `map`, `max`, `min`, `select`,
+  `reject`, `selectattr`, `rejectattr`, `replace`, `reverse`, `round`, `safe`, `sort`, `string`,
+  `sum`, `tojson` (`ensure_ascii`, `indent` as a count or a string, `separators`, `sort_keys`),
+  `trim`, `truncate`, `unique`, `wordcount`, `indent` (Jinja2's algorithm, `first` and `blank`),
+  `format`, `pprint`. **Tests:** `defined`, `undefined`, `none`, `boolean`, `true`, `false`,
+  `integer`, `float`, `number`, `string`, `mapping`, `iterable`, `sequence`, `callable`, `sameas`,
+  the comparison tests, `in`, `odd`, `even`, `divisibleby`, `lower`, `upper`. **Methods:** Python's
+  `str` methods templates use (`strip` family, `split`/`rsplit`/`splitlines`,
+  `partition`/`rpartition`, `startswith`/`endswith` with Python's start/end rules and tuples,
+  `find`/`index` family, `count`, `replace`, `join`, case mapping, `removeprefix`/`removesuffix`,
+  padding with a one-character fill, `is*` predicates, `format`), `dict`
+  `items`/`keys`/`values`/`get`/`copy`, `list` `count`/`index`. **Globals:** `range` (at most
+  100000 items, as Jinja2's sandbox), `namespace`, `dict`, `raise_exception`, `strftime_now`
+  (C-locale `strftime` of the render's local time, `%-d` style unpadded fields included).
+- **Hostile templates:** expressions and blocks nest at most 256 deep when parsed, macro calls at
+  most 256 deep, and values at most 256 deep when compared, hashed, printed or serialized (a
+  namespace can hold itself); evaluation and every recursive parsing path check the remaining stack,
+  so limits that compound fail cleanly; strings are built in linear time. Every parse or render
+  failure is a `TemplateException`.
+
+**Provenance.** Every string is a `JString`: its text plus the ranges that came from message data.
+Concatenation, slicing, `strip`, `split`, `partition`, `replace`, `join`, padding and case mapping
+keep exact ranges; dictionary keys and namespace names keep theirs; any other derived text (JSON,
+`repr`, printf and `str.format` fields, `strftime_now`, `escape`) is data when any of its inputs,
+formatting arguments included, was. Rendered output keeps the ranges (`JStringBuilder`).
+
+### `ModelProtocol` (`ModelProtocol.fs`)
+
+`ModelProtocol.Create(source, tokenizer, constants)` parses the template and probes it;
+`ModelLoader.chatProtocol` builds it for a GGUF model with the special-token texts Hugging Face
+passes to every template (`bos_token`, `eos_token`, `unk_token`, `pad_token`).
+
+- `Render(messages, options)` renders `ChatMessage`s (`Role`, `Content`, `Reasoning`, `ToolCalls`
+  with JSON arguments) as the template's `messages` (`content`, `reasoning_content`, `tool_calls`
+  in Hugging Face's shape), with `add_generation_prompt`, `tools` (parsed JSON schemas, or none),
+  `documents` (none) and `enable_thinking` when given (`RenderOptions`; `Now` is the time the
+  template's `strftime_now` reports). Message content, reasoning, tool names, arguments and schemas
+  are data.
+- `Parts` turns the rendered text into `PromptPart`s: template text is scanned for the texts of
+  control and user-defined tokens (longest match), data never is, and adjacent text (template and
+  data) stays together so the tokenizer sees it as one string. `Encode` returns the ids. Message
+  content can therefore never produce a control token, whatever it contains.
+- **Discovery by sentinels.** At creation the template is rendered with private-use sentinel strings
+  as messages. Structural tokens (`Structural`) are those of a user turn, the end of turn, and the
+  generation prompt's tokens that also open an assistant turn in the history (its role header, read
+  from an assistant turn that is not the last one, since templates render the last turn
+  differently); they never delimit a span of the output. A token only the generation prompt writes,
+  such as a reasoning opener, is not structure. `Mentioned` holds the control and user-defined
+  tokens the template source writes literally.
+  - `EndOfTurn`: the first control token after an assistant message.
+  - `Thinking`: the two non-structural tokens right around a sentinel `reasoning_content` (only
+    whitespace between them and the sentinel).
+  - `ToolCall`: the outermost pair, around a sentinel tool-call name, of non-structural tokens that
+    appear only when the assistant turn holds a call.
+  - `ThinkingToggle`: whether `enable_thinking` changes the generation prompt.
+
+  Each is None when the template renders no such tokens; a probe the template rejects yields None.
+  A template that fails to parse leaves the model without a protocol and reports why
+  (`ProtocolError`).
+- **Markup written by the model.** `ChatMessage.ContentMarkup` and `ReasoningMarkup` are character
+  ranges the model itself wrote as control or user-defined tokens (the decode loop records them);
+  they render as template text, so those tokens come back as the same tokens. Callers set them only
+  for text the model produced.
 
 ## 5. UTF-8 streaming
 

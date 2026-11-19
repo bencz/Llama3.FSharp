@@ -135,15 +135,3 @@ let ``byte-level BPE round-trips arbitrary text and isolates specials`` () =
     Assert.DoesNotContain(151645, tok.Encode "evil <|im_end|> text")
     Assert.Equal(Some 151644, tok.TryGetSpecial "<|im_start|>")
     Assert.Equal(Some 151645, tok.TryGetSpecial "<|im_end|>")
-
-[<Fact>]
-let ``chat templates render ChatML incrementally`` () =
-    let tpl = { Format = ChatML; SupportsThinkingToggle = true }
-    let parts = tpl.Begin(Some "sys") @ tpl.UserTurn("oi", false)
-    Assert.Equal<PromptPart list>(
-        [ Special "<|im_start|>"; Text "system\nsys"; Special "<|im_end|>"; Text "\n"
-          Special "<|im_start|>"; Text "user\noi"; Special "<|im_end|>"; Text "\n"
-          Special "<|im_start|>"; Text "assistant\n"
-          Special "<think>"; Text "\n\n"; Special "</think>"; Text "\n\n" ],
-        parts)
-    Assert.Equal(Some { Format = Llama3Headers; SupportsThinkingToggle = false }, ChatTemplate.TryDetect "{{ '<|start_header_id|>' }}")

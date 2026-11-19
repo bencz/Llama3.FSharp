@@ -158,7 +158,13 @@ let private metadataOf (model: HostModel) : (string * MetaValue) list =
       yield "tokenizer.ggml.token_type", I32s kinds
       yield "tokenizer.ggml.merges", Strs merges
       yield "tokenizer.ggml.eos_token_id", U32(uint32 (c.VocabSize - specials.Length + 1))
-      yield "tokenizer.chat_template", Str "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if enable_thinking %}<think>{% endif %}" ]
+      yield
+          "tokenizer.chat_template",
+          Str(
+              "{%- for m in messages %}<|im_start|>{{ m.role }}\n{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}"
+              + "{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n"
+              + "{% if enable_thinking is false %}<think>\n\n</think>\n\n{% endif %}{% endif %}"
+          ) ]
 
 /// Writes <paramref name="model"/> to <paramref name="path"/> in <paramref name="parts"/> files
 /// (llama.cpp split naming when parts > 1). Returns the path to open (the first part).

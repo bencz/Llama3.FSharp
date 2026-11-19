@@ -48,7 +48,7 @@ Llama3.Kv (paged KV bookkeeping, depends on nothing)                            
 
 | Path | Content | Doc |
 |---|---|---|
-| `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, GGUF, tokenizers and chat templates, loading, sampler, device abstraction, transformer | 02, 03, 04, 08 |
+| `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, GGUF, tokenizers, Jinja interpreter and chat protocol, loading, sampler, device abstraction, transformer | 02, 03, 04, 08 |
 | `src/Engine/Llama3.Kv` | block pool, chained hashing, sequences, sessions, recurrent state slots | 09 |
 | `src/Engine/Llama3.Runtime` | options, device manager, memory estimate and scheduler, execution engine, generation, public facade | 07, 08 |
 | `src/Backends/Llama3.Backend.CPU` | CPU topology and worker pool, ISA kernels, autotune, CPU backend | 05 |
@@ -64,7 +64,7 @@ Llama3.Kv (paged KV bookkeeping, depends on nothing)                            
 |---|---|
 | [01 Conventions and build](01-conventions-and-build.md) | build policy, coding rules, organization, test tiers |
 | [02 Models, formats and loading](02-models-formats-and-loading.md) | GGUF, llama2.c, memory mapping, splits, validation, tensor formats |
-| [03 Tokenization and chat](03-tokenization-and-chat.md) | byte-level BPE, SentencePiece, chat templates, UTF-8 streaming |
+| [03 Tokenization and chat protocol](03-tokenization-and-chat.md) | byte-level BPE, SentencePiece, Jinja interpreter and chat protocol, UTF-8 streaming |
 | [04 Transformer and device abstraction](04-transformer-and-device-abstraction.md) | `IComputeBackend` over the rows of a step, paged KV pools, steps and stages, batched MoE, observers, profiler |
 | [05 CPU backend](05-cpu-backend.md) | ISA kernels, int8 activations, autotune, worker pool, topology |
 | [06 CUDA backend](06-cuda-backend.md) | ILGPU kernels, device layouts, uploads, weight streaming |

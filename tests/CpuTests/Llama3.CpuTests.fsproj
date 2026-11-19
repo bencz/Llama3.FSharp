@@ -17,6 +17,7 @@
     <Compile Include="RuntimeTests.fs" />
     <Compile Include="LoaderTests.fs" />
     <Compile Include="SessionTests.fs" />
+    <Compile Include="ProtocolTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

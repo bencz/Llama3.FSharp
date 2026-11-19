@@ -76,7 +76,8 @@ let private run (a: CliArgs) (stdout: TextWriter) =
         eprintf "%s" (model.Plan.Describe())
         for backend in model.Backends do eprintfn $"  backend: %s{backend}"
         if a.Profile then model.Profile <- Some(ForwardProfile())
-        if a.Chat || (a.Prompt.IsNone && model.Info.ChatTemplate.IsSome && not a.Raw) then
+        model.Info.ProtocolError |> Option.iter (fun e -> eprintfn $"  chat template unusable (raw completion only): %s{e}")
+        if a.Chat || (a.Prompt.IsNone && model.Info.Protocol.IsSome && not a.Raw) then
             runChat model a a.Prompt stdout
         else
             let prompt = defaultArg a.Prompt "I have a dream"

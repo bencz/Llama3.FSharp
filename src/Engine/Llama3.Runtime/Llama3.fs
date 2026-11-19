@@ -22,11 +22,12 @@ type Llama3Model internal
     member _.Plan = engine.Plan
     member _.Backends = backends |> List.map (fun b -> b.Name)
 
-    /// Sensible defaults for this model (llama3.cu behaviour for llama2.c checkpoints).
+    /// Sensible defaults for this model (llama3.cu behaviour for llama2.c checkpoints, the
+    /// model's recommended sampling otherwise).
     member _.DefaultSettings =
         match info.Config.Architecture with
         | Llama2C -> GenerationSettings.Legacy
-        | _ -> GenerationSettings.Default
+        | _ -> { GenerationSettings.Default with Sampling = info.Sampling }
 
     /// Per-phase timing of forward passes (None = disabled). Enabling it synchronises devices at
     /// every phase boundary.
@@ -44,14 +45,15 @@ type Llama3Model internal
 
     /// Prompt tokens for a single-shot generation.
     member _.BuildPrompt(prompt: string, settings: GenerationSettings) : int[] =
-        let useChat =
-            match settings.UseChatTemplate, info.ChatTemplate with
-            | Some false, _ | _, None -> false
-            | _, Some _ -> true
-        if useChat then
-            let template = info.ChatTemplate.Value
-            PromptEncoding.encode info.Tokenizer (template.Begin settings.SystemPrompt @ template.UserTurn(prompt, settings.EnableThinking))
-        else
+        match settings.UseChatTemplate, info.Protocol with
+        | (None | Some true), Some protocol ->
+            let messages =
+                [ match settings.SystemPrompt with
+                  | Some s -> ChatMessage.Create(System, s)
+                  | None -> ()
+                  ChatMessage.Create(User, prompt) ]
+            protocol.Encode(messages, { RenderOptions.Default with EnableThinking = Some settings.EnableThinking; Now = DateTime.Now })
+        | _ ->
             let body = info.Tokenizer.Encode prompt
             let tokens =
                 match info.AddBos, info.Tokenizer.BosId with
@@ -83,9 +85,11 @@ type Llama3Model internal
 
     /// Starts a multi-turn conversation that keeps its KV cache between turns.
     member this.CreateChat(?systemPrompt: string, ?enableThinking: bool) =
-        match info.ChatTemplate with
-        | None -> invalidOp $"Model '%s{info.Name}' has no chat template"
-        | Some template -> new ChatSession(this, template, systemPrompt, defaultArg enableThinking false)
+        match info.Protocol with
+        | None ->
+            let reason = match info.ProtocolError with Some e -> $": %s{e}" | None -> ""
+            invalidOp $"Model '%s{info.Name}' has no usable chat template%s{reason}"
+        | Some protocol -> new ChatSession(this, protocol, systemPrompt, defaultArg enableThinking false)
 
     interface IDisposable with
         member _.Dispose() =
@@ -101,80 +105,81 @@ type Llama3Model internal
                 finally
                     for r in resources do r.Dispose()
 
-/// A conversation. Each turn feeds only the new tokens; if another generation used the model in
-/// between, the session transparently replays its history.
-and [<Sealed>] ChatSession internal (model: Llama3Model, template: ChatTemplate, systemPrompt: string option, enableThinking: bool) =
+/// A conversation. Every turn renders the whole conversation with the model's chat template and
+/// feeds only the tokens after the longest prefix already in the KV cache, so the cache always
+/// holds exactly what the template produces (a template that rewrites earlier turns, such as one
+/// that drops old reasoning, costs a re-feed from the first changed token, never a wrong cache).
+/// If another generation used the model in between, the whole conversation is fed again. The
+/// template's clock (strftime_now) reads the time the conversation started, so a header that shows
+/// the date stays the same for the whole conversation.
+and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol, systemPrompt: string option, enableThinking: bool) =
     let owner = model.NewOwner()
+    /// Tokens whose KV is in the cache, in position order.
     let history = List<int>()
-    let mutable pending: int option = None
-    let mutable started = false
-    let info = model.Info
+    let messages = List<ChatMessage>()
+    let mutable started = DateTime.Now
+
+    let start () =
+        messages.Clear()
+        started <- DateTime.Now
+        systemPrompt |> Option.iter (fun s -> messages.Add(ChatMessage.Create(System, s)))
+
+    do start ()
 
     member _.History = history :> IReadOnlyList<int>
     member _.Position = history.Count
+    /// The conversation so far (the system prompt, then user and assistant turns).
+    member _.Messages = messages :> IReadOnlyList<ChatMessage>
 
     member _.Reset() =
         history.Clear()
-        pending <- None
-        started <- false
+        start ()
 
     /// Feeds the new turn and generates the reply. The turn is transactional: if it stops before
-    /// the whole prompt reached the model (cancellation, token limit) or throws, the session is
-    /// left exactly as before the call, so the message can simply be sent again.
+    /// the whole prompt reached the model (cancellation, token limit) or throws, the conversation
+    /// is left as before the call, so the message can simply be sent again.
     member _.Send(message: string, ?settings: GenerationSettings, ?onToken: GeneratedToken -> unit, ?cancellation: CancellationToken) =
         let settings = defaultArg settings GenerationSettings.Default
-        let encode parts = PromptEncoding.encode info.Tokenizer parts
-        let endOfTurn = info.Tokenizer.TryGetSpecial template.EndOfTurnMarker
-        let newTokens =
-            [| if not started then
-                   yield! encode (template.Begin systemPrompt)
-               else
-                   // Close the previous assistant turn. Its final token was sampled but never fed:
-                   // a stop token (end of turn or end of text) is replaced by the template's close.
-                   let close = encode template.EndAssistantTurn
-                   match pending with
-                   | Some p when Some p = endOfTurn || info.StopTokens.Contains p -> yield! close
-                   | Some p ->
-                       yield p
-                       yield! close
-                   | None -> yield! close
-               yield! encode (template.UserTurn(message, enableThinking)) |]
-        let savedCount = history.Count
-        let savedPending = pending
-        let savedStarted = started
-        let replay = model.CacheOwner <> owner
-        let savedHistory = if replay then history.ToArray() else Array.empty
-        let rollback () =
-            if replay then
-                history.Clear()
-                history.AddRange savedHistory
-                // The cache now holds a partial replay: force a full one next time.
-                model.CacheOwner <- -1L
-            else history.RemoveRange(savedCount, history.Count - savedCount)
-            pending <- savedPending
-            started <- savedStarted
-        let startPosition, feed =
-            if replay then
-                // The cache was overwritten by someone else: replay the whole conversation.
-                let all = Array.append savedHistory newTokens
-                history.Clear()
-                0, all
-            else history.Count, newTokens
-        started <- true
+        let user = ChatMessage.Create(User, message)
+        let tokens =
+            protocol.Encode(
+                Seq.append messages [ user ],
+                { RenderOptions.Default with EnableThinking = Some enableThinking; Now = started }
+            )
+        if model.CacheOwner <> owner then history.Clear()
+        // Keep the longest prefix the cache already holds; at least one token is fed so the last
+        // one yields logits.
+        let mutable common = 0
+        let limit = min history.Count (tokens.Length - 1)
+        while common < limit && history.[common] = tokens.[common] do
+            common <- common + 1
+        let removed = history.GetRange(common, history.Count - common).ToArray()
+        let feed = tokens.[common..]
+        // A rejected call (settings, context overflow) changes nothing.
+        Decoding.validate model.Engine common feed.Length settings
+        history.RemoveRange(common, removed.Length)
         model.CacheOwner <- owner
+        // The history follows every token whose KV was written, so it stays exact when the run
+        // stops midway; a run that wrote nothing leaves the old tail valid. After an exception the
+        // KV past the history is unknown, and the history claims none of it.
         let outcome =
-            try
-                Decoding.run model.Engine info startPosition feed settings (defaultArg onToken ignore)
-                    (defaultArg cancellation CancellationToken.None) history
-            with _ ->
-                rollback ()
-                reraise ()
-        if outcome.PromptComplete feed then pending <- outcome.Pending
-        else rollback ()
+            Decoding.run model.Engine model.Info common feed settings (defaultArg onToken ignore) (defaultArg cancellation CancellationToken.None) history
+        if outcome.Fed = 0 then history.AddRange removed
+        if outcome.PromptComplete feed then
+            messages.Add user
+            let reply = outcome.Result
+            messages.Add(
+                { ChatMessage.Create(Assistant, reply.Text) with
+                    Reasoning = (if reply.Thinking.Length > 0 then Some reply.Thinking else None)
+                    ContentMarkup = reply.TextMarkup
+                    ReasoningMarkup = reply.ThinkingMarkup }
+            )
         outcome.Result
 
     interface IDisposable with
-        member _.Dispose() = history.Clear()
+        member _.Dispose() =
+            history.Clear()
+            messages.Clear()
 
 /// Entry point: <c>Llama3.load options "model.gguf"</c>.
 [<RequireQualifiedAccess>]
@@ -279,11 +284,13 @@ module Llama3 =
                   SourcePath = loaded.SourcePath
                   Config = model.Config
                   Tokenizer = tokenizer
-                  ChatTemplate = loaded.ChatTemplate
+                  Protocol = loaded.Protocol
+                  ProtocolError = loaded.ProtocolError
                   AddBos = loaded.AddBos
                   StopTokens = loaded.StopTokens
-                  ThinkOpen = tokenizer.TryGetSpecial "<think>"
-                  ThinkClose = tokenizer.TryGetSpecial "</think>" }
+                  Sampling = loaded.Sampling
+                  ThinkOpen = loaded.Protocol |> Option.bind (fun p -> p.Thinking) |> Option.map (fun d -> d.Open)
+                  ThinkClose = loaded.Protocol |> Option.bind (fun p -> p.Thinking) |> Option.map (fun d -> d.Close) }
             new Llama3Model(info, engine, devices, cpu :: (gpus |> Array.choose id |> List.ofArray), loaded.Resources)
         with _ ->
             for b in owned do b.Dispose()

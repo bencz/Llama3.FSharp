@@ -18,10 +18,12 @@ $L --devices
 - With `--plan`, the plan is printed and the program exits (the file is only mapped).
 - Otherwise the model is loaded; its name, architecture, dimensions, load time, plan and backends
   go to standard error.
-- `--chat`, or no prompt on a model that has a chat template (and no `--raw`), starts an
+- A chat template that cannot be used is reported on standard error, and the model runs raw
+  completion only.
+- `--chat`, or no prompt on a model with a usable chat template (and no `--raw`), starts an
   interactive chat: the prompt, if given, is the first message; an empty line or `/exit` quits;
-  `/reset` clears the conversation; Ctrl+C cancels the current turn (the session stays as it was
-  before it, see [08](08-generation-sessions-and-sampling.md)).
+  `/reset` clears the conversation; Ctrl+C cancels the current turn (the conversation stays as it
+  was before it, see [08](08-generation-sessions-and-sampling.md)).
 - Otherwise one prompt is generated (default "I have a dream").
 - Generated text goes to standard output as UTF-8; reasoning tokens are rendered dimmed when the
   output is a terminal. Statistics go to standard error: for llama2.c models the same line as
@@ -49,7 +51,8 @@ $L --devices
 | | `-s, --system <text>`, `--think`, `--raw`, `--chat` | system prompt, thinking, no chat template, interactive chat |
 | info | `--plan`, `--profile`, `--devices`, `-h, --help` | |
 
-Unset generation options keep the model's defaults (`Legacy` for llama2.c, `Default` otherwise).
+Unset generation options keep the model's defaults (`Legacy` for llama2.c, otherwise `Default`
+with the model's recommended sampling from `general.sampling.*`).
 
 ## 3. Validation and errors
 

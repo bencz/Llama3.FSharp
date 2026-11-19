@@ -8,7 +8,7 @@
 
 | Project | Content |
 |---|---|
-| `tests/CpuTests` | formats and dequantization, CPU kernels per ISA, loader, runtime (sampler, planner, generation), chat sessions |
+| `tests/CpuTests` | formats and dequantization, CPU kernels per ISA, loader, runtime (sampler, planner, generation), chat protocol, chat sessions |
 | `tests/CudaTests` | every GPU kernel against float64 or CPU references |
 | `tests/KvTests` | `Llama3.Kv`: unit tests and model-based random tests against a simulated device |
 | `tests/NumericalParityTests` | end to end against `llama3.cu`'s golden output, the NumPy reference and the float64 reference model; every placement |
@@ -55,12 +55,35 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   Architecture variants (Llama 3.1 with interleaved RoPE and frequency factors; Qwen2 with QKV bias
   and a tied classifier; models whose streamed layers wrap around the two slots) on CPU, GPU, split
   and streamed placements.
-- **Loader:** the GGUF writer serializes synthetic models with a tokenizer and a ChatML template, as
-  single files and as three-way splits; mapped and buffered loading must give identical payloads and
-  the reference logits. Malformed files (huge strings or arrays, bad alignment, unknown types,
+- **Loader:** the GGUF writer serializes synthetic models with a tokenizer and a ChatML-style
+  template (generation prompt, reasoning, a thinking toggle) whose end of turn must be discovered,
+  as single files and as three-way splits; mapped and buffered loading must give identical payloads
+  and the reference logits. Malformed files (huge strings or arrays, bad alignment, unknown types,
   truncation, data past the end) must be rejected.
 - **Tokenizer:** byte-level BPE ids identical to `llama-tokenize` (accents, CJK, emoji, digits,
   contractions, special tokens); special-token markup in user text is never a control token.
+- **Chat protocol** (`ProtocolTests`, data in `tests/CpuTests/data`): the Jinja interpreter renders
+  every case of `jinja-cases.json` (whitespace control, raw blocks, loops and per-iteration scope,
+  namespaces, macros, filters, tests, string methods, slicing, operators, literals, dictionary keys,
+  printf formatting, tojson, strftime, errors) exactly as jinja2 configured like Hugging Face's
+  `apply_chat_template` does; the chat templates of Qwen3 (0.6B and 4B-2507), Qwen2.5, Llama 3.2 and
+  Gemma 3 render every scenario of `protocol-scenarios.json` to the SHA-256 that jinja2 produced
+  (`protocol-goldens.txt`, keyed by template hash; templates that raise must raise); the discovered
+  end-of-turn, reasoning and tool-call tokens and the thinking toggle are the expected ones per
+  family; on synthetic templates an assistant header is never taken for a reasoning delimiter, the
+  outermost tool-call pair is chosen, a reasoning opener written only by the generation prompt is
+  discovered, and the stop set holds exactly the end of turn, the turn structure and the control
+  tokens the template never writes; the stop tokens of each family include its end-of-text and
+  end-of-message tokens and exclude the delimiters; ranges the model wrote as control tokens render
+  as control tokens again; message content holding control-token markup yields the same control
+  tokens as plain content, also after the template splits and strips it; the encoding equals
+  tokenizing the rendered text with specials when the content holds no markup; provenance survives
+  slicing, splitting, trimming and concatenation, and every derived value (dictionary keys,
+  formatting arguments, fill characters, clock formats, namespaces, reversed slices) keeps data as
+  data; hostile templates (deep nesting, nesting limits that compound through macros and blocks,
+  self-referencing namespaces, oversized literals and ranges, integer overflow, runaway recursion)
+  fail with `TemplateException`, also on a thread with a small stack, and string building stays
+  linear.
 - **CPU kernels:** every ISA available on the machine against exact references; single elements
   decoded alone equal the full decoder; dominant outliers leave their block (two comparable
   outliers in one block both leave) and the corrected integer dot follows the float dot on every ISA
@@ -84,11 +107,14 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   over a copied block; KV writes; key summaries against a host recount, and copied with their
   block; gather, scatter and rank-ordered weighted rows.
 - **Sessions:** on a synthetic GGUF with greedy decoding: a turn cancelled before or during its
-  prompt leaves the session as it was and the conversation then continues token for token like an
-  uninterrupted one; interleaved sessions replay correctly; a sampled stop token is replaced by the
-  template's end of turn; an oversized prompt raises `ContextOverflowException` without side
-  effects; streamed pieces reassemble the result. Incremental chat equals replaying the
-  conversation.
+  prompt leaves the conversation as it was and the conversation then continues token for token like
+  an uninterrupted one; interleaved sessions replay correctly; a sampled stop token is replaced by
+  the template's end of turn; after every turn, with thinking on and off, the cache holds the tokens
+  the template renders for the conversation; an oversized prompt raises `ContextOverflowException`
+  without side effects; streamed pieces reassemble the result, echoed prompt tokens stay out of it,
+  and a generation prompt that opens reasoning starts the output on the thinking channel. On
+  Qwen3-0.6B (NumericalParityTests), a chat continued on its cache equals the same chat replayed
+  from scratch after another generation overwrote the cache.
 - **KV bookkeeping:** a simulated device (`tests/KvTests/DeviceModel.fs`) stores in every KV slot
   and state slot the identity of what produced it (the whole token prefix, its namespace and extra
   key). Thousands of random operations (open, prefix hits, single and batched steps with one copy

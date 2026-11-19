@@ -26,12 +26,14 @@ type SamplingSettings =
           RepetitionWindow = 64
           Seed = None }
 
-    /// Qwen3 recommended settings for non-thinking mode.
-    static member Chat =
+    /// The model-independent default (llama.cpp's sampler defaults); a model's own
+    /// recommendation comes from its general.sampling.* metadata.
+    static member Default =
         { SamplingSettings.Greedy with
-            Temperature = 0.7f
-            TopK = 20
-            TopP = 0.8f }
+            Temperature = 0.8f
+            TopK = 40
+            TopP = 0.95f
+            MinP = 0.05f }
 
 /// Stateful sampler (owns the RNG and scratch buffers; not thread-safe). Steady state allocates
 /// nothing per token: candidate buffers are reused and sorted by key arrays (no comparer closure).

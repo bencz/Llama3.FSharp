@@ -49,9 +49,10 @@ documented, tested and its gains measured. The specific rules:
 - **Exactness:** numerical paths are tested against independent references; when a faster path
   changes numerics (int8 activations), the deviation is measured and documented.
 - **Model independence:** behavior comes from model metadata (GGUF keys, the chat template,
-  special tokens) rather than from model-specific strings or word lists. The chat template formats
-  and stop-token literals the loader recognizes are listed in [02](02-models-formats-and-loading.md)
-  and [03](03-tokenization-and-chat.md).
+  special tokens) rather than from model-specific strings or word lists. The conversation format,
+  the end-of-turn, reasoning and tool-call tokens and the stop tokens are taken from the model's
+  own chat template and keys (see [02](02-models-formats-and-loading.md) and
+  [03](03-tokenization-and-chat.md)).
 - **Kernels for ILGPU** are curried F# module functions bound with F# 11 direct delegates; the
   CUDA project disables tail calls (ILGPU rejects the `tail.` prefix). Unsigned integers are
   converted to float through `int` in device code (`conv.r.un` goes through float64).

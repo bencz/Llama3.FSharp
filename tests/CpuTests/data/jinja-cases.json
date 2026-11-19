@@ -1,0 +1,488 @@
+[
+ {
+  "name": "ws-trim-lstrip",
+  "template": "a\n  {% if true %}\n    b\n  {% endif %}\nc\n",
+  "context": {},
+  "ok": true,
+  "expected": "a\n    b\nc"
+ },
+ {
+  "name": "ws-minus",
+  "template": "a  \n  {%- if true -%}  \n b \n {%- endif %}  c",
+  "context": {},
+  "ok": true,
+  "expected": "ab  c"
+ },
+ {
+  "name": "ws-plus",
+  "template": "a\n  {%+ if true +%}\nb\n  {% endif %}\n",
+  "context": {},
+  "ok": true,
+  "expected": "a\n  \nb\n"
+ },
+ {
+  "name": "ws-output-minus",
+  "template": "x  {{- 1 -}}  y {{ 2 }}\n z",
+  "context": {},
+  "ok": true,
+  "expected": "x1y 2\n z"
+ },
+ {
+  "name": "ws-comment",
+  "template": "a\n  {# note #}\nb {#- strip -#} c\n",
+  "context": {},
+  "ok": true,
+  "expected": "a\nbc"
+ },
+ {
+  "name": "raw",
+  "template": "{% raw %}{{ not evaluated }} {% if %}{% endraw %}!",
+  "context": {},
+  "ok": true,
+  "expected": "{{ not evaluated }} {% if %}!"
+ },
+ {
+  "name": "trailing-newline",
+  "template": "line\n",
+  "context": {},
+  "ok": true,
+  "expected": "line"
+ },
+ {
+  "name": "crlf",
+  "template": "a\r\n{% if true %}\r\nb\r\n{% endif %}\r\n",
+  "context": {},
+  "ok": true,
+  "expected": "a\nb\n"
+ },
+ {
+  "name": "if-elif-else",
+  "template": "{% for n in [1, 2, 3, 0] %}{% if n == 1 %}one{% elif n == 2 %}two{% elif n %}many{% else %}zero{% endif %},{% endfor %}",
+  "context": {},
+  "ok": true,
+  "expected": "one,two,many,zero,"
+ },
+ {
+  "name": "for-loop-vars",
+  "template": "{% for x in xs %}{{ loop.index }}/{{ loop.index0 }}/{{ loop.revindex }}/{{ loop.revindex0 }}/{{ loop.first }}/{{ loop.last }}/{{ loop.length }}/{{ loop.previtem }}/{{ loop.nextitem }}/{{ loop.cycle('a','b') }};{% endfor %}",
+  "context": {
+   "xs": [
+    "p",
+    "q",
+    "r"
+   ]
+  },
+  "ok": true,
+  "expected": "1/0/3/2/True/False/3//q/a;2/1/2/1/False/False/3/p/r/b;3/2/1/0/False/True/3/q//a;"
+ },
+ {
+  "name": "for-else-filter",
+  "template": "{% for x in xs if x > 1 %}{{ x }}{% else %}none{% endfor %}|{% for x in [] %}{{ x }}{% else %}empty{% endfor %}",
+  "context": {
+   "xs": [
+    1,
+    2,
+    3
+   ]
+  },
+  "ok": true,
+  "expected": "23|empty"
+ },
+ {
+  "name": "break-continue",
+  "template": "{% for x in range(10) %}{% if x == 2 %}{% continue %}{% endif %}{% if x == 5 %}{% break %}{% endif %}{{ x }}{% endfor %}",
+  "context": {},
+  "ok": true,
+  "expected": "0134"
+ },
+ {
+  "name": "nested-loop-scope",
+  "template": "{% set v = 'outer' %}{% for a in [1,2] %}{% set v = 'inner' ~ a %}{% for b in [3] %}{{ loop.index }}{{ v }}{% endfor %}{% endfor %}{{ v }}",
+  "context": {},
+  "ok": true,
+  "expected": "1inner11inner2outer"
+ },
+ {
+  "name": "namespace",
+  "template": "{% set ns = namespace(count=0, found=false) %}{% for x in [1,2,3] %}{% set ns.count = ns.count + x %}{% if x == 2 %}{% set ns.found = true %}{% endif %}{% endfor %}{{ ns.count }} {{ ns.found }}",
+  "context": {},
+  "ok": true,
+  "expected": "6 True"
+ },
+ {
+  "name": "set-block-macro",
+  "template": "{% set greeting %}Hi {{ name }}{% endset %}{% macro tag(t, cls='x', end='/') %}<{{ t }} class={{ cls }}{{ end }}>{% endmacro %}{{ greeting }} {{ tag('br') }} {{ tag('p', end='') }} {{ tag('a', 'y') }}",
+  "context": {
+   "name": "Ana"
+  },
+  "ok": true,
+  "expected": "Hi Ana <br class=x/> <p class=x> <a class=y/>"
+ },
+ {
+  "name": "tuple-unpack",
+  "template": "{% for k, v in d.items() %}{{ k }}={{ v }};{% endfor %}{% set a, b = 1, 2 %}{{ a + b }}",
+  "context": {
+   "d": {
+    "x": 1,
+    "y": [
+     1,
+     2
+    ]
+   }
+  },
+  "ok": true,
+  "expected": "x=1;y=[1, 2];3"
+ },
+ {
+  "name": "filters-text",
+  "template": "{{ '  Hi There  ' | trim }}|{{ 'abc' | upper }}|{{ 'ABC' | lower }}|{{ 'hello world' | title }}|{{ 'hELLO' | capitalize }}|{{ 'a-b-c' | replace('-', '+') }}|{{ 'xxabcxx' | trim('x') }}|{{ 'abc' | reverse }}|{{ 'line1\nline2' | indent(2) }}|{{ 'one two three' | wordcount }}|{{ 'a' | center(5) }}|",
+  "context": {},
+  "ok": true,
+  "expected": "Hi There|ABC|abc|Hello World|Hello|a+b+c|abc|cba|line1\n  line2|3|  a  |"
+ },
+ {
+  "name": "filters-lists",
+  "template": "{{ xs | length }} {{ xs | first }} {{ xs | last }} {{ xs | join(',') }} {{ xs | sort | list }} {{ xs | reverse | list }} {{ xs | unique | list }} {{ xs | sum }} {{ xs | min }} {{ xs | max }} {{ [] | first is defined }}",
+  "context": {
+   "xs": [
+    3,
+    1,
+    2,
+    3
+   ]
+  },
+  "ok": true,
+  "expected": "4 3 3 3,1,2,3 [1, 2, 3, 3] [3, 2, 1, 3] [3, 1, 2] 9 1 3 False"
+ },
+ {
+  "name": "filters-attr",
+  "template": "{{ people | map(attribute='name') | join(', ') }}|{{ people | selectattr('age', 'gt', 30) | map(attribute='name') | list }}|{{ people | rejectattr('admin') | map(attribute='name') | list }}|{{ people | sort(attribute='age') | map(attribute='name') | join }}|{{ [1,2,3,4] | select('odd') | list }}|{{ [0,1,'',2] | select | list }}|{{ ['a','b'] | map('upper') | list }}",
+  "context": {
+   "people": [
+    {
+     "name": "Ana",
+     "age": 40,
+     "admin": true
+    },
+    {
+     "name": "Bo",
+     "age": 25,
+     "admin": false
+    },
+    {
+     "name": "Cy",
+     "age": 33,
+     "admin": false
+    }
+   ]
+  },
+  "ok": true,
+  "expected": "Ana, Bo, Cy|['Ana', 'Cy']|['Bo', 'Cy']|BoCyAna|[1, 3]|[1, 2]|['A', 'B']"
+ },
+ {
+  "name": "filters-dict",
+  "template": "{{ d | dictsort }}|{{ d | dictsort(reverse=true) | first }}|{{ d | items | list }}|{{ d | length }}|{{ missing | default('dflt') }}|{{ '' | default('empty', true) }}|{{ none | default('x') }}",
+  "context": {
+   "d": {
+    "b": 2,
+    "A": 1,
+    "c": 3
+   }
+  },
+  "ok": true,
+  "expected": "[('A', 1), ('b', 2), ('c', 3)]|('c', 3)|[('b', 2), ('A', 1), ('c', 3)]|3|dflt|empty|None"
+ },
+ {
+  "name": "filters-numbers",
+  "template": "{{ -3 | abs }} {{ '42' | int }} {{ 'x' | int(7) }} {{ '3.5' | float }} {{ 2.675 | round(2) }} {{ 2.5 | round }} {{ 3.14159 | round(2, 'floor') }} {{ '0x1A' | int(0, 16) }} {{ 7 | string }} {{ '%s-%d-%.2f' | format('a', 3, 1.5) }}",
+  "context": {},
+  "ok": true,
+  "expected": "3 42 7 3.5 2.67 2.0 3.14 26 7 a-3-1.50"
+ },
+ {
+  "name": "tojson",
+  "template": "{{ obj | tojson }}|{{ obj | tojson(indent=2) }}|{{ obj | tojson(sort_keys=true) }}|{{ 'caf\u00e9 \"q\" \n' | tojson }}|{{ 'caf\u00e9' | tojson(ensure_ascii=true) }}|{{ obj | tojson(separators=[',', ':']) }}|{{ [] | tojson(indent=2) }}|{{ {} | tojson }}",
+  "context": {
+   "obj": {
+    "b": [
+     1,
+     2.5,
+     null,
+     true,
+     "x"
+    ],
+    "a": {
+     "n": -0.0001,
+     "big": 1e+20,
+     "f": 1.0
+    }
+   }
+  },
+  "ok": true,
+  "expected": "{\"b\": [1, 2.5, null, true, \"x\"], \"a\": {\"n\": -0.0001, \"big\": 1e+20, \"f\": 1.0}}|{\n  \"b\": [\n    1,\n    2.5,\n    null,\n    true,\n    \"x\"\n  ],\n  \"a\": {\n    \"n\": -0.0001,\n    \"big\": 1e+20,\n    \"f\": 1.0\n  }\n}|{\"a\": {\"big\": 1e+20, \"f\": 1.0, \"n\": -0.0001}, \"b\": [1, 2.5, null, true, \"x\"]}|\"caf\u00e9 \\\"q\\\" \\n\"|\"caf\\u00e9\"|{\"b\":[1,2.5,null,true,\"x\"],\"a\":{\"n\":-0.0001,\"big\":1e+20,\"f\":1.0}}|[]|{}"
+ },
+ {
+  "name": "tests",
+  "template": "{{ x is defined }} {{ y is defined }} {{ y is undefined }} {{ none is none }} {{ 1 is number }} {{ 1.5 is float }} {{ 1 is integer }} {{ true is integer }} {{ 's' is string }} {{ d is mapping }} {{ xs is iterable }} {{ 's' is iterable }} {{ 3 is odd }} {{ 4 is even }} {{ 9 is divisibleby 3 }} {{ 2 is in [1,2] }} {{ x is sameas 1 }} {{ false is false }} {{ 1 is eq 1 }} {{ 'abc' is lower }} {{ 1 is not none }}",
+  "context": {
+   "x": 1,
+   "d": {},
+   "xs": [
+    1
+   ]
+  },
+  "ok": true,
+  "expected": "True False True True True True True False True True True True True True True True True True True True True"
+ },
+ {
+  "name": "string-methods",
+  "template": "{{ s.split(',') }}|{{ s.split(',', 1) }}|{{ '  a  b  c '.split() }}|{{ '  a  b  c '.split(none, 1) }}|{{ ' a b  c '.rsplit(none, 1) }}|{{ s.rsplit(',', 1) }}|{{ s.startswith('a') }}|{{ s.endswith(('x', 'c')) }}|{{ s.find('b') }}|{{ s.rfind(',') }}|{{ s.count(',') }}|{{ s.replace(',', ';', 1) }}|{{ '\n\nx\n'.strip('\n') }}|{{ '--x--'.lstrip('-') }}|{{ '--x--'.rstrip('-') }}|{{ '-'.join(['a','b']) }}|{{ 'a\nb\r\nc'.splitlines() }}|{{ 'abc'.upper() }}|{{ 'Hello World'.swapcase() }}|{{ '42'.isdigit() }}|{{ 'pre_x'.removeprefix('pre_') }}|{{ '7'.zfill(3) }}|{{ 'x'.ljust(3, '*') }}|{{ '{} and {name}'.format(1, name='n') }}",
+  "context": {
+   "s": "a,b,c"
+  },
+  "ok": true,
+  "expected": "['a', 'b', 'c']|['a', 'b,c']|['a', 'b', 'c']|['a', 'b  c ']|[' a b', 'c']|['a,b', 'c']|True|True|2|3|2|a;b,c|x|x--|--x|a-b|['a', 'b', 'c']|ABC|hELLO wORLD|True|x|007|x**|1 and n"
+ },
+ {
+  "name": "slicing",
+  "template": "{{ xs[1:] }}|{{ xs[:-1] }}|{{ xs[::-1] }}|{{ xs[::2] }}|{{ xs[-2:] }}|{{ s[1:3] }}|{{ s[::-1] }}|{{ s[-1] }}|{{ xs[-1] }}|{{ xs[10] is defined }}|{{ e[1:] }}|{{ e | length }}",
+  "context": {
+   "xs": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "s": "hello",
+   "e": "a\ud83d\ude42b"
+  },
+  "ok": true,
+  "expected": "[1, 2, 3, 4]|[0, 1, 2, 3]|[4, 3, 2, 1, 0]|[0, 2, 4]|[3, 4]|el|olleh|o|4|False|\ud83d\ude42b|3"
+ },
+ {
+  "name": "operators",
+  "template": "{{ 7 // 2 }} {{ -7 // 2 }} {{ 7 % 3 }} {{ -7 % 3 }} {{ 2 ** 10 }} {{ 7 / 2 }} {{ 6 / 3 }} {{ 1 + 2.5 }} {{ 'a' ~ 1 ~ none }} {{ 'ab' * 2 }} {{ [1] + [2] }} {{ 1 < 2 < 3 }} {{ 3 > 2 > 2 }} {{ 'a' in 'cat' }} {{ 'z' not in ['a'] }} {{ not 0 }} {{ 0 or 'x' }} {{ 1 and 'y' }} {{ 'yes' if 1 > 0 else 'no' }}[{{ 'only' if false }}] {{ -(2) }} {{ (1, 2) }} {{ 10 - 2 - 3 }}",
+  "context": {},
+  "ok": true,
+  "expected": "3 -4 1 2 1024 3.5 2.0 3.5 a1None abab [1, 2] True False True True True x y yes[] -2 (1, 2) 5"
+ },
+ {
+  "name": "literals",
+  "template": "{{ 'a\\nb' }}|{{ \"q'q\" }}|{{ '\\u00e9\\x41\\t' }}|{{ 'con' 'cat' }}|{{ 1_000 }}|{{ 1.5e3 }}|{{ {'k': [1, {'n': none}]} }}|{{ true }} {{ True }} {{ none }} {{ None }}",
+  "context": {},
+  "ok": true,
+  "expected": "a\nb|q'q|\u00e9A\t|concat|1000|1500.0|{'k': [1, {'n': None}]}|True True None None"
+ },
+ {
+  "name": "output-values",
+  "template": "[{{ undefined_name }}][{{ none }}][{{ 1.0 }}][{{ 0.1 + 0.2 }}][{{ 1e16 }}][{{ 123456789.0 }}][{{ [1, 'a', none, true, 1.5] }}][{{ {'a': 'b'} }}][{{ \"it's\" }}]",
+  "context": {},
+  "ok": true,
+  "expected": "[][None][1.0][0.30000000000000004][1e+16][123456789.0][[1, 'a', None, True, 1.5]][{'a': 'b'}][it's]"
+ },
+ {
+  "name": "filter-with-blocks",
+  "template": "{% filter upper %}shout {{ w }}{% endfilter %} {% with a = 1, b = 2 %}{{ a + b }}{% endwith %}{{ a is defined }}",
+  "context": {
+   "w": "this"
+  },
+  "ok": true,
+  "expected": "SHOUT THIS 3False"
+ },
+ {
+  "name": "generation-block",
+  "template": "x{% generation %}inside {{ 1 }}{% endgeneration %}y",
+  "context": {},
+  "ok": true,
+  "expected": "xinside 1y"
+ },
+ {
+  "name": "dict-access",
+  "template": "{{ d.a }} {{ d['a'] }} {{ d.get('z', 'dz') }} {{ d.items() | list }} {{ d.keys() | list }} {{ d.values() | list }} {{ 'a' in d }} {{ d.missing is defined }} {{ d['missing'] is defined }} {{ xs.0 }}",
+  "context": {
+   "d": {
+    "a": 1,
+    "b": 2
+   },
+   "xs": [
+    9
+   ]
+  },
+  "ok": true,
+  "expected": "1 1 dz [('a', 1), ('b', 2)] ['a', 'b'] [1, 2] True False False 9"
+ },
+ {
+  "name": "strftime",
+  "template": "{{ strftime_now('%d %b %Y') }}|{{ strftime_now('%A %B %-d %j %I:%M %p %y %H %S %w %%') }}|{{ strftime_now('%Y-%m-%d') }}",
+  "context": {},
+  "ok": true,
+  "expected": "18 Nov 2026|Wednesday November 18 322 09:30 AM 26 09 00 3 %|2026-11-18"
+ },
+ {
+  "name": "raise",
+  "template": "before{{ raise_exception('boom') }}",
+  "context": {},
+  "ok": false,
+  "expected": "TemplateError"
+ },
+ {
+  "name": "unknown-undefined-attr",
+  "template": "{{ nothing.attr }}",
+  "context": {},
+  "ok": false,
+  "expected": "UndefinedError"
+ },
+ {
+  "name": "range",
+  "template": "{{ range(3) | list }} {{ range(1, 7, 2) | list }} {{ range(5, 0, -2) | list }} {{ range(0) | list }}",
+  "context": {},
+  "ok": true,
+  "expected": "[0, 1, 2] [1, 3, 5] [5, 3, 1] []"
+ },
+ {
+  "name": "loop-over-dict-and-string",
+  "template": "{% for k in d %}{{ k }}{% endfor %}|{% for c in 'ab' %}[{{ c }}]{% endfor %}|{{ d | list }}",
+  "context": {
+   "d": {
+    "z": 1,
+    "y": 2
+   }
+  },
+  "ok": true,
+  "expected": "zy|[a][b]|['z', 'y']"
+ },
+ {
+  "name": "loop-scope-reset",
+  "template": "{% for i in range(3) %}{% if i == 1 %}{% set x = 5 %}{% endif %}[{{ x }}]{% endfor %}|{% set x='o' %}{% for i in range(2) %}{{ x }}{% set x='i' %}{{ x }}{% endfor %}{{ x }}",
+  "context": {},
+  "ok": true,
+  "expected": "[][5][]|oioio"
+ },
+ {
+  "name": "loop-changed",
+  "template": "{% for x in [1,1,2,2,1] %}{% if loop.changed(x) %}{{ x }}{% endif %}{% endfor %}",
+  "context": {},
+  "ok": true,
+  "expected": "121"
+ },
+ {
+  "name": "round-int",
+  "template": "{{ 3 | round }} {{ 1234 | round(-2) }} {{ 1250 | round(-2) }} {{ 1350 | round(-2) }} {{ -1250 | round(-2) }} {{ 2.5 | round(0, 'ceil') }}",
+  "context": {},
+  "ok": true,
+  "expected": "3 1200 1200 1400 -1200 3.0"
+ },
+ {
+  "name": "title-filter",
+  "template": "{{ \"they're 1st-class (ok) [x] {y} <z>\" | title }}|{{ 'hELLO wORLD' | title }}",
+  "context": {},
+  "ok": true,
+  "expected": "They're 1st-Class (Ok) [X] {Y} <Z>|Hello World"
+ },
+ {
+  "name": "indent-variants",
+  "template": "[{{ 'a\\n\\n  \\nb\\n' | indent(2) }}]|[{{ '\\na\\nb' | indent(2, true) }}]|[{{ 'a\\n\\nb\\n' | indent(2, blank=true) }}]|[{{ 'a\\r\\nb' | indent('>') }}]",
+  "context": {},
+  "ok": true,
+  "expected": "[a\n\n    \n  b\n]|[  \n  a\n  b]|[a\n  \n  b\n  ]|[a\n>b]"
+ },
+ {
+  "name": "raw-newline",
+  "template": "a\n  {% raw %}\n  {{ x }}\n  {% endraw %}\nb",
+  "context": {},
+  "ok": true,
+  "expected": "a\n\n  {{ x }}\nb"
+ },
+ {
+  "name": "printf",
+  "template": "{{ '%5d|%-4s|%x|%X|%o|%#x|%05.1f|%+d|%e|%g|%G|%c|%%|%.2s|%r' % (42, 'ab', 255, 255, 8, 255, 3.14159, 7, 12345.678, 0.0001234, 1e20, 65, 'hello', 'q') }}",
+  "context": {},
+  "ok": true,
+  "expected": "   42|ab  |ff|FF|10|0xff|003.1|+7|1.234568e+04|0.0001234|1E+20|A|%|he|'q'"
+ },
+ {
+  "name": "int-literals",
+  "template": "{{ 0x1F }} {{ 0o17 }} {{ 0b101 }} {{ 1_000_000 }}",
+  "context": {},
+  "ok": true,
+  "expected": "31 15 5 1000000"
+ },
+ {
+  "name": "float-filter",
+  "template": "{{ 'inf' | float }} {{ '-Infinity' | float }} {{ ' 1e3 ' | float }} {{ 'x' | float(2.5) }} {{ 'nan' | float }}",
+  "context": {},
+  "ok": true,
+  "expected": "inf -inf 1000.0 2.5 nan"
+ },
+ {
+  "name": "dict-keys",
+  "template": "{{ {1: 'a', 'b': 2, (1, 2): 3, none: 4, true: 5} }}|{{ {'0': 'x'}[0] is defined }}|{{ {1: 'a'}[1] }}|{{ {1.0: 'f'}[1] }}|{{ {1: 'a', 2: 'b'} | tojson }}",
+  "context": {},
+  "ok": true,
+  "expected": "{1: 5, 'b': 2, (1, 2): 3, None: 4}|False|a|f|{\"1\": \"a\", \"2\": \"b\"}"
+ },
+ {
+  "name": "lower-upper-tests",
+  "template": "{{ '' is lower }} {{ '123' is lower }} {{ 'abc' is lower }} {{ 'ABC' is upper }} {{ 'A1' is upper }}",
+  "context": {},
+  "ok": true,
+  "expected": "False False True True True"
+ },
+ {
+  "name": "startswith-edges",
+  "template": "{{ 'abc'.startswith('', 3) }} {{ 'abc'.startswith('', 4) }} {{ 'abc'.endswith('c', 0, 3) }} {{ 'abc'.find('c', -1) }} {{ 'abc'.count('', 1) }}",
+  "context": {},
+  "ok": true,
+  "expected": "True False True 2 3"
+ },
+ {
+  "name": "partition",
+  "template": "{{ 'a=b=c'.partition('=') }} {{ 'a=b=c'.rpartition('=') }} {{ 'abc'.partition('=') }} {{ 'abc'.rpartition('=') }}",
+  "context": {},
+  "ok": true,
+  "expected": "('a', '=', 'b=c') ('a=b', '=', 'c') ('abc', '', '') ('', '', 'abc')"
+ },
+ {
+  "name": "tojson-string-indent",
+  "template": "{{ {'a': [1]} | tojson(indent='--') }}",
+  "context": {},
+  "ok": true,
+  "expected": "{\n--\"a\": [\n----1\n--]\n}"
+ },
+ {
+  "name": "namespace-repr",
+  "template": "{% set ns = namespace(a=1, b='x') %}{{ ns }}",
+  "context": {},
+  "ok": true,
+  "expected": "<Namespace {'a': 1, 'b': 'x'}>"
+ },
+ {
+  "name": "endswith-list-error",
+  "template": "{{ 'abc'.endswith(['c']) }}",
+  "context": {},
+  "ok": false,
+  "expected": "TypeError"
+ },
+ {
+  "name": "macro-unknown-kwarg",
+  "template": "{% macro m(a) %}{{ a }}{% endmacro %}{{ m(a=1, b=2) }}",
+  "context": {},
+  "ok": false,
+  "expected": "TypeError"
+ },
+ {
+  "name": "center-fill-error",
+  "template": "{{ 'x'.center(5, 'ab') }}",
+  "context": {},
+  "ok": false,
+  "expected": "TypeError"
+ },
+ {
+  "name": "namespace-not-iterable",
+  "template": "{% set ns = namespace(a=1) %}{% for k in ns %}{{ k }}{% endfor %}",
+  "context": {},
+  "ok": false,
+  "expected": "TypeError"
+ }
+]

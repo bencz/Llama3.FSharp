@@ -62,7 +62,7 @@ generation
       --steps <n>           total sequence length incl. prompt (llama3.cu semantics)
       --temp <f>  --top-k <n>  --top-p <f>  --min-p <f>  --repeat-penalty <f>  --seed <n>
   -s, --system <text>       system prompt (chat models)
-      --think               enable reasoning (Qwen3 hybrid models)
+      --think               enable_thinking for the chat template (hybrid reasoning models)
       --raw                 do not apply the chat template
       --chat                interactive multi-turn chat (the prompt, if any, is the first message)
 

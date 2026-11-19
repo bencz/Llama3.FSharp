@@ -65,7 +65,9 @@ let ``GGUF models load identically through mmap, buffered reads and splits`` (mo
                 let reference = expected.[pos] |> Array.map float32
                 Assert.True(relativeError actual.[pos] reference < 1e-3f, $"position %d{pos}")
             Assert.Equal(Some(model.Config.VocabSize - 3), loaded.Tokenizer.TryGetSpecial "<|im_end|>")
-            Assert.True(loaded.ChatTemplate.IsSome, "ChatML template not detected")
+            Assert.True(loaded.Protocol.IsSome, $"chat template unusable: %A{loaded.ProtocolError}")
+            Assert.Equal(loaded.Tokenizer.TryGetSpecial "<|im_end|>", loaded.Protocol.Value.EndOfTurn)
+            Assert.Contains(loaded.Protocol.Value.EndOfTurn.Value, loaded.StopTokens)
         finally
             for r in loaded.Resources do r.Dispose())
 

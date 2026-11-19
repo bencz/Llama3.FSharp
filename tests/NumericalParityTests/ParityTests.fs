@@ -51,8 +51,10 @@ let private storiesOptions (name: string) =
 let ``stories15M reproduces llama3.cu output`` (configuration: string) =
     if configuration <> "cpu" && configuration <> "cpu-portable" then requireGpu ()
     use model = Llama3.load (storiesOptions configuration) storiesModel
-    let text = model.Generate("I have a dream", GenerationSettings.Legacy)
-    Assert.Equal(storiesGolden, text)
+    // llama3.cu prints the echoed prompt and then the continuation: compare the stream.
+    let printed = Text.StringBuilder()
+    model.GenerateStream("I have a dream", GenerationSettings.Legacy, fun t -> printed.Append(t.Text) |> ignore) |> ignore
+    Assert.Equal(storiesGolden, printed.ToString())
     if configuration.EndsWith "streamed" then
         Assert.Contains(model.Plan.Layers, fun l -> l.Weights = Llama3.Runtime.Streamed)
 

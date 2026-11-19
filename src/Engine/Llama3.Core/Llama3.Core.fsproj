@@ -16,9 +16,12 @@
     <Compile Include="Tokenization/Tokenizer.fs" />
     <Compile Include="Tokenization/SentencePieceTokenizer.fs" />
     <Compile Include="Tokenization/BpeTokenizer.fs" />
-    <Compile Include="Tokenization/ChatTemplate.fs" />
-    <Compile Include="Loading/ModelLoader.fs" />
+    <Compile Include="Protocol/JinjaValue.fs" />
+    <Compile Include="Protocol/JinjaSyntax.fs" />
+    <Compile Include="Protocol/JinjaRuntime.fs" />
+    <Compile Include="Protocol/ModelProtocol.fs" />
     <Compile Include="Sampling/Sampler.fs" />
+    <Compile Include="Loading/ModelLoader.fs" />
     <Compile Include="Compute/Backend.fs" />
     <Compile Include="Inference/MoeRouting.fs" />
     <Compile Include="Inference/Attention.fs" />

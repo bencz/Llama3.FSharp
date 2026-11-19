@@ -13,13 +13,14 @@
 |---|---|---|
 | `MaxNewTokens` | 512 | unbounded |
 | `MaxTotalTokens` (sequence length including the prompt) | None | 50 (llama3.cu "steps") |
-| `Sampling` | `SamplingSettings.Chat` | `SamplingSettings.Greedy` |
+| `Sampling` | `SamplingSettings.Default` | `SamplingSettings.Greedy` |
 | `SystemPrompt`, `EnableThinking` | None, false | |
 | `UseChatTemplate` | the model's template when it has one | off |
 | `EchoPrompt` | false | true (llama3.cu prints the prompt) |
 | `LegacyPromptPatch` | false | true (llama3.cu's prompt token 306 -> 76 patch) |
 
-`Llama3Model.DefaultSettings` picks `Legacy` for llama2.c models and `Default` otherwise.
+`Llama3Model.DefaultSettings` picks `Legacy` for llama2.c models, and otherwise `Default` with the
+model's recommended sampling (`general.sampling.*`, see [02](02-models-formats-and-loading.md)).
 `MaxNewTokens` and `MaxTotalTokens` must be positive.
 
 ## 2. The decode loop (`Decoding.run`)
@@ -29,14 +30,19 @@ Feeds the given tokens from a start position, then samples until a stop conditio
 - the prompt is fed in steps of up to `StepTokens` tokens (the CPU reads each weight row once per
   step);
   only the step holding the last prompt token computes logits, and cancellation and the token
-  limit are checked between steps; echoed prompt tokens are delivered after their step;
+  limit are checked between steps; echoed prompt tokens are delivered to the stream after their
+  step and are not part of the result's text;
 - each sampled token is decoded through `Utf8StreamDecoder` and delivered as a `GeneratedToken`
   (token, text, channel, position, whether it is an echoed prompt token); bytes of an incomplete
   UTF-8 sequence left at the end are flushed into the stream too;
 - stop reasons: `EndOfTurn` (a stop token was sampled; it is not fed), `TokenLimit` (`MaxNewTokens`
   or `MaxTotalTokens`), `ContextFull` (the KV capacity) and `Cancelled` (the cancellation token);
-- one cache slot stays free for the last sampled token, which the next chat turn feeds; tokens that
-  would not fit in the context raise `ContextOverflowException` before anything is fed;
+- one cache slot stays free for the first sampled token; tokens that would not fit in the context
+  raise `ContextOverflowException` before anything is fed;
+- a control token the model writes as output (one that is not a stop token) keeps its token text;
+  control and user-defined tokens the model writes are recorded as character ranges of the answer
+  and thinking text (`TextMarkup`, `ThinkingMarkup`), so a chat session renders them as the same
+  tokens on the next turn;
 - the result (`GenerationResult`) carries the answer text, the thinking text, the prompt tokens
   given and fed, the generated tokens, the prompt time (feeding the prompt, the step that yields
   the first logits included) and the generation time (from the first sampled token), the stop
@@ -45,40 +51,55 @@ Feeds the given tokens from a start position, then samples until a stop conditio
 
 ### Thinking channel
 
-Reasoning models wrap their chain of thought in `<think>` ... `</think>`. Tokens between them are
-delivered on `TokenChannel.Thinking` and accumulated in `Thinking`; the markers themselves are not
-emitted. With a template that supports the toggle and thinking disabled, the prompt pre-fills an
-empty reasoning block (see [03](03-tokenization-and-chat.md)).
+Tokens between the reasoning delimiters the chat protocol discovered (`ModelProtocol.Thinking`, see
+[03](03-tokenization-and-chat.md)) are delivered on `TokenChannel.Thinking` and accumulated in
+`Thinking`; the delimiters themselves are not emitted. When the prompt (the cached prefix included)
+leaves reasoning open (its last delimiter is the opener, as a generation prompt that pre-fills it
+does), the output starts on the thinking channel; when the prompt is echoed, the channel starts from
+the state before the echoed tokens and their delimiters switch it. `EnableThinking` reaches the
+template as `enable_thinking`; what it changes is up to the template (a hybrid reasoning model's
+template, for instance, pre-fills an empty reasoning block when it is off).
 
 ## 3. Single prompts
 
-`GenerateStream(prompt, settings, onToken, cancellation)` builds the prompt (the chat template when
-applicable, otherwise BOS plus the encoded text) and runs the loop from position 0. `Generate`
-returns the answer text. `Forward(token, position)` exposes raw logits.
+`GenerateStream(prompt, settings, onToken, cancellation)` builds the prompt (the chat protocol
+rendering the optional system prompt and the user message with the generation prompt, when the model
+has one and `UseChatTemplate` allows it; otherwise BOS plus the encoded text) and runs the loop from
+position 0. `Generate` returns the answer text. `Forward(token, position)` exposes raw logits.
 
 ## 4. Chat sessions (`ChatSession`)
 
-`CreateChat(systemPrompt, enableThinking)` (models with a chat template only). Each `Send` feeds
-only the new tokens: the conversation start on the first turn, then the end of the previous
-assistant turn and the new user turn. The KV cache of earlier turns is reused verbatim.
+`CreateChat(systemPrompt, enableThinking)` (models with a usable chat protocol only). The session
+keeps the conversation (`Messages`: the system prompt, then user and assistant turns, each reply
+with its reasoning) and the tokens whose KV is in the cache (`History`).
 
+- **Each turn renders the whole conversation** with the chat protocol (the new user message and the
+  generation prompt included), keeps the longest prefix of `History` that equals the rendered tokens
+  and feeds the rest; at least one token is fed so the last one yields logits. The cache therefore
+  always holds exactly what the template renders. A template that renders earlier turns differently
+  once they are history (dropping old reasoning, or an empty reasoning block) costs a re-feed from
+  the first changed token; a template that renders them unchanged costs only the new turn.
 - **Shared model:** every session and single-prompt generation marks the cache as its own; a
-  session whose cache was overwritten by someone else replays its whole history transparently.
-- **Stop token at the end of the previous turn:** the last sampled token is fed lazily by the next
-  turn, except a stop token (end of turn or end of text), which is replaced by the template's end of
-  turn.
-- **Transactional turns:** if a turn stops before its whole prompt reached the model (cancelled, or
-  a token limit) or throws, the session is restored exactly as before the call (history, pending
-  token, started flag; after a partial replay the cache is marked foreign so the next turn replays).
-  The message can simply be sent again. A prompt longer than the context raises
-  `ContextOverflowException` without side effects.
+  session whose cache was overwritten by someone else feeds its whole conversation again.
+- **One clock per conversation:** the template's `strftime_now` reads the time the conversation
+  started (or was reset), so a header that shows the date does not change between turns.
+- **Replies keep their markup:** an assistant turn is stored with its reasoning and with the
+  ranges the model wrote as control or user-defined tokens, which render as those tokens again.
+- **Transactional turns:** the conversation changes only when the whole prompt reached the model.
+  Settings and the context size are checked before anything changes; a prompt longer than the
+  context raises `ContextOverflowException` without side effects. If a turn is cancelled or stops
+  on a limit while feeding, the messages are unchanged and `History` follows every token whose KV
+  was written (keeping the old tail when nothing was written), so the next turn reuses whatever the
+  cache holds. If the run throws, `History` claims nothing past the tokens it had fed. The message
+  can simply be sent again.
 
 ## 5. Sampler (`Sampler.fs`)
 
 `SamplingSettings`: `Temperature` (0 = greedy argmax), `TopK` (0 = off), `TopP` (1 = off), `MinP`
 (relative to the most likely token; 0 = off), `RepetitionPenalty` over the last `RepetitionWindow`
-tokens (1 = off), `Seed`. `Greedy` and `Chat` (Qwen3's recommended non-thinking settings:
-temperature 0.7, top-k 20, top-p 0.8) are predefined.
+tokens (1 = off), `Seed`. `Greedy` and `Default` (the model-independent default, llama.cpp's:
+temperature 0.8, top-k 40, top-p 0.95, min-p 0.05) are predefined; a model's own recommendation
+comes from its metadata.
 
 - Greedy ties resolve to the lowest index (same as `llama3.cu`).
 - Plain temperature sampling makes two passes over the logits (normalizer, cumulative draw).

@@ -58,12 +58,11 @@ let ``a turn cancelled before it starts leaves the session unchanged`` () =
         Assert.Equal<int[]>(refHistory, history chat))
 
 [<Fact>]
-let ``a turn cancelled while its prompt is being fed is rolled back`` () =
+let ``a turn cancelled while its prompt is being fed leaves the conversation unchanged`` () =
     withModel id (fun model ->
         let refFirst, refSecond, refHistory = reference model
         use chat = model.CreateChat()
         Assert.Equal(refFirst, (chat.Send("hello there", greedy 4)).Text)
-        let before = history chat
         use cts = new CancellationTokenSource()
         // Echoed prompt tokens arrive while feeding: cancel after the third one.
         let mutable seen = 0
@@ -71,10 +70,12 @@ let ``a turn cancelled while its prompt is being fed is rolled back`` () =
             if t.IsPrompt then
                 seen <- seen + 1
                 if seen = 3 then cts.Cancel()
+        let messages = chat.Messages.Count
         let cancelled = chat.Send("a long interrupted message", { greedy 4 with EchoPrompt = true }, onToken, cts.Token)
         Assert.Equal(Cancelled, cancelled.StopReason)
         Assert.True(seen >= 3, "the prompt was not being fed")
-        Assert.Equal<int[]>(before, history chat)
+        // The conversation is unchanged (the cache keeps what was fed; the next turn reuses it).
+        Assert.Equal(messages, chat.Messages.Count)
         Assert.Equal(refSecond, (chat.Send("and again", greedy 4)).Text)
         Assert.Equal<int[]>(refHistory, history chat))
 
@@ -95,17 +96,34 @@ let ``a sampled stop token is replaced by the template's end of turn`` () =
     // Find the first token the model answers with, then declare it a stop token.
     let mutable firstAnswer = -1
     withModel id (fun model ->
-        use chat = model.CreateChat()
+        use chat = model.CreateChat(enableThinking = true)
         chat.Send("hello there", greedy 1, (fun t -> if not t.IsPrompt && firstAnswer < 0 then firstAnswer <- t.Token)) |> ignore)
     Assert.True(firstAnswer >= 0)
     withModel (fun l -> { l with StopTokens = l.StopTokens.Add firstAnswer }) (fun model ->
-        use chat = model.CreateChat()
+        // With thinking on, the template renders the finished turn as it was prompted, so the
+        // cache is kept and the turn is closed right where generation stopped.
+        use chat = model.CreateChat(enableThinking = true)
         let first = chat.Send("hello there", greedy 4)
         Assert.Equal(EndOfTurn, first.StopReason)
         let turnLength = chat.Position
         chat.Send("and again", greedy 2) |> ignore
-        let endOfTurn = model.Tokenizer.TryGetSpecial "<|im_end|>"
-        Assert.Equal(endOfTurn, Some (history chat).[turnLength]))
+        Assert.Equal(model.Info.Protocol.Value.EndOfTurn, Some (history chat).[turnLength]))
+
+[<Fact>]
+let ``the cache always holds the tokens the template renders for the conversation`` () =
+    withModel id (fun model ->
+        let protocol = model.Info.Protocol.Value
+        for thinking in [ false; true ] do
+            use chat = model.CreateChat("be brief", thinking)
+            for message in [ "hello there"; "and again"; "one more" ] do
+                let prompt =
+                    protocol.Encode(
+                        Seq.append chat.Messages [ ChatMessage.Create(User, message) ],
+                        { RenderOptions.Default with EnableThinking = Some thinking }
+                    )
+                chat.Send(message, greedy 3) |> ignore
+                // The prompt of the turn is in the cache verbatim, then the reply.
+                Assert.Equal<int[]>(prompt, (history chat).[.. prompt.Length - 1]))
 
 [<Fact>]
 let ``a prompt longer than the context raises ContextOverflowException without side effects`` () =
@@ -130,3 +148,32 @@ let ``streamed pieces reassemble the result and limits are validated`` () =
         Assert.True(r.GeneratedTokens >= 1 && r.GeneratedTokens <= 6)
         Assert.Contains(r.StopReason, [ TokenLimit; EndOfTurn ])
         Assert.Throws<ArgumentOutOfRangeException>(fun () -> model.Generate("x", { settings with MaxNewTokens = 0 }) |> ignore) |> ignore)
+
+[<Fact>]
+let ``echoed prompt tokens are streamed but are not part of the result`` () =
+    withModel id (fun model ->
+        let answer = Text.StringBuilder()
+        let thinking = Text.StringBuilder()
+        let mutable echoed = 0
+        let r =
+            model.GenerateStream("the cat sat", { greedy 4 with UseChatTemplate = Some false; EchoPrompt = true }, fun t ->
+                if t.IsPrompt then echoed <- echoed + 1
+                else (if t.Channel = Thinking then thinking else answer).Append(t.Text) |> ignore)
+        Assert.True(echoed > 0, "the prompt was not echoed")
+        Assert.Equal(answer.ToString(), r.Text)
+        Assert.Equal(thinking.ToString(), r.Thinking))
+
+[<Fact>]
+let ``a generation prompt that opens reasoning starts the output on the thinking channel`` () =
+    // The model's template replaced by one whose generation prompt ends with the reasoning opener.
+    let source =
+        "{%- for m in messages %}<|im_start|>{{ m.role }}\n{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}"
+        + "{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n<think>{% endif %}"
+    withModel (fun l -> { l with Protocol = Some(ModelProtocol.Create(source, l.Tokenizer, [])) }) (fun model ->
+        Assert.True(model.Info.ThinkOpen.IsSome, "reasoning delimiters not discovered")
+        use chat = model.CreateChat()
+        let channels = ResizeArray<TokenChannel>()
+        let r = chat.Send("hello there", greedy 4, (fun t -> if not t.IsPrompt then channels.Add t.Channel))
+        Assert.NotEmpty(channels)
+        Assert.Equal(Thinking, channels.[0])
+        Assert.Equal(r.Thinking.Length > 0, true))
