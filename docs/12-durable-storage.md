@@ -19,8 +19,10 @@ is a source of truth: anything else a store keeps is rebuilt from it.
 | `LastLsn`, `DurableLsn`, `Recovery`, `Commits`, `Flushes` | state, what opening found, and commit statistics |
 
 Every member may be called from any thread. Readers see committed records only, and every read
-checks the record's length against where the next record starts and its checksum: damage that
-appears on disk after opening raises `InvalidDataException`, it is never returned. A failed write
+checks the record's checksum and its length against the space it has (exactly up to the next
+record, or to its segment's committed end when the next record is in another segment): damage that
+appears on disk after opening raises `InvalidDataException`, it is never returned. A read takes one
+read call when the next record's offset is known; a scan reads 1 MiB blocks. A failed write
 poisons the journal: it accepts nothing more, so a hole is never left in the log.
 
 ### Limits

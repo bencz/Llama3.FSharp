@@ -587,6 +587,35 @@ let ``a record forged with a valid checksum but a wrong length is refused by rea
         Directory.Delete(dir, true)
 
 [<Fact>]
+let ``a forged shorter last record of a closed segment is refused by reads`` () =
+    let dir = tempDir ()
+    try
+        let j = openOk dir { SegmentBytes = 512L }
+        try
+            for i in 0 .. 29 do j.Append(1u, ReadOnlySpan(payloadFor i 40)) |> ignore
+            j.Commit() |> ignore
+            let first = segmentFiles dir |> Array.head
+            let stride = JournalFormat.paddedSize 40
+            let records = int ((FileInfo(first).Length - 64L) / int64 stride)
+            Assert.True(records < 30, "the first segment should be closed")
+            // Its last record rewritten well-formed (valid checksum and LSN) but 16 bytes shorter.
+            let at = 64 + (records - 1) * stride
+            let record = Array.zeroCreate<byte> (JournalFormat.paddedSize 24)
+            JournalFormat.writeRecord (Span record) (uint64 records) 1u (ReadOnlySpan(payloadFor (records - 1) 24)) |> ignore
+            do
+                use s = new FileStream(first, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)
+                s.Position <- int64 at
+                s.Write(record, 0, record.Length)
+            Assert.Throws<InvalidDataException>(fun () -> j.Read(uint64 records) |> ignore) |> ignore
+            Assert.Throws<InvalidDataException>(fun () -> all j |> ignore) |> ignore
+            let struct (_, p) = j.Read(uint64 records + 1UL)
+            Assert.Equal<byte[]>(payloadFor records 40, p)
+        finally
+            close j
+    finally
+        Directory.Delete(dir, true)
+
+[<Fact>]
 let ``records larger than the recovery block reopen, and a cut one is corruption`` () =
     let dir = tempDir ()
     try

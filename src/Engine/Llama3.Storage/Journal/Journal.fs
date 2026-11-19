@@ -154,24 +154,32 @@ type Journal private (directory: string, options: JournalOptions, segmentList: L
             if n = 0 then raise (InvalidDataException $"Journal segment '%s{segment.Path}' ends before offset %d{offset + int64 dest.Length}")
             got <- got + n
 
-    /// The bytes record <paramref name="lsn"/> occupies, from the length its header states, checked
-    /// against the space it can have: up to the next record's offset when that one is already
-    /// indexed in the same segment, else up to the segment's written end.
-    let recordSize (segments: Segment[]) (lsn: uint64) (offset: int64) (header: ReadOnlySpan<byte>) =
-        let struct (ordinal, _) = index.Get(int64 (lsn - 1UL))
+    /// Where the record after <paramref name="lsn"/> starts when it is indexed in the same segment
+    /// (<paramref name="ordinal"/>), else -1. Every committed record is indexed before its commit,
+    /// so for a committed record below the last one this finds the next unless it opens a segment.
+    let nextOffset (lsn: uint64) (ordinal: int) (indexed: int64) =
+        if int64 lsn < indexed then
+            let struct (nextOrdinal, next) = index.Get(int64 lsn)
+            if nextOrdinal = ordinal then next else -1L
+        else -1L
+
+    /// The bytes record <paramref name="lsn"/> at <paramref name="offset"/> occupies, from the
+    /// length its header states, or -1 when that length is impossible or does not fill exactly the
+    /// space the record has: up to <paramref name="next"/> when the next record's offset in the same
+    /// segment is known (not -1); up to <paramref name="limit"/>, the segment's committed end, when a
+    /// later record is committed in another segment (the commit covering it set that end, and the
+    /// segment takes nothing more); at most up to the limit for the last committed record, whose
+    /// segment a concurrent commit may still extend.
+    let boundedSize (header: ReadOnlySpan<byte>) (lsn: uint64) (last: uint64) (offset: int64) (next: int64) (limit: int64) =
         let length = int64 (JournalFormat.recordLength header)
         if length < int64 JournalFormat.RecordHeaderSize || length - int64 JournalFormat.RecordHeaderSize > int64 JournalFormat.MaxPayload then -1L
         else
-            let padded = int64 (JournalFormat.paddedSize (int length - JournalFormat.RecordHeaderSize))
-            let limit =
-                if int64 lsn < index.Count then
-                    let struct (nextOrdinal, nextOffset) = index.Get(int64 lsn)
-                    if nextOrdinal = ordinal then ValueSome nextOffset else ValueNone
-                else ValueNone
-            match limit with
-            | ValueSome next when offset + padded <> next -> -1L
-            | _ when offset + padded > segments.[ordinal].DurableEnd -> -1L
-            | _ -> padded
+            let finish = offset + int64 (JournalFormat.paddedSize (int length - JournalFormat.RecordHeaderSize))
+            let fits =
+                if next >= 0L then finish = next
+                elif lsn < last then finish = limit
+                else finish <= limit
+            if fits then finish - offset else -1L
 
     let damaged (segment: Segment) (offset: int64) (lsn: uint64) =
         InvalidDataException $"Journal record %d{lsn} in '%s{segment.Path}' at offset %d{offset} is damaged on disk"
@@ -266,10 +274,12 @@ type Journal private (directory: string, options: JournalOptions, segmentList: L
 
     /// Calls <paramref name="visitor"/> for every committed record from <paramref name="fromLsn"/>
     /// on, in order, until it returns false. Records are read in large sequential blocks and each
-    /// one's checksum is verified.
+    /// one's length and checksum are verified.
     member _.Scan(fromLsn: uint64, visitor: RecordVisitor) =
         let last = Volatile.Read &durable
         let segments = Volatile.Read &published
+        // Read after the durable LSN: covers every committed record.
+        let indexed = index.Count
         let mutable lsn = max 1UL fromLsn
         let mutable buffer = pool.Rent(1 <<< 20)
         try
@@ -277,18 +287,20 @@ type Journal private (directory: string, options: JournalOptions, segmentList: L
             while go && lsn <= last do
                 let struct (ordinal, start) = index.Get(int64 (lsn - 1UL))
                 let segment = segments.[ordinal]
-                let fill = int (min (int64 buffer.Length) (segment.DurableEnd - start))
+                let limit = segment.DurableEnd
+                let fill = int (min (int64 buffer.Length) (limit - start))
                 readExactly segment start (Span(buffer, 0, fill))
+                // The current record's offset; the next one's is carried over, one index lookup per record.
+                let mutable offset = start
                 let mutable inBlock = true
                 while go && inBlock && lsn <= last do
-                    let struct (o, offset) = index.Get(int64 (lsn - 1UL))
                     let at = int (offset - start)
-                    if o <> ordinal then inBlock <- false
-                    elif at + JournalFormat.RecordHeaderSize > fill then
+                    if at + JournalFormat.RecordHeaderSize > fill then
                         if at = 0 then raise (damaged segment offset lsn)
                         inBlock <- false
                     else
-                        let size = recordSize segments lsn offset (ReadOnlySpan(buffer, at, JournalFormat.RecordHeaderSize))
+                        let next = nextOffset lsn ordinal indexed
+                        let size = boundedSize (ReadOnlySpan(buffer, at, JournalFormat.RecordHeaderSize)) lsn last offset next limit
                         if size < 0L then raise (damaged segment offset lsn)
                         elif int64 at + size > int64 fill then
                             // The record does not fit what is left of the block: refill from it, with
@@ -303,11 +315,15 @@ type Journal private (directory: string, options: JournalOptions, segmentList: L
                             | JournalFormat.Intact(kind, length, padded) when int64 padded = size ->
                                 go <- visitor.Visit(lsn, kind, ReadOnlySpan(buffer, at + JournalFormat.RecordHeaderSize, length))
                                 lsn <- lsn + 1UL
+                                // A record without a successor in this segment ends it: the next one,
+                                // if any, opens another segment.
+                                if next < 0L then inBlock <- false else offset <- next
                             | _ -> raise (damaged segment offset lsn)
         finally
             if buffer.Length > 0 then pool.Return buffer
 
-    /// The kind and payload of committed record <paramref name="lsn"/> (checksum verified).
+    /// The kind and payload of committed record <paramref name="lsn"/> (length and checksum
+    /// verified). One read when the next record's offset is known, which bounds this one exactly.
     member _.Read(lsn: uint64) : struct (uint32 * byte[]) =
         let last = Volatile.Read &durable
         if lsn = 0UL || lsn > last then
@@ -315,13 +331,24 @@ type Journal private (directory: string, options: JournalOptions, segmentList: L
         let segments = Volatile.Read &published
         let struct (ordinal, offset) = index.Get(int64 (lsn - 1UL))
         let segment = segments.[ordinal]
-        let header = Array.zeroCreate<byte> JournalFormat.RecordHeaderSize
-        readExactly segment offset (Span header)
-        let size = recordSize segments lsn offset (ReadOnlySpan header)
-        if size < 0L then raise (damaged segment offset lsn)
-        let bytes = pool.Rent(int size)
+        let next = nextOffset lsn ordinal index.Count
+        let limit = segment.DurableEnd
+        // The whole record when its end is known; else a first window its header usually fits in.
+        let window = if next >= 0L then next - offset else min (limit - offset) 4096L
+        if window < int64 JournalFormat.RecordHeaderSize || window > int64 (JournalFormat.paddedSize JournalFormat.MaxPayload) then
+            raise (damaged segment offset lsn)
+        let mutable bytes = pool.Rent(int window)
         try
-            readExactly segment offset (Span(bytes, 0, int size))
+            readExactly segment offset (Span(bytes, 0, int window))
+            let size = boundedSize (ReadOnlySpan(bytes, 0, JournalFormat.RecordHeaderSize)) lsn last offset next limit
+            if size < 0L then raise (damaged segment offset lsn)
+            if size > window then
+                let whole = pool.Rent(int size)
+                Buffer.BlockCopy(bytes, 0, whole, 0, int window)
+                let first = bytes
+                bytes <- whole
+                pool.Return first
+                readExactly segment (offset + window) (Span(bytes, int window, int (size - window)))
             match JournalFormat.probeRecord (ReadOnlySpan(bytes, 0, int size)) lsn with
             | JournalFormat.Intact(kind, length, padded) when int64 padded = size ->
                 struct (kind, ReadOnlySpan(bytes, JournalFormat.RecordHeaderSize, length).ToArray())

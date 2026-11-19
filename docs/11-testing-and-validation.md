@@ -128,8 +128,9 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   refused with every file byte for byte as it was, and a damaged length is refused without
   allocating for it; records larger than the 4 MiB recovery block reopen and a cut one is refused; a
   journal whose every segment lies past the commit starts over cleanly. Damage made on disk after
-  opening, including a record forged with a valid checksum whose length overlaps the next record or
-  runs past the committed end, is reported by reads and scans, never returned. A torn newest commit
+  opening, including a record forged with a valid checksum whose length overlaps the next record,
+  runs past the committed end, or falls short of the end of its closed segment, is reported by
+  reads and scans, never returned. A torn newest commit
   slot falls back to the older one (and its later records are cut); zeros and garbage after the last
   commit are discarded; every single-bit change of a record and every cut is detected. Eight threads
   appending and committing share flushes and every record survives in each thread's order; readers
