@@ -4,6 +4,7 @@ open System
 open System.Buffers.Binary
 open System.Runtime.InteropServices
 open System.Runtime.Intrinsics
+open System.Runtime.Intrinsics.X86
 
 /// x86-64 AVX-512 (F, BW): the .NET default keeps Vector&lt;T&gt; at 256 bits, so this writes the
 /// kernels whose work grows with the lane count at 512 bits: GELU on eight doubles per operation,
@@ -167,6 +168,39 @@ type Avx512VectorKernels() =
             sum <- sum + float query.[i] * float (float32 values.[i] * scale)
             i <- i + 1
         sum
+
+    override _.Gemm(a, aStride, b, bStride, c, cStride, rows, cols, depth) =
+        Guards.gemm a.Length aStride b.Length bStride c.Length cStride rows cols depth
+        if rows > 0 && cols > 0 then
+            // Blocks of four rows by sixteen columns; the rest of the columns one by one with the
+            // same fused chain, so every output has the portable bits.
+            let vectorCols = cols - (cols &&& 15)
+            let mutable r = 0
+            while r < rows do
+                let n = min 4 (rows - r)
+                let mutable j = 0
+                while j < vectorCols do
+                    let mutable c0 = Vector512<float32>.Zero
+                    let mutable c1 = Vector512<float32>.Zero
+                    let mutable c2 = Vector512<float32>.Zero
+                    let mutable c3 = Vector512<float32>.Zero
+                    for e in 0 .. depth - 1 do
+                        let bv = Vector512.Create<float32>(b.Slice(e * bStride + j, 16))
+                        c0 <- Avx512F.FusedMultiplyAdd(Vector512.Create(a.[r * aStride + e]), bv, c0)
+                        if n > 1 then c1 <- Avx512F.FusedMultiplyAdd(Vector512.Create(a.[(r + 1) * aStride + e]), bv, c1)
+                        if n > 2 then c2 <- Avx512F.FusedMultiplyAdd(Vector512.Create(a.[(r + 2) * aStride + e]), bv, c2)
+                        if n > 3 then c3 <- Avx512F.FusedMultiplyAdd(Vector512.Create(a.[(r + 3) * aStride + e]), bv, c3)
+                    c0.CopyTo(c.Slice(r * cStride + j, 16))
+                    if n > 1 then c1.CopyTo(c.Slice((r + 1) * cStride + j, 16))
+                    if n > 2 then c2.CopyTo(c.Slice((r + 2) * cStride + j, 16))
+                    if n > 3 then c3.CopyTo(c.Slice((r + 3) * cStride + j, 16))
+                    j <- j + 16
+                for row in r .. r + n - 1 do
+                    for col in vectorCols .. cols - 1 do
+                        let mutable s = 0.0f
+                        for e in 0 .. depth - 1 do s <- MathF.FusedMultiplyAdd(a.[row * aStride + e], b.[e * bStride + col], s)
+                        c.[row * cStride + col] <- s
+                r <- r + n
 
     override _.PositiveBits(values, into) =
         let n = values.Length

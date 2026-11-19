@@ -104,7 +104,9 @@ let ``dense attention matches float64, ignores rows past the step and is equal f
     let rng = Random 8
     let heads, headDim = 3, 8
     let cols = heads * headDim + 5
-    for rows in [ 1; 5; 33 ] do
+    // 97 rows pass the parallel threshold of one and three threads (97^2 * 24 multiply-adds), so
+    // the pool runs the transposing and the block jobs.
+    for rows in [ 1; 5; 33; 97 ] do
         for sharp in [ 1.0; 60.0 ] do
             let fill () =
                 Array.init ((rows + 4) * cols) (fun i ->
@@ -139,6 +141,30 @@ let ``dense attention matches float64, ignores rows past the step and is equal f
                 // Columns past the heads are not written.
                 for i in heads * headDim .. cols - 1 do Assert.Equal(5.0f, out.[t * cols + i])
             for i in rows * cols .. out.Length - 1 do Assert.Equal(5.0f, out.[i])
+
+[<Fact>]
+let ``dense attention reuses its key buffer across longer and shorter steps`` () =
+    let rng = Random 9
+    let heads, headDim = 2, 16
+    let cols = heads * headDim
+    use backend = cpu 3
+    let compute = backend :> IComputeBackend
+    let run (rows: int) (q: float32[]) (k: float32[]) (v: float32[]) =
+        let output = compute.Allocate(rows, cols)
+        backend.DenseAttention(output, upload compute rows cols q, upload compute rows cols k, upload compute rows cols v, rows, heads, headDim)
+        download compute output rows
+    let data rows = Array.init (rows * cols) (fun _ -> float32 (rng.NextDouble() - 0.5))
+    let q1, k1, v1 = data 120, data 120, data 120
+    let q2, k2, v2 = data 5, data 5, data 5
+    let first = run 120 q1 k1 v1
+    let short = run 5 q2 k2 v2
+    let again = run 120 q1 k1 v1
+    sameValues (first, again)
+    use fresh = cpu 3
+    let freshCompute = fresh :> IComputeBackend
+    let output = freshCompute.Allocate(5, cols)
+    fresh.DenseAttention(output, upload freshCompute 5 cols q2, upload freshCompute 5 cols k2, upload freshCompute 5 cols v2, 5, heads, headDim)
+    sameValues (download freshCompute output 5, short)
 
 [<Fact>]
 let ``the encoder kernels check their shapes`` () =

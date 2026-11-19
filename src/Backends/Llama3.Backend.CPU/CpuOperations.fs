@@ -111,8 +111,9 @@ type internal Scratch private () =
         if isNull Scratch.results then Scratch.results <- Array.zeroCreate KernelGuards.RowsPerDot
         Scratch.results
 
-    /// Attention scores of one (row, head), grown geometrically (powers of two, from 1024) to the
-    /// longest context seen by this thread, so a growing decode reallocates O(log n) times.
+    /// Attention scores of one (row, head), or of a block of query rows of dense attention, grown
+    /// geometrically (powers of two, from 1024) to the longest context seen by this thread, so a
+    /// growing decode reallocates O(log n) times.
     static member Scores(length: int) =
         if isNull Scratch.scores || Scratch.scores.Length < length then
             Scratch.scores <- Array.zeroCreate (max 1024 (int (System.Numerics.BitOperations.RoundUpToPowerOf2(uint length))))
@@ -427,7 +428,7 @@ type CpuBackend(options: CpuOptions) =
             ropeTables.Add(struct (spec.Theta, spec.HeadDim, (match spec.FreqFactors with Some f -> ValueSome f | None -> ValueNone), table))
             table
 
-    // Dense attention job state (set per call, read by the pool's chunks = rows x heads).
+    // Dense attention job state (set per call, read by the pool's chunks).
     let mutable denseOutput = Unchecked.defaultof<CpuBuffer>
     let mutable denseQ = Unchecked.defaultof<CpuBuffer>
     let mutable denseK = Unchecked.defaultof<CpuBuffer>
@@ -435,28 +436,50 @@ type CpuBackend(options: CpuOptions) =
     let mutable denseRows = 0
     let mutable denseHeads = 0
     let mutable denseHeadDim = 0
+    /// Keys transposed per head (heads x headDim x rows), grown to the largest step and reused.
+    let mutable denseKeys = Array.empty<float32>
+    /// Query rows per attention job: each block of keys and values is read once for them.
+    [<Literal>]
+    let DenseBlock = 4
 
-    /// One (row, head) of dense bidirectional attention: scores against every row of the step,
-    /// softmax, value mix.
-    let denseHead (job: int) =
-        let t = job / denseHeads
-        let h = job - t * denseHeads
+    /// Pre-pass job h: head h's keys transposed, so each score row is a product with them.
+    let transposeHead (h: int) =
+        let n = denseRows
+        let d = denseHeadDim
+        let kCols = (denseK :> IBuffer).Columns
+        let keys = denseK.Data
+        let target = Span<float32>(denseKeys, h * d * n, d * n)
+        for j in 0 .. n - 1 do
+            let source = j * kCols + h * d
+            for e in 0 .. d - 1 do target.[e * n + j] <- keys.[source + e]
+
+    /// Job (head, block of up to DenseBlock query rows): scores = Q K^T / sqrt(headDim) by one
+    /// product, softmax per row, then the value mix P V by another product.
+    let denseBlock (job: int) =
+        let blocks = (denseRows + DenseBlock - 1) / DenseBlock
+        let h = job / blocks
+        let t0 = (job - h * blocks) * DenseBlock
+        let r = min DenseBlock (denseRows - t0)
+        let n = denseRows
         let d = denseHeadDim
         let scale = MathF.Sqrt(float32 d)
         let qCols = (denseQ :> IBuffer).Columns
-        let kCols = (denseK :> IBuffer).Columns
         let vCols = (denseV :> IBuffer).Columns
-        let qh = ReadOnlySpan<float32>(denseQ.Data, t * qCols + h * d, d)
-        let scores = Span<float32>(Scratch.Scores denseRows, 0, denseRows)
-        for j in 0 .. denseRows - 1 do
-            scores.[j] <- vector.DotF32(qh, ReadOnlySpan<float32>(denseK.Data, j * kCols + h * d, d)) / scale
-        vector.Softmax scores
-        let oh = Span<float32>(denseOutput.Data, t * (denseOutput :> IBuffer).Columns + h * d, d)
-        oh.Clear()
-        for j in 0 .. denseRows - 1 do
-            vector.Axpy(scores.[j], ReadOnlySpan<float32>(denseV.Data, j * vCols + h * d, d), oh)
+        let oCols = (denseOutput :> IBuffer).Columns
+        let scores = Span<float32>(Scratch.Scores(DenseBlock * n), 0, r * n)
+        vector.Gemm(ReadOnlySpan(denseQ.Data, t0 * qCols + h * d, (r - 1) * qCols + d), qCols,
+                    ReadOnlySpan(denseKeys, h * d * n, d * n), n,
+                    scores, n, r, n, d)
+        for k in 0 .. r - 1 do
+            let row = scores.Slice(k * n, n)
+            for j in 0 .. n - 1 do row.[j] <- row.[j] / scale
+            vector.SoftmaxVector row
+        vector.Gemm(Span<float32>.op_Implicit scores, n,
+                    ReadOnlySpan(denseV.Data, h * d, (n - 1) * vCols + d), vCols,
+                    Span(denseOutput.Data, t0 * oCols + h * d, (r - 1) * oCols + d), oCols, r, d, n)
 
-    let denseJob = { new IChunkJob with member _.Execute job = denseHead job }
+    let transposeJob = { new IChunkJob with member _.Execute h = transposeHead h }
+    let denseJob = { new IChunkJob with member _.Execute job = denseBlock job }
 
     // Row-wise encoder job state (LayerNorm and GELU, chunks of rows on the pool).
     let mutable rowsOutput = Unchecked.defaultof<CpuBuffer>
@@ -539,7 +562,9 @@ type CpuBackend(options: CpuOptions) =
 
     /// Bidirectional attention over the first <paramref name="rows"/> rows: for each row and head,
     /// softmax(q k^T / sqrt headDim) over every row's key, then the mix of their values, into
-    /// <paramref name="output"/>. Rows times heads chunks on the worker pool.
+    /// <paramref name="output"/>. Each head's keys are transposed once, then each job takes a head
+    /// and a block of query rows: the scores by one product with the keys (VectorKernels.Gemm), a
+    /// vector softmax per row, the output by one product with the values.
     member _.DenseAttention(output: IBuffer, q: IBuffer, k: IBuffer, v: IBuffer, rows: int, heads: int, headDim: int) =
         if heads <= 0 || headDim <= 0 then invalidArg (nameof heads) $"DenseAttention: %d{heads} heads of %d{headDim}"
         let check (b: IBuffer) (what: string) =
@@ -558,10 +583,16 @@ type CpuBackend(options: CpuOptions) =
             denseRows <- rows
             denseHeads <- heads
             denseHeadDim <- headDim
-            // Below the parallel threshold the (row, head) jobs run on the calling thread.
+            if denseKeys.Length < heads * headDim * rows then
+                denseKeys <- Array.zeroCreate (max (heads * headDim * rows) (2 * denseKeys.Length))
+            let jobs = heads * ((rows + DenseBlock - 1) / DenseBlock)
+            // Below the parallel threshold the jobs run on the calling thread.
             if int64 rows * int64 rows * int64 (heads * headDim) < parallelThreshold then
-                for job in 0 .. rows * heads - 1 do denseHead job
-            else workers.Run(denseJob, rows * heads, threads)
+                for h in 0 .. heads - 1 do transposeHead h
+                for job in 0 .. jobs - 1 do denseBlock job
+            else
+                workers.Run(transposeJob, heads, threads)
+                workers.Run(denseJob, jobs, threads)
         finally
             denseOutput <- Unchecked.defaultof<_>
             denseQ <- Unchecked.defaultof<_>

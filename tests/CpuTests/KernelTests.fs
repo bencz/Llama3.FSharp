@@ -607,8 +607,9 @@ let ``matrix products split over activation rows equal the single-row dots`` (qu
 let ``multi-row integer dots equal the single-row dots on every ISA`` () =
     let rng = Random 77
     for k in SimdKernels.availableWeights () do
-        // Q8_0 with an odd block count (33) reaches the AVX-512 tail.
-        for dtype, cols in [ GgmlType.Q8_0, 1056; GgmlType.Q4_K, 1024; GgmlType.Q6_K, 1024 ] do
+        // Q8_0 with 33 blocks (two groups of 16 and the odd block), 35 (groups, one pair, the odd
+        // block) and 11 (pairs only): every path of the AVX-512 core.
+        for dtype, cols in [ GgmlType.Q8_0, 1056; GgmlType.Q8_0, 1120; GgmlType.Q8_0, 352; GgmlType.Q4_K, 1024; GgmlType.Q6_K, 1024 ] do
             let xs =
                 Array.init KernelGuards.RowsPerDot (fun _ ->
                     let q = QuantizedActivations(cols)

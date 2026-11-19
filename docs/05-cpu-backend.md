@@ -39,20 +39,26 @@ runs and `CpuFeatures.describe` lists the detected features (AVX2, FMA, AVX-512 
 variants, AVX10, NEON, DotProd). Each family has two implementations, built once by
 `SimdKernels` and shared:
 
-- `VectorKernels`, the span kernels: `DotF32`, `Axpy`, `Add`, `Softmax`, `SwiGlu`, `RmsNorm`,
-  `Rope`, `DotBF16`, `Gelu`, `LayerNorm`, `DecodeHalves`, `DecodeInt8`, `DotHalves`, `DotInt8`,
-  `PositiveBits`. Every member checks its lengths before it reads or writes anything. The portable
+- `VectorKernels`, the span kernels: `DotF32`, `Axpy`, `Add`, `Softmax`, `SoftmaxVector`,
+  `SwiGlu`, `RmsNorm`, `Rope`, `DotBF16`, `Gelu`, `LayerNorm`, `Gemm`, `DecodeHalves`,
+  `DecodeInt8`, `DotHalves`, `DotInt8`, `PositiveBits`. `Gemm` is C = A B with row strides, in
+  blocks of four rows by one vector of columns (each B vector loaded once for the four rows, an
+  A value broadcast), every output the same chain of FMAs over its depth; `SoftmaxVector` uses
+  the vector exponential and multiplies by the reciprocal of the sum (for attention over many
+  positions; the decoder keeps `Softmax`). Every member checks its lengths before it reads or writes anything. The portable
   implementation computes all of them; each family inherits it and overrides what its
   instructions do better, so what a family specializes is its list of overrides:
 
   | Family | Overrides |
   |---|---|
   | `X86Avx2` | `DotF32` (four FMA chains, AVX-512F when present), `PositiveBits` (eight lanes per `vmovmskps`) |
-  | `X86Avx512Vnni` | those of AVX2, and at 512 bits (the .NET default keeps `Vector<T>` at 256): `Gelu` (eight doubles per operation), `LayerNorm`, `DecodeHalves` and `DotHalves` (sixteen halves per conversion), `DecodeInt8` and `DotInt8` (sixty-four values per load), `PositiveBits` (sixteen per mask) |
+  | `X86Avx512Vnni` | those of AVX2, and at 512 bits (the .NET default keeps `Vector<T>` at 256): `Gelu` (eight doubles per operation), `LayerNorm`, `Gemm` (sixteen columns per vector), `DecodeHalves` and `DotHalves` (sixteen halves per conversion), `DecodeInt8` and `DotInt8` (sixty-four values per load), `PositiveBits` (sixteen per mask) |
   | `ArmNeon` | `DotF32` (four FMLA chains), `PositiveBits` (masks ANDed with the weights 1, 2, 4, 8 shifted by 0, 4, 8, 12 bits and reduced by one `ADDV`, since `ExtractMostSignificantBits` is emulated on ARM) |
 
   Contracts across families: `DecodeHalves`, `DecodeInt8` and `PositiveBits` give the same bits;
-  `DotHalves` and `DotInt8` sum exact double terms (the product of two singles is exact in
+  `Gemm` gives the same bits; `SoftmaxVector` is the portable code everywhere, differing only
+  by the vector width and the vector exponential's ulps; `DotHalves` and `DotInt8` sum exact
+  double terms (the product of two singles is exact in
   double), so families differ only in the order of the additions; `DotF32`, `Axpy` and
   `LayerNorm` (mean and variance in double) differ by rounding order; `Gelu` is within 2e-7
   relative of the exact GELU everywhere (the erfc fit, the rounding, the vector exponential);
@@ -81,7 +87,12 @@ and each row keeps its own accumulators. Each format of each ISA has one `inline
 parameterized by the row count; the single-row dot is that core with the constant 1 and the
 multi-row dot dispatches to the instances with 2, 3 and 4, so a row computes the same bits alone
 or in a group, by construction. The autotuned kernels route a format's single-row and multi-row
-dots to the same implementation.
+dots to the same implementation. The AVX-512 VNNI Q8_0 core runs whole groups of 16 blocks with
+vector scales (in a small module of its own, so the JIT keeps its accumulators in registers and
+its loads skip bounds checks the entry already made): the row's block scales decoded 32 at a
+time, the products with each activation row's scales one multiply per group spread over each
+block pair's lanes by `vpermps`, and the 128 x sum(x) correction of the XOR bias one FMA per
+group; the blocks after the last whole group take their scales one pair at a time.
 
 ## 3. Quantized activations
 
@@ -225,10 +236,11 @@ none, 32 KiB and 256 KiB are assumed (no larger than typical current cores).
   weight, bias, eps)` and `Gelu(x, rows)` run the family's `Vector.LayerNorm` and `Vector.Gelu`
   row by row, in chunks of rows on the worker pool (up to four per thread, sized so that a chunk
   holds at least the per-thread share of the parallel threshold, counting a value as 16
-  multiply-adds); `DenseAttention(output, q, k, v, rows, heads, headDim)` is one job per (row,
-  head): scores of the row's query against the keys of every row of the step, divided by
-  sqrt(headDim), softmax, the value mix, on the calling thread below the parallel threshold
-  (rows^2 * heads * headDim multiply-adds). Each reads only the first `rows` rows (dense attention
+  multiply-adds); `DenseAttention(output, q, k, v, rows, heads, headDim)` transposes each head's
+  keys once (one job per head, into a buffer grown to the largest step), then runs one job per
+  (head, block of four query rows): the scores by one `Gemm` with the keys, divided by
+  sqrt(headDim), a `SoftmaxVector` per row, the output by one `Gemm` with the values; on the
+  calling thread below the parallel threshold (rows^2 * heads * headDim multiply-adds). Each reads only the first `rows` rows (dense attention
   also only the first `heads * headDim` columns of buffers that may be wider), and every output is
   computed alone, so the results do not depend on the thread count.
 - `MemoryInfo` reports `MemAvailable` and `MemTotal` from `/proc/meminfo` on Linux.

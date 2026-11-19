@@ -307,3 +307,66 @@ let ``RMSNorm matches float64, and RoPE and the bf16 dot are the portable code``
         k.Rope(Span mine, 3, 32, neox, ReadOnlySpan cos, ReadOnlySpan sin)
         portable.Rope(Span theirs, 3, 32, neox, ReadOnlySpan cos, ReadOnlySpan sin)
         sameBits theirs mine "rope"
+
+[<Theory; MemberData(nameof isas)>]
+let ``Gemm is the float64 product to FMA rounding and gives the portable bits`` (isa: string) =
+    let k = kernelsFor isa
+    let rng = Random 31
+    for rows in [ 1; 2; 3; 4; 5; 9 ] do
+        for cols in [ 1; 7; 8; 15; 16; 17; 33; 64; 70 ] do
+            for depth in [ 0; 1; 5; 64; 129 ] do
+                // Strides wider than the rows, and a sentinel past every written value.
+                let aStride, bStride, cStride = depth + 3, cols + 5, cols + 2
+                let a = Array.init (rows * aStride) (fun _ -> float32 (rng.NextDouble() * 2.0 - 1.0))
+                let b = Array.init (max 1 (depth * bStride)) (fun _ -> float32 (rng.NextDouble() * 2.0 - 1.0))
+                let c = Array.create (rows * cStride) 9.0f
+                k.Gemm(ReadOnlySpan a, aStride, ReadOnlySpan b, bStride, Span c, cStride, rows, cols, depth)
+                let p = Array.create (rows * cStride) 9.0f
+                portable.Gemm(ReadOnlySpan a, aStride, ReadOnlySpan b, bStride, Span p, cStride, rows, cols, depth)
+                sameBits p c $"%s{isa} gemm %d{rows}x%d{cols}x%d{depth}"
+                for r in 0 .. rows - 1 do
+                    for j in 0 .. cStride - 1 do
+                        if j >= cols then Assert.Equal(9.0f, c.[r * cStride + j])
+                        else
+                            let mutable exact = 0.0
+                            let mutable magnitude = 0.0
+                            for e in 0 .. depth - 1 do
+                                exact <- exact + float a.[r * aStride + e] * float b.[e * bStride + j]
+                                magnitude <- magnitude + abs (float a.[r * aStride + e] * float b.[e * bStride + j])
+                            Assert.True(abs (float c.[r * cStride + j] - exact) <= float (depth + 1) * 6e-8 * magnitude + 1e-30)
+    Assert.ThrowsAny<ArgumentException>(fun () -> k.Gemm(ReadOnlySpan(Array.zeroCreate<float32> 3), 2, ReadOnlySpan(Array.zeroCreate<float32> 4), 2, Span(Array.zeroCreate<float32> 4), 2, 2, 2, 2)) |> ignore
+    // Strides shorter than the rows (overlapping outputs) and negative ones are refused before
+    // anything is written.
+    let target = Array.create 64 7.0f
+    for aStride, bStride, cStride in [ 1, 8, 8; 8, 2, 8; 8, 8, 3; -8, 8, 8 ] do
+        Assert.ThrowsAny<ArgumentException>(fun () -> k.Gemm(ReadOnlySpan(Array.zeroCreate<float32> 64), aStride, ReadOnlySpan(Array.zeroCreate<float32> 64), bStride, Span target, cStride, 5, 4, 4)) |> ignore
+        Assert.True(target |> Array.forall ((=) 7.0f))
+
+[<Theory; MemberData(nameof isas)>]
+let ``the vector softmax matches float64 and sums to one`` (isa: string) =
+    let k = kernelsFor isa
+    let rng = Random 37
+    for n in lengths |> List.filter (fun n -> n > 0) do
+        for spread in [ 1.0; 30.0; 200.0 ] do
+            let x = Array.init n (fun _ -> float32 ((rng.NextDouble() - 0.5) * spread))
+            let top = x |> Array.map float |> Array.max
+            let e = x |> Array.map (fun v -> exp (float v - top))
+            let total = Array.sum e
+            let y = Array.copy x
+            k.SoftmaxVector(Span y)
+            for i in 0 .. n - 1 do
+                let expected = e.[i] / total
+                // The exponent x - max is rounded to single precision: its error, |x - max| ulps of
+                // one, becomes a relative error of the result.
+                let bound = expected * (4e-7 + 1.2e-7 * abs (float x.[i] - top)) + 1e-38
+                Assert.True(abs (float y.[i] - expected) <= bound, $"%s{isa} n %d{n} spread %g{spread} [%d{i}]: %g{y.[i]} vs %g{expected}")
+            Assert.True(abs ((y |> Array.sumBy float) - 1.0) <= 1e-5)
+    // Minus infinity gives 0, in the vector part and in the tail; an empty span does nothing.
+    let x = Array.init 67 (fun i -> float32 (i % 5))
+    x.[3] <- -infinityf
+    x.[66] <- -infinityf
+    k.SoftmaxVector(Span x)
+    Assert.Equal(0.0f, x.[3])
+    Assert.Equal(0.0f, x.[66])
+    Assert.True(abs ((x |> Array.sumBy float) - 1.0) <= 1e-5)
+    k.SoftmaxVector(Span(Array.empty<float32>))

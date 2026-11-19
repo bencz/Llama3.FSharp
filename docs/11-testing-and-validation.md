@@ -258,13 +258,19 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   matches the float64 formula for rows with offsets up to 3e5 and gives the bias for a constant
   row, also in place; the float dot, Axpy and RMSNorm match float64; the decoders and sign bits
   give the portable bits and Add, Softmax, SwiGlu, RoPE (both pairings) and the bf16 dot are the
-  portable code; every member refuses short spans before it writes anything; the detected family
+  portable code; `Gemm` matches float64 to FMA rounding for 1 to 9 rows, 1 to 70 columns and depths
+  0 to 129 with wide strides, writes nothing past its columns, refuses short or negative strides
+  before writing and gives the portable bits; the
+  vector softmax matches float64 within the rounding of its exponent and sums to one, minus
+  infinity giving 0; every member refuses short spans before it writes anything; the detected family
   is the widest, others are refused, and each family's weight kernels carry its own vector kernels.
   Lengths cover empty, one value, every vector width and its neighbors and long rows.
 - **Encoder:** the backend's LayerNorm and GELU on the pool equal the row kernels for 1 to 300
   rows on one and four threads and leave later rows alone; dense attention matches float64 within
-  the rounding of its scores (also with scores near 2000), is equal on one and three threads, and
-  neither reads rows past the step (filled with NaN and 1e30) nor writes columns past the heads;
+  the rounding of its scores (also with scores near 2000), is equal on one and three threads
+  (also for 97 rows, where both run on the pool), reuses its key buffer across longer and
+  shorter steps, and neither reads rows past the step (filled with NaN and 1e30) nor writes
+  columns past the heads;
   shapes are checked. The unigram tokenizer gives llama.cpp's ids for the 300 recorded texts,
   follows its space rules in the four combinations of prefix and merging and its defaults when the
   flags are missing, gives the segmentation an exhaustive search finds (after splitting at the
@@ -481,8 +487,10 @@ of a conversation's own model as its embedder, and the scale in its int8 scores;
 instruction-set layer the infinity and NaN mask of half decoding (portable and AVX-512), the scale
 of int8 dots, the strict sign comparison (AVX2), the shift and the floor of AVX-512's sign bits and
 GELU, the mean of its LayerNorm, the second half of its half decoding, the divisor of the portable
-LayerNorm variance, the bias correction of the VNNI Q8_0 dot and the pairing of each family's weight
-and vector kernels; for the host pool one job at a time, the order of the queues, the move of a
+LayerNorm variance, the bias correction of the VNNI Q8_0 dot (also in its groups of 16 blocks, with the
+lanes each block pair takes), the fourth row and the fused tail of `Gemm`, the normalization of
+the vector softmax, the head of the transposed keys in dense attention and the pairing of each
+family's weight and vector kernels; for the host pool one job at a time, the order of the queues, the move of a
 raised waiter, the exit of an interrupted one, the timed wait of a held-back head, the reservation,
 the participants limit, the counting of loans, their passing along a lock, the lending per
 tenure and the returning of `PriorityLock`; for the encoder the step's rows in dense attention (also as the encoder passes

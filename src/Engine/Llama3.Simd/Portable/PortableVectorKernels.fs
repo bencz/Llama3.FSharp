@@ -335,6 +335,74 @@ type PortableVectorKernels() =
             i <- i + 1
         sum
 
+    override _.Gemm(a, aStride, b, bStride, c, cStride, rows, cols, depth) =
+        Guards.gemm a.Length aStride b.Length bStride c.Length cStride rows cols depth
+        if rows > 0 && cols > 0 then
+            let width = Vector<float32>.Count
+            // Blocks of four rows by one vector of columns: each B vector is loaded once for the
+            // four rows; an A value is broadcast. Columns past the last whole vector go one by one.
+            let vectorCols = if Vector.IsHardwareAccelerated then cols - cols % width else 0
+            let mutable r = 0
+            while r < rows do
+                let n = min 4 (rows - r)
+                let mutable j = 0
+                while j < vectorCols do
+                    let mutable c0 = Vector<float32>.Zero
+                    let mutable c1 = Vector<float32>.Zero
+                    let mutable c2 = Vector<float32>.Zero
+                    let mutable c3 = Vector<float32>.Zero
+                    for e in 0 .. depth - 1 do
+                        let bv = Vector<float32>(b.Slice(e * bStride + j, width))
+                        c0 <- Vector.FusedMultiplyAdd(Vector<float32>(a.[r * aStride + e]), bv, c0)
+                        if n > 1 then c1 <- Vector.FusedMultiplyAdd(Vector<float32>(a.[(r + 1) * aStride + e]), bv, c1)
+                        if n > 2 then c2 <- Vector.FusedMultiplyAdd(Vector<float32>(a.[(r + 2) * aStride + e]), bv, c2)
+                        if n > 3 then c3 <- Vector.FusedMultiplyAdd(Vector<float32>(a.[(r + 3) * aStride + e]), bv, c3)
+                    c0.CopyTo(c.Slice(r * cStride + j, width))
+                    if n > 1 then c1.CopyTo(c.Slice((r + 1) * cStride + j, width))
+                    if n > 2 then c2.CopyTo(c.Slice((r + 2) * cStride + j, width))
+                    if n > 3 then c3.CopyTo(c.Slice((r + 3) * cStride + j, width))
+                    j <- j + width
+                for row in r .. r + n - 1 do
+                    for col in vectorCols .. cols - 1 do
+                        let mutable s = 0.0f
+                        for e in 0 .. depth - 1 do s <- MathF.FusedMultiplyAdd(a.[row * aStride + e], b.[e * bStride + col], s)
+                        c.[row * cStride + col] <- s
+                r <- r + n
+
+    override _.SoftmaxVector x =
+        let n = x.Length
+        if n > 0 then
+            let width = Vector<float32>.Count
+            let vectors = if Vector.IsHardwareAccelerated then n - n % width else 0
+            let mutable top = Single.NegativeInfinity
+            for i in 0 .. n - 1 do
+                if x.[i] > top then top <- x.[i]
+            let vtop = Vector<float32>(top)
+            let mutable acc = Vector<float32>.Zero
+            let mutable i = 0
+            while i < vectors do
+                let slot = x.Slice(i, width)
+                let e = Vector.Exp(Vector<float32>(Span<float32>.op_Implicit slot) - vtop)
+                e.CopyTo slot
+                acc <- acc + e
+                i <- i + width
+            let mutable sum = Vector.Sum acc
+            while i < n do
+                let e = MathF.Exp(x.[i] - top)
+                x.[i] <- e
+                sum <- sum + e
+                i <- i + 1
+            let inv = 1.0f / sum
+            let vinv = Vector<float32>(inv)
+            i <- 0
+            while i < vectors do
+                let slot = x.Slice(i, width)
+                (Vector<float32>(Span<float32>.op_Implicit slot) * vinv).CopyTo slot
+                i <- i + width
+            while i < n do
+                x.[i] <- x.[i] * inv
+                i <- i + 1
+
     override _.PositiveBits(values, into) =
         let n = values.Length
         Guards.words into n
