@@ -50,6 +50,27 @@ STALE DOCUMENTATION IS NOT FINISHED. STALE DOCUMENTATION IS A BUG.**
   write the code. When a result is wrong, look for the cause in our implementation before blaming
   the model or the hardware.
 
+## Real implementations, deep tests (HARD RULE)
+
+**NEVER WRITE A STUB, A FAKE OR A SPECIAL CASE IN PRODUCTION CODE TO MAKE A TEST PASS. NEVER BE
+LAZY WITH TESTS.**
+
+- Production code never knows it is under test: no stub methods, no placeholder returns, no values,
+  branches or shortcuts that only serve the tested input. Code that works for the test and fails
+  for anything else is a bug, however green the suite is.
+- Every implementation is complete and general: it handles every input its contract allows, not
+  the ones the tests happen to use.
+- Tests go deep. Besides the plain case they cover:
+  - **mixtures**: features combined, as real use combines them (several sessions at once, a restart
+    in the middle of a conversation, a model change under an existing store);
+  - **edge cases**: empty, single, huge, Unicode of every script, boundaries of every limit;
+  - **failure**: corrupt and truncated input, crashes at every write step, concurrency and races;
+  - **adversarial input**: content built to break the invariant under test;
+  - **deliberate bugs**: a core invariant is checked by breaking it on purpose and seeing the
+    tests fail.
+- Test doubles stand only at true outside boundaries, they live in the test projects, and they
+  never replace the logic under test.
+
 ## Quality bar: a production engine, not tutorial code (HARD RULE)
 
 **THE QUALITY BAR IS EXTREMELY HIGH. DO NOT WRITE SIMPLE OR TUTORIAL CODE. USE THE MOST ADVANCED
@@ -215,6 +236,13 @@ an immune system, quorum, the KV of each conversation kept as state, taps and me
 
 Every design and every change on `colmeia` serves these premises; a design that contradicts one is
 wrong, however well it measures on something else.
+
+- **Integrated, not a plugin.** The engine's host is the colmeia host: minds are engine sessions,
+  areas run on the process's worker pool, the request classes of minds are the scheduler's
+  priorities, every model of the brain (cortex, castes, specialists, embedders, the twin) is a
+  model of the same host, and the hook between two tokens and the taps are used from inside. No
+  part of colmeia reaches the engine through an outside API, and engine work exists to serve a
+  colmeia part. The architecture and its plan live in the tracker.
 
 - **There is no context window.** The cost of a turn does not depend on how long the conversation
   has been: GPU time, prefill tokens and KV bytes per turn stay flat as a conversation grows from

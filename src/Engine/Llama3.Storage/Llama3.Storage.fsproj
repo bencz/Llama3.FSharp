@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <Description>Durable state: the append-only journal with group commit and crash recovery, directory claims and atomic file replacement.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="AssemblyInfo.fs" />
+    <Compile Include="Files/Durable.fs" />
+    <Compile Include="Files/DirectoryClaim.fs" />
+    <Compile Include="Journal/JournalFormat.fs" />
+    <Compile Include="Journal/Journal.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.IO.Hashing" />
+  </ItemGroup>
+
+</Project>

@@ -4,6 +4,7 @@
     <Project Path="src/Engine/Llama3.Core/Llama3.Core.fsproj" />
     <Project Path="src/Engine/Llama3.Kv/Llama3.Kv.fsproj" />
     <Project Path="src/Engine/Llama3.Runtime/Llama3.Runtime.fsproj" />
+    <Project Path="src/Engine/Llama3.Storage/Llama3.Storage.fsproj" />
   </Folder>
   <Folder Name="/src/Backends/">
     <Project Path="src/Backends/Llama3.Backend.CPU/Llama3.Backend.CPU.fsproj" />
@@ -15,6 +16,7 @@
   <Folder Name="/tests/">
     <Project Path="tests/CpuTests/Llama3.CpuTests.fsproj" />
     <Project Path="tests/KvTests/Llama3.KvTests.fsproj" />
+    <Project Path="tests/StorageTests/Llama3.StorageTests.fsproj" />
     <Project Path="tests/CudaTests/Llama3.CudaTests.fsproj" />
     <Project Path="tests/NumericalParityTests/Llama3.NumericalParityTests.fsproj" />
   </Folder>
@@ -42,5 +44,6 @@
     <File Path="docs/09-kv-bookkeeping.md" />
     <File Path="docs/10-cli.md" />
     <File Path="docs/11-testing-and-validation.md" />
+    <File Path="docs/12-durable-storage.md" />
   </Folder>
 </Solution>

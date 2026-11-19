@@ -11,6 +11,7 @@
 | `tests/CpuTests` | formats and dequantization, CPU kernels per ISA, loader, runtime (sampler, planner, generation), chat protocol, chat sessions |
 | `tests/CudaTests` | every GPU kernel against float64 or CPU references |
 | `tests/KvTests` | `Llama3.Kv`: unit tests and model-based random tests against a simulated device |
+| `tests/StorageTests` | `Llama3.Storage`: the journal (round trips, crashes, corruption, concurrency) and the file helpers |
 | `tests/NumericalParityTests` | end to end against `llama3.cu`'s golden output, the NumPy reference and the float64 reference model; every placement |
 | `tests/Shared` | linked into the projects (not referenced): `TestSupport`, `ReferenceModel`, `GgufWriter` |
 
@@ -115,6 +116,27 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   and a generation prompt that opens reasoning starts the output on the thinking channel. On
   Qwen3-0.6B (NumericalParityTests), a chat continued on its cache equals the same chat replayed
   from scratch after another generation overwrote the cache.
+- **Journal:** records of every size around the alignment boundaries, empty ones, ones larger than a
+  segment and larger than the read block, and 70000 more (past one chunk of the location index)
+  round-trip by scan and by LSN; uncommitted records are invisible and vanish on reopening; segment
+  sizes outside the limits are refused. A crash is simulated at every byte of every segment (headers
+  included) with the commit file of four points of the history, with later segments either removed
+  or partly left behind: the journal opens with exactly the committed records, continues and
+  reopens, and refuses (as corruption) exactly when a committed record is not whole. Damaged
+  committed data (a flipped bit in a sealed or the last segment, a damaged header, a missing middle
+  or last segment, a missing commit file, both slots damaged, a committed segment cut short) is
+  refused with every file byte for byte as it was, and a damaged length is refused without
+  allocating for it; records larger than the 4 MiB recovery block reopen and a cut one is refused; a
+  journal whose every segment lies past the commit starts over cleanly. Damage made on disk after
+  opening, including a record forged with a valid checksum whose length overlaps the next record or
+  runs past the committed end, is reported by reads and scans, never returned. A torn newest commit
+  slot falls back to the older one (and its later records are cut); zeros and garbage after the last
+  commit are discarded; every single-bit change of a record and every cut is detected. Eight threads
+  appending and committing share flushes and every record survives in each thread's order; readers
+  beside a writer always see whole committed records; disposing during commits loses no returned
+  commit; sessions separated by crashes between a commit's records and its commit slot keep exactly
+  what was committed. Claims refuse a second holder, in this process and in another one
+  (`flock(1)`), until released; file replacement leaves no temporary file.
 - **KV bookkeeping:** a simulated device (`tests/KvTests/DeviceModel.fs`) stores in every KV slot
   and state slot the identity of what produced it (the whole token prefix, its namespace and extra
   key). Thousands of random operations (open, prefix hits, single and batched steps with one copy
@@ -133,7 +155,10 @@ invariant depends on, and the suite must fail. For `Llama3.Kv` this covers copy-
 registered blocks, the last prompt token never being covered by a prefix hit, namespaces and extra
 keys, the priority rule, the session budget, the parent registration checked by lookups, chain
 re-registration after eviction, orphan eviction, the order and credit rules of reclaim, checkpoint
-release under pressure and the failure memo. A test added for an invariant names it.
+release under pressure and the failure memo. For `Llama3.Storage` it covers the record checksum on
+recovery, the corruption rule at the committed LSN, the length check before allocating during
+recovery, and the checksum and length checks of reads. A
+test added for an invariant names it.
 
 ## 6. ARM64
 

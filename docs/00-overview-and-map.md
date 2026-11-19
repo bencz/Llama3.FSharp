@@ -32,6 +32,7 @@ Llama3.CLI ----------------> Llama3.Runtime ----------> Llama3.Backend.CPU  --+
                                                     +---------------------------------> tokenizers,
                                                                                          transformer,
 Llama3.Kv (paged KV bookkeeping, depends on nothing)                                     device abstraction)
+Llama3.Storage (journal, directory claims, atomic files; depends on nothing)
 ```
 
 - `Llama3.Core` knows no device: it defines `IComputeBackend` and runs the transformer as a
@@ -43,6 +44,8 @@ Llama3.Kv (paged KV bookkeeping, depends on nothing)                            
   recurrent state slots). It is a standalone library, tested on its own against a simulated
   device; the runtime's single-sequence path does not use it (it attends over the identity block
   table of the paged pools).
+- `Llama3.Storage` keeps durable state: the crash-safe append-only journal, directory claims and
+  atomic file replacement.
 
 ## 4. Repository map
 
@@ -51,10 +54,11 @@ Llama3.Kv (paged KV bookkeeping, depends on nothing)                            
 | `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, GGUF, tokenizers, Jinja interpreter and chat protocol, loading, sampler, device abstraction, transformer | 02, 03, 04, 08 |
 | `src/Engine/Llama3.Kv` | block pool, chained hashing, sequences, sessions, recurrent state slots | 09 |
 | `src/Engine/Llama3.Runtime` | options, device manager, memory estimate and scheduler, execution engine, generation, public facade | 07, 08 |
+| `src/Engine/Llama3.Storage` | journal (segments, records, commit file, group commit, recovery), directory claims, atomic file replacement | 12 |
 | `src/Backends/Llama3.Backend.CPU` | CPU topology and worker pool, ISA kernels, autotune, CPU backend | 05 |
 | `src/Backends/Llama3.Backend.CUDA` | ILGPU kernels, device layouts, uploads and streaming, CUDA backend and platform | 06 |
 | `src/Hosts/Llama3.CLI` | command line | 10 |
-| `tests/` | CpuTests, CudaTests, KvTests, NumericalParityTests, Shared | 11 |
+| `tests/` | CpuTests, CudaTests, KvTests, NumericalParityTests, StorageTests, Shared | 11 |
 | `tools/` | NumPy float64 reference for Qwen3, ARM64 test script | 11 |
 | `models/` | the llama2.c golden checkpoint and its tokenizer (GGUF models live outside the repository) | 02, 11 |
 
@@ -73,6 +77,7 @@ Llama3.Kv (paged KV bookkeeping, depends on nothing)                            
 | [09 KV bookkeeping](09-kv-bookkeeping.md) | `Llama3.Kv`: blocks, prefix sharing, sessions, recurrent state |
 | [10 Command line](10-cli.md) | `llama3` options and behavior |
 | [11 Testing and validation](11-testing-and-validation.md) | test suites, references, golden output, ARM64, deliberate-bug checks |
+| [12 Durable storage](12-durable-storage.md) | `Llama3.Storage`: journal, recovery, directory claims, atomic files |
 
 ## 6. Glossary
 
