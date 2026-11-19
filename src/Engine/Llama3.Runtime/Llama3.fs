@@ -12,8 +12,9 @@ type Llama3Model internal
     (info: ModelInfo, engine: ExecutionEngine, devices: DeviceManager, backends: IComputeBackend list, resources: IDisposable list) =
     /// Identifies who last wrote the KV cache, so chat sessions know when to replay their history.
     let mutable cacheOwner = 0L
-    /// Serializes embeddings: they share the cache.
-    let embedGate = obj ()
+    /// Serializes embeddings (they share the cache); a caller that waits lends its CPU priority to
+    /// the one embedding.
+    let embedGate = Llama3.Backend.Cpu.PriorityLock()
     let mutable disposed = false
     static let mutable nextOwner = 0L
 
@@ -103,7 +104,7 @@ type Llama3Model internal
     /// its first EmbeddingCapacity - 1 tokens and then its last one (the EOS the model adds, when it
     /// adds one).
     member this.Embed(text: string, ?truncate: bool) : float32[] =
-      lock embedGate (fun () ->
+      embedGate.Run(fun () ->
         if info.Pooling = NoPooling then invalidOp $"Model '%s{info.Name}' is not an embedding model"
         let tokens = this.EmbeddingTokens text
         let capacity = this.EmbeddingCapacity

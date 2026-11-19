@@ -291,7 +291,10 @@ generation settings, an optional token callback and a cancellation token):
    dialogue; a turn that stopped before (cancellation, a limit) has no reply and no Shown record,
    and its user episode joins the dialogue at the next turn;
 7. everything is committed: two group commits per turn. With an embedding view, a catch-up of
-   the view starts in the background (`Background`), embedding what the turns did not (the
+   the view starts in the background (`Background`, at `CpuPriority.Background`, while the turn
+   runs at `Interactive`: on the host's CPU pool a turn's kernels go first, block 05; a turn
+   that waits for the catch-up lends it its own priority for the wait),
+   embedding what the turns did not (the
    replies, messages said elsewhere) until the next turn starts: a turn stops it between two
    episodes and waits for it (at most one episode) before anything else, and closing the
    conversation does the same. A file error stops a catch-up (an event records it); the next turn

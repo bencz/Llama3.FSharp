@@ -114,6 +114,20 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   row count and offset; matrix products split over activation rows, with outliers planted in some
   rows, equal to the single-row dots; BF16 rows, the
   worker pool (thousands of back-to-back jobs, failure propagation), MoE routing with NaN logits.
+- **Host pool and admission:** callers of three priorities queued lowest first are admitted
+  highest first; callers of one priority in arrival order, a caller that returns at once going
+  behind them; a waiter whose priority is raised moves ahead, and an interrupted waiter leaves its
+  queue and lets the next go; after an interactive job a background waiter waits out the
+  reservation unless the turn comes back first; callers of three priorities alternating across
+  reservations of 30 us finish thousands of jobs without a stall; loans are counted and a loan
+  never made is refused; a loan to a thread waiting for a lock passes on to the lock's holder; a
+  `PriorityLock` refuses reentry, and a holder that leaves and comes back while a turn waits gets
+  the turn's loan again; a job uses at most its participants; six callers
+  of mixed priorities sharing a pool never run two jobs at once, survive failing jobs, and a chunk
+  that runs a job on its own pool is refused; a turn waiting for a `PriorityLock` that background
+  work holds lends it its priority until the holder leaves; scopes nest and restore and invalid
+  priorities are refused. Every test that could block fails within a minute instead of hanging when
+  the protocol deadlocks.
 - **CPU paths against each other** (NumericalParityTests): on Qwen3-0.6B Q8_0 the GPU matches the
   exact CPU path within 1e-3 relative error at every position, and the integer path stays within the
   bound of section 7.
@@ -468,7 +482,10 @@ instruction-set layer the infinity and NaN mask of half decoding (portable and A
 of int8 dots, the strict sign comparison (AVX2), the shift and the floor of AVX-512's sign bits and
 GELU, the mean of its LayerNorm, the second half of its half decoding, the divisor of the portable
 LayerNorm variance, the bias correction of the VNNI Q8_0 dot and the pairing of each family's weight
-and vector kernels; for the encoder the step's rows in dense attention (also as the encoder passes
+and vector kernels; for the host pool one job at a time, the order of the queues, the move of a
+raised waiter, the exit of an interrupted one, the timed wait of a held-back head, the reservation,
+the participants limit, the counting of loans, their passing along a lock, the lending per
+tenure and the returning of `PriorityLock`; for the encoder the step's rows in dense attention (also as the encoder passes
 them, and on the calling thread), the attention scale, the last row of a row chunk, the token-type
 row, the head of a cut text, the shape checks and the files of a split encoder; for the unigram
 tokenizer the merge of unknown tokens, the zero score of user-defined pieces, the longest

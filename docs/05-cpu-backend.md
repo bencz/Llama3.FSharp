@@ -25,7 +25,7 @@
 
 | Folder | Content |
 |---|---|
-| `Platform/` | `CpuTopology` (physical cores), `CpuWorkerPool` (fork-join pool) |
+| `Platform/` | `CpuTopology` (physical cores), `CpuWorkerPool` (the host's fork-join pool, admission by priority), `CpuPriority`, `PriorityCell`, `CpuPriorityScope`, `PriorityLock` |
 | `Kernels/` | `CpuKernels` (a row's dot by tensor format, RMSNorm, RoPE), `Autotune` (`TunedKernels`) |
 | `CpuOperations.fs` | `CpuBackend` (`IComputeBackend`), `CpuBuffer`, `CpuIndexBuffer`, `CpuWeight`, `CpuKvPool`, `CpuOptions` |
 
@@ -122,7 +122,7 @@ Results are cached per thread count for the process. The portable path competes 
 vector instruction set exists. `TunedKernels` routes each format to its winner; its `Vector` is
 the span kernels of the family that won the F32 dot.
 
-## 5. Worker pool (`Platform/CpuWorkerPool.fs`)
+## 5. Worker pool (`Platform/CpuWorkerPool.fs`, `Platform/PriorityLock.fs`)
 
 A persistent fork-join pool replaces `Parallel.For`: `threads - 1` dedicated threads plus the
 calling thread pull chunk indices from one atomic counter (dynamic load balancing), spin briefly
@@ -134,7 +134,53 @@ even once closed; a worker joins by incrementing an `active` counter and re-chec
 generation; the caller closes the job and waits for `active` to reach zero. Either the worker sees
 the job closed or the caller sees the worker, so a late worker can never claim chunks of the next
 job with the previous job's code. The first exception of a chunk is rethrown as an
-`AggregateException`; concurrent `Run` calls are rejected.
+`AggregateException`.
+
+A job states how many threads take part (`Run(work, count, participants)`: the caller and at
+most participants - 1 workers, by a slot count each joining worker takes), so one pool serves
+callers of any thread count. Only the workers that took part in the last job spin for the next
+one; a job pulses as many sleeping workers as the slots the spinning ones leave (a racy count: a
+job with fewer workers than slots still completes, the caller runs chunks too). Every backend of
+the process runs on `CpuWorkerPool.Host`, the process's pool (grown by `Reserve` to the largest
+thread count asked for, never disposed: its workers are background threads), with its own thread
+count as participants; autotuning runs there too, each run timed from its first chunk so that
+waiting for admission does not count. The models of the host (the conversation's
+model, an encoder) therefore never start pools of their own that would oversubscribe the cores.
+
+Admission (several callers on one pool): one job runs at a time. A caller is admitted at once when
+nothing runs and nobody of its priority or a higher one waits; otherwise it joins the FIFO queue
+of its `CpuPriority` (`Interactive`, `Normal`, `Background`) and sleeps on its own event (one per
+thread, reused). A finishing job hands the pool directly to the head of the highest non-empty
+queue, so only that thread wakes and nobody overtakes a waiter of its own priority. After a job of
+priority p, lower priorities are held back for a short reservation (50 us by default, a
+constructor argument), so a turn's next kernel, which follows within microseconds, is not delayed
+by a background kernel. A held-back head sleeps on a timer past the reservation (at least a
+millisecond, so a turn's kernels run without it waking or spinning; a finishing job that still
+holds it back does not wake it) and then admits itself. A waiting thread decides in one critical section whether it was
+handed the pool, may take it, must wait out the reservation or must sleep, so no wake-up is
+lost. Between two Runs of a turn that pause longer than the reservation (sampling,
+host work), a background kernel may run, so a turn waits for at most one lower kernel per such
+pause. Admission allocates nothing in steady state; jobs of one chunk or one participant run on
+the calling thread without it. A chunk that runs a job on a pool whose job it is part of is
+refused (`InvalidOperationException`); a chunk must not run a job on another pool whose chunks may
+run a job on this one (not detected; the process has one pool). A waiter that leaves by an
+exception (an interrupted thread) gives back what was handed to it and lets the next waiter go.
+`Waiting priority` reports the callers queued at a priority.
+
+Each thread's priority is a `PriorityCell`, set for a scope by `CpuPriorityScope.Enter` (a cell is
+entered by one thread at a time, and a scope must not span an await); a thread without a scope has
+its own `Normal` cell. Others can lend a cell a higher priority (`Lend`, returned by the lender with
+`Return`): loans are counted per level, so returning one never takes back another's, and the
+effective priority is the highest of the base and the outstanding loans. A loan that raises a cell
+moves its waiting thread up the queues (a thread queued at a raised level stays there until
+admitted, one admission at most). `PriorityLock` builds priority inheritance on it: a thread that
+has to wait lends its priority once per hold (a tenure counter, so a holder that leaves and comes
+back while the thread still waits gets the loan again; it looks again every millisecond), every loan
+is recorded for that hold and returned when the holder leaves, and a loan that raises a thread
+waiting for the lock passes on to the lock's holder (transitive along a chain of locks). It refuses
+reentry. A live turn waiting for a lock that background work holds (an embedder's) is therefore not
+stuck behind every other caller of the pool. The priorities order CPU kernels only; GPU work is not
+admitted through them.
 
 ## 6. Topology (`Platform/CpuTopology.fs`)
 
@@ -151,7 +197,8 @@ none, 32 KiB and 256 KiB are assumed (no larger than typical current cores).
 
 ## 7. The backend (`CpuOperations.fs`)
 
-- `CpuOptions`: `Threads` (0 = physical cores), `QuantizedActivations` (default true), `Isa`
+- `CpuOptions`: `Threads` (0 = physical cores; the backend's jobs use that many threads of the
+  host's pool), `QuantizedActivations` (default true), `Isa`
   (None = autotuned), `Outliers` (default `OutlierPolicy.Default`, see section 3).
 - Weights stay in the host tensor (zero copy, possibly memory-mapped); `CpuWeight` covers a row
   range, which is how MoE experts are sliced.

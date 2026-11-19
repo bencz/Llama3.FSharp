@@ -146,7 +146,12 @@ module internal HostMemory =
 [<Sealed>]
 type CpuBackend(options: CpuOptions) =
     let threads = if options.Threads > 0 then options.Threads else CpuTopology.physicalCores.Value
-    let workers = new CpuWorkerPool(threads)
+    /// The host's pool, shared with every other backend of the process; this backend's jobs use
+    /// <c>threads</c> of its threads.
+    let workers =
+        let pool = CpuWorkerPool.Host
+        pool.Reserve threads
+        pool
     let kernels =
         match options.Isa with
         | Some isa -> SimdKernels.weightsForIsa isa
@@ -358,7 +363,7 @@ type CpuBackend(options: CpuOptions) =
                             chunks.Add { Matrix = m; Start = s; End = min wRows (s + size); First = first; Last = last }
                             s <- s + size
                         first <- last
-            workers.Run(matMulJob, chunks.Count)
+            workers.Run(matMulJob, chunks.Count, threads)
         // Drop references to the caller's buffers and weights once the job is done.
         Array.Clear(batchInputs, 0, n)
         Array.Clear(batchOutputs, 0, n)
@@ -484,7 +489,7 @@ type CpuBackend(options: CpuOptions) =
         let chunks = max 1 (min byWork (4 * threads))
         rowsPerChunk <- (rows + chunks - 1) / chunks
         rowsCount <- rows
-        workers.Run(rowJob, (rows + rowsPerChunk - 1) / rowsPerChunk)
+        workers.Run(rowJob, (rows + rowsPerChunk - 1) / rowsPerChunk, threads)
 
     member _.Threads = threads
     member _.Kernels = kernels
@@ -556,7 +561,7 @@ type CpuBackend(options: CpuOptions) =
             // Below the parallel threshold the (row, head) jobs run on the calling thread.
             if int64 rows * int64 rows * int64 (heads * headDim) < parallelThreshold then
                 for job in 0 .. rows * heads - 1 do denseHead job
-            else workers.Run(denseJob, rows * heads)
+            else workers.Run(denseJob, rows * heads, threads)
         finally
             denseOutput <- Unchecked.defaultof<_>
             denseQ <- Unchecked.defaultof<_>
@@ -784,7 +789,7 @@ type CpuBackend(options: CpuOptions) =
                     work <- work + int64 attLengths.[t]
                 if work * int64 spec.NumHeads * int64 spec.HeadDim < parallelThreshold then
                     for job in 0 .. rows * spec.NumHeads - 1 do attentionHead job
-                else workers.Run(attentionJob, rows * spec.NumHeads)
+                else workers.Run(attentionJob, rows * spec.NumHeads, threads)
             finally
                 // Drop references to the caller's buffers and indices.
                 attOutput <- Unchecked.defaultof<_>
@@ -873,4 +878,4 @@ type CpuBackend(options: CpuOptions) =
                     vector.Axpy(wb.Data.[t * weights.Columns + r], ReadOnlySpan<float32>(xb.Data, (t * ranks + r) * x.Columns, width), row)
 
         member _.Synchronize() = ()
-        member _.Dispose() = (workers :> IDisposable).Dispose()
+        member _.Dispose() = ()

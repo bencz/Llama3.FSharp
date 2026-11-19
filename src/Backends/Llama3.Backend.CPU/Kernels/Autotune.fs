@@ -3,6 +3,7 @@ namespace Llama3.Backend.Cpu
 open System
 open System.Collections.Concurrent
 open System.Diagnostics
+open System.Threading
 open Llama3.Core
 open Llama3.Simd
 
@@ -82,11 +83,17 @@ module Autotune =
     [<Sealed>]
     type private Sweep(data: byte[], rows: int, rowBytes: int, dtype: GgmlType, x: float32[], xq: QuantizedActivations) =
         let sinks = Array.zeroCreate<float32> (Numerics.divUp rows RowsPerChunk)
+        /// When the first chunk of the current run started (0 before it): a run is timed from
+        /// there, so waiting for the pool's admission does not count.
+        let mutable started = 0L
         member val Kernels = Unchecked.defaultof<IWeightKernels> with get, set
+        member _.Started = Volatile.Read(&started)
+        member _.Reset() = Volatile.Write(&started, 0L)
         member _.Chunks = sinks.Length
         member _.Sink = Array.sum sinks
         interface IChunkJob with
             member this.Execute chunk =
+                Interlocked.CompareExchange(&started, Stopwatch.GetTimestamp(), 0L) |> ignore
                 let mutable s = 0.0f
                 let k = this.Kernels
                 for r in chunk * RowsPerChunk .. min rows ((chunk + 1) * RowsPerChunk) - 1 do
@@ -110,7 +117,10 @@ module Autotune =
         match candidates with
         | [ only ] -> only
         | _ ->
-            use pool = new CpuWorkerPool(threads)
+            // The host's pool, admitted like any caller, so tuning never runs beside another job;
+            // a run is timed from its first chunk, so waiting for admission does not count.
+            let pool = CpuWorkerPool.Host
+            pool.Reserve threads
             let rng = Random 99
             let x = Array.init Columns (fun _ -> float32 (rng.NextDouble() * 2.0 - 1.0))
             let xq = QuantizedActivations(Columns)
@@ -120,12 +130,12 @@ module Autotune =
                 let sweep = Sweep(data, rows, rowBytes, dtype, x, xq)
                 let cost (k: IWeightKernels) =
                     sweep.Kernels <- k
-                    pool.Run(sweep, sweep.Chunks) // warm-up: pages, caches, JIT
+                    pool.Run(sweep, sweep.Chunks, threads) // warm-up: pages, caches, JIT
                     let mutable best = Int64.MaxValue
                     for _ in 1 .. 3 do
-                        let start = Stopwatch.GetTimestamp()
-                        pool.Run(sweep, sweep.Chunks)
-                        best <- min best (Stopwatch.GetTimestamp() - start)
+                        sweep.Reset()
+                        pool.Run(sweep, sweep.Chunks, threads)
+                        best <- min best (Stopwatch.GetTimestamp() - sweep.Started)
                     if Single.IsNaN sweep.Sink then best + 1L else best
                 let timed = candidates |> List.map (fun k -> k, float (cost k))
                 let fastest = timed |> List.minBy snd |> snd

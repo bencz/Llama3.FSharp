@@ -153,6 +153,387 @@ let ``worker pool surfaces chunk failures and stays usable`` () =
     pool.Run(next, 64)
     Assert.All(next.Hits, fun h -> Assert.Equal(1, h))
 
+/// A job whose chunks wait until it is released, recording when its first chunk ran.
+type private HeldJob(name: string, order: Collections.Concurrent.ConcurrentQueue<string>) =
+    let release = new Threading.ManualResetEventSlim(false)
+    let mutable started = 0
+    member _.Release() = release.Set()
+    member _.Started = Threading.Volatile.Read(&started) = 1
+    interface IChunkJob with
+        member _.Execute _ =
+            if Threading.Interlocked.Exchange(&started, 1) = 0 then order.Enqueue name
+            release.Wait()
+
+/// Runs <paramref name="body"/> on another thread and fails if it has not finished within a
+/// minute: a broken admission or pool protocol deadlocks, and the test must fail, not hang.
+let private within (what: string) (body: unit -> unit) =
+    let task = Threading.Tasks.Task.Run body
+    if not (task.Wait(TimeSpan.FromSeconds 60.0)) then Assert.Fail $"%s{what} did not finish within a minute (deadlock)"
+
+let private waitUntil (what: string) (condition: unit -> bool) =
+    let sw = Diagnostics.Stopwatch.StartNew()
+    while not (condition ()) do
+        if sw.Elapsed > TimeSpan.FromSeconds 20.0 then failwith $"timed out waiting for %s{what}"
+        Threading.Thread.Sleep 1
+
+[<Fact>]
+let ``callers sharing a pool are admitted one job at a time, the highest priority first`` () =
+  within "admission" (fun () ->
+    use pool = new CpuWorkerPool(4)
+    let order = Collections.Concurrent.ConcurrentQueue<string>()
+    let holder = HeldJob("holder", order)
+    let background = HeldJob("background", order)
+    let normal = HeldJob("normal", order)
+    let interactive = HeldJob("interactive", order)
+    let run (job: HeldJob) (priority: CpuPriority) =
+        Threading.Tasks.Task.Run(fun () ->
+            use _ = CpuPriorityScope.Enter priority
+            pool.Run(job, 8))
+    let h = run holder CpuPriority.Normal
+    waitUntil "the holder" (fun () -> holder.Started)
+    // Queued lowest first: admission must still go highest first.
+    let b = run background CpuPriority.Background
+    waitUntil "the background waiter" (fun () -> pool.Waiting CpuPriority.Background = 1)
+    let n = run normal CpuPriority.Normal
+    waitUntil "the normal waiter" (fun () -> pool.Waiting CpuPriority.Normal = 1)
+    let i = run interactive CpuPriority.Interactive
+    waitUntil "the interactive waiter" (fun () -> pool.Waiting CpuPriority.Interactive = 1)
+    for job in [ holder; interactive; normal; background ] do job.Release()
+    Threading.Tasks.Task.WaitAll([| h; b; n; i |], TimeSpan.FromSeconds 30.0) |> ignore
+    Assert.Equal<string[]>([| "holder"; "interactive"; "normal"; "background" |], order.ToArray())
+    for p in [ CpuPriority.Interactive; CpuPriority.Normal; CpuPriority.Background ] do Assert.Equal(0, pool.Waiting p))
+
+[<Fact>]
+let ``many callers share one pool: every chunk runs once, failures release the pool, nesting is refused`` () =
+  within "sharing" (fun () ->
+    use pool = new CpuWorkerPool(max 2 (min 8 Environment.ProcessorCount))
+    // At most one job runs at a time: a job that finds another running records it.
+    let mutable inside = 0
+    let mutable overlaps = 0
+    let callers =
+        [| for c in 0 .. 5 ->
+            Threading.Tasks.Task.Run(fun () ->
+                use _ = CpuPriorityScope.Enter(enum<CpuPriority> (c % 3))
+                let rng = Random c
+                for k in 1 .. 400 do
+                    let n = rng.Next(2, 64)
+                    if k % 97 = 0 then
+                        let failing = CountingJob(n, n / 2)
+                        Assert.Throws<AggregateException>(fun () -> pool.Run(failing, n)) |> ignore
+                    else
+                        let job = CountingJob(n, -1)
+                        let probe =
+                            { new IChunkJob with
+                                member _.Execute c =
+                                    if c = 0 then
+                                        if Threading.Interlocked.Increment(&inside) > 1 then Threading.Interlocked.Increment(&overlaps) |> ignore
+                                        Threading.Thread.SpinWait 2000
+                                        Threading.Interlocked.Decrement(&inside) |> ignore
+                                    (job :> IChunkJob).Execute c }
+                        pool.Run(probe, n)
+                        Assert.All(job.Hits, fun hit -> Assert.Equal(1, hit))) |]
+    Threading.Tasks.Task.WaitAll callers
+    Assert.Equal(0, overlaps)
+    // A chunk that runs a job on its own pool is refused, and the pool stays usable.
+    let nested = { new IChunkJob with member _.Execute _ = pool.Run(CountingJob(4, -1), 4) }
+    let e = Assert.Throws<AggregateException>(fun () -> pool.Run(nested, 4))
+    Assert.IsType<InvalidOperationException>(e.InnerException) |> ignore
+    let after = CountingJob(16, -1)
+    pool.Run(after, 16)
+    Assert.All(after.Hits, fun hit -> Assert.Equal(1, hit)))
+
+[<Fact>]
+let ``priority scopes nest and restore, loans are counted, and the host pool grows on demand`` () =
+    Assert.Equal(CpuPriority.Normal, CpuPriorityScope.Current)
+    do
+        use _ = CpuPriorityScope.Enter CpuPriority.Background
+        Assert.Equal(CpuPriority.Background, CpuPriorityScope.Current)
+        do
+            use _ = CpuPriorityScope.Enter CpuPriority.Interactive
+            Assert.Equal(CpuPriority.Interactive, CpuPriorityScope.Current)
+        Assert.Equal(CpuPriority.Background, CpuPriorityScope.Current)
+    Assert.Equal(CpuPriority.Normal, CpuPriorityScope.Current)
+    Assert.Same(CpuWorkerPool.Host, CpuWorkerPool.Host)
+    CpuWorkerPool.Host.Reserve 3
+    Assert.True(CpuWorkerPool.Host.Threads >= 3)
+    // Priorities that are not CpuPriority values are refused.
+    Assert.Throws<ArgumentException>(fun () -> CpuPriorityScope.Enter(enum<CpuPriority> 7) |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> PriorityCell(CpuPriority.Normal).Lend(enum<CpuPriority> -1)) |> ignore
+    // Loans are counted: returning one keeps the others; a loan never made cannot be returned.
+    let cell = PriorityCell CpuPriority.Background
+    cell.Lend CpuPriority.Normal
+    cell.Lend CpuPriority.Interactive
+    cell.Lend CpuPriority.Interactive
+    Assert.Equal(CpuPriority.Interactive, cell.Priority)
+    cell.Return CpuPriority.Interactive
+    Assert.Equal(CpuPriority.Interactive, cell.Priority)
+    cell.Return CpuPriority.Interactive
+    Assert.Equal(CpuPriority.Normal, cell.Priority)
+    cell.Return CpuPriority.Normal
+    Assert.Equal(CpuPriority.Background, cell.Priority)
+    Assert.Throws<InvalidOperationException>(fun () -> cell.Return CpuPriority.Normal) |> ignore
+    Assert.Equal(CpuPriority.Background, cell.Priority)
+    // A lock refuses reentry.
+    let reentrant = PriorityLock()
+    Assert.Throws<InvalidOperationException>(fun () -> reentrant.Run(fun () -> reentrant.Run(fun () -> ()))) |> ignore
+    reentrant.Run(fun () -> ())
+
+/// Runs a held job at a priority on a thread of its own, recording the order of admission.
+let private runHeld (pool: CpuWorkerPool) (job: HeldJob) (cell: PriorityCell) =
+    let t = Threading.Thread(fun () ->
+        try
+            use _ = CpuPriorityScope.Enter cell
+            pool.Run(job, 8)
+        with :? Threading.ThreadInterruptedException -> ())
+    t.IsBackground <- true
+    t.Start()
+    t
+
+[<Fact>]
+let ``callers of one priority are admitted in arrival order, and a returning caller does not jump the queue`` () =
+  within "fifo" (fun () ->
+    use pool = new CpuWorkerPool(4, TimeSpan.Zero)
+    let order = Collections.Concurrent.ConcurrentQueue<string>()
+    let holder = HeldJob("holder", order)
+    let again = HeldJob("holder again", order)
+    let jobs = [| for n in [ "a"; "b"; "c" ] -> HeldJob(n, order) |]
+    let holderThread =
+        Threading.Thread(fun () ->
+            pool.Run(holder, 8)
+            pool.Run(again, 8))
+    holderThread.IsBackground <- true
+    holderThread.Start()
+    waitUntil "the holder" (fun () -> holder.Started)
+    let threads =
+        [| for k in 0 .. 2 ->
+            let t = runHeld pool jobs.[k] (PriorityCell CpuPriority.Normal)
+            waitUntil $"waiter %d{k}" (fun () -> pool.Waiting CpuPriority.Normal = k + 1)
+            t |]
+    holder.Release()
+    for j in jobs do j.Release()
+    again.Release()
+    holderThread.Join()
+    for t in threads do t.Join()
+    Assert.Equal<string[]>([| "holder"; "a"; "b"; "c"; "holder again" |], order.ToArray()))
+
+[<Fact>]
+let ``a waiter whose priority is raised moves ahead, and an interrupted waiter lets the next one go`` () =
+  within "raise" (fun () ->
+    use pool = new CpuWorkerPool(4, TimeSpan.Zero)
+    let order = Collections.Concurrent.ConcurrentQueue<string>()
+    let holder = HeldJob("holder", order)
+    let background = HeldJob("background", order)
+    let normal = HeldJob("normal", order)
+    let doomed = HeldJob("doomed", order)
+    let h = runHeld pool holder (PriorityCell CpuPriority.Normal)
+    waitUntil "the holder" (fun () -> holder.Started)
+    let lifted = PriorityCell CpuPriority.Background
+    let b = runHeld pool background lifted
+    waitUntil "the background waiter" (fun () -> pool.Waiting CpuPriority.Background = 1)
+    let d = runHeld pool doomed (PriorityCell CpuPriority.Normal)
+    waitUntil "the doomed waiter" (fun () -> pool.Waiting CpuPriority.Normal = 1)
+    let n = runHeld pool normal (PriorityCell CpuPriority.Normal)
+    waitUntil "the normal waiter" (fun () -> pool.Waiting CpuPriority.Normal = 2)
+    // A turn waiting for the background job lends it its priority.
+    lifted.Lend CpuPriority.Interactive
+    Assert.Equal(CpuPriority.Interactive, lifted.Priority)
+    waitUntil "the move" (fun () -> pool.Waiting CpuPriority.Interactive = 1 && pool.Waiting CpuPriority.Background = 0)
+    // The doomed waiter is interrupted while it waits: it leaves its queue.
+    d.Interrupt()
+    waitUntil "the interrupted waiter to leave" (fun () -> pool.Waiting CpuPriority.Normal = 1)
+    for j in [ holder; background; normal; doomed ] do j.Release()
+    for t in [ h; b; d; n ] do t.Join()
+    Assert.Equal<string[]>([| "holder"; "background"; "normal" |], order.ToArray())
+    lifted.Return CpuPriority.Interactive
+    Assert.Equal(CpuPriority.Background, lifted.Priority))
+
+[<Fact>]
+let ``after a job, lower priorities wait for the reservation unless the caller returns`` () =
+  within "reservation" (fun () ->
+    use pool = new CpuWorkerPool(4, TimeSpan.FromSeconds 2.0)
+    let order = Collections.Concurrent.ConcurrentQueue<string>()
+    let first = HeldJob("interactive", order)
+    let again = HeldJob("interactive again", order)
+    let background = HeldJob("background", order)
+    let mutable backgroundAdmitted = 0L
+    let turn =
+        Threading.Thread(fun () ->
+            use _ = CpuPriorityScope.Enter CpuPriority.Interactive
+            pool.Run(first, 8)
+            pool.Run(again, 8))
+    turn.IsBackground <- true
+    turn.Start()
+    waitUntil "the turn" (fun () -> first.Started)
+    let b = runHeld pool background (PriorityCell CpuPriority.Background)
+    waitUntil "the background waiter" (fun () -> pool.Waiting CpuPriority.Background = 1)
+    first.Release()
+    // The turn's next kernel goes before the background one, inside the reservation.
+    waitUntil "the turn's next kernel" (fun () -> again.Started)
+    let lapse = Diagnostics.Stopwatch.StartNew()
+    again.Release()
+    waitUntil "the background job" (fun () -> background.Started)
+    backgroundAdmitted <- lapse.ElapsedMilliseconds
+    background.Release()
+    turn.Join()
+    b.Join()
+    Assert.Equal<string[]>([| "interactive"; "interactive again"; "background" |], order.ToArray())
+    // With nobody of a higher priority left, the background waited out the reservation.
+    Assert.True(backgroundAdmitted >= 1500L, $"admitted after %d{backgroundAdmitted} ms"))
+
+[<Fact>]
+let ``a turn waiting for a lock that background work holds lends it its priority`` () =
+  within "inheritance" (fun () ->
+    use pool = new CpuWorkerPool(4, TimeSpan.Zero)
+    let order = Collections.Concurrent.ConcurrentQueue<string>()
+    let shared = PriorityLock()
+    let holder = HeldJob("holder", order)
+    let background = HeldJob("background", order)
+    let normal = HeldJob("normal", order)
+    let h = runHeld pool holder (PriorityCell CpuPriority.Normal)
+    waitUntil "the holder" (fun () -> holder.Started)
+    let backgroundCell = PriorityCell CpuPriority.Background
+    let b =
+        Threading.Thread(fun () ->
+            use _ = CpuPriorityScope.Enter backgroundCell
+            shared.Run(fun () -> pool.Run(background, 8)))
+    b.IsBackground <- true
+    b.Start()
+    waitUntil "the background waiter" (fun () -> pool.Waiting CpuPriority.Background = 1)
+    let n = runHeld pool normal (PriorityCell CpuPriority.Normal)
+    waitUntil "the normal waiter" (fun () -> pool.Waiting CpuPriority.Normal = 1)
+    let turnGotLock = new Threading.ManualResetEventSlim(false)
+    let turn =
+        Threading.Thread(fun () ->
+            use _ = CpuPriorityScope.Enter CpuPriority.Interactive
+            shared.Run(fun () -> turnGotLock.Set()))
+    turn.IsBackground <- true
+    turn.Start()
+    // The turn waits for the lock: the holder now waits for the pool at the turn's priority.
+    waitUntil "the raise" (fun () -> pool.Waiting CpuPriority.Interactive = 1)
+    Assert.Equal(CpuPriority.Interactive, backgroundCell.Priority)
+    for j in [ holder; background; normal ] do j.Release()
+    for t in [ h; b; n; turn ] do t.Join()
+    Assert.True(turnGotLock.IsSet)
+    Assert.Equal<string[]>([| "holder"; "background"; "normal" |], order.ToArray())
+    // Leaving the lock drops the lent priority.
+    Assert.Equal(CpuPriority.Background, backgroundCell.Priority))
+
+[<Fact>]
+let ``a loan to a thread waiting for a lock passes on to the lock's holder`` () =
+  within "transitive" (fun () ->
+    use pool = new CpuWorkerPool(4, TimeSpan.Zero)
+    let order = Collections.Concurrent.ConcurrentQueue<string>()
+    let shared = PriorityLock()
+    let holder = HeldJob("holder", order)
+    let deep = HeldJob("deep", order)
+    let normal = HeldJob("normal", order)
+    let h = runHeld pool holder (PriorityCell CpuPriority.Normal)
+    waitUntil "the holder" (fun () -> holder.Started)
+    // C2 holds the lock and waits for the pool at Background.
+    let c2 = PriorityCell CpuPriority.Background
+    let t2 = Threading.Thread(fun () -> (use _ = CpuPriorityScope.Enter c2 in shared.Run(fun () -> pool.Run(deep, 8))))
+    t2.IsBackground <- true
+    t2.Start()
+    waitUntil "C2 queued" (fun () -> pool.Waiting CpuPriority.Background = 1)
+    let n = runHeld pool normal (PriorityCell CpuPriority.Normal)
+    waitUntil "the normal waiter" (fun () -> pool.Waiting CpuPriority.Normal = 1)
+    // C1 waits for the lock at Background, then a turn lends C1 its priority: C2 gets it too.
+    let c1 = PriorityCell CpuPriority.Background
+    let t1 = Threading.Thread(fun () -> (use _ = CpuPriorityScope.Enter c1 in shared.Run(fun () -> ())))
+    t1.IsBackground <- true
+    t1.Start()
+    waitUntil "C1 blocked" (fun () -> not (isNull (box c1)) && t1.ThreadState.HasFlag Threading.ThreadState.WaitSleepJoin)
+    Threading.Thread.Sleep 20
+    c1.Lend CpuPriority.Interactive
+    waitUntil "C2 raised" (fun () -> pool.Waiting CpuPriority.Interactive = 1)
+    for j in [ holder; deep; normal ] do j.Release()
+    for t in [ h; t2; n; t1 ] do t.Join()
+    c1.Return CpuPriority.Interactive
+    Assert.Equal<string[]>([| "holder"; "deep"; "normal" |], order.ToArray())
+    Assert.Equal(CpuPriority.Background, c2.Priority)
+    Assert.Equal(CpuPriority.Background, c1.Priority))
+
+[<Fact>]
+let ``turns and background work alternating across short reservations never stall`` () =
+  within "alternation" (fun () ->
+    // Reservations of 30 us: background waiters keep landing at the edge of the window, where a
+    // wait decided in two steps could sleep with nothing admitted.
+    use pool = new CpuWorkerPool(4, TimeSpan.FromTicks 300L)
+    let mutable finished = 0
+    let caller (priority: CpuPriority) (jobs: int) =
+        Threading.Tasks.Task.Run(fun () ->
+            use _ = CpuPriorityScope.Enter priority
+            for _ in 1 .. jobs do
+                let job = CountingJob(6, -1)
+                pool.Run(job, 6)
+                Assert.All(job.Hits, fun hit -> Assert.Equal(1, hit))
+            Threading.Interlocked.Increment(&finished) |> ignore)
+    let callers =
+        [| caller CpuPriority.Interactive 3000
+           caller CpuPriority.Background 3000
+           caller CpuPriority.Background 3000
+           caller CpuPriority.Normal 2000 |]
+    Threading.Tasks.Task.WaitAll callers
+    Assert.Equal(4, finished)
+    for p in [ CpuPriority.Interactive; CpuPriority.Normal; CpuPriority.Background ] do Assert.Equal(0, pool.Waiting p))
+
+[<Fact>]
+let ``a holder that leaves and comes back while a turn waits gets the turn's loan again`` () =
+  within "tenure" (fun () ->
+    // Monitor does not promise who gets the lock after the first hold; whenever the holder comes
+    // back first, the still waiting turn must lend it its priority again.
+    let mutable returnedFirst = 0
+    for _ in 1 .. 40 do
+        let shared = PriorityLock()
+        let holderCell = PriorityCell CpuPriority.Background
+        let firstHold = new Threading.ManualResetEventSlim(false)
+        let leaveFirst = new Threading.ManualResetEventSlim(false)
+        let mutable turnDone = 0
+        let mutable lentInSecond = true
+        let holder =
+            Threading.Thread(fun () ->
+                use _ = CpuPriorityScope.Enter holderCell
+                shared.Run(fun () ->
+                    firstHold.Set()
+                    leaveFirst.Wait())
+                shared.Run(fun () ->
+                    if Threading.Volatile.Read(&turnDone) = 0 then
+                        Threading.Interlocked.Increment(&returnedFirst) |> ignore
+                        let sw = Diagnostics.Stopwatch.StartNew()
+                        while holderCell.Priority <> CpuPriority.Interactive && sw.ElapsedMilliseconds < 2000L do
+                            Threading.Thread.Sleep 1
+                        lentInSecond <- holderCell.Priority = CpuPriority.Interactive))
+        holder.IsBackground <- true
+        holder.Start()
+        firstHold.Wait()
+        let turn =
+            Threading.Thread(fun () ->
+                use _ = CpuPriorityScope.Enter CpuPriority.Interactive
+                shared.Run(fun () -> Threading.Volatile.Write(&turnDone, 1)))
+        turn.IsBackground <- true
+        turn.Start()
+        waitUntil "the first loan" (fun () -> holderCell.Priority = CpuPriority.Interactive)
+        leaveFirst.Set()
+        holder.Join()
+        turn.Join()
+        Assert.True(lentInSecond, "the returning holder ran without the waiting turn's loan")
+        Assert.Equal(CpuPriority.Background, holderCell.Priority)
+    Assert.True(returnedFirst > 0, "the holder never came back before the turn"))
+
+[<Fact>]
+let ``a job uses at most its participants`` () =
+  within "participants" (fun () ->
+    use pool = new CpuWorkerPool(6)
+    for participants in [ 2; 3; 6; 9 ] do
+        let threadsSeen = Collections.Concurrent.ConcurrentDictionary<int, bool>()
+        let job =
+            { new IChunkJob with
+                member _.Execute _ =
+                    threadsSeen.[Environment.CurrentManagedThreadId] <- true
+                    Threading.Thread.SpinWait 20000 }
+        pool.Run(job, 64, participants)
+        Assert.True(threadsSeen.Count <= min participants 6, $"%d{threadsSeen.Count} threads for %d{participants} participants"))
+
 [<Fact>]
 let ``MoE routing ignores NaN logits and never yields NaN weights`` () =
     let experts = Array.zeroCreate<int> 2

@@ -7,6 +7,7 @@ open System.Threading
 open System.Threading.Tasks
 open NodaTime
 open Llama3
+open Llama3.Backend.Cpu
 open Llama3.Core
 open Llama3.Runtime
 open Llama3.Storage
@@ -78,11 +79,20 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
     /// The background catch-up of the embedding view (one at a time), and what stops it.
     let mutable background = Task.CompletedTask
     let mutable stopBackground = new CancellationTokenSource()
+    /// The CPU priority of the background catch-up (Background); a turn that waits for it lends it
+    /// its own priority for the wait.
+    let mutable backgroundPriority = PriorityCell CpuPriority.Background
     /// Stops the background catch-up between two episodes and waits for it: a turn has the
-    /// machine. Its failure was already recorded as an event.
+    /// machine. The catch-up finishes its episode at the waiter's priority. Its failure was
+    /// already recorded as an event.
     let quiesce () =
-        stopBackground.Cancel()
-        (try background.Wait() with :? AggregateException -> ())
+        let lent = CpuPriorityScope.Current
+        backgroundPriority.Lend lent
+        try
+            stopBackground.Cancel()
+            (try background.Wait() with :? AggregateException -> ())
+        finally
+            backgroundPriority.Return lent
         stopBackground.Dispose()
         stopBackground <- new CancellationTokenSource()
 
@@ -206,6 +216,8 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
     /// and records the reply and what was shown.
     member private this.Respond(turn: uint64, text: string, saidLocal: LocalDateTime, zone: DateTimeZone, settings: GenerationSettings,
                                 userOnToken: (GeneratedToken -> unit) option, cancellation: CancellationToken, began: int64) : TurnOutcome =
+        // A live turn: its CPU kernels go before every other caller's on the host's shared pool.
+        use _ = CpuPriorityScope.Enter CpuPriority.Interactive
         pending <- ValueSome(mind.Episode turn)
         quiesce ()
         // The message's embedding, on the turn's path (the view records the time it took). The view
@@ -297,8 +309,12 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
         match options.Embeddings with
         | Some view ->
             let token = stopBackground.Token
+            let priority = PriorityCell CpuPriority.Background
+            backgroundPriority <- priority
             background <-
                 Task.Run(fun () ->
+                    // Nobody waits for it: its kernels run only when no other caller waits.
+                    use _ = CpuPriorityScope.Enter priority
                     try view.CatchUp token |> ignore
                     with
                     | :? ObjectDisposedException

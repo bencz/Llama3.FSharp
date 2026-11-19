@@ -99,8 +99,9 @@ that plus its input (block 05); the result is pooled as the model says, in doubl
 scaled to unit length. `EmbedTokens` embeds given tokens (each in the vocabulary, at most the
 capacity). Working buffers grow to the longest text (doubling, at most the capacity) and are
 reused; only a step's rows are read,
-so an embedding does not depend on earlier texts or on the thread count. Calls are serialized;
-a disposed encoder raises `ObjectDisposedException`.
+so an embedding does not depend on earlier texts or on the thread count. Calls are serialized by a
+`PriorityLock` (block 05: a caller that waits lends its CPU priority to the running embedding),
+as `Llama3Model.Embed` is; a disposed encoder raises `ObjectDisposedException`.
 
 ## 4. Chat sessions (`ChatSession`)
 

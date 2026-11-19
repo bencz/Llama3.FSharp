@@ -33,7 +33,8 @@ type EncoderEmbedder private (loaded: LoadedEncoder, backend: CpuBackend, capaci
     let model = loaded.Model
     let config = model.Config
     let compute = backend :> IComputeBackend
-    let gate = obj ()
+    /// Serializes embeddings; a caller that waits lends its CPU priority to the one embedding.
+    let gate = PriorityLock()
     let weight (t: HostTensor) = compute.LoadWeight t
     let layers =
         model.Layers
@@ -89,7 +90,7 @@ type EncoderEmbedder private (loaded: LoadedEncoder, backend: CpuBackend, capaci
 
     /// The embedding of <paramref name="tokens"/> (at most EmbeddingCapacity of them).
     member _.EmbedTokens(tokens: int[]) : float32[] =
-        lock gate (fun () ->
+        gate.Run(fun () ->
             if disposed then raise (ObjectDisposedException "EncoderEmbedder")
             let n = tokens.Length
             if n = 0 then raise (ArgumentException("Nothing to embed", nameof tokens))
@@ -193,7 +194,7 @@ type EncoderEmbedder private (loaded: LoadedEncoder, backend: CpuBackend, capaci
 
     interface IDisposable with
         member _.Dispose() =
-            lock gate (fun () ->
+            gate.Run(fun () ->
                 if not disposed then
                     disposed <- true
                     for b in buffers do b.Dispose()
