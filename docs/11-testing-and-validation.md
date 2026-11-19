@@ -192,6 +192,23 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   chain, and an empty byte piece merges into its neighbour; a
   400000-character text encodes and decodes back exactly; concurrent encodings from many threads
   stay exact.
+- **Text by Unicode data:** word and sentence boundaries pass every case of the UAX #29
+  conformance tests of the data's version (their ASCII copies in `tests/CpuTests/data/ucd/`);
+  properties decode as the database gives them (breaks, categories, scripts, flags, the ends of
+  the range refused), and the runtime's categories agree wherever both versions assign a character
+  but for at most a handful changed between versions; folding is idempotent and leaves no
+  nonspacing mark for every code point and for 20000 random strings of letters, marks of every
+  kind, surrogate halves, ligatures and Hangul, puts kept marks of nonzero class in canonical
+  order, turns lone surrogates into U+FFFD (a mark between two halves never joins them), and joins
+  case, accents, ligatures, fullwidth and mathematical forms, final sigma, Turkish dotted I and
+  Hangul syllables with their jamo, while different words stay different; words are the segments with a letter or a number in several
+  scripts (ideographs one by one, emoji and flags not words, lone surrogates kept apart);
+  sentences cut where UAX #29 cuts them; sentence ends are found in token texts across scripts; a
+  vocabulary's bits are exactly its normal and byte tokens that end a sentence, a period and a
+  newline set and a comma not, and in the llama2.c vocabulary the newline byte token ends a
+  sentence while partial UTF-8 bytes and control tokens do not; runs of 400000 regional
+  indicators, marks, spaces after a period and digits before a lowercase letter give the right
+  boundaries in linear time.
 - **KV sessions:** a conversation of four turns, saved after one, two or three turns and restored
   into a new engine with block size 16, 4 or 32, gives the uninterrupted conversation's replies and
   cache tokens and feeds each turn exactly what it fed uninterrupted; a flipped byte anywhere, a
@@ -279,7 +296,7 @@ allocate the same.
   subjects do not repeat within a round; asked dates are the dates of the messages that told them
   (yesterday and this morning) in every written form, and the next day is wrong. Scoring needs whole
   words (not inside "busy" or "minibus"), stems match longer words, every group must be named,
-  case does not count and accents do. A run whose first message was said but not answered (a crash
+  case, accents and compatibility forms do not count, and spacing marks stay inside words. A run whose first message was said but not answered (a crash
   mid-turn) does nothing while a stop is requested, then resumes and gives the uninterrupted run's
   transcript and token counts, its first row marked resumed; every finish is why generation
   stopped (`length` only at the token limit) and every row has prompt tokens and cache bytes; rows
@@ -327,7 +344,9 @@ staying inside the index, the removal of leftovers, the last segment always bein
 corruption rule at the committed LSN, the length check before allocating during recovery, and the
 checksum and length checks of reads. For the llama2.c tokenizer it covers the tie rule, the score
 order, the stale-candidate check, the first-id lookup of merges, the merges of the empty piece and
-the suffix hashes of the merge table. For `Llama3.Mind` it covers the nanoseconds of the episode
+the suffix hashes of the merge table. For text by Unicode data it covers the lookaheads of WB6
+and SB8, the parity of regional indicators, the spaces rule of SB9, the two-stage lookup and the
+final jamo of Hangul folding. For `Llama3.Mind` it covers the nanoseconds of the episode
 instant, the UTF-8 check of episode text, the format version check when a mind opens, the
 missing-marker and version-0 rules, the removal of the marker's temporary file, the record check of
 `Verify`, the case rule of plain names, the view's tie to the mind and its not-ahead rule, the probe

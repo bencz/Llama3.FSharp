@@ -15,6 +15,9 @@
     <Compile Include="Formats/Gguf.fs" />
     <Compile Include="Identity/Fingerprint.fs" />
     <Compile Include="Tokenization/Tokenizer.fs" />
+    <Compile Include="Text/UnicodeData.fs" />
+    <Compile Include="Text/Unicode.fs" />
+    <Compile Include="Text/Segmentation.fs" />
     <Compile Include="Tokenization/SentencePieceTokenizer.fs" />
     <Compile Include="Tokenization/BpeTokenizer.fs" />
     <Compile Include="Protocol/JinjaValue.fs" />

@@ -15,11 +15,16 @@
     <Compile Include="KernelTests.fs" />
     <Compile Include="FormatTests.fs" />
     <Compile Include="FingerprintTests.fs" />
+    <Compile Include="TextTests.fs" />
     <Compile Include="RuntimeTests.fs" />
     <Compile Include="LoaderTests.fs" />
     <Compile Include="SessionTests.fs" />
     <Compile Include="KvSessionTests.fs" />
     <Compile Include="ProtocolTests.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="data/ucd/*.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

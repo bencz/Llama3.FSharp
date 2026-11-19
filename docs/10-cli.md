@@ -104,9 +104,9 @@ the move opens a session in the new zone. Too few turns for the story raise an e
 minimum.
 
 An answer is right when every group of the question's expected words has one of its alternatives
-as whole words (a trailing `*` marks a stem), without regard to case; accents count (the build runs
-in invariant globalization mode, where the runtime does not normalize Unicode). Words of a value
-that changed are reported, not scored.
+as whole words (a trailing `*` marks a stem; a word's edges are letters, numbers or marks by this
+build's Unicode data), compared folded (`Unicode.fold`, block 03): without regard to case, accents or
+compatibility forms. Words of a value that changed are reported, not scored.
 
 The run's directory holds:
 

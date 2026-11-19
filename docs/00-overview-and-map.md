@@ -56,7 +56,7 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 
 | Path | Content | Doc |
 |---|---|---|
-| `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, GGUF, fingerprints, tokenizers, Jinja interpreter and chat protocol, loading, sampler, device abstraction, transformer | 02, 03, 04, 08 |
+| `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, GGUF, fingerprints, tokenizers, text by Unicode data, Jinja interpreter and chat protocol, loading, sampler, device abstraction, transformer | 02, 03, 04, 08 |
 | `src/Engine/Llama3.Kv` | block pool, chained hashing, sequences, sessions, recurrent state slots | 09 |
 | `src/Engine/Llama3.Runtime` | options, device manager, memory estimate and scheduler, execution engine, generation, public facade | 07, 08 |
 | `src/Engine/Llama3.Storage` | journal (segments, records, commit file, group commit, recovery), directory claims, atomic file replacement | 12 |
@@ -65,7 +65,7 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 | `src/Backends/Llama3.Backend.CUDA` | ILGPU kernels, device layouts, uploads and streaming, CUDA backend and platform | 06 |
 | `src/Hosts/Llama3.CLI` | command line; the cost ruler (`bench conversation`) | 10 |
 | `tests/` | CpuTests, CudaTests, KvTests, NumericalParityTests, StorageTests, MindTests, Shared | 11 |
-| `tools/` | NumPy float64 reference for Qwen3, ARM64 test script | 11 |
+| `tools/` | NumPy float64 reference for Qwen3, ARM64 test script, the Unicode data generator | 03, 11 |
 | `models/` | the llama2.c golden checkpoint and its tokenizer (GGUF models live outside the repository) | 02, 11 |
 
 ## 5. Documentation blocks
@@ -74,7 +74,7 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 |---|---|
 | [01 Conventions and build](01-conventions-and-build.md) | build policy, coding rules, organization, test tiers |
 | [02 Models, formats and loading](02-models-formats-and-loading.md) | GGUF, llama2.c, memory mapping, splits, validation, tensor formats |
-| [03 Tokenization and chat protocol](03-tokenization-and-chat.md) | byte-level BPE, SentencePiece, Jinja interpreter and chat protocol, UTF-8 streaming |
+| [03 Tokenization and chat protocol](03-tokenization-and-chat.md) | byte-level BPE, SentencePiece, Jinja interpreter and chat protocol, UTF-8 streaming, text by Unicode data |
 | [04 Transformer and device abstraction](04-transformer-and-device-abstraction.md) | `IComputeBackend` over the rows of a step, paged KV pools, steps and stages, batched MoE, observers, profiler |
 | [05 CPU backend](05-cpu-backend.md) | ISA kernels, int8 activations, autotune, worker pool, topology |
 | [06 CUDA backend](06-cuda-backend.md) | ILGPU kernels, device layouts, uploads, weight streaming |

@@ -1,7 +1,7 @@
 /// The cost ruler: the reference conversation is the same for a seed (its identity pinned), every
 /// question comes after what it asks about, dates resolve against the messages that said them, the
 /// zone follows the move, and the clock only moves forward; answers are scored by whole words
-/// without case; a run interrupted mid-turn resumes where it stopped and gives the
+/// without case, accents or compatibility forms; a run interrupted mid-turn resumes where it stopped and gives the
 /// uninterrupted run's replies, and rows the reports missed are rebuilt from the mind's events.
 module Llama3.Tests.BenchTests
 
@@ -87,12 +87,15 @@ let ``dates are asked for as the messages that told them resolve`` () =
         Assert.False(isRight $"It was on %s{(dateForms (date.PlusDays 1)).Head}." q.Probe.Value)
 
 [<Fact>]
-let ``answers are scored by whole words, without case`` () =
+let ``answers are scored by whole words, without case, accents or compatibility forms`` () =
     let p expected outdated =
         { Expected = expected |> List.map (fun (g: string) -> g.Split('|') |> List.ofArray); Outdated = outdated }
     Assert.True(isRight "You live in LISBOA now." (p [ "lisbon|lisboa" ] []))
-    // Accents count (no normalization in invariant globalization mode).
-    Assert.False(isRight "Voce mora em Lisb\u00f4a." (p [ "lisboa" ] []))
+    // Accents, ligatures and compatibility forms do not count.
+    Assert.True(isRight "Voce mora em Lisb\u00f4a." (p [ "lisboa" ] []))
+    Assert.True(isRight "a \ufb01ne day" (p [ "fine" ] []))
+    Assert.True(isRight "\uff2c\uff29\uff33\uff22\uff2f\uff2e" (p [ "lisbon" ] []))
+    Assert.True(isRight "S\u00c3O PAULO" (p [ "sao paulo" ] []))
     Assert.False(isRight "the bookshops" (p [ "bookshop" ] []))
     Assert.True(isRight "the bookshops" (p [ "bookshop*" ] []))
     Assert.False(isRight "a busy day" (p [ "bus" ] []))
@@ -105,7 +108,13 @@ let ``answers are scored by whole words, without case`` () =
     Assert.False(isRight "on August 141" (p [ "august 14" ] []))
     Assert.True(mentionsOutdated "you used to live in Curitiba" (p [ "lisbon" ] [ "curitiba" ]))
     Assert.False(mentionsOutdated "Lisbon" (p [ "lisbon" ] [ "curitiba" ]))
-    Assert.Equal("\u00f3l\u00e1", normalize "\u00d3L\u00c1")
+    Assert.Equal("ola", normalize "\u00d3L\u00c1")
+    // Word boundaries by Unicode data: letters of other scripts are inside words too.
+    Assert.False(isRight "\u4e2dbus" (p [ "bus" ] []))
+    Assert.True(isRight "\u4e2d bus" (p [ "bus" ] []))
+    // A spacing mark (a Devanagari vowel sign) is inside the word it follows.
+    Assert.False(isRight "\u0915\u092e\u093e" (p [ "\u0915\u092e" ] []))
+    Assert.True(isRight "\u0915\u092e \u0939\u0948" (p [ "\u0915\u092e" ] []))
 
 /// A run of the ruler over the synthetic model in <paramref name="out"/>.
 let private runIn (modelPath: string) (out: string) (token: CancellationToken) =

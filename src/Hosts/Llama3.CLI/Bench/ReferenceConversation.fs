@@ -10,6 +10,7 @@ open System.Globalization
 open System.IO.Hashing
 open System.Text
 open NodaTime
+open Llama3.Core.Text
 
 /// What an answer must contain: every group needs at least one of its alternatives, as whole
 /// words (a trailing '*' marks a stem). Outdated words name a value that changed: reported, not
@@ -391,20 +392,31 @@ let identity (script: ScriptTurn[]) =
         | None -> add "-"
     $"%016x{hash.GetCurrentHashAsUInt64()}"
 
-/// Lowercased (simple case mapping): matching does not depend on case. Accents and compatibility
-/// forms still count: the build runs in invariant globalization mode, where the runtime does not
-/// normalize Unicode.
-let normalize (text: string) = text.ToLowerInvariant()
+/// The folded form (Unicode.fold): matching does not depend on case, accents or compatibility forms.
+let normalize (text: string) = Unicode.fold text
+
+/// Whether the code point at <paramref name="i"/> of <paramref name="text"/> is part of a word (a
+/// letter, a number or a mark by this build's Unicode data); outside the text it is not.
+let private inWord (text: string) (i: int) =
+    if i < 0 || i >= text.Length then false
+    else
+        let c = text.[i]
+        let cp =
+            if Char.IsHighSurrogate c && i + 1 < text.Length && Char.IsLowSurrogate text.[i + 1] then Char.ConvertToUtf32(c, text.[i + 1])
+            elif Char.IsLowSurrogate c && i > 0 && Char.IsHighSurrogate text.[i - 1] then Char.ConvertToUtf32(text.[i - 1], c)
+            else int c
+        // Letters, numbers and marks (spacing marks such as Devanagari vowel signs stay inside).
+        Unicode.isLetterOrNumber cp
+        || (let g = Unicode.generalCategory cp in g = GeneralCategory.Mn || g = GeneralCategory.Mc || g = GeneralCategory.Me)
 
 /// Whether a normalized text holds a word or phrase as whole words (a trailing '*': a stem).
 let contains (text: string) (word: string) =
     let stem = word.EndsWith "*"
     let w = normalize (word.TrimEnd '*')
-    let boundary (i: int) = i < 0 || i >= text.Length || not (Char.IsLetterOrDigit text.[i])
     let mutable at = text.IndexOf(w, StringComparison.Ordinal)
     let mutable found = false
     while not found && at >= 0 do
-        if boundary (at - 1) && (stem || boundary (at + w.Length)) then found <- true
+        if not (inWord text (at - 1)) && (stem || not (inWord text (at + w.Length))) then found <- true
         else at <- text.IndexOf(w, at + 1, StringComparison.Ordinal)
     found
 
