@@ -10,6 +10,8 @@
     <Compile Include="Layout/MindFormat.fs" />
     <Compile Include="Layout/ModelFingerprints.fs" />
     <Compile Include="Episodes/Episode.fs" />
+    <Compile Include="Episodes/Decision.fs" />
+    <Compile Include="Episodes/EpisodeTable.fs" />
     <Compile Include="Mind.fs" />
     <Compile Include="Views/TokenView.fs" />
   </ItemGroup>

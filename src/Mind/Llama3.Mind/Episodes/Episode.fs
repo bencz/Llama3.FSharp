@@ -117,6 +117,13 @@ module internal EpisodeCodec =
             elif not (Utf8.IsValid(src.Slice(HeaderSize + zoneLength))) then ValueSome "the text is not well-formed UTF-8"
             else ValueNone
 
+    /// The instant and speaker of the episode in <paramref name="src"/>, which problem accepted,
+    /// without decoding its text.
+    let decodeHeader (src: ReadOnlySpan<byte>) =
+        struct (Instant.FromUnixTimeSeconds(BinaryPrimitives.ReadInt64LittleEndian(src.Slice 8))
+                    .PlusNanoseconds(int64 (BinaryPrimitives.ReadInt32LittleEndian(src.Slice 16))),
+                (if src.[1] = 1uy then Speaker.User else Speaker.Assistant))
+
     /// The episode in <paramref name="src"/>, which problem accepted.
     let decode (lsn: uint64) (src: ReadOnlySpan<byte>) =
         let zoneLength = int (BinaryPrimitives.ReadUInt16LittleEndian(src.Slice 2))

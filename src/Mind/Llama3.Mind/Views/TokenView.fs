@@ -89,7 +89,7 @@ type TokenView private (directory: string, key: Fingerprint, mind: Mind, tokeniz
                                                     // DecodeEpisode raises for damage and for kinds
                                                     // the mind's format does not have.
                                                     let ids =
-                                                        if kind = MindRecord.Episode || not (MindRecord.isKnown kind) then
+                                                        if kind = MindRecord.Episode || not (mind.Knows kind) then
                                                             tokenizer.Encode((mind.DecodeEpisode(lsn, kind, payload)).Text)
                                                         else Array.Empty<int>()
                                                     let size = 8 + 4 * ids.Length

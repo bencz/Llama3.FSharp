@@ -14,6 +14,7 @@
     <Compile Include="NameTests.fs" />
     <Compile Include="EpisodeTests.fs" />
     <Compile Include="MindTests.fs" />
+    <Compile Include="EpisodeTableTests.fs" />
     <Compile Include="ModelFingerprintTests.fs" />
     <Compile Include="TokenViewTests.fs" />
   </ItemGroup>

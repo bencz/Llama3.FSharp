@@ -12,7 +12,7 @@
 | `tests/CudaTests` | every GPU kernel against float64 or CPU references |
 | `tests/KvTests` | `Llama3.Kv`: unit tests and model-based random tests against a simulated device |
 | `tests/StorageTests` | `Llama3.Storage`: the journal (round trips, crashes, corruption, concurrency) and the file helpers |
-| `tests/MindTests` | `Llama3.Mind`: names, the episode codec, minds on disk, model fingerprints, token views |
+| `tests/MindTests` | `Llama3.Mind`: names, the episode codec, minds on disk, decisions and the episode table, model fingerprints, token views |
 | `tests/NumericalParityTests` | end to end against `llama3.cu`'s golden output, the NumPy reference and the float64 reference model; every placement |
 | `tests/Shared` | linked into the projects (not referenced): `TestSupport`, `ReferenceModel`, `GgufWriter` |
 
@@ -196,6 +196,23 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   tokenizes differently and fingerprints differently); loaded models record their files' stamps,
   taken before each file is read, and a file that changes after that (time or size) is refused; a
   file that shrinks while it is fingerprinted raises `IOException`, never a wrapper.
+- **Episode table:** pheromone deposits commute (random orders), match the direct sum of decayed
+  deposits, halve every half-life and stay finite at both ends of the calendar within the stated
+  error; decisions change state in place, replacement chains end at the current value, loops and
+  decisions about non-episodes are refused; the SIMD top-k scan equals a brute-force reference over
+  70000 rows with many ties, suppressed and superseded rows, for k from 0 to past the row count,
+  four exclusions and three time ranges; readers beside a writer always see consistent rows;
+  snapshots round-trip, and another half-life, a cut, a grown file, a flipped byte anywhere, a
+  forged
+parent and a forged loop of replacements with valid checksums are refused; a snapshot of rows that
+names no record falls back to replaying everything; k far beyond the rows is served. A mind refuses
+invalid decisions appending nothing, keeps its table across reopenings (from the snapshot with
+nothing replayed, from an older snapshot replaying the tail, from no snapshot replaying everything,
+all to the same state), uses a snapshot only over the journal it was made from (another text, or a
+journal behind it), raises a format 1 mind to format 2 at its first decision, never commits when it
+closes, skips at opening the records the table cannot apply (a decision about no episode, a
+replacement closing a loop) while Verify reports the first of them, and is released when it closes
+even if its last record went bad.
 - **Model fingerprint cache and views:** a model's fingerprint is computed once (a forged cached
   value proves the files are not read again), kept for a file rewritten with the same size and time
   (documented), and recomputed for another time, size, order or path; files changed since loading
@@ -244,8 +261,11 @@ missing-marker and version-0 rules, the removal of the marker's temporary file, 
 `Verify`, the case rule of plain names, the view's tie to the mind and its not-ahead rule, the probe
 in the view key, the modification time in the fingerprint cache, the drop of a failed catch-up's
 pending records, the cache-miss rule of damaged view records, the closed state of views, the
-unknown-kind rule of catch-ups and the versions in the view key; the pinned definition covers the
-chat-template rule and the file framing of fingerprints. A test added for an invariant names it.
+unknown-kind rule of catch-ups and the versions in the view key; the SIMD filters of the top-k scan,
+the log-sum-exp of deposits, the loop check of replacements, the snapshot's tie to its journal, the
+rule that a snapshot's rows name a record, the loop check of loaded snapshots and of Verify, and the
+no-commit rule of closing; the pinned definition covers the chat-template rule and the file framing
+of fingerprints. A test added for an invariant names it.
 
 ## 6. ARM64
 

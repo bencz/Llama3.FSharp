@@ -15,10 +15,11 @@ open Llama3.Storage
 /// CRC-32 of bytes 0..27 at 28.
 module MindFormat =
 
-    /// The record format version this build reads and writes: version 1 holds episodes
-    /// (MindRecord.Episode) of episode version 1.
+    /// The newest record format version this build reads and writes. Version 1 holds episodes;
+    /// version 2 adds decisions (MindRecord). A mind is created at this version; a mind of version 1
+    /// is raised to 2 before its first decision is written.
     [<Literal>]
-    let Version = 1u
+    let Version = 2u
 
     [<Literal>]
     let FileName = "format"
@@ -43,6 +44,30 @@ module MindFormat =
         elif bytes.Slice(12, 16).IndexOfAnyExcept(0uy) >= 0 then Error "the format file is damaged"
         else Ok(BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice 8))
 
-    /// Writes the marker of this build's version into <paramref name="mindPath"/>.
-    let internal create (mindPath: string) =
-        Durable.replaceFile (Path.Combine(mindPath, FileName)) (ReadOnlySpan(encode Version))
+    /// Writes the marker of <paramref name="version"/> into <paramref name="mindPath"/>, atomically
+    /// and durably.
+    let internal write (mindPath: string) (version: uint32) =
+        Durable.replaceFile (Path.Combine(mindPath, FileName)) (ReadOnlySpan(encode version))
+
+/// The kinds of record in a mind's journal.
+module MindRecord =
+
+    /// An episode (EpisodeCodec). Format 1 and later.
+    [<Literal>]
+    let Episode = 1u
+
+    /// A decision (DecisionCodec): pheromone deposited on an episode. Format 2 and later.
+    [<Literal>]
+    let Touch = 2u
+
+    /// A decision: an episode suppressed. Format 2 and later.
+    [<Literal>]
+    let Suppress = 3u
+
+    /// A decision: an episode replaced by another. Format 2 and later.
+    [<Literal>]
+    let Supersede = 4u
+
+    /// Whether a mind of format <paramref name="version"/> may hold records of <paramref name="kind"/>.
+    let isKnown (version: uint32) (kind: uint32) =
+        kind = Episode || (version >= 2u && (kind = Touch || kind = Suppress || kind = Supersede))

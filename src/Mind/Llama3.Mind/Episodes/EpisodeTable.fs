@@ -1,0 +1,426 @@
+namespace Llama3.Mind
+
+open System
+open System.Buffers.Binary
+open System.IO
+open System.IO.Hashing
+open System.Numerics
+open System.Runtime.InteropServices
+open System.Threading
+open NodaTime
+
+/// What the mind has decided about an episode, as bits of its flags column.
+[<Flags>]
+type EpisodeFlags =
+    | None = 0UL
+    /// Said by the assistant (else by the user).
+    | Assistant = 1UL
+    /// Must not enter the cortex's state any more.
+    | Suppressed = 2UL
+    /// Replaced by another episode (its Parent).
+    | Superseded = 4UL
+
+/// One episode's state as the table holds it.
+[<Struct>]
+type EpisodeState =
+    { Lsn: uint64
+      /// When it was said, in Unix seconds (floored; the episode holds the exact instant).
+      SaidSeconds: int64
+      Flags: EpisodeFlags
+      /// The pheromone, as log2(sum(amount_i * 2^((t_i - origin) / halfLife))): the current
+      /// strength at t is 2^(this - (t - origin) / halfLife); negative infinity when never touched.
+      Pheromone: float
+      /// The episode that replaced it, or 0.
+      Parent: uint64 }
+
+/// The pheromone model: deposits decay with a half-life, in the log domain.
+///
+/// A strength is a sum of deposits that halve every halfLife: s(t) = sum(a_i * 2^-((t - t_i) / H)).
+/// The table keeps L = log2(sum(a_i * 2^((t_i - origin) / H))), so s(t) = 2^(L - (t - origin) / H):
+/// ranking episodes by current strength is ranking them by L, whatever the time (no exponential per
+/// row), deposits commute (dated in any order they give the same state, up to rounding), and
+/// nothing overflows for millennia. A deposit is a log-sum-exp. The relative error of a strength is
+/// about |t - origin| / halfLife * 2^-52: negligible for half-lives of hours or more at any date.
+module Pheromone =
+
+    /// 2000-01-01T00:00:00Z: times enter as seconds since it, keeping L small.
+    let Origin = Instant.FromUtc(2000, 1, 1, 0, 0)
+
+    let private seconds (t: Instant) = (t - Origin).TotalSeconds
+
+    /// L after depositing <paramref name="amount"/> at <paramref name="at"/> on L.
+    let deposit (halfLife: Duration) (l: float) (at: Instant) (amount: float32) =
+        let added = Math.Log2(float amount) + seconds at / halfLife.TotalSeconds
+        if Double.IsNegativeInfinity l then added
+        else
+            let high = max l added
+            high + Math.Log2(1.0 + Math.Pow(2.0, min l added - high))
+
+    /// The strength L stands for at <paramref name="at"/> (+infinity when read long before a
+    /// deposit dated far in the future, whose strength then would exceed a double).
+    let strength (halfLife: Duration) (l: float) (at: Instant) =
+        if Double.IsNegativeInfinity l then 0.0 else Math.Pow(2.0, l - seconds at / halfLife.TotalSeconds)
+
+/// One chunk of rows, struct of arrays: each column a contiguous array, scanned with SIMD.
+[<Sealed>]
+type internal EpisodeChunk() =
+    member val Lsn = Array.zeroCreate<uint64> EpisodeChunk.Rows
+    member val Said = Array.zeroCreate<int64> EpisodeChunk.Rows
+    member val Flags = Array.zeroCreate<uint64> EpisodeChunk.Rows
+    member val Pheromone = Array.create<float> EpisodeChunk.Rows Double.NegativeInfinity
+    member val Parent = Array.zeroCreate<uint64> EpisodeChunk.Rows
+
+    /// Rows per chunk (a power of two: row -> chunk is a shift).
+    static member Bits = 14
+    static member Rows = 1 <<< EpisodeChunk.Bits
+
+/// The best k (pheromone, row) pairs offered so far: a min-heap whose root is the bar to beat.
+/// Higher pheromone is better; on equal pheromone the earlier row is.
+[<Sealed>]
+type internal TopK(k: int) =
+    let pheromone = Array.zeroCreate<float> (max 1 k)
+    let rows = Array.zeroCreate<int> (max 1 k)
+    let mutable size = 0
+
+    let worse (i: int) (j: int) = pheromone.[i] < pheromone.[j] || (pheromone.[i] = pheromone.[j] && rows.[i] > rows.[j])
+
+    let swap (i: int) (j: int) =
+        let l = pheromone.[i]
+        let r = rows.[i]
+        pheromone.[i] <- pheromone.[j]
+        rows.[i] <- rows.[j]
+        pheromone.[j] <- l
+        rows.[j] <- r
+
+    let siftDown () =
+        let mutable i = 0
+        let mutable go = true
+        while go do
+            let l = 2 * i + 1
+            if l >= size then go <- false
+            else
+                let c = if l + 1 < size && worse (l + 1) l then l + 1 else l
+                if worse c i then
+                    swap c i
+                    i <- c
+                else go <- false
+
+    /// The pheromone a candidate must exceed (negative infinity until k are held).
+    member _.Bar = if size < k then Double.NegativeInfinity else pheromone.[0]
+
+    member _.Offer(l: float, row: int) =
+        if size < k then
+            pheromone.[size] <- l
+            rows.[size] <- row
+            let mutable i = size
+            size <- size + 1
+            while i > 0 && worse i ((i - 1) >>> 1) do
+                swap i ((i - 1) >>> 1)
+                i <- (i - 1) >>> 1
+        elif k > 0 && (l > pheromone.[0] || (l = pheromone.[0] && row < rows.[0])) then
+            pheromone.[0] <- l
+            rows.[0] <- row
+            siftDown ()
+
+    /// The rows held, best first (empties the heap).
+    member _.Drain() =
+        let result = Array.zeroCreate<int> size
+        for j in size - 1 .. -1 .. 0 do
+            result.[j] <- rows.[0]
+            size <- size - 1
+            if size > 0 then
+                pheromone.[0] <- pheromone.[size]
+                rows.[0] <- rows.[size]
+                siftDown ()
+        result
+
+/// The state of every episode of a mind, in episode (LSN) order: when each was said, its flags,
+/// its pheromone and what replaced it. Rows live in chunks of 16384 that never move; readers on any
+/// thread need no lock (the chunk table and the row count are published with release writes, and
+/// every column field is one aligned 8-byte word, never torn). Writers are serialized by the mind.
+///
+/// Costs: adding a row O(1); finding an episode's row O(log n); applying a decision O(1); a top-k
+/// scan reads three 8-byte columns of every row once, with SIMD, and keeps a k-heap: O(n log k).
+[<Sealed>]
+type EpisodeTable(halfLife: Duration) =
+    let mutable chunks: EpisodeChunk[] = Array.Empty<EpisodeChunk>()
+    let mutable count = 0
+
+    let chunkOf (row: int) = (Volatile.Read &chunks).[row >>> EpisodeChunk.Bits]
+
+    do
+        if halfLife <= Duration.Zero then raise (ArgumentOutOfRangeException(nameof halfLife, halfLife, "A half-life is positive"))
+
+    member _.HalfLife = halfLife
+    /// Episodes in the table.
+    member _.Count = Volatile.Read &count
+
+    /// Adds an episode (LSNs strictly increasing; writer only); returns its row.
+    member _.Add(lsn: uint64, said: Instant, speaker: Speaker) =
+        let row = count
+        if row > 0 then
+            let previous = (chunkOf (row - 1)).Lsn.[(row - 1) &&& (EpisodeChunk.Rows - 1)]
+            if lsn <= previous then raise (ArgumentException($"Episode %d{lsn} does not follow episode %d{previous}", nameof lsn))
+        let c = row >>> EpisodeChunk.Bits
+        if c = chunks.Length then
+            let grown = Array.zeroCreate<EpisodeChunk> (max 4 (2 * chunks.Length))
+            Array.blit chunks 0 grown 0 chunks.Length
+            grown.[c] <- EpisodeChunk()
+            Volatile.Write(&chunks, grown)
+        elif isNull (box chunks.[c]) then chunks.[c] <- EpisodeChunk()
+        let chunk = chunks.[c]
+        let i = row &&& (EpisodeChunk.Rows - 1)
+        chunk.Lsn.[i] <- lsn
+        chunk.Said.[i] <- said.ToUnixTimeSeconds()
+        chunk.Flags.[i] <- (match speaker with Speaker.Assistant -> uint64 EpisodeFlags.Assistant | Speaker.User -> 0UL)
+        chunk.Pheromone.[i] <- Double.NegativeInfinity
+        chunk.Parent.[i] <- 0UL
+        Volatile.Write(&count, row + 1)
+        row
+
+    /// The row of episode <paramref name="lsn"/>, or -1 when it is not an episode of the table.
+    member _.RowOf(lsn: uint64) =
+        let n = Volatile.Read &count
+        let table = Volatile.Read &chunks
+        let at (row: int) = table.[row >>> EpisodeChunk.Bits].Lsn.[row &&& (EpisodeChunk.Rows - 1)]
+        let mutable lo = 0
+        let mutable hi = n - 1
+        let mutable found = -1
+        while found < 0 && lo <= hi do
+            let mid = (lo + hi) >>> 1
+            let v = at mid
+            if v = lsn then found <- mid
+            elif v < lsn then lo <- mid + 1
+            else hi <- mid - 1
+        found
+
+    /// The state of row <paramref name="row"/> (below Count).
+    member _.State(row: int) =
+        let chunk = chunkOf row
+        let i = row &&& (EpisodeChunk.Rows - 1)
+        { Lsn = chunk.Lsn.[i]
+          SaidSeconds = chunk.Said.[i]
+          Flags = LanguagePrimitives.EnumOfValue(Volatile.Read &chunk.Flags.[i])
+          Pheromone = Volatile.Read &chunk.Pheromone.[i]
+          Parent = Volatile.Read &chunk.Parent.[i] }
+
+    /// The current strength of row <paramref name="row"/> at <paramref name="at"/>.
+    member this.Strength(row: int, at: Instant) = Pheromone.strength halfLife (this.State row).Pheromone at
+
+    /// Applies a decision whose target (and replacing episode) are rows of the table (writer only).
+    member this.Apply(decision: Decision, at: Instant) =
+        let rowOf (lsn: uint64) =
+            let row = this.RowOf lsn
+            if row < 0 then raise (InvalidDataException $"Decision about LSN %d{lsn}, which is no episode")
+            row
+        let target = rowOf decision.Target
+        let chunk = chunkOf target
+        let i = target &&& (EpisodeChunk.Rows - 1)
+        match decision with
+        | Decision.Touch(_, amount) ->
+            Volatile.Write(&chunk.Pheromone.[i], Pheromone.deposit halfLife chunk.Pheromone.[i] at amount)
+        | Decision.Suppress _ ->
+            Volatile.Write(&chunk.Flags.[i], chunk.Flags.[i] ||| uint64 EpisodeFlags.Suppressed)
+        | Decision.Supersede(_, by) ->
+            rowOf by |> ignore
+            Volatile.Write(&chunk.Parent.[i], by)
+            Volatile.Write(&chunk.Flags.[i], chunk.Flags.[i] ||| uint64 EpisodeFlags.Superseded)
+
+    /// Whether superseding <paramref name="target"/> by <paramref name="by"/> would close a loop
+    /// (by is target, or target already replaces by, directly or through others). O(chain length).
+    member this.WouldLoop(target: uint64, by: uint64) =
+        let mutable current = by
+        let mutable loops = false
+        let mutable steps = 0
+        let limit = this.Count
+        while not loops && current <> 0UL && steps <= limit do
+            if current = target then loops <- true
+            else
+                let row = this.RowOf current
+                current <- if row < 0 then 0UL else (this.State row).Parent
+                steps <- steps + 1
+        loops
+
+    /// The episode that holds the current value of <paramref name="lsn"/>: itself, or the end of the
+    /// chain of episodes that replaced it. O(chain length).
+    member this.Current(lsn: uint64) =
+        let mutable current = lsn
+        let mutable next = lsn
+        let mutable steps = 0
+        let limit = this.Count
+        while next <> 0UL && steps <= limit do
+            current <- next
+            let row = this.RowOf current
+            next <- if row < 0 then 0UL else (this.State row).Parent
+            steps <- steps + 1
+        if next <> 0UL then raise (InvalidDataException $"The replacements of %d{lsn} form a loop")
+        current
+
+    /// The <paramref name="k"/> strongest episodes (touched at least once) whose flags have none of
+    /// <paramref name="exclude"/> and that were said between <paramref name="fromSeconds"/> and
+    /// <paramref name="toSeconds"/> (Unix seconds, inclusive), strongest first (ties: earlier row
+    /// first). One SIMD pass over the pheromone, flags and said columns; O(n log k).
+    member _.Strongest(k: int, exclude: EpisodeFlags, fromSeconds: int64, toSeconds: int64) : int[] =
+        if k < 0 then raise (ArgumentOutOfRangeException(nameof k, k, "Not negative"))
+        let n = Volatile.Read &count
+        let table = Volatile.Read &chunks
+        let best = TopK(min k n)
+        let excludeBits = uint64 exclude
+        if k > 0 && n > 0 then
+            let width = Vector<float>.Count
+            let excludeV = Vector<uint64> excludeBits
+            let fromV = Vector<int64> fromSeconds
+            let toV = Vector<int64> toSeconds
+            for c in 0 .. ((n + EpisodeChunk.Rows - 1) >>> EpisodeChunk.Bits) - 1 do
+                let chunk = table.[c]
+                let baseRow = c <<< EpisodeChunk.Bits
+                let rows = min EpisodeChunk.Rows (n - baseRow)
+                let pheromone = chunk.Pheromone
+                let flags = chunk.Flags
+                let said = chunk.Said
+                let mutable i = 0
+                if Vector.IsHardwareAccelerated then
+                    while i + width <= rows do
+                        // Lanes that pass every filter and beat the current bar.
+                        let candidates =
+                            Vector.GreaterThan(Vector<float>(ReadOnlySpan(pheromone, i, width)), Vector<float> best.Bar)
+                            &&& Vector.AsVectorInt64(Vector.Equals(Vector<uint64>(ReadOnlySpan(flags, i, width)) &&& excludeV, Vector<uint64>.Zero))
+                            &&& Vector.GreaterThanOrEqual(Vector<int64>(ReadOnlySpan(said, i, width)), fromV)
+                            &&& Vector.LessThanOrEqual(Vector<int64>(ReadOnlySpan(said, i, width)), toV)
+                        if candidates <> Vector<int64>.Zero then
+                            for lane in 0 .. width - 1 do
+                                if candidates.[lane] <> 0L then best.Offer(pheromone.[i + lane], baseRow + i + lane)
+                        i <- i + width
+                while i < rows do
+                    let l = pheromone.[i]
+                    if not (Double.IsNegativeInfinity l) && flags.[i] &&& excludeBits = 0UL
+                       && said.[i] >= fromSeconds && said.[i] <= toSeconds then
+                        best.Offer(l, baseRow + i)
+                    i <- i + 1
+        best.Drain()
+
+    /// Writes the table as a snapshot: a 64-byte header (magic "LLEPTAB1", version 1, row count at
+    /// 16, the LSN of the last record applied at 24, <paramref name="tie"/> at 32 (a hash of that
+    /// record, so a snapshot is only used over the journal it was made from), the half-life in
+    /// seconds as a double at 40, CRC-32 of the data at 48, CRC-32 of bytes 0..59 at 60), then each
+    /// column whole (LSN, said, flags, pheromone, parent), little-endian 8-byte values. Writer only.
+    member _.WriteSnapshot(stream: Stream, applied: uint64, tie: uint64) =
+        let n = count
+        let crc = Crc32()
+        let header = Array.zeroCreate<byte> EpisodeTable.SnapshotHeaderSize
+        stream.Write(header, 0, header.Length)
+        for column in 0 .. 4 do
+            for c in 0 .. ((n + EpisodeChunk.Rows - 1) >>> EpisodeChunk.Bits) - 1 do
+                let rows = min EpisodeChunk.Rows (n - (c <<< EpisodeChunk.Bits))
+                let bytes = EpisodeTable.ColumnBytes(chunks.[c], column, rows)
+                crc.Append(Span<byte>.op_Implicit bytes)
+                stream.Write(Span<byte>.op_Implicit bytes)
+        BinaryPrimitives.WriteUInt64LittleEndian(Span header, EpisodeTable.SnapshotMagic)
+        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 8, 4), 1u)
+        BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 16, 8), uint64 n)
+        BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 24, 8), applied)
+        BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 32, 8), tie)
+        BinaryPrimitives.WriteDoubleLittleEndian(Span(header, 40, 8), halfLife.TotalSeconds)
+        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 48, 4), crc.GetCurrentHashAsUInt32())
+        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 60, 4), Crc32.HashToUInt32(ReadOnlySpan(header, 0, 60)))
+        stream.Position <- 0L
+        stream.Write(header, 0, header.Length)
+
+    /// The table a snapshot holds, with the LSN of the last record applied and the tie, when the
+    /// snapshot is intact (both checksums), of this half-life and well-formed (LSNs strictly
+    /// increasing, flags known, parents among the episodes); else nothing. Reads it once.
+    static member TryLoad(stream: Stream, halfLife: Duration) : (EpisodeTable * uint64 * uint64) voption =
+        let header = Array.zeroCreate<byte> EpisodeTable.SnapshotHeaderSize
+        if stream.ReadAtLeast(Span header, header.Length, false) < header.Length then ValueNone
+        elif BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan header) <> EpisodeTable.SnapshotMagic
+             || BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 8, 4)) <> 1u
+             || BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 60, 4)) <> Crc32.HashToUInt32(ReadOnlySpan(header, 0, 60))
+             || BinaryPrimitives.ReadDoubleLittleEndian(ReadOnlySpan(header, 40, 8)) <> halfLife.TotalSeconds then ValueNone
+        else
+            let rows = BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 16, 8))
+            if rows > uint64 Int32.MaxValue || stream.Length <> int64 EpisodeTable.SnapshotHeaderSize + 40L * int64 rows then ValueNone
+            else
+                let n = int rows
+                let table = EpisodeTable halfLife
+                let chunkCount = (n + EpisodeChunk.Rows - 1) >>> EpisodeChunk.Bits
+                let loaded = Array.init (max 4 chunkCount) (fun c -> if c < chunkCount then EpisodeChunk() else Unchecked.defaultof<_>)
+                let crc = Crc32()
+                let mutable complete = true
+                for column in 0 .. 4 do
+                    for c in 0 .. chunkCount - 1 do
+                        let rows = min EpisodeChunk.Rows (n - (c <<< EpisodeChunk.Bits))
+                        let bytes = EpisodeTable.ColumnBytes(loaded.[c], column, rows)
+                        if stream.ReadAtLeast(bytes, bytes.Length, false) < bytes.Length then complete <- false
+                        crc.Append(Span<byte>.op_Implicit bytes)
+                if not complete || crc.GetCurrentHashAsUInt32() <> BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 48, 4)) then ValueNone
+                else
+                    table.Adopt(loaded, n)
+                    if table.WellFormed() then
+                        ValueSome(table,
+                                  BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 24, 8)),
+                                  BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 32, 8)))
+                    else ValueNone
+
+    /// Takes over loaded chunks (a fresh table only).
+    member private _.Adopt(loaded: EpisodeChunk[], n: int) =
+        Volatile.Write(&chunks, loaded)
+        Volatile.Write(&count, n)
+
+    /// Whether the rows are a valid table: LSNs strictly increasing, only known flags, a pheromone
+    /// that is finite or never set, parents that are episodes of the table and no loop of
+    /// replacements (each chain walked once: O(n log n)).
+    member private this.WellFormed() =
+        let n = count
+        let known = uint64 (EpisodeFlags.Assistant ||| EpisodeFlags.Suppressed ||| EpisodeFlags.Superseded)
+        let mutable ok = true
+        let mutable previous = 0UL
+        let mutable row = 0
+        while ok && row < n do
+            let s = this.State row
+            let flags = uint64 s.Flags
+            ok <- s.Lsn > previous
+                  && flags &&& ~~~known = 0UL
+                  && (Double.IsNegativeInfinity s.Pheromone || Double.IsFinite s.Pheromone)
+                  && ((s.Parent = 0UL) = (flags &&& uint64 EpisodeFlags.Superseded = 0UL))
+                  && (s.Parent = 0UL || this.RowOf s.Parent >= 0)
+            previous <- s.Lsn
+            row <- row + 1
+        // Loops: walk each chain, marking rows of the walk 1 and finished rows 2.
+        let marks = Array.zeroCreate<byte> n
+        let mutable start = 0
+        while ok && start < n do
+            if marks.[start] = 0uy then
+                let mutable at = start
+                let mutable walking = true
+                while walking do
+                    if marks.[at] = 1uy then
+                        ok <- false
+                        walking <- false
+                    elif marks.[at] = 2uy then walking <- false
+                    else
+                        marks.[at] <- 1uy
+                        let parent = (this.State at).Parent
+                        if parent = 0UL then walking <- false else at <- this.RowOf parent
+                // Close the walk.
+                let mutable at = start
+                while at >= 0 && marks.[at] = 1uy do
+                    marks.[at] <- 2uy
+                    let parent = (this.State at).Parent
+                    at <- if parent = 0UL then -1 else this.RowOf parent
+            start <- start + 1
+        ok
+
+    /// The bytes of the first <paramref name="rows"/> values of column <paramref name="column"/>
+    /// (0 LSN, 1 said, 2 flags, 3 pheromone, 4 parent) of a chunk, little-endian (every platform
+    /// .NET runs on).
+    static member internal ColumnBytes(chunk: EpisodeChunk, column: int, rows: int) : Span<byte> =
+        match column with
+        | 0 -> MemoryMarshal.AsBytes(Span(chunk.Lsn, 0, rows))
+        | 1 -> MemoryMarshal.AsBytes(Span(chunk.Said, 0, rows))
+        | 2 -> MemoryMarshal.AsBytes(Span(chunk.Flags, 0, rows))
+        | 3 -> MemoryMarshal.AsBytes(Span(chunk.Pheromone, 0, rows))
+        | _ -> MemoryMarshal.AsBytes(Span(chunk.Parent, 0, rows))
+
+    static member SnapshotMagic = BinaryPrimitives.ReadUInt64LittleEndian("LLEPTAB1"B)
+    static member SnapshotHeaderSize = 64
+

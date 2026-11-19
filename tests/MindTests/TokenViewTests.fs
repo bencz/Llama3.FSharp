@@ -16,7 +16,7 @@ open Llama3.Tests.TestSupport
 let private tempRoot () = Directory.CreateTempSubdirectory("llama3-view-").FullName
 
 let private openMind (root: string) (chat: string) =
-    match Mind.Open(root, "ana", chat, { SegmentBytes = 4096L }) with
+    match Mind.Open(root, "ana", chat, { MindOptions.Default with Journal = { SegmentBytes = 4096L } }) with
     | Ok m -> m
     | Error e -> failwith $"%A{e}"
 

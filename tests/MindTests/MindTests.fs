@@ -307,7 +307,7 @@ let ``a mind of a newer format, or with a damaged or missing marker, is refused 
             | Ok c -> (c :> IDisposable).Dispose()
             | Error e -> failwith $"%s{name}: the claim leaked (%A{e})"
             File.WriteAllBytes(format, original)
-        refused "newer format" (fun () -> File.WriteAllBytes(format, MindFormat.encode (MindFormat.Version + 1u))) (function NewerFormat(_, 2u) -> true | _ -> false)
+        refused "newer format" (fun () -> File.WriteAllBytes(format, MindFormat.encode (MindFormat.Version + 1u))) (function NewerFormat(_, v) -> v = MindFormat.Version + 1u | _ -> false)
         refused "damaged marker" (fun () -> let b = Array.copy original in b.[9] <- b.[9] ^^^ 1uy; File.WriteAllBytes(format, b)) (function Corrupt _ -> true | _ -> false)
         refused "cut marker" (fun () -> File.WriteAllBytes(format, original.[.. 30])) (function Corrupt _ -> true | _ -> false)
         refused "empty marker" (fun () -> File.WriteAllBytes(format, [||])) (function Corrupt _ -> true | _ -> false)
@@ -333,7 +333,7 @@ let ``opening a long conversation reads only its last segment`` () =
         let options = { SegmentBytes = 32L <<< 10 }
         let count = 20000
         do
-            match Mind.Open(root, "leo", "years", options) with
+            match Mind.Open(root, "leo", "years", { MindOptions.Default with Journal = options }) with
             | Error e -> failwith $"%A{e}"
             | Ok m ->
                 let start = Instant.FromUtc(2020, 1, 1, 0, 0)
@@ -342,7 +342,7 @@ let ``opening a long conversation reads only its last segment`` () =
                     if i % 2 = 1 then m.Commit() |> ignore
                 m.Commit() |> ignore
                 close m
-        match Mind.Open(root, "leo", "years", options) with
+        match Mind.Open(root, "leo", "years", { MindOptions.Default with Journal = options }) with
         | Error e -> failwith $"%A{e}"
         | Ok m ->
             try
@@ -364,7 +364,7 @@ let ``concurrent speakers keep their own order and large conversations reopen wh
         let threads = 8
         let perThread = 2500
         do
-            match Mind.Open(root, "grace", "busy", { SegmentBytes = 1L <<< 16 }) with
+            match Mind.Open(root, "grace", "busy", { MindOptions.Default with Journal = { SegmentBytes = 1L <<< 16 } }) with
             | Error e -> failwith $"%A{e}"
             | Ok m ->
                 let tasks =
@@ -380,7 +380,7 @@ let ``concurrent speakers keep their own order and large conversations reopen wh
                 m.Say(Speaker.User, String.replicate 200000 "a\u00e9\u4e2d\ud83d\ude00", at "UTC" 2026 1 1 0 0) |> ignore
                 m.Commit() |> ignore
                 close m
-        match Mind.Open(root, "grace", "busy", { SegmentBytes = 1L <<< 16 }) with
+        match Mind.Open(root, "grace", "busy", { MindOptions.Default with Journal = { SegmentBytes = 1L <<< 16 } }) with
         | Error e -> failwith $"%A{e}"
         | Ok m ->
             try

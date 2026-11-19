@@ -1,0 +1,488 @@
+/// The episode table: the pheromone model, decisions applied in place, replacement chains, the SIMD
+/// top-k scan against a brute-force reference, readers beside a writer, snapshots, and the table as
+/// a mind keeps it (decisions in the journal, replay, snapshot ties, upgrades from format 1).
+module Llama3.Tests.EpisodeTableTests
+
+open System
+open System.Collections.Generic
+open System.IO
+open System.Threading.Tasks
+open NodaTime
+open Xunit
+open Llama3.Storage
+open Llama3.Mind
+
+let private day = Duration.FromDays 1
+let private halfLife = Duration.FromDays 14
+let private t0 = Instant.FromUtc(2026, 1, 1, 0, 0)
+
+let private close (d: IDisposable) = d.Dispose()
+
+[<Fact>]
+let ``pheromone deposits commute, halve every half-life and never overflow`` () =
+    let rng = Random 3
+    for _ in 1 .. 200 do
+        let deposits = [| for _ in 1 .. rng.Next(1, 30) -> struct (t0.Plus(Duration.FromHours(rng.NextDouble() * 2000.0)), float32 (rng.NextDouble() * 5.0 + 0.01)) |]
+        let apply (order: struct (Instant * float32)[]) =
+            order |> Array.fold (fun l (struct (at, a)) -> Pheromone.deposit halfLife l at a) Double.NegativeInfinity
+        let forward = apply deposits
+        let shuffled = apply (deposits |> Array.sortBy (fun _ -> rng.Next()))
+        Assert.Equal(forward, shuffled, 9)
+        // The direct sum of decayed deposits.
+        let now = t0.Plus(Duration.FromDays 200)
+        let direct = deposits |> Array.sumBy (fun (struct (at, a)) -> float a * Math.Pow(2.0, -((now - at).TotalSeconds / halfLife.TotalSeconds)))
+        Assert.Equal(1.0, Pheromone.strength halfLife forward now / direct, 9)
+    let l = Pheromone.deposit halfLife Double.NegativeInfinity t0 8.0f
+    Assert.Equal(8.0, Pheromone.strength halfLife l t0, 9)
+    Assert.Equal(4.0, Pheromone.strength halfLife l (t0 + halfLife), 9)
+    Assert.Equal(2.0, Pheromone.strength halfLife l (t0 + halfLife + halfLife), 9)
+    Assert.Equal(0.0, Pheromone.strength halfLife Double.NegativeInfinity t0)
+    // The ends of the calendar, and a tiny half-life.
+    for at in [ Instant.FromUtc(1, 1, 1, 0, 0); Instant.FromUtc(9999, 12, 31, 0, 0) ] do
+        let edge = Pheromone.deposit (Duration.FromSeconds 1L) (Pheromone.deposit halfLife Double.NegativeInfinity at 1.0f) at 1.0f
+        Assert.True(Double.IsFinite edge)
+        let tiny = Pheromone.deposit (Duration.FromSeconds 1L) Double.NegativeInfinity at 3.0f
+        Assert.True(Double.IsFinite tiny)
+        // The relative error grows with |t - origin| / halfLife: about that times 2^-52.
+        let bound = abs (at - Pheromone.Origin).TotalSeconds * Math.Pow(2.0, -50.0)
+        Assert.True(abs (Pheromone.strength (Duration.FromSeconds 1L) tiny at / 3.0 - 1.0) <= bound)
+
+let private filled (n: int) (seed: int) =
+    let rng = Random seed
+    let table = EpisodeTable halfLife
+    for i in 0 .. n - 1 do
+        table.Add(uint64 (2 * i + 1), t0.Plus(Duration.FromMinutes(float (rng.Next(0, 500000)))), (if rng.Next 2 = 0 then Speaker.User else Speaker.Assistant)) |> ignore
+    table, rng
+
+[<Fact>]
+let ``decisions change state in place and replacement chains end at the current value`` () =
+    let table, _ = filled 10 1
+    Assert.Equal(10, table.Count)
+    Assert.Equal(3, table.RowOf 7UL)
+    Assert.Equal(-1, table.RowOf 8UL)
+    Assert.Equal(-1, table.RowOf 0UL)
+    Assert.Equal(-1, table.RowOf 99UL)
+    Assert.Throws<ArgumentException>(fun () -> table.Add(19UL, t0, Speaker.User) |> ignore) |> ignore
+    table.Apply(Decision.Touch(5UL, 2.0f), t0)
+    table.Apply(Decision.Touch(5UL, 2.0f), t0)
+    Assert.Equal(4.0, table.Strength(2, t0), 9)
+    table.Apply(Decision.Suppress 7UL, t0)
+    Assert.True((table.State 3).Flags.HasFlag EpisodeFlags.Suppressed)
+    // 1 -> 9 -> 15: the current value of 1 is 15.
+    table.Apply(Decision.Supersede(1UL, 9UL), t0)
+    table.Apply(Decision.Supersede(9UL, 15UL), t0)
+    Assert.Equal(15UL, table.Current 1UL)
+    Assert.Equal(15UL, table.Current 9UL)
+    Assert.Equal(15UL, table.Current 15UL)
+    Assert.Equal(9UL, (table.State 0).Parent)
+    Assert.True(table.WouldLoop(15UL, 1UL))
+    Assert.True(table.WouldLoop(9UL, 9UL))
+    Assert.False(table.WouldLoop(17UL, 1UL))
+    Assert.Throws<InvalidDataException>(fun () -> table.Apply(Decision.Touch(4UL, 1.0f), t0)) |> ignore
+    Assert.Throws<InvalidDataException>(fun () -> table.Apply(Decision.Supersede(3UL, 4UL), t0)) |> ignore
+
+/// The reference top-k: every row, filtered and sorted.
+let private reference (table: EpisodeTable) (k: int) (exclude: EpisodeFlags) (from: int64) (until: int64) =
+    [| for row in 0 .. table.Count - 1 do
+           let s = table.State row
+           if not (Double.IsNegativeInfinity s.Pheromone) && s.Flags &&& exclude = EpisodeFlags.None && s.SaidSeconds >= from && s.SaidSeconds <= until then
+               yield struct (s.Pheromone, row) |]
+    |> Array.sortWith (fun (struct (l1, r1)) (struct (l2, r2)) -> if l1 <> l2 then compare l2 l1 else compare r1 r2)
+    |> Array.truncate k
+    |> Array.map (fun (struct (_, r)) -> r)
+
+[<Fact>]
+let ``the top-k scan equals a brute-force reference under every filter`` () =
+    let table, rng = filled 70000 7
+    // Pheromone on most rows, many exact ties, some suppressed and superseded rows.
+    let amounts = [| 1.0f; 1.0f; 2.0f; 0.5f; 3.0f |]
+    for row in 0 .. table.Count - 1 do
+        let lsn = (table.State row).Lsn
+        if rng.Next 5 > 0 then table.Apply(Decision.Touch(lsn, amounts.[rng.Next amounts.Length]), t0.Plus(Duration.FromDays(float (rng.Next(0, 3)))))
+        if rng.Next 13 = 0 then table.Apply(Decision.Suppress lsn, t0)
+        if row > 0 && rng.Next 17 = 0 then table.Apply(Decision.Supersede((table.State(row - 1)).Lsn, lsn), t0)
+    let saidOf row = (table.State row).SaidSeconds
+    let lo = saidOf 100 |> min (saidOf 200)
+    let hi = saidOf 100 |> max (saidOf 200)
+    for k in [ 0; 1; 6; 64; 1000; 100000 ] do
+        for exclude in [ EpisodeFlags.None; EpisodeFlags.Suppressed; EpisodeFlags.Suppressed ||| EpisodeFlags.Superseded; EpisodeFlags.Assistant ] do
+            for struct (from, until) in [ struct (Int64.MinValue, Int64.MaxValue); struct (lo, hi); struct (hi, lo) ] do
+                Assert.Equal<int[]>(reference table k exclude from until, table.Strongest(k, exclude, from, until))
+    Assert.Throws<ArgumentOutOfRangeException>(fun () -> table.Strongest(-1, EpisodeFlags.None, 0L, 0L) |> ignore) |> ignore
+    Assert.Empty(EpisodeTable(halfLife).Strongest(5, EpisodeFlags.None, Int64.MinValue, Int64.MaxValue))
+
+[<Fact>]
+let ``readers beside a writer always see consistent rows`` () =
+    let table = EpisodeTable halfLife
+    use stop = new Threading.CancellationTokenSource()
+    let writer =
+        Task.Run(fun () ->
+            for i in 1 .. 60000 do
+                table.Add(uint64 i, t0.Plus(Duration.FromSeconds(int64 i)), Speaker.User) |> ignore
+                table.Apply(Decision.Touch(uint64 i, float32 (i % 7 + 1)), t0)
+                if i > 1 && i % 3 = 0 then table.Apply(Decision.Supersede(uint64 (i - 1), uint64 i), t0)
+            stop.Cancel())
+    let readers =
+        [| for r in 0 .. 3 ->
+               Task.Run(fun () ->
+                   let rng = Random r
+                   while not stop.IsCancellationRequested do
+                       let n = table.Count
+                       if n > 0 then
+                           let row = rng.Next n
+                           let s = table.State row
+                           if s.Lsn <> uint64 (row + 1) then failwith $"row %d{row} holds LSN %d{s.Lsn}"
+                           if table.RowOf s.Lsn <> row then failwith "RowOf disagrees"
+                           for found in table.Strongest(8, EpisodeFlags.Superseded, Int64.MinValue, Int64.MaxValue) do
+                               if found >= table.Count then failwith "a row past the count") |]
+    writer.Wait()
+    Task.WaitAll readers
+
+[<Fact>]
+let ``snapshots round-trip, and damaged, foreign or forged ones are refused`` () =
+    let table, rng = filled 40000 9
+    for row in 0 .. table.Count - 1 do
+        let lsn = (table.State row).Lsn
+        if rng.Next 2 = 0 then table.Apply(Decision.Touch(lsn, 1.5f), t0)
+        if row > 0 && rng.Next 9 = 0 then table.Apply(Decision.Supersede((table.State(row - 1)).Lsn, lsn), t0)
+    let bytes =
+        use stream = new MemoryStream()
+        table.WriteSnapshot(stream, 123456UL, 0xABCDEFUL)
+        stream.ToArray()
+    match EpisodeTable.TryLoad(new MemoryStream(bytes), halfLife) with
+    | ValueSome(loaded, applied, tie) ->
+        Assert.Equal(123456UL, applied)
+        Assert.Equal(0xABCDEFUL, tie)
+        Assert.Equal(table.Count, loaded.Count)
+        for row in 0 .. table.Count - 1 do Assert.Equal(table.State row, loaded.State row)
+    | ValueNone -> failwith "a good snapshot was refused"
+    let refused (name: string) (b: byte[]) (h: Duration) =
+        match EpisodeTable.TryLoad(new MemoryStream(b), h) with
+        | ValueSome _ -> failwith $"%s{name}: accepted"
+        | ValueNone -> ()
+    refused "another half-life" bytes (Duration.FromDays 7)
+    refused "cut" bytes.[.. bytes.Length - 9] halfLife
+    refused "empty" [||] halfLife
+    refused "grown" (Array.append bytes [| 0uy |]) halfLife
+    for at in [ 0; 9; 17; 25; 33; 41; 49; 61; 64; 70000; bytes.Length / 2; bytes.Length - 1 ] do
+        let b = Array.copy bytes
+        b.[at] <- b.[at] ^^^ 0x10uy
+        refused $"byte %d{at}" b halfLife
+    // Forged: a parent that is no episode, with both checksums made right.
+    let forged =
+        let t = EpisodeTable halfLife
+        t.Add(1UL, t0, Speaker.User) |> ignore
+        t.Add(2UL, t0, Speaker.User) |> ignore
+        t.Apply(Decision.Supersede(1UL, 2UL), t0)
+        use stream = new MemoryStream()
+        t.WriteSnapshot(stream, 2UL, 0UL)
+        let b = stream.ToArray()
+        // The parent column starts after four columns of two rows; row 0's parent becomes 7.
+        let parentAt = 64 + 4 * 16
+        Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(Span(b, parentAt, 8), 7UL)
+        let data = ReadOnlySpan(b, 64, b.Length - 64)
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 48, 4), IO.Hashing.Crc32.HashToUInt32 data)
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, 0, 60)))
+        b
+    refused "forged parent" forged halfLife
+
+let private tempRoot () = Directory.CreateTempSubdirectory("llama3-episodes-").FullName
+
+let private openMind (root: string) =
+    match Mind.Open(root, "nina", "chat", { MindOptions.Default with Journal = { SegmentBytes = 1L <<< 16 } }) with
+    | Ok m -> m
+    | Error e -> failwith $"%A{e}"
+
+let private say (m: Mind) (i: int) =
+    m.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), $"episodio %d{i}", t0.Plus(Duration.FromHours(float i)).InUtc())
+
+[<Fact>]
+let ``a mind decides about its episodes, refuses what is not valid and keeps it all across reopenings`` () =
+    let root = tempRoot ()
+    try
+        let snapshotOf (m: Mind) = [| for row in 0 .. m.Table.Count - 1 -> m.Table.State row |]
+        let expected =
+            let m = openMind root
+            let lsns = [| for i in 0 .. 9 -> say m i |]
+            m.Decide(Decision.Touch(lsns.[2], 3.0f), t0) |> ignore
+            m.Decide(Decision.Suppress lsns.[4], t0) |> ignore
+            m.Decide(Decision.Supersede(lsns.[1], lsns.[7]), t0) |> ignore
+            let before = m.LastLsn
+            // Not valid: nothing is appended.
+            for bad in [ Decision.Touch(999UL, 1.0f); Decision.Touch(lsns.[0], Single.NaN); Decision.Touch(lsns.[0], 0.0f); Decision.Touch(lsns.[0], -1.0f)
+                         Decision.Supersede(lsns.[3], lsns.[3]); Decision.Supersede(lsns.[7], lsns.[1]); Decision.Suppress 0UL
+                         Decision.Touch(lsns.[0] + 10UL, 1.0f) ] do
+                Assert.Throws<ArgumentException>(fun () -> m.Decide(bad, t0) |> ignore) |> ignore
+            Assert.Equal(before, m.LastLsn)
+            // A decision is a record but not an episode.
+            m.Commit() |> ignore
+            Assert.Throws<ArgumentException>(fun () -> m.Episode(before) |> ignore) |> ignore
+            Assert.Equal(10, m.Table.Count)
+            Assert.Equal(Ok(), m.Verify())
+            let s = snapshotOf m
+            close m
+            s
+        // Reopened from the snapshot written at closing: nothing to replay.
+        let m = openMind root
+        Assert.Equal(0UL, m.Replayed)
+        Assert.Equal<EpisodeState[]>(expected, snapshotOf m)
+        say m 10 |> ignore
+        m.Commit() |> ignore
+        // A crash (no close): the next opening replays the tail.
+        let path = m.Path
+        let snapshot = Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap")
+        let snapBytes = File.ReadAllBytes snapshot
+        close m
+        File.WriteAllBytes(snapshot, snapBytes)
+        let m = openMind root
+        Assert.Equal(1UL, m.Replayed)
+        Assert.Equal(11, m.Table.Count)
+        close m
+        // No snapshot at all: everything is replayed, to the same state.
+        File.Delete snapshot
+        let m = openMind root
+        Assert.Equal(m.LastLsn, m.Replayed)
+        Assert.Equal<EpisodeState[]>(expected, (snapshotOf m).[.. 9])
+        close m
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``a snapshot is used only over the journal it was made from`` () =
+    let root = tempRoot ()
+    let other = tempRoot ()
+    try
+        let path =
+            let m = openMind root
+            for i in 0 .. 19 do say m i |> ignore
+            m.Decide(Decision.Touch(3UL, 1.0f), t0) |> ignore
+            m.Commit() |> ignore
+            let p = m.Path
+            close m
+            p
+        let snapshot = Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap")
+        // Another mind with as many records but other text: the tie fails, the table is rebuilt.
+        let otherPath =
+            let m =
+                match Mind.Open(other, "nina", "chat") with
+                | Ok m -> m
+                | Error e -> failwith $"%A{e}"
+            for i in 0 .. 19 do m.Say(Speaker.User, $"outro %d{i}", t0.InUtc()) |> ignore
+            m.Decide(Decision.Touch(5UL, 1.0f), t0) |> ignore
+            m.Commit() |> ignore
+            let p = m.Path
+            close m
+            p
+        File.Copy(snapshot, Path.Combine(otherPath, Mind.SnapshotDirectory, "episodes.snap"), true)
+        match Mind.Open(other, "nina", "chat") with
+        | Ok m ->
+            Assert.Equal(m.LastLsn, m.Replayed)
+            Assert.True(m.Table.Strength(m.Table.RowOf 5UL, t0) > 0.0)
+            Assert.Equal(0.0, m.Table.Strength(m.Table.RowOf 3UL, t0))
+            close m
+        | Error e -> failwith $"%A{e}"
+        // A snapshot ahead of its journal (a mind restored to fewer records under a newer snapshot).
+        let ahead = File.ReadAllBytes snapshot
+        let fewer = tempRoot ()
+        try
+            let m =
+                match Mind.Open(fewer, "nina", "chat") with
+                | Ok m -> m
+                | Error e -> failwith $"%A{e}"
+            for i in 0 .. 4 do say m i |> ignore
+            m.Commit() |> ignore
+            let p = m.Path
+            close m
+            File.WriteAllBytes(Path.Combine(p, Mind.SnapshotDirectory, "episodes.snap"), ahead)
+            match Mind.Open(fewer, "nina", "chat") with
+            | Ok m ->
+                Assert.Equal(5, m.Table.Count)
+                Assert.Equal(5UL, m.Replayed)
+                close m
+            | Error e -> failwith $"%A{e}"
+        finally
+            Directory.Delete(fewer, true)
+    finally
+        Directory.Delete(root, true)
+        Directory.Delete(other, true)
+
+[<Fact>]
+let ``a format 1 mind is raised to format 2 by its first decision, and closing never commits`` () =
+    let root = tempRoot ()
+    try
+        let path =
+            let m = openMind root
+            for i in 0 .. 3 do say m i |> ignore
+            m.Commit() |> ignore
+            let p = m.Path
+            close m
+            p
+        let format = Path.Combine(path, MindFormat.FileName)
+        File.WriteAllBytes(format, MindFormat.encode 1u)
+        let m = openMind root
+        Assert.Equal(1u, m.Format)
+        m.Decide(Decision.Touch(2UL, 1.0f), t0) |> ignore
+        Assert.Equal(2u, m.Format)
+        Assert.Equal(Ok 2u, MindFormat.decode (ReadOnlySpan(File.ReadAllBytes format)))
+        // Pending when closed: neither committed nor in the snapshot.
+        say m 4 |> ignore
+        let pending = m.LastLsn
+        close m
+        let m = openMind root
+        Assert.True(m.DurableLsn < pending)
+        Assert.Equal(4, m.Table.Count)
+        close m
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``records the table cannot apply are skipped at opening and reported by verification`` () =
+    let root = tempRoot ()
+    try
+        let path =
+            let m = openMind root
+            for i in 0 .. 4 do say m i |> ignore
+            m.Commit() |> ignore
+            let p = m.Path
+            close m
+            File.Delete(Path.Combine(p, Mind.SnapshotDirectory, "episodes.snap"))
+            p
+        // Forged behind the mind's back: a decision about LSN 3 (an episode), one about LSN 2000
+        // (none), and one replacing 1 by a later LSN that is not an episode.
+        let forge (kind: uint32) (decision: Decision) =
+            match Journal.Open(Path.Combine(path, Mind.JournalDirectory), { SegmentBytes = 1L <<< 16 }) with
+            | Ok j ->
+                let b = Array.zeroCreate<byte> DecisionCodec.Size
+                DecisionCodec.encode (Span b) decision t0
+                j.Append(kind, ReadOnlySpan b) |> ignore
+                j.Commit() |> ignore
+                (j :> IDisposable).Dispose()
+            | Error e -> failwith $"%A{e}"
+        forge MindRecord.Touch (Decision.Touch(3UL, 2.0f))
+        forge MindRecord.Touch (Decision.Touch(2000UL, 2.0f))
+        forge MindRecord.Supersede (Decision.Supersede(1UL, 7UL))
+        let m = openMind root
+        try
+            Assert.Equal<uint64[]>([| 7UL; 8UL |], m.Skipped)
+            Assert.True(m.Table.Strength(m.Table.RowOf 3UL, t0) > 0.0)
+            match m.Verify() with
+            | Error(InvalidRecord(7UL, _)) -> ()
+            | other -> failwith $"%A{other}"
+        finally
+            close m
+    finally
+        Directory.Delete(root, true)
+
+/// A snapshot's bytes with both checksums made right after <paramref name="edit"/>.
+let private reseal (bytes: byte[]) (edit: byte[] -> unit) =
+    let b = Array.copy bytes
+    edit b
+    Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 48, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, 64, b.Length - 64)))
+    Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, 0, 60)))
+    b
+
+[<Fact>]
+let ``forged loops, rows without records and huge k are handled`` () =
+    // A loop of replacements, 1 -> 2 -> 1, sealed with valid checksums: refused on loading.
+    let looped =
+        let t = EpisodeTable halfLife
+        t.Add(1UL, t0, Speaker.User) |> ignore
+        t.Add(2UL, t0, Speaker.User) |> ignore
+        t.Apply(Decision.Supersede(1UL, 2UL), t0)
+        use stream = new MemoryStream()
+        t.WriteSnapshot(stream, 3UL, 0UL)
+        // Row 1's parent becomes 1 (the parent column starts after four columns of two rows), and
+        // its flags gain Superseded.
+        reseal (stream.ToArray()) (fun b ->
+            Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(Span(b, 64 + 4 * 16 + 8, 8), 1UL)
+            Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(Span(b, 64 + 2 * 16 + 8, 8), uint64 EpisodeFlags.Superseded))
+    Assert.True((EpisodeTable.TryLoad(new MemoryStream(looped), halfLife)).IsNone)
+    // A table whose chain loops (only reachable by forging) makes Current raise, never spin.
+    let table, _ = filled 3 2
+    table.Apply(Decision.Supersede(1UL, 3UL), t0)
+    Assert.Equal(3UL, table.Current 1UL)
+    // k far beyond the rows.
+    table.Apply(Decision.Touch(5UL, 1.0f), t0)
+    Assert.Equal<int[]>([| 2 |], table.Strongest(Int32.MaxValue, EpisodeFlags.None, Int64.MinValue, Int64.MaxValue))
+
+[<Fact>]
+let ``a snapshot of rows that names no record falls back to replaying everything`` () =
+    let root = tempRoot ()
+    try
+        let path =
+            let m = openMind root
+            for i in 0 .. 2 do say m i |> ignore
+            m.Commit() |> ignore
+            let p = m.Path
+            close m
+            p
+        let file = Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap")
+        // The same rows, claiming to have applied nothing (LSN 0, no tie).
+        File.WriteAllBytes(file, reseal (File.ReadAllBytes file) (fun b ->
+            Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(Span(b, 24, 8), 0UL)
+            Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(Span(b, 32, 8), 0UL)))
+        let m = openMind root
+        try
+            Assert.Equal(3UL, m.Replayed)
+            Assert.Equal(3, m.Table.Count)
+        finally
+            close m
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``a replacement that closes a loop is skipped at opening and reported by verification`` () =
+    let root = tempRoot ()
+    try
+        let path =
+            let m = openMind root
+            for i in 0 .. 3 do say m i |> ignore
+            m.Decide(Decision.Supersede(1UL, 2UL), t0) |> ignore
+            m.Commit() |> ignore
+            let p = m.Path
+            close m
+            File.Delete(Path.Combine(p, Mind.SnapshotDirectory, "episodes.snap"))
+            p
+        // 2 -> 1 behind the mind's back: with 1 -> 2 already there, a loop.
+        match Journal.Open(Path.Combine(path, Mind.JournalDirectory), { SegmentBytes = 1L <<< 16 }) with
+        | Ok j ->
+            let b = Array.zeroCreate<byte> DecisionCodec.Size
+            DecisionCodec.encode (Span b) (Decision.Supersede(2UL, 1UL)) t0
+            j.Append(MindRecord.Supersede, ReadOnlySpan b) |> ignore
+            j.Commit() |> ignore
+            (j :> IDisposable).Dispose()
+        | Error e -> failwith $"%A{e}"
+        let m = openMind root
+        try
+            Assert.Equal<uint64[]>([| 6UL |], m.Skipped)
+            Assert.Equal(2UL, m.Table.Current 1UL)
+            match m.Verify() with
+            | Error(InvalidRecord(6UL, _)) -> ()
+            | other -> failwith $"%A{other}"
+        finally
+            close m
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``closing a mind whose last record went bad still releases it`` () =
+    let root = tempRoot ()
+    try
+        let m = openMind root
+        for i in 0 .. 2 do say m i |> ignore
+        m.Commit() |> ignore
+        // Damage the last record's payload on disk while the mind is open: the closing snapshot
+        // cannot read the record it would tie to.
+        let segment = Directory.GetFiles(Path.Combine(m.Path, Mind.JournalDirectory), "*.seg") |> Array.exactlyOne
+        let b = File.ReadAllBytes segment
+        b.[b.Length - 4] <- b.[b.Length - 4] ^^^ 0x01uy
+        do
+            use s = new FileStream(segment, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)
+            s.Write(b, 0, b.Length)
+        let path = m.Path
+        close m
+        match DirectoryClaim.Acquire path with
+        | Ok c -> (c :> IDisposable).Dispose()
+        | Error e -> failwith $"the claim leaked: %A{e}"
+    finally
+        Directory.Delete(root, true)
