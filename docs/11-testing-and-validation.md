@@ -174,6 +174,15 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   opens and works; a root that is a file is unavailable; damage made while a mind is open is
   reported by reads, never returned; episodes are read from any point and a visitor can stop; eight
   concurrent speakers keep their order and a 2 MB episode reopens whole.
+- **llama2.c tokenizer:** the ids are those of the reference algorithm (kept in the tests) for
+  3000 random texts of thirteen Unicode ranges and controls, edge and adversarial inputs (empty,
+  spaces, long runs, lone surrogates, NUL, emoji runs), at the full vocabulary and at 300 pieces;
+  a vocabulary with a duplicated byte piece and byte-only merges gives the reference ids; so do 300
+  adversarial vocabularies (empty pieces, also in place of bytes, duplicated pieces, many equal
+  scores, -0.0, NaN, infinities and the neighbours of the -1e10 floor) over texts whose merges
+  chain, and an empty byte piece merges into its neighbour; a
+  400000-character text encodes and decodes back exactly; concurrent encodings from many threads
+  stay exact.
 - **Fingerprints:** the definition is pinned (fixed inputs give fixed values). File fingerprints
   depend on contents and order only: equal under other names, equal at every parallelism, different
   for another order, a concatenation, an empty file added, every single flipped byte of a file of
@@ -227,7 +236,9 @@ recovery, the validation of index offsets, the index tie to the last record, the
 by commits, healing through a walked table, visitor damage never healing, index write failures
 staying inside the index, the removal of leftovers, the last segment always being walked, the
 corruption rule at the committed LSN, the length check before allocating during recovery, and the
-checksum and length checks of reads. For `Llama3.Mind` it covers the nanoseconds of the episode
+checksum and length checks of reads. For the llama2.c tokenizer it covers the tie rule, the score
+order, the stale-candidate check, the first-id lookup of merges, the merges of the empty piece and
+the suffix hashes of the merge table. For `Llama3.Mind` it covers the nanoseconds of the episode
 instant, the UTF-8 check of episode text, the format version check when a mind opens, the
 missing-marker and version-0 rules, the removal of the marker's temporary file, the record check of
 `Verify`, the case rule of plain names, the view's tie to the mind and its not-ahead rule, the probe

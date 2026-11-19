@@ -107,6 +107,176 @@ let ``llama2.c tokenizer falls back to bytes and reassembles UTF-8`` () =
     let text = "coração ✓"
     Assert.Equal(text, (decodeAll tok 1 (tok.Encode text)).TrimStart())
 
+/// The reference llama2.c encoder (the C loop, as the engine ran it before): one piece per UTF-8
+/// character or byte fallback after a dummy-prefix space, then repeatedly the adjacent pair whose
+/// concatenation scores highest, leftmost on ties, rescanning every pair after each merge.
+let private referenceEncode (pieces: byte[][]) (scores: float32[]) (text: string) =
+    let latin1 = Encoding.Latin1
+    let lookup = Collections.Generic.Dictionary<string, int>(StringComparer.Ordinal)
+    pieces |> Array.iteri (fun i p -> lookup.TryAdd(latin1.GetString p, i) |> ignore)
+    let find (b: byte[]) = match lookup.TryGetValue(latin1.GetString b) with | true, id -> id | _ -> -1
+    let bytes = Encoding.UTF8.GetBytes text
+    let tokens = ResizeArray<int>()
+    if bytes.Length > 0 then tokens.Add(find " "B)
+    let buffer = ResizeArray<byte>()
+    for i in 0 .. bytes.Length - 1 do
+        let c = bytes.[i]
+        if (c &&& 0xC0uy) <> 0x80uy then buffer.Clear()
+        buffer.Add c
+        let next = if i + 1 < bytes.Length then bytes.[i + 1] else 0uy
+        if not ((next &&& 0xC0uy) = 0x80uy && buffer.Count < 4) then
+            let id = find (buffer.ToArray())
+            if id <> -1 then tokens.Add id
+            else for b in buffer do tokens.Add(int b + 3)
+            buffer.Clear()
+    let mutable merging = true
+    while merging do
+        let mutable best = -1e10f
+        let mutable bestId = -1
+        let mutable bestIdx = -1
+        for i in 0 .. tokens.Count - 2 do
+            let id = find (Array.append pieces.[tokens.[i]] pieces.[tokens.[i + 1]])
+            if id <> -1 && scores.[id] > best then
+                best <- scores.[id]
+                bestId <- id
+                bestIdx <- i
+        if bestIdx = -1 then merging <- false
+        else
+            tokens.[bestIdx] <- bestId
+            tokens.RemoveAt(bestIdx + 1)
+    tokens.ToArray()
+
+let private storiesPieces (vocab: int) =
+    use r = new BinaryReader(File.OpenRead storiesTokenizer)
+    r.ReadInt32() |> ignore
+    let scores = Array.zeroCreate<float32> vocab
+    let pieces = Array.init vocab (fun i -> scores.[i] <- r.ReadSingle(); r.ReadBytes(r.ReadInt32()))
+    pieces, scores
+
+[<Fact>]
+let ``llama2.c tokenizer gives the reference ids for text of every script, edge and adversarial input`` () =
+    let rng = Random 7
+    let ranges = [| 0x20, 0x7E; 0x20, 0x7E; 0xA0, 0x24F; 0x370, 0x3FF; 0x400, 0x4FF; 0x590, 0x6FF; 0x900, 0x97F; 0xE00, 0xE7F; 0x3040, 0x30FF; 0x4E00, 0x9FFF; 0xAC00, 0xD7A3; 0x1F300, 0x1FAFF; 0x300, 0x36F; 0, 0x1F |]
+    let randomText () =
+        let sb = StringBuilder()
+        for _ in 1 .. rng.Next(0, 90) do
+            let lo, hi = ranges.[rng.Next ranges.Length]
+            sb.Append(Char.ConvertFromUtf32(rng.Next(lo, hi + 1))) |> ignore
+            if rng.Next 4 = 0 then sb.Append ' ' |> ignore
+        sb.ToString()
+    let lone (code: int) = string (char code)
+    let fixedCases =
+        [ ""; " "; "  "; "a"; "I have a dream"; "Once upon a time, there was a little girl."
+          String('a', 600); String.replicate 200 "ab "; String(' ', 300); String('\n', 50)
+          "x" + lone 0xD800 + "y" + lone 0xDC00; "\u0000\u0001\u007f"; String.replicate 100 "\ud83d\udc4b"
+          "coração ✓ e mais ✓✓✓" ]
+    for vocab in [ 32000; 300 ] do
+        let pieces, scores = storiesPieces vocab
+        let tok = SentencePieceTokenizer.Parse(File.ReadAllBytes storiesTokenizer, vocab) :> ITokenizer
+        let cases = [ yield! fixedCases; for _ in 1 .. (if vocab = 300 then 300 else 3000) -> randomText () ]
+        for text in cases do
+            Assert.Equal<int[]>(referenceEncode pieces scores text, tok.Encode text)
+
+[<Fact>]
+let ``llama2.c merges look pieces up by their first id, as a dictionary filled in id order does`` () =
+    // A vocabulary where the byte piece 0xE4 also sits at id 0, and only a merge of bytes forms
+    // "\xE4\xB8" (the first two bytes of a CJK character not in the vocabulary).
+    let pieces =
+        [| yield [| 0xE4uy |]; yield "<s>"B; yield "</s>"B
+           for b in 0 .. 255 -> [| byte b |]
+           yield [| 0xE4uy; 0xB8uy |]
+           yield [| 0xE4uy; 0xB8uy; 0xADuy; 0x20uy |]
+           yield " a"B
+           yield "ab"B |]
+    let scores = pieces |> Array.mapi (fun i _ -> if i >= 259 then -1.0f - float32 i else 0.0f)
+    let bytes =
+        use stream = new MemoryStream()
+        use w = new BinaryWriter(stream)
+        w.Write 8
+        Array.iteri (fun i (p: byte[]) -> w.Write scores.[i]; w.Write p.Length; w.Write p) pieces
+        w.Flush()
+        stream.ToArray()
+    let tok = SentencePieceTokenizer.Parse(bytes, pieces.Length) :> ITokenizer
+    for text in [ "\u4e2d"; "\u4e2d \u4e2d"; "a\u4e2d b"; "ab ab"; " \u4e2d"; "\u4e2d\u4e2d\u4e2d " ] do
+        Assert.Equal<int[]>(referenceEncode pieces scores text, tok.Encode text)
+
+/// The bytes of a tokenizer.bin holding <paramref name="pieces"/> and <paramref name="scores"/>.
+let private tokenizerBytes (pieces: byte[][]) (scores: float32[]) =
+    use stream = new MemoryStream()
+    use w = new BinaryWriter(stream)
+    w.Write(pieces |> Array.fold (fun m p -> max m p.Length) 1)
+    Array.iteri (fun i (p: byte[]) -> w.Write scores.[i]; w.Write p.Length; w.Write p) pieces
+    w.Flush()
+    stream.ToArray()
+
+[<Fact>]
+let ``llama2.c tokenizer gives the reference ids over adversarial vocabularies`` () =
+    // Vocabularies built to break the encoder: empty pieces (also in place of bytes), duplicated
+    // pieces (byte pieces repeated later and earlier), many equal scores, -0.0, NaN, infinities and
+    // the neighbours of the -1e10 floor; texts over a small alphabet so merges chain.
+    let rng = Random 13
+    let alphabet = [| "a"B; "b"B; " "B; "\n"B; [| 0xC3uy; 0xA9uy |]; [| 0xE4uy; 0xB8uy; 0xADuy |]; [| 0xF0uy; 0x9Fuy; 0x91uy; 0x8Buy |] |]
+    let floor = -1e10f
+    let scorePool =
+        [| 0.0f; -0.0f; Single.NaN; Single.NegativeInfinity; Single.PositiveInfinity; floor
+           BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits floor - 1)
+           BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits floor + 1)
+           -1.0f; -1.0f; -2.0f; -0.5f; -3.0f |]
+    let chunk () =
+        let parts = [| for _ in 1 .. rng.Next(0, 4) -> alphabet.[rng.Next alphabet.Length] |]
+        let joined = Array.concat parts
+        // Sometimes cut inside a character, so pieces hold partial UTF-8.
+        if joined.Length > 1 && rng.Next 4 = 0 then joined.[.. rng.Next(1, joined.Length) - 1] else joined
+    for round in 1 .. 300 do
+        let pieces =
+            [| yield "<unk>"B; yield "<s>"B; yield "</s>"B
+               for b in 0 .. 255 ->
+                   // Byte 0x20 stays: both encoders need a " " piece for the dummy prefix.
+                   if b <> 0x20 && rng.Next 40 = 0 then [||] else [| byte b |]
+               for _ in 1 .. rng.Next(5, 60) -> chunk () |]
+        if rng.Next 3 = 0 then pieces.[rng.Next(0, 3)] <- [| byte "ab".[rng.Next 2] |]
+        let scores = pieces |> Array.map (fun _ -> scorePool.[rng.Next scorePool.Length])
+        let tok = SentencePieceTokenizer.Parse(tokenizerBytes pieces scores, pieces.Length) :> ITokenizer
+        for _ in 1 .. 40 do
+            let text = Encoding.UTF8.GetString(Array.concat [| for _ in 1 .. rng.Next(0, 25) -> alphabet.[rng.Next alphabet.Length] |])
+            let expected = referenceEncode pieces scores text
+            let actual = tok.Encode text
+            if expected <> actual then
+                failwith $"round %d{round}, text %A{text}: reference %A{expected}, encoder %A{actual}"
+
+[<Fact>]
+let ``an empty piece merges with its neighbours as the reference finds it`` () =
+    // Byte 'x' is the empty piece: a fallback symbol for it merges into its neighbour.
+    let pieces =
+        [| yield "<unk>"B
+           yield "<s>"B
+           yield "</s>"B
+           for b in 0 .. 255 do
+               yield (if b = int 'x'B then [||] else [| byte b |])
+           yield " "B |]
+    let scores = Array.zeroCreate<float32> pieces.Length
+    let tok = SentencePieceTokenizer.Parse(tokenizerBytes pieces scores, pieces.Length) :> ITokenizer
+    for text in [ "x"; "xx"; "axb"; "x x"; "\u00e9x" ] do
+        Assert.Equal<int[]>(referenceEncode pieces scores text, tok.Encode text)
+    Assert.Equal<int[]>([| 35 |], tok.Encode "x")
+
+[<Fact>]
+let ``llama2.c tokenizer encodes long texts in one pass and from many threads`` () =
+    let tok = SentencePieceTokenizer.Load(storiesTokenizer, 32000) :> ITokenizer
+    let sentence = "Once upon a time there was a little girl who liked to walk in the park with her dog. "
+    // 400k characters: the reference loop would rescan its pairs after each of ~90k merges.
+    let long = String.replicate 4600 sentence
+    let ids = tok.Encode long
+    let one = tok.Encode sentence
+    Assert.True(ids.Length > 4600 * (one.Length - 2), $"%d{ids.Length} tokens")
+    Assert.Equal(long, decodeAll tok 1 ids)
+    // The encoder's working memory is per thread: concurrent encodings stay exact.
+    let texts = [| for i in 0 .. 63 -> String.replicate (1 + i % 9) $"texto %d{i} com acentos \u00e1\u00e9 " |]
+    let expected = texts |> Array.map tok.Encode
+    let results = Array.zeroCreate<int[]> (texts.Length * 8)
+    Threading.Tasks.Parallel.For(0, results.Length, fun i -> results.[i] <- tok.Encode texts.[i % texts.Length]) |> ignore
+    results |> Array.iteri (fun i r -> Assert.Equal<int[]>(expected.[i % texts.Length], r))
+
 let private qwenTokenizer () =
     match qwen3Q8 () |> Option.orElse (qwen3F32 ()) with
     | Some path -> BpeTokenizer.FromGguf(GgufFile.Open path)

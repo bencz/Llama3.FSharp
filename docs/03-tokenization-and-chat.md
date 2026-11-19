@@ -49,9 +49,28 @@ tokens (templates); `Encode` never does that, so user text can never become cont
 
 ## 3. SentencePiece (`SentencePieceTokenizer.fs`)
 
-The llama2.c `tokenizer.bin` format: pieces with scores, greedy merging by best score, byte
-fallback (`<0xNN>`), BOS 1, EOS 2. It reproduces `llama3.cu`'s encoding, including the leading
-space handling.
+The llama2.c `tokenizer.bin` format: pieces with scores, byte fallback (ids 3 to 258 are the
+bytes), BOS 1, EOS 2. `Load path vocab` reads a file and `Parse bytes vocab` its bytes; only the
+first `vocab` pieces (the checkpoint's vocabulary size) are used.
+
+Encoding gives exactly the ids of the llama2.c reference algorithm, so they match `llama3.cu`: a
+dummy-prefix space, one piece per UTF-8 character of at most 4 bytes (or its bytes one by one),
+then repeatedly the adjacent pair whose concatenation is a piece with the highest score, the
+leftmost on ties, while one scores above -1e10. A piece string present more than once means its
+first id. It gets those ids in O(n log n) instead of the reference's O(n^2) rescans:
+
+- an open-addressing table of pieces (linear probing, first id kept) on a polynomial hash modulo
+  the Mersenne prime 2^61 - 1 with a base drawn at random per process, and a table of merges (left
+  id, right id) -> merged id, so a merge is one probe of a 64-bit key. The merge table is built at
+  load by cutting every piece at every byte, the hashes of each prefix and suffix coming in O(1)
+  from the piece's prefix hashes (linear in the piece's length; the random base keeps inputs built
+  to collide out); when the empty string is a piece, it merges with every piece into that piece;
+- a priority queue of merge candidates over a linked list of symbols, keyed by one `uint64`: the
+  score's IEEE bits made monotonic and inverted (highest first, -0.0 equal to +0.0), then the left
+  symbol's original index (merges never reorder symbols, so ties go to the leftmost pair); a
+  candidate whose symbols changed or went away since it was queued is skipped when it surfaces;
+- working memory rented from the shared pools for each call and returned, so a long text holds
+  nothing afterwards: in steady state encoding allocates only its result.
 
 ## 4. Chat protocol (`Protocol/`)
 
