@@ -122,7 +122,14 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   reservations of 30 us finish thousands of jobs without a stall; loans are counted and a loan
   never made is refused; a loan to a thread waiting for a lock passes on to the lock's holder; a
   `PriorityLock` refuses reentry, and a holder that leaves and comes back while a turn waits gets
-  the turn's loan again; a job uses at most its participants; six callers
+  the turn's loan again; chunk claims split by node in proportion to the weights, take a node's
+  own range first, steal the rest in node order and give each chunk once, also to eight
+  concurrent claimers; workers spread over nodes in proportion to their cores (16 cores and one
+  core: 32 and 2 workers); pools of two and three simulated nodes run every chunk of thousands of
+  jobs once; NUMA nodes are read from a built sysfs as their allowed CPUs and one per allowed physical
+  core (the lowest allowed sibling, also when only second siblings are allowed); an affinity mask
+  selects exactly its CPUs and restricting a thread to one CPU moves it there; a job uses at most its participants;
+  six callers
   of mixed priorities sharing a pool never run two jobs at once, survive failing jobs, and a chunk
   that runs a job on its own pool is refused; a turn waiting for a `PriorityLock` that background
   work holds lends it its priority until the holder leaves; scopes nest and restore and invalid
@@ -493,7 +500,8 @@ the vector softmax, the head of the transposed keys in dense attention and the p
 family's weight and vector kernels; for the host pool one job at a time, the order of the queues, the move of a
 raised waiter, the exit of an interrupted one, the timed wait of a held-back head, the reservation,
 the participants limit, the counting of loans, their passing along a lock, the lending per
-tenure and the returning of `PriorityLock`; for the encoder the step's rows in dense attention (also as the encoder passes
+tenure and the returning of `PriorityLock`, the stealing and the node preference of chunk claims,
+the allowed CPUs of the NUMA nodes and the bit of the affinity mask; for the encoder the step's rows in dense attention (also as the encoder passes
 them, and on the calling thread), the attention scale, the last row of a row chunk, the token-type
 row, the head of a cut text, the shape checks and the files of a split encoder; for the unigram
 tokenizer the merge of unknown tokens, the zero score of user-defined pieces, the longest

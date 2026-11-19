@@ -521,6 +521,142 @@ let ``a holder that leaves and comes back while a turn waits gets the turn's loa
     Assert.True(returnedFirst > 0, "the holder never came back before the turn"))
 
 [<Fact>]
+let ``chunk claims split by node, prefer the node's own range, steal the rest, each chunk once`` () =
+    let claims = ChunkClaims(2)
+    claims.Reset(100, [| 3; 1 |])
+    // Node 1 owns 75 .. 99, then steals node 0's range from its start.
+    Assert.Equal<int[]>([| 75 .. 99 |], Array.init 25 (fun _ -> claims.Claim 1))
+    Assert.Equal(0, claims.Claim 1)
+    Assert.Equal(1, claims.Claim 0)
+    let rest = [| for _ in 1 .. 98 -> claims.Claim 0 |]
+    Assert.Equal<int[]>(Array.append [| 2 .. 74 |] (Array.create 25 -1), rest)
+    // All-zero weights share equally; fewer chunks than nodes; none at all; an unknown node.
+    let three = ChunkClaims(3)
+    three.Reset(9, [| 0; 0; 0 |])
+    Assert.Equal<int[]>([| 3; 4; 5 |], Array.init 3 (fun _ -> three.Claim 1))
+    // Two chunks over three nodes: node 0 gets none, node 1 chunk 0, node 2 chunk 1; node 2 takes
+    // its own, then steals node 1's.
+    three.Reset(2, [| 1; 1; 1 |])
+    Assert.Equal<int[]>([| 1; 0; -1 |], Array.init 3 (fun _ -> three.Claim 2))
+    three.Reset(0, [| 1; 1; 1 |])
+    Assert.Equal(-1, three.Claim 0)
+    three.Reset(4, [| 1; 1; 2 |])
+    Assert.Equal(0, three.Claim 7)
+    Assert.Throws<ArgumentException>(fun () -> three.Reset(4, [| 1; 1 |])) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> three.Reset(4, [| 1; -1; 1 |])) |> ignore
+    // Concurrent claimers of every node: every chunk exactly once.
+    let racing = ChunkClaims(4)
+    for round in 1 .. 50 do
+        let count = 1000 + round
+        racing.Reset(count, [| 1; 2; 3; 4 |])
+        let hits = Array.zeroCreate<int> count
+        let workers =
+            [| for t in 0 .. 7 ->
+                Threading.Tasks.Task.Run(fun () ->
+                    let mutable c = racing.Claim(t % 4)
+                    while c >= 0 do
+                        Threading.Interlocked.Increment(&hits.[c]) |> ignore
+                        c <- racing.Claim(t % 4)) |]
+        Threading.Tasks.Task.WaitAll workers
+        Assert.All(hits, fun h -> Assert.Equal(1, h))
+
+[<Fact>]
+let ``a pool of several nodes runs every chunk once across thousands of jobs`` () =
+  within "nodes" (fun () ->
+    for nodes in [ 2; 3 ] do
+        use pool = new CpuWorkerPool(6, TimeSpan.Zero, nodes, (fun i -> struct (i % nodes, Array.empty)), (fun _ -> nodes - 1))
+        let rng = Random nodes
+        for k in 1 .. 2000 do
+            let n = rng.Next(1, 97)
+            if k % 211 = 0 then
+                let failing = CountingJob(n, n / 2)
+                if n > 1 then Assert.Throws<AggregateException>(fun () -> pool.Run(failing, n)) |> ignore
+            else
+                let job = CountingJob(n, -1)
+                pool.Run(job, n, rng.Next(1, 8))
+                Assert.All(job.Hits, fun h -> Assert.Equal(1, h)))
+
+[<Fact>]
+let ``workers spread over nodes in proportion to their cores`` () =
+    let spread = CpuTopology.NodeSpread([| 16; 1 |])
+    let nodes = Array.init 34 spread.NodeOf
+    // 32 workers on the node of 16 cores, 2 on the node of one: two per core on each.
+    Assert.Equal(32, nodes |> Array.filter ((=) 0) |> Array.length)
+    Assert.Equal(2, nodes |> Array.filter ((=) 1) |> Array.length)
+    let even = CpuTopology.NodeSpread([| 4; 4; 4 |])
+    Assert.Equal<int[]>([| 0; 1; 2; 0; 1; 2 |], Array.init 6 even.NodeOf)
+    // Asking again, or out of order, gives the same node.
+    Assert.Equal(nodes.[5], spread.NodeOf 5)
+    let uneven = CpuTopology.NodeSpread([| 2; 6 |])
+    let counts = Array.init 8 uneven.NodeOf |> Array.countBy id |> Map.ofArray
+    Assert.Equal(2, counts.[0])
+    Assert.Equal(6, counts.[1])
+    Assert.Throws<ArgumentException>(fun () -> CpuTopology.NodeSpread([| 2; 0 |]) |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> CpuTopology.NodeSpread([||]) |> ignore) |> ignore
+
+[<Fact>]
+let ``NUMA nodes are read from sysfs as one CPU per allowed physical core`` () =
+    let root = IO.Directory.CreateTempSubdirectory("llama3-sysfs-").FullName
+    try
+        let write (path: string) (text: string) =
+            let full = IO.Path.Combine(root, path)
+            IO.Directory.CreateDirectory(IO.Path.GetDirectoryName full) |> ignore
+            IO.File.WriteAllText(full, text)
+        write "devices/system/node/node0/cpulist" "0-3\n"
+        write "devices/system/node/node1/cpulist" "4-7\n"
+        write "devices/system/node/node2/cpulist" "\n"
+        write "devices/system/node/online" "0-2\n"
+        for cpu in 0 .. 7 do
+            let first = cpu &&& ~~~1
+            write $"devices/system/cpu/cpu%d{cpu}/topology/core_cpus_list" $"%d{first}-%d{first + 1}\n"
+        let all = CpuTopology.readNodes root None
+        Assert.Equal<int[]>([| 0; 1 |], all |> Array.map _.Id)
+        Assert.Equal<int[]>([| 0; 2 |], all.[0].Cores)
+        Assert.Equal<int[]>([| 4; 6 |], all.[1].Cores)
+        Assert.Equal<int[]>([| 0 .. 3 |], all.[0].Cpus)
+        // Only CPUs the process may use count; a core whose first sibling is not allowed is kept
+        // through its allowed sibling.
+        let some = CpuTopology.readNodes root (Some(set [ 0; 1; 2; 5 ]))
+        Assert.Equal<int[]>([| 0; 2 |], some.[0].Cores)
+        Assert.Equal<int[]>([| 5 |], some.[1].Cores)
+        Assert.Equal<int[]>([| 5 |], some.[1].Cpus)
+        let seconds = CpuTopology.readNodes root (Some(set [ 1; 3; 5; 7 ]))
+        Assert.Equal<int[]>([| 1; 3 |], seconds.[0].Cores)
+        Assert.Equal<int[]>([| 5; 7 |], seconds.[1].Cores)
+        Assert.Empty(CpuTopology.readNodes (IO.Path.Combine(root, "missing")) None)
+        Assert.True(CpuTopology.nodes.Value.Length >= 1)
+    finally
+        IO.Directory.Delete(root, true)
+
+[<Fact>]
+let ``an affinity mask selects one CPU, and pinning moves the thread there`` () =
+    Assert.Equal<byte[]>([| 1uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |], CpuAffinity.mask [| 0 |])
+    Assert.Equal<byte[]>([| 0uy; 2uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |], CpuAffinity.mask [| 9 |])
+    Assert.Equal<byte[]>([| 0b1001_0001uy; 2uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |], CpuAffinity.mask [| 0; 4; 7; 9 |])
+    let wide = CpuAffinity.mask [| 64 |]
+    Assert.Equal(16, wide.Length)
+    Assert.Equal(1uy, wide.[8])
+    Assert.Throws<ArgumentException>(fun () -> CpuAffinity.mask [| -1 |] |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> CpuAffinity.mask [||] |> ignore) |> ignore
+    if OperatingSystem.IsLinux() then
+        let target = CpuTopology.nodes.Value.[0].Cores |> Array.tryLast
+        match target with
+        | Some cpu ->
+            let mutable landed = -1
+            let mutable pinned = false
+            let t =
+                Threading.Thread(fun () ->
+                    pinned <- CpuAffinity.pin [| cpu |]
+                    if pinned then
+                        Threading.Thread.Sleep 5
+                        landed <- Threading.Thread.GetCurrentProcessorId())
+            t.Start()
+            t.Join()
+            // Where the system refuses pinning (a seccomp profile), there is nothing to check.
+            if pinned then Assert.Equal(cpu, landed)
+        | None -> ()
+
+[<Fact>]
 let ``a job uses at most its participants`` () =
   within "participants" (fun () ->
     use pool = new CpuWorkerPool(6)

@@ -6,6 +6,7 @@
 
   <ItemGroup>
     <Compile Include="Platform/CpuTopology.fs" />
+    <Compile Include="Platform/CpuAffinity.fs" />
     <Compile Include="Platform/CpuWorkerPool.fs" />
     <Compile Include="Platform/PriorityLock.fs" />
     <Compile Include="Kernels/CpuKernels.fs" />

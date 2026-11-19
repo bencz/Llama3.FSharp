@@ -25,7 +25,7 @@
 
 | Folder | Content |
 |---|---|
-| `Platform/` | `CpuTopology` (physical cores), `CpuWorkerPool` (the host's fork-join pool, admission by priority), `CpuPriority`, `PriorityCell`, `CpuPriorityScope`, `PriorityLock` |
+| `Platform/` | `CpuTopology` (physical cores, caches, NUMA nodes), `CpuAffinity` (pinning), `ChunkClaims` (chunks by node), `CpuWorkerPool` (the host's fork-join pool, admission by priority), `CpuPriority`, `PriorityCell`, `CpuPriorityScope`, `PriorityLock` |
 | `Kernels/` | `CpuKernels` (a row's dot by tensor format, RMSNorm, RoPE), `Autotune` (`TunedKernels`) |
 | `CpuOperations.fs` | `CpuBackend` (`IComputeBackend`), `CpuBuffer`, `CpuIndexBuffer`, `CpuWeight`, `CpuKvPool`, `CpuOptions` |
 
@@ -135,8 +135,9 @@ the span kernels of the family that won the F32 dot.
 
 ## 5. Worker pool (`Platform/CpuWorkerPool.fs`, `Platform/PriorityLock.fs`)
 
-A persistent fork-join pool replaces `Parallel.For`: `threads - 1` dedicated threads plus the
-calling thread pull chunk indices from one atomic counter (dynamic load balancing), spin briefly
+A persistent fork-join pool replaces `Parallel.For`: dedicated threads plus the calling thread
+claim chunk indices from atomic counters (one range per NUMA node with stealing, section 6:
+dynamic load balancing), spin briefly
 between jobs (jobs of one token arrive microseconds apart) and then sleep on a monitor. Jobs are
 `IChunkJob` objects created once, so running a job allocates nothing.
 
@@ -193,7 +194,7 @@ reentry. A live turn waiting for a lock that background work holds (an embedder'
 stuck behind every other caller of the pool. The priorities order CPU kernels only; GPU work is not
 admitted through them.
 
-## 6. Topology (`Platform/CpuTopology.fs`)
+## 6. Topology (`Platform/CpuTopology.fs`, `Platform/CpuAffinity.fs`)
 
 The default thread count is the number of physical cores the process may use: SIMD-bound kernels
 gain nothing from SMT siblings, which share vector units. Linux counts distinct
@@ -205,6 +206,27 @@ exceeds `Environment.ProcessorCount`.
 matrix tiles: Linux reads `/sys/devices/system/cpu/cpu0/cache` (data or unified caches), Windows
 the `RelationCache` records, macOS `hw.l1dcachesize` and `hw.l2cachesize`. When the OS reports
 none, 32 KiB and 256 KiB are assumed (no larger than typical current cores).
+
+`CpuTopology.nodes` gives the NUMA nodes: on Linux, each `/sys/devices/system/node/node*` with its
+`cpulist` restricted to the CPUs the process may use (`Cpus`) and reduced to one of them per
+physical core (`Cores`: the lowest allowed SMT sibling), nodes without such a CPU left out (`readNodes` reads any sysfs root, so the tests read a built one);
+elsewhere, or when the OS reports no node, one node without CPU lists. `CpuAffinity.pin cpus`
+restricts the calling thread to a set of CPUs on Linux (`sched_setaffinity`, the mask passed as
+bytes: bit cpu & 7 of byte cpu >> 3); it returns false where that is unavailable.
+
+On a machine of several nodes the host pool spreads its workers over the nodes in proportion to
+their cores (`NodeSpread`: each worker goes to the node with the fewest workers per core so far,
+ties to the lowest node) and restricts each to its node's CPUs: the kernel balances it within the
+node, and several processes are not stacked on the same cores. A job's chunks are split by
+`ChunkClaims` into one contiguous range per node, in proportion to the node's workers (the same
+bounds from job to job while the pool does not grow); a thread claims from its
+node's range first (the caller from the node of the processor it runs on), then steals from the
+other nodes in order, and each chunk runs once. When every worker takes part, a weight's rows are
+split the same way every token, so each node reads the same rows from its own caches; a job with
+fewer participants than workers is balanced by stealing instead. On one node nothing is restricted
+(the process shares the machine) and the split is a single range. Weight pages land on the node
+that first reads them (the loader's prefetch); nothing moves them. None of this changes a result;
+its speed on several nodes is not measured on this machine (one node).
 
 ## 7. The backend (`CpuOperations.fs`)
 

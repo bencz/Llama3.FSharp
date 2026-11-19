@@ -138,10 +138,59 @@ type CpuPriorityScope private () =
     /// Runs the calling thread at <paramref name="priority"/> (a new cell) until disposed.
     static member Enter(priority: CpuPriority) : IDisposable = CpuPriorityScope.Enter(PriorityCell priority)
 
+/// The claims of one job's chunks by node: one contiguous range per node, sized in proportion to
+/// the node's workers (so, when every worker takes part, each node works on the same rows of a
+/// weight every token, from its own caches); a thread claims from its node's range first, then
+/// steals from the others in node order. Each chunk is claimed exactly once. Each counter has 128
+/// bytes of its own, away from the array header (cores with 128-byte lines and adjacent-line
+/// prefetch included).
+[<Sealed>]
+type ChunkClaims(nodes: int) =
+    do if nodes < 1 then invalidArg (nameof nodes) "At least one node"
+    /// Ints per counter slot (128 bytes); slot 0 is left empty, next to the array header.
+    [<Literal>]
+    let Stride = 32
+    let next = Array.zeroCreate<int> ((nodes + 1) * Stride)
+    let ends = Array.zeroCreate<int> nodes
+
+    member _.Nodes = nodes
+
+    /// Splits chunks 0 .. count-1 over the nodes in proportion to <paramref name="weights"/> (one
+    /// per node, not negative; all zero means equal shares). Not concurrent with Claim.
+    member _.Reset(count: int, weights: int[]) =
+        if weights.Length <> nodes then invalidArg (nameof weights) $"%d{nodes} weights expected"
+        let mutable total = 0L
+        for w in weights do
+            if w < 0 then invalidArg (nameof weights) "Weights are not negative"
+            total <- total + int64 w
+        let mutable start = 0
+        let mutable acc = 0L
+        for k in 0 .. nodes - 1 do
+            acc <- acc + (if total = 0L then 1L else int64 weights.[k])
+            let finish = if k = nodes - 1 then count else int (int64 count * acc / (if total = 0L then int64 nodes else total))
+            next.[(k + 1) * Stride] <- start
+            ends.[k] <- max start finish
+            start <- max start finish
+
+    /// The next chunk for a thread of <paramref name="node"/>, or -1 when every chunk is claimed.
+    member _.Claim(node: int) : int =
+        let mutable k = if node >= 0 && node < nodes then node else 0
+        let mutable tried = 0
+        let mutable result = -1
+        while result < 0 && tried < nodes do
+            if Volatile.Read(&next.[(k + 1) * Stride]) < ends.[k] then
+                let c = Interlocked.Increment(&next.[(k + 1) * Stride]) - 1
+                if c < ends.[k] then result <- c
+            if result < 0 then
+                k <- if k + 1 = nodes then 0 else k + 1
+                tried <- tried + 1
+        result
+
 /// Persistent fork-join pool for the per-token kernels (hundreds of jobs per token, each a few
 /// microseconds to a few milliseconds). Compared with Parallel.For it has no task allocation or
-/// thread-pool wake-up per job: dedicated workers plus the calling thread pull chunk indices from
-/// one atomic counter (dynamic load balancing, so a preempted worker delays at most one chunk).
+/// thread-pool wake-up per job: dedicated workers plus the calling thread claim chunk indices from
+/// atomic counters, one range per NUMA node with stealing (ChunkClaims: dynamic load balancing, so
+/// a preempted worker delays at most one chunk).
 /// Idle workers spin briefly, then sleep on a monitor until the next job.
 ///
 /// Protocol (safe on weakly ordered CPUs such as ARM64): <c>generation</c> is odd while a job is
@@ -166,8 +215,22 @@ type CpuPriorityScope private () =
 /// steady state. A chunk must not run a job on another pool whose chunks may run a job on this
 /// one (only same-pool nesting is detected; the process has one pool, Host).
 [<Sealed>]
-type CpuWorkerPool(threads: int, reservation: TimeSpan) =
-    static let host = lazy (new CpuWorkerPool(1))
+type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placement: int -> struct (int * int[]), nodeOfCpu: int -> int) =
+    /// The host: one node per NUMA node of the machine. On a machine of several nodes, workers are
+    /// spread over the nodes in proportion to their cores (CpuTopology.NodeSpread) and each is
+    /// restricted to its node's CPUs (the kernel balances it within the node, and several
+    /// processes are not stacked on the same cores); on one node nothing is restricted.
+    static let host =
+        lazy
+            (let nodes = CpuTopology.nodes.Value
+             let cpuNode = Collections.Generic.Dictionary<int, int>()
+             nodes |> Array.iteri (fun k n -> for c in n.Cpus do cpuNode.[c] <- k)
+             if nodes.Length > 1 then
+                 let spread = CpuTopology.NodeSpread(nodes |> Array.map _.Cores.Length)
+                 new CpuWorkerPool(1, TimeSpan.FromTicks(TimeSpan.TicksPerMillisecond / 20L), nodes.Length,
+                                   (fun i -> let k = spread.NodeOf i in struct (k, nodes.[k].Cpus)),
+                                   (fun cpu -> match cpuNode.TryGetValue cpu with | true, k -> k | _ -> 0))
+             else new CpuWorkerPool(1))
     /// After a job of priority p, lower priorities wait this long (one token's kernels follow each
     /// other within it).
     let reservationTicks = int64 (reservation.TotalSeconds * float Stopwatch.Frequency)
@@ -177,14 +240,17 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan) =
     [<ThreadStatic; DefaultValue>]
     static val mutable private executing: List<obj>
 
+    do if nodeCount < 1 then invalidArg (nameof nodeCount) "At least one node"
     let gate = obj ()
     /// Spin this long for the next job before sleeping (jobs of one token arrive back to back).
     let spinTicks = Stopwatch.Frequency / 20_000L // 50 us
     let workers = List<Thread>()
     let mutable workerCount = 0
     let mutable job = ValueNone: IChunkJob voption
-    let mutable chunkCount = 0
-    let mutable nextChunk = 0
+    let claims = ChunkClaims(nodeCount)
+    /// Workers per node, the weights of a job's split.
+    let workersOn = Array.zeroCreate<int> nodeCount
+    let weights = Array.zeroCreate<int> nodeCount
     let mutable pending = 0
     let mutable active = 0
     let mutable slots = 0
@@ -210,9 +276,9 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan) =
     let mutable reservedLevel = 0
     let mutable reservedUntil = 0L
 
-    let runChunks (work: IChunkJob) (count: int) =
-        let mutable chunk = Interlocked.Increment(&nextChunk) - 1
-        if chunk < count then
+    let runChunks (work: IChunkJob) (node: int) =
+        let mutable chunk = claims.Claim node
+        if chunk >= 0 then
             let running =
                 match CpuWorkerPool.executing with
                 | null ->
@@ -222,11 +288,11 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan) =
                 | l -> l
             running.Add identity
             try
-                while chunk < count do
+                while chunk >= 0 do
                     try work.Execute chunk
                     with e -> lock gate (fun () -> if failure.IsNone then failure <- ValueSome e)
                     Interlocked.Decrement(&pending) |> ignore
-                    chunk <- Interlocked.Increment(&nextChunk) - 1
+                    chunk <- claims.Claim node
             finally
                 running.RemoveAt(running.Count - 1)
 
@@ -235,7 +301,8 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan) =
         let g = Volatile.Read(&generation)
         g <> seen && (g &&& 1L) = 1L
 
-    let workerLoop () =
+    let workerLoop (node: int) (cpus: int[]) () =
+        if cpus.Length > 0 then CpuAffinity.pin cpus |> ignore
         let mutable seen = 0L
         let mutable tookPart = false
         while not (Volatile.Read(&stopping)) do
@@ -262,7 +329,7 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan) =
                 if Volatile.Read(&generation) = g && Interlocked.Decrement(&slots) >= 0 then
                     tookPart <- true
                     match job with
-                    | ValueSome work -> runChunks work chunkCount
+                    | ValueSome work -> runChunks work node
                     | ValueNone -> ()
                 Interlocked.Decrement(&active) |> ignore
 
@@ -270,7 +337,10 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan) =
     let grow (count: int) =
         lock gate (fun () ->
             while workers.Count < count do
-                let t = Thread(workerLoop, IsBackground = true, Name = $"llama3-cpu-%d{workers.Count}")
+                let struct (node, cpus) = placement workers.Count
+                let node = if node >= 0 && node < nodeCount then node else 0
+                let t = Thread(workerLoop node cpus, IsBackground = true, Name = $"llama3-cpu-%d{workers.Count}")
+                workersOn.[node] <- workersOn.[node] + 1
                 workers.Add t
                 t.Start()
             Volatile.Write(&workerCount, workers.Count))
@@ -444,7 +514,10 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan) =
             reservedUntil <- Stopwatch.GetTimestamp() + reservationTicks
             dispatch ())
 
-    /// A pool of <paramref name="threads"/> threads whose reservation after a job is 50 us.
+    /// A pool of one node, nothing pinned, with the given reservation after a job.
+    new(threads: int, reservation: TimeSpan) = new CpuWorkerPool(threads, reservation, 1, (fun _ -> struct (0, Array.empty)), (fun _ -> 0))
+
+    /// A pool of one node, nothing pinned, whose reservation after a job is 50 us.
     new(threads: int) = new CpuWorkerPool(threads, TimeSpan.FromTicks(TimeSpan.TicksPerMillisecond / 20L))
 
     /// The process's pool, shared by every backend of the host (created with no worker, grown by
@@ -478,20 +551,27 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan) =
             acquire ()
             try
                 job <- ValueSome work
-                chunkCount <- count
                 pending <- count
                 failure <- ValueNone
-                nextChunk <- 0
                 let wanted = min (Volatile.Read(&workerCount)) (participants - 1)
+                // The caller claims from the node it runs on; the ranges follow the workers alone,
+                // so their bounds stay the same from job to job.
+                let callerNode =
+                    if nodeCount = 1 then 0
+                    else
+                        let k = nodeOfCpu (Thread.GetCurrentProcessorId())
+                        if k >= 0 && k < nodeCount then k else 0
                 slots <- wanted
                 lock gate (fun () ->
+                    for k in 0 .. nodeCount - 1 do weights.[k] <- workersOn.[k]
+                    claims.Reset(count, weights)
                     // Odd generation = open job; the volatile write releases the fields above.
                     // Wake as many sleeping workers as the slots the spinning ones leave (a racy
                     // count: a job with fewer workers than slots still completes, the caller runs
                     // chunks too; a woken worker without a slot goes back to sleep).
                     Volatile.Write(&generation, generation + 1L)
                     for _ in 1 .. wanted - Volatile.Read(&spinning) do Monitor.Pulse gate)
-                runChunks work count
+                runChunks work callerNode
                 let mutable spin = SpinWait()
                 while Volatile.Read(&pending) > 0 do
                     spin.SpinOnce(-1)

@@ -83,6 +83,89 @@ module CpuTopology =
         let mutable size = unativeint sizeof<int>
         if Native.sysctlbyname ("hw.physicalcpu", &value, &size, 0n, 0un) = 0 && value > 0 then Some value else None
 
+    /// One NUMA node: its id, every logical CPU of it the process may use, and one of them per
+    /// physical core (the lowest allowed SMT sibling).
+    type NumaNode = { Id: int; Cpus: int[]; Cores: int[] }
+
+    /// The NUMA nodes under a Linux sysfs root (<c>/sys</c> on a running system): each node's CPU
+    /// list, reduced to one CPU per physical core (core_cpus_list or thread_siblings_list) among
+    /// the allowed CPUs; nodes without such a core are left out. Empty when the root has no
+    /// node directories.
+    let readNodes (sysfs: string) (allowed: Set<int> option) : NumaNode[] =
+        let nodeRoot = Path.Combine(sysfs, "devices", "system", "node")
+        let cpuRoot = Path.Combine(sysfs, "devices", "system", "cpu")
+        if not (Directory.Exists nodeRoot) then Array.empty
+        else
+            /// The lowest usable CPU among the siblings of <paramref name="cpu"/> (itself when the
+            /// topology lists none).
+            let representative (usable: Set<int>) (cpu: int) =
+                let topology = Path.Combine(cpuRoot, $"cpu%d{cpu}", "topology")
+                let siblings =
+                    [ "core_cpus_list"; "thread_siblings_list" ]
+                    |> List.map (fun f -> Path.Combine(topology, f))
+                    |> List.tryFind File.Exists
+                    |> Option.map (fun f -> let t = (File.ReadAllText f).Trim() in if t = "" then Set.empty else parseCpuList t)
+                    |> Option.defaultValue Set.empty
+                let allowedSiblings = Set.intersect siblings usable
+                if allowedSiblings.IsEmpty then cpu else Set.minElement allowedSiblings
+            Directory.EnumerateDirectories(nodeRoot, "node*")
+            |> Seq.choose (fun d ->
+                let m = Regex.Match(Path.GetFileName d, "^node([0-9]+)$")
+                let list = Path.Combine(d, "cpulist")
+                if not m.Success || not (File.Exists list) then None
+                else
+                    let text = (File.ReadAllText list).Trim()
+                    let cpus = if text = "" then Set.empty else parseCpuList text
+                    let usable = cpus |> Set.filter (fun c -> allowed |> Option.forall (Set.contains c))
+                    let cores = usable |> Seq.map (representative usable) |> Seq.distinct |> Seq.sort |> Array.ofSeq
+                    if cores.Length = 0 then None else Some { Id = int m.Groups.[1].Value; Cpus = Array.ofSeq usable; Cores = cores })
+            |> Seq.sortBy _.Id
+            |> Array.ofSeq
+
+    /// The CPUs this process may use on Linux (Cpus_allowed_list), or None elsewhere.
+    let private allowedCpus () =
+        if not (File.Exists "/proc/self/status") then None
+        else
+            File.ReadLines "/proc/self/status"
+            |> Seq.tryFind (fun l -> l.StartsWith("Cpus_allowed_list:", StringComparison.Ordinal))
+            |> Option.map (fun l -> parseCpuList (l.Substring(l.IndexOf ':' + 1)))
+
+    /// The NUMA nodes of this machine (Linux); one node without CPU lists elsewhere or when the OS
+    /// reports none.
+    let nodes =
+        lazy
+            (let read =
+                try
+                    if OperatingSystem.IsLinux() then readNodes "/sys" (allowedCpus ()) else Array.empty
+                with
+                | :? IOException | :? UnauthorizedAccessException | :? FormatException | :? OverflowException -> Array.empty
+             if read.Length = 0 then [| { Id = 0; Cpus = Array.empty; Cores = Array.empty } |] else read)
+
+    /// The node of each worker, spread in proportion to the nodes' cores: worker i goes to the node
+    /// with the fewest workers per core so far (ties to the lowest node), so a node of one core
+    /// never gets as many workers as a node of sixteen. Grown on demand, amortized O(nodes) per
+    /// worker; not thread-safe (the pool grows under its lock).
+    [<Sealed>]
+    type NodeSpread(cores: int[]) =
+        do
+            if cores.Length = 0 then invalidArg (nameof cores) "At least one node"
+            for c in cores do
+                if c <= 0 then invalidArg (nameof cores) "Every node has a core"
+        let assigned = Array.zeroCreate<int> cores.Length
+        let nodes = System.Collections.Generic.List<int>()
+
+        /// The node of worker <paramref name="worker"/>.
+        member _.NodeOf(worker: int) =
+            if worker < 0 then invalidArg (nameof worker) "A worker index is not negative"
+            while nodes.Count <= worker do
+                let mutable best = 0
+                for k in 1 .. cores.Length - 1 do
+                    // assigned_k / cores_k < assigned_best / cores_best, without division.
+                    if int64 assigned.[k] * int64 cores.[best] < int64 assigned.[best] * int64 cores.[k] then best <- k
+                assigned.[best] <- assigned.[best] + 1
+                nodes.Add best
+            nodes.[worker]
+
     /// Physical cores usable by this process (never more than the logical processors it may use,
     /// which already reflects affinity and container CPU quotas).
     let physicalCores =
