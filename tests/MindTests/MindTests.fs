@@ -1,0 +1,382 @@
+/// Minds on disk: layout and claim (in this process and across processes), episodes dated on the
+/// speaker's clock across years and zones, turns that are durable whole or not at all, damaged and
+/// unknown records refused with nothing changed, concurrent speakers, and large conversations.
+module Llama3.Tests.MindTests
+
+open System
+open System.Collections.Generic
+open System.Diagnostics
+open System.IO
+open System.Security.Cryptography
+open System.Threading.Tasks
+open NodaTime
+open NodaTime.TimeZones
+open Xunit
+open Llama3.Storage
+open Llama3.Mind
+
+let private tempRoot () = Directory.CreateTempSubdirectory("llama3-mind-").FullName
+
+let private openOk (root: string) (user: string) (chat: string) =
+    match Mind.Open(root, user, chat) with
+    | Ok m -> m
+    | Error e -> failwith $"open failed: %A{e}"
+
+let private close (m: Mind) = (m :> IDisposable).Dispose()
+
+type private Collect() =
+    inherit EpisodeVisitor()
+    member val Items = List<Episode>()
+    override this.Visit e =
+        this.Items.Add e
+        true
+
+let private episodes (m: Mind) =
+    let c = Collect()
+    m.Episodes(1UL, c)
+    c.Items |> Seq.toArray
+
+let private tz (id: string) = DateTimeZoneProviders.Tzdb.[id]
+
+let private at (zone: string) (y: int) (mo: int) (d: int) (h: int) (mi: int) =
+    LocalDateTime(y, mo, d, h, mi).InZoneLeniently(tz zone)
+
+/// A zone from a provider other than tzdb, with any id, at UTC: a test double for the outside
+/// boundary where zones come from.
+type private OddZone(id: string) =
+    inherit DateTimeZone(id, true, Offset.Zero, Offset.Zero)
+    override _.GetZoneInterval(_: Instant) = ZoneInterval(id, Nullable(), Nullable(), Offset.Zero, Offset.Zero)
+
+let private snapshot (dir: string) =
+    Directory.GetFiles(dir, "*", SearchOption.AllDirectories)
+    |> Array.filter (fun p -> Path.GetFileName p <> ".lock")
+    |> Array.sort
+    |> Array.map (fun p -> p, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes p)))
+
+[<Fact>]
+let ``a conversation over years keeps every episode dated on the speaker's clock`` () =
+    let root = tempRoot ()
+    try
+        let said =
+            [ Speaker.User, "eu moro em Curitiba", at "America/Sao_Paulo" 2021 3 14 9 30
+              Speaker.Assistant, "Anotado: voc\u00ea mora em Curitiba.", at "America/Sao_Paulo" 2021 3 14 9 30
+              // Five years later, from another zone (a trip), and across a daylight-saving change.
+              Speaker.User, "agora estou morando em S\u00e3o Paulo", at "Europe/Lisbon" 2026 3 29 0 30
+              Speaker.Assistant, "Entendi.", at "Europe/Lisbon" 2026 3 29 3 1
+              Speaker.User, "em quais cidades eu j\u00e1 morei?", at "Asia/Kathmandu" 2026 11 19 23 59 ]
+        do
+            let m = openOk root "alice" "casa"
+            for speaker, text, time in said do m.Say(speaker, text, time) |> ignore
+            Assert.Equal(5UL, m.Commit())
+            close m
+        let m = openOk root "alice" "casa"
+        try
+            let read = episodes m
+            Assert.Equal(said.Length, read.Length)
+            List.iteri (fun i (speaker, text, time: ZonedDateTime) ->
+                let e = read.[i]
+                Assert.Equal(uint64 (i + 1), e.Lsn)
+                Assert.Equal(speaker, e.Speaker)
+                Assert.Equal(text, e.Text)
+                Assert.Equal(time.ToInstant(), e.Said)
+                Assert.Equal(time.Zone.Id, e.ZoneId)
+                Assert.Equal(time.Offset, e.Offset)
+                Assert.Equal(time.ToOffsetDateTime(), e.Local)
+                Assert.Equal(e, m.Episode e.Lsn)) said
+            // The Lisbon clock moved from +00 to +01 between the two episodes of that night.
+            Assert.Equal(Offset.Zero, read.[2].Offset)
+            Assert.Equal(Offset.FromHours 1, read.[3].Offset)
+            Assert.Equal(Offset.FromHoursAndMinutes(5, 45), read.[4].Offset)
+            Assert.True(Directory.Exists(Path.Combine(root, "alice", "casa", Mind.JournalDirectory)))
+            Assert.Equal(Path.Combine(root, "alice", "casa"), m.Path)
+        finally
+            close m
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``a turn is durable whole or not at all`` () =
+    let root = tempRoot ()
+    try
+        let commitFile = Path.Combine(root, "bob", "chat", Mind.JournalDirectory, JournalFormat.CommitFileName)
+        do
+            let m = openOk root "bob" "chat"
+            m.Say(Speaker.User, "primeiro", at "UTC" 2026 1 1 0 0) |> ignore
+            m.Say(Speaker.Assistant, "ok", at "UTC" 2026 1 1 0 1) |> ignore
+            m.Commit() |> ignore
+            let before = File.ReadAllBytes commitFile
+            // A second turn whose commit never returned: its records reach the disk, its commit
+            // slot does not (the commit file is put back as it was).
+            m.Say(Speaker.User, "segundo", at "UTC" 2026 1 2 0 0) |> ignore
+            m.Say(Speaker.Assistant, "ok de novo", at "UTC" 2026 1 2 0 1) |> ignore
+            m.Commit() |> ignore
+            close m
+            File.WriteAllBytes(commitFile, before)
+        do
+            let m = openOk root "bob" "chat"
+            Assert.Equal<string[]>([| "primeiro"; "ok" |], episodes m |> Array.map _.Text)
+            // Never committed at all: gone too.
+            m.Say(Speaker.User, "terceiro", at "UTC" 2026 1 3 0 0) |> ignore
+            Assert.Equal(3UL, m.LastLsn)
+            Assert.Equal(2UL, m.DurableLsn)
+            Assert.Throws<ArgumentOutOfRangeException>(fun () -> m.Episode 3UL |> ignore) |> ignore
+            close m
+        let m = openOk root "bob" "chat"
+        Assert.Equal(2UL, m.DurableLsn)
+        close m
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``a mind has one owner at a time and minds are independent`` () =
+    let root = tempRoot ()
+    try
+        let a = openOk root "alice" "chat"
+        match Mind.Open(root, "alice", "chat") with
+        | Error(Busy _) -> ()
+        | other -> failwith $"a second open was not refused: %A{other}"
+        // Same user, other chat; same chat name, other user; a name that differs only in case.
+        let others = [ openOk root "alice" "other"; openOk root "carol" "chat"; openOk root "Alice" "chat" ]
+        for m in others do
+            m.Say(Speaker.User, m.User + "/" + m.Chat, at "UTC" 2026 5 5 5 5) |> ignore
+            m.Commit() |> ignore
+        a.Say(Speaker.User, "alice/chat", at "UTC" 2026 5 5 5 5) |> ignore
+        a.Commit() |> ignore
+        Assert.Equal(4, (a :: others) |> List.map _.Path |> List.distinct |> List.length)
+        for m in a :: others do close m
+        for user, chat in [ "alice", "chat"; "alice", "other"; "carol", "chat"; "Alice", "chat" ] do
+            let m = openOk root user chat
+            Assert.Equal<string[]>([| user + "/" + chat |], episodes m |> Array.map _.Text)
+            close m
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``another process cannot open a mind that is open`` () =
+    if not (OperatingSystem.IsLinux()) || not (File.Exists "/usr/bin/flock") then
+        Assert.Skip "needs Linux and flock(1)"
+    let root = tempRoot ()
+    try
+        let m = openOk root "dave" "chat"
+        let lockFile = Path.Combine(m.Path, DirectoryClaim.LockFileName)
+        let tryLock () =
+            use p = Process.Start(ProcessStartInfo("/usr/bin/flock", [| "-n"; lockFile; "true" |]))
+            p.WaitForExit()
+            p.ExitCode
+        Assert.NotEqual(0, tryLock ())
+        close m
+        Assert.Equal(0, tryLock ())
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``hostile names stay inside the root and invalid ones are refused`` () =
+    let root = tempRoot ()
+    try
+        for user in [ ".."; "../../etc"; "/abs"; "C:\\x"; "con"; "a\u0000b"; "\u202etxt.exe"; String('\u00e9', 300) ] do
+            let m = openOk root user ".."
+            Assert.Equal(root, Path.GetDirectoryName(Path.GetDirectoryName m.Path))
+            close m
+        // Every directory made is a user or a chat (and its journal) below the root, nothing else.
+        for d in Directory.GetDirectories(root, "*", SearchOption.AllDirectories) do
+            let relative = Path.GetRelativePath(root, d).Split(Path.DirectorySeparatorChar)
+            Assert.True(relative.Length <= 3 && (relative.Length < 3 || relative.[2] = Mind.JournalDirectory), d)
+            for part in relative.[.. min 1 (relative.Length - 1)] do
+                Assert.True(MindNames.isPlain part || (part.StartsWith '%' && part.Length = MindNames.HashedLength), part)
+        let lone (code: int) = string (char code)
+        for user, chat in [ "", "chat"; "user", ""; lone 0xD800, "chat"; "user", "x" + lone 0xDC00 ] do
+            match Mind.Open(root, user, chat) with
+            | Error(InvalidName _) -> ()
+            | other -> failwith $"%A{user}/%A{chat}: %A{other}"
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``text or zones that cannot be stored are refused and nothing is appended`` () =
+    let root = tempRoot ()
+    try
+        let m = openOk root "erin" "chat"
+        try
+            m.Say(Speaker.User, "antes", at "UTC" 2026 1 1 0 0) |> ignore
+            // Built at run time: the compiler turns a lone surrogate in a literal into U+FFFD.
+            let lone (code: int) = string (char code)
+            for text in [ lone 0xD800; "abc" + lone 0xDC00; lone 0xDBFF ] do
+                Assert.Throws<ArgumentException>(fun () -> m.Say(Speaker.User, text, at "UTC" 2026 1 1 0 0) |> ignore) |> ignore
+            Assert.Throws<ArgumentNullException>(fun () -> m.Say(Speaker.User, null, at "UTC" 2026 1 1 0 0) |> ignore) |> ignore
+            // A zone whose id cannot be stored (a custom provider's).
+            for id in [ "Zona/S\u00e3o"; "a\tb" ] do
+                let when' = Instant.FromUnixTimeSeconds(1_800_000_000L).InZone(OddZone id)
+                Assert.Throws<ArgumentException>(fun () -> m.Say(Speaker.User, "x", when') |> ignore) |> ignore
+            Assert.Equal(1UL, m.LastLsn)
+            m.Say(Speaker.Assistant, "depois", at "UTC" 2026 1 1 0 1) |> ignore
+            // A Windows-style id with spaces is stored as it is.
+            let windows = Instant.FromUnixTimeSeconds(1_800_000_000L).InZone(OddZone "E. South America Standard Time")
+            m.Say(Speaker.User, "fuso do Windows", windows) |> ignore
+            m.Commit() |> ignore
+            Assert.Equal<string[]>([| "antes"; "depois"; "fuso do Windows" |], episodes m |> Array.map _.Text)
+            Assert.Equal("E. South America Standard Time", (m.Episode 3UL).ZoneId)
+        finally
+            close m
+    finally
+        Directory.Delete(root, true)
+
+/// Appends a raw record to a closed mind's journal, as a damaged or newer writer would.
+let private forge (mindPath: string) (kind: uint32) (payload: byte[]) =
+    match Journal.Open(Path.Combine(mindPath, Mind.JournalDirectory)) with
+    | Ok j ->
+        j.Append(kind, ReadOnlySpan payload) |> ignore
+        j.Commit() |> ignore
+        (j :> IDisposable).Dispose()
+    | Error e -> failwith $"%A{e}"
+
+[<Fact>]
+let ``damaged and unknown records refuse the open and change nothing`` () =
+    let make (name: string) =
+        let root = tempRoot ()
+        let m = openOk root "frank" name
+        m.Say(Speaker.User, "verdade", at "UTC" 2026 1 1 0 0) |> ignore
+        m.Commit() |> ignore
+        let path = m.Path
+        close m
+        root, path
+    let good =
+        let bytes = Array.zeroCreate<byte> (EpisodeCodec.encodedSize "UTC" "x")
+        EpisodeCodec.encode (Span bytes) Speaker.User (Instant.FromUnixTimeSeconds 0L) "UTC" Offset.Zero "x"
+        bytes
+    let cases =
+        [ "unknown kind", 99u, good, (function Unsupported(2UL, 99u, _) -> true | _ -> false)
+          "newer version", MindRecord.Episode, (let b = Array.copy good in b.[0] <- 9uy; b), (function Unsupported(2UL, 1u, _) -> true | _ -> false)
+          "version zero", MindRecord.Episode, (let b = Array.copy good in b.[0] <- 0uy; b), (function InvalidRecord(2UL, _) -> true | _ -> false)
+          "bad text", MindRecord.Episode, Array.append good [| 0xFFuy |], (function InvalidRecord(2UL, _) -> true | _ -> false)
+          "empty payload", MindRecord.Episode, [||], (function InvalidRecord(2UL, _) -> true | _ -> false) ]
+    for name, kind, payload, expected in cases do
+        let root, path = make (name.Replace(' ', '-'))
+        try
+            forge path kind payload
+            let before = snapshot path
+            match Mind.Open(root, "frank", name.Replace(' ', '-')) with
+            | Ok m ->
+                close m
+                failwith $"%s{name}: opened"
+            | Error e -> Assert.True(expected e, $"%s{name}: %A{e}")
+            Assert.Equal<(string * string)[]>(before, snapshot path)
+            // The claim was released: the directory can be taken again.
+            match DirectoryClaim.Acquire path with
+            | Ok c -> (c :> IDisposable).Dispose()
+            | Error e -> failwith $"%s{name}: the claim leaked (%A{e})"
+        finally
+            Directory.Delete(root, true)
+
+[<Fact>]
+let ``concurrent speakers keep their own order and large conversations reopen whole`` () =
+    let root = tempRoot ()
+    try
+        let threads = 8
+        let perThread = 2500
+        do
+            match Mind.Open(root, "grace", "busy", { SegmentBytes = 1L <<< 16 }) with
+            | Error e -> failwith $"%A{e}"
+            | Ok m ->
+                let tasks =
+                    [| for t in 0 .. threads - 1 ->
+                           Task.Run(fun () ->
+                               for i in 0 .. perThread - 1 do
+                                   let when' = Instant.FromUnixTimeSeconds(1_700_000_000L + int64 i).InZone(DateTimeZone.ForOffset(Offset.FromHours(t - 4)))
+                                   m.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), $"%d{t}:%d{i}:" + String('\u00e7', i % 40), when') |> ignore
+                                   if i % 5 = 0 then m.Commit() |> ignore
+                               m.Commit() |> ignore) |]
+                Task.WaitAll tasks
+                // One huge episode at the end: a 2 MB paste in four scripts.
+                m.Say(Speaker.User, String.replicate 200000 "a\u00e9\u4e2d\ud83d\ude00", at "UTC" 2026 1 1 0 0) |> ignore
+                m.Commit() |> ignore
+                close m
+        match Mind.Open(root, "grace", "busy", { SegmentBytes = 1L <<< 16 }) with
+        | Error e -> failwith $"%A{e}"
+        | Ok m ->
+            try
+                let read = episodes m
+                Assert.Equal(threads * perThread + 1, read.Length)
+                let next = Array.zeroCreate<int> threads
+                for e in read.[.. read.Length - 2] do
+                    let parts = e.Text.Split ':'
+                    let t, i = int parts.[0], int parts.[1]
+                    Assert.Equal(next.[t], i)
+                    next.[t] <- i + 1
+                    Assert.Equal(String('\u00e7', i % 40), parts.[2])
+                    Assert.Equal(Offset.FromHours(t - 4), e.Offset)
+                    Assert.Equal(Instant.FromUnixTimeSeconds(1_700_000_000L + int64 i), e.Said)
+                    Assert.Equal((if i % 2 = 0 then Speaker.User else Speaker.Assistant), e.Speaker)
+                Assert.Equal(String.replicate 200000 "a\u00e9\u4e2d\ud83d\ude00", (Array.last read).Text)
+            finally
+                close m
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``a damaged journal byte, an unusable root and damage after opening are reported`` () =
+    let root = tempRoot ()
+    try
+        let path =
+            let m = openOk root "henry" "chat"
+            for i in 1 .. 10 do m.Say(Speaker.User, $"episodio %d{i}", at "UTC" 2026 2 2 2 i) |> ignore
+            m.Commit() |> ignore
+            let p = m.Path
+            close m
+            p
+        let segment = Directory.GetFiles(Path.Combine(path, Mind.JournalDirectory), "*.seg") |> Array.exactlyOne
+        let original = File.ReadAllBytes segment
+        let flipped = Array.copy original
+        flipped.[200] <- flipped.[200] ^^^ 0x08uy
+        File.WriteAllBytes(segment, flipped)
+        let before = snapshot path
+        match Mind.Open(root, "henry", "chat") with
+        | Error(Corrupt _) -> ()
+        | other -> failwith $"a flipped byte was not refused: %A{other}"
+        Assert.Equal<(string * string)[]>(before, snapshot path)
+        match DirectoryClaim.Acquire path with
+        | Ok c -> (c :> IDisposable).Dispose()
+        | Error e -> failwith $"the claim leaked (%A{e})"
+        // Repaired, it opens; damage made while it is open is reported by reads, never returned.
+        File.WriteAllBytes(segment, original)
+        let m = openOk root "henry" "chat"
+        try
+            Assert.Equal("episodio 5", (m.Episode 5UL).Text)
+            do
+                use s = new FileStream(segment, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)
+                s.Write(flipped, 0, flipped.Length)
+            Assert.ThrowsAny<InvalidDataException>(fun () -> episodes m |> ignore) |> ignore
+            let damagedLsn =
+                [ 1UL .. 10UL ] |> List.filter (fun lsn -> try m.Episode lsn |> ignore; false with :? InvalidDataException -> true)
+            Assert.Single damagedLsn |> ignore
+        finally
+            close m
+        // A root that is a file cannot hold minds.
+        let file = Path.Combine(root, "not-a-directory")
+        File.WriteAllText(file, "x")
+        match Mind.Open(file, "u", "c") with
+        | Error(Unavailable _) -> ()
+        | other -> failwith $"a file root was not refused: %A{other}"
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``episodes can be read from any point and a visitor can stop`` () =
+    let root = tempRoot ()
+    try
+        let m = openOk root "iris" "chat"
+        try
+            for i in 1 .. 50 do m.Say((if i % 2 = 1 then Speaker.User else Speaker.Assistant), string i, at "America/Sao_Paulo" 2026 6 1 12 i) |> ignore
+            m.Commit() |> ignore
+            let from = Collect()
+            m.Episodes(37UL, from)
+            Assert.Equal<string[]>([| for i in 37 .. 50 -> string i |], from.Items |> Seq.map _.Text |> Seq.toArray)
+            let seen = List<uint64>()
+            m.Episodes(10UL, { new EpisodeVisitor() with member _.Visit e = seen.Add e.Lsn; seen.Count < 3 })
+            Assert.Equal<uint64[]>([| 10UL; 11UL; 12UL |], seen.ToArray())
+            let past = Collect()
+            m.Episodes(51UL, past)
+            Assert.Empty past.Items
+        finally
+            close m
+    finally
+        Directory.Delete(root, true)

@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <Description>A conversation's mind on disk: names and layout under the root, the claim, and the journal of episodes dated when they were said.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="AssemblyInfo.fs" />
+    <Compile Include="Layout/MindNames.fs" />
+    <Compile Include="Episodes/Episode.fs" />
+    <Compile Include="Mind.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NodaTime" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../Engine/Llama3.Storage/Llama3.Storage.fsproj" />
+  </ItemGroup>
+
+</Project>

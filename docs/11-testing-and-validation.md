@@ -12,6 +12,7 @@
 | `tests/CudaTests` | every GPU kernel against float64 or CPU references |
 | `tests/KvTests` | `Llama3.Kv`: unit tests and model-based random tests against a simulated device |
 | `tests/StorageTests` | `Llama3.Storage`: the journal (round trips, crashes, corruption, concurrency) and the file helpers |
+| `tests/MindTests` | `Llama3.Mind`: names, the episode codec, minds on disk |
 | `tests/NumericalParityTests` | end to end against `llama3.cu`'s golden output, the NumPy reference and the float64 reference model; every placement |
 | `tests/Shared` | linked into the projects (not referenced): `TestSupport`, `ReferenceModel`, `GgufWriter` |
 
@@ -138,6 +139,23 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   commit; sessions separated by crashes between a commit's records and its commit slot keep exactly
   what was committed. Claims refuse a second holder, in this process and in another one
   (`flock(1)`), until released; file replacement leaves no temporary file.
+- **Mind:** plain names are kept and every other one (uppercase, dots, separators, device names,
+  NUL, every script) is hashed to `%` and 64 hex digits; empty names and lone surrogates are
+  refused; case and Unicode form make different names; 50000 random names of thirteen scripts map to
+  distinct segments that stay inside the root. Episodes round-trip exactly for texts of every script
+  (surrogate pairs, combining marks, NUL, controls, right-to-left), instants to the nanosecond
+  across NodaTime's whole range and zones with odd offsets, and a reading whose local time leaves
+  the range is refused; every malformed payload (each field out of range, cut, invalid or overlong
+  UTF-8, an encoded surrogate) is refused. A conversation over five years and three zones, across a
+  daylight-saving change, reopens with every episode dated on the speaker's clock; a turn whose
+  commit did not return vanishes whole; a mind has one owner (in this process and in another one)
+  while other minds of the same user or chat name stay independent; hostile names stay inside the
+  root; text or zones (from a custom provider) that cannot be stored append nothing and Windows ids
+  with spaces are stored; a flipped journal byte, invalid records and records of a newer build
+  (unknown kind or episode version) refuse the open with every file unchanged and the claim
+  released; a root that is a file is unavailable; damage made while a mind is open is reported by
+  reads, never returned; episodes are read from any point and a visitor can stop; eight concurrent
+  speakers keep their order and a 2 MB episode reopens whole.
 - **KV bookkeeping:** a simulated device (`tests/KvTests/DeviceModel.fs`) stores in every KV slot
   and state slot the identity of what produced it (the whole token prefix, its namespace and extra
   key). Thousands of random operations (open, prefix hits, single and batched steps with one copy
@@ -158,8 +176,10 @@ keys, the priority rule, the session budget, the parent registration checked by 
 re-registration after eviction, orphan eviction, the order and credit rules of reclaim, checkpoint
 release under pressure and the failure memo. For `Llama3.Storage` it covers the record checksum on
 recovery, the corruption rule at the committed LSN, the length check before allocating during
-recovery, and the checksum and length checks of reads. A
-test added for an invariant names it.
+recovery, and the checksum and length checks of reads. For `Llama3.Mind` it covers the
+nanoseconds of the episode instant, the UTF-8 check of episode text, the record check when a mind
+opens, the rule that a newer episode version is unsupported rather than damaged, and the case
+rule of plain names. A test added for an invariant names it.
 
 ## 6. ARM64
 

@@ -187,10 +187,10 @@ PLAN, REVIEW REPORT OR RECORD OF USER/AGENT DECISIONS.**
   is validated on ARM64 with `tools/test-arm64.sh`.
 - **No F# nullable reference types** (`| null` annotations). Use options and value options; handle
   null only at interop boundaries.
-- **Organization by responsibility.** `src/Engine` (Core, Kv, Runtime), `src/Backends` (CPU,
-  CUDA), `src/Hosts` (CLI), each project split into responsibility folders, mirrored as solution
-  folders in `Llama3.FSharp.slnx`. Before adding a file, decide which domain and folder it belongs
-  to.
+- **Organization by responsibility.** `src/Engine` (Core, Kv, Runtime, Storage),
+  `src/Backends` (CPU, CUDA), `src/Hosts` (CLI), `src/Mind` (Mind, on `colmeia` only), each
+  project split into responsibility folders, mirrored as solution folders in
+  `Llama3.FSharp.slnx`. Before adding a file, decide which domain and folder it belongs to.
 - **Exactness first.** Engine changes keep results exact against the existing references (the
   float64 reference model, the llama3.cu golden, batched equal to sequential). Performance claims
   are measured, and every finished point is reported to the user with a before/after comparison of
