@@ -143,10 +143,13 @@ given twice (exit code 2). Each embedder embeds every episode in a float16 view 
 (kept, so a later run embeds nothing again) and calibrates it (`Calibrate`, block 13).
 
 Every question (a turn with `About`) is then ranked against every episode said before it by the
-similarity of the question's stored vector. A fact's rank is the count of the other episodes at
-or above its similarity (a tie counts against it); a fact without a vector is not found. The
-metrics: recall at 1, 5 and 10 (the first fact among the first k), the share of questions with all
-their facts in the first 10, the mean reciprocal rank of the first fact, and for the calibrated
-thresholds 0.5 to 0.9 the share of facts at or above the threshold and the mean count per question
-of other episodes at or above it (`-` when the embedder could not be calibrated). `recall.tsv`
-holds one row per embedder (its file name, calibration anchors and metrics), also printed.
+similarity of the question's stored vector. A fact's rank is the count of the other episodes at or
+above its similarity (a tie counts against it); a fact without a vector is not found. The metrics:
+recall at 1, 5 and 10 (the first fact among the first k), the share of questions with all their
+facts in the first 10, the mean reciprocal rank of the first fact, the share of the exact top 10
+that `Nearest` finds with its default candidates (the top 10 with every episode said before the
+question a candidate, against the top 10 from the 40 nearest by signature; `hamming10`), and for
+the calibrated thresholds 0.5 to 0.9 the share of facts at or above the threshold and the mean
+count per question of other episodes at or above it (`-` when the embedder could not be
+calibrated). `recall.tsv` holds one row per embedder (its file name, calibration anchors and
+metrics), also printed.

@@ -393,3 +393,33 @@ let ``the vector softmax matches float64 and sums to one`` (isa: string) =
     Assert.Equal(0.0f, x.[66])
     Assert.True(abs ((x |> Array.sumBy float) - 1.0) <= 1e-5)
     k.SoftmaxVector(Span(Array.empty<float32>))
+
+/// Hamming distances over transposed eight-row blocks are the exact counts on every ISA: one word
+/// to 40 (the byte sums flushed every 31 words), no block to several, signatures of all zeros, all
+/// ones and random bits; lengths that are not whole blocks, a query of no word and too few
+/// distances are refused before anything is written.
+[<Theory; MemberData(nameof isas)>]
+let ``Hamming distances over transposed blocks are exact`` (isa: string) =
+    let k = kernelsFor isa
+    let rng = Random 17
+    let next () = (uint64 (rng.Next()) <<< 33) ^^^ (uint64 (rng.Next()) <<< 11) ^^^ uint64 (rng.Next())
+    for words in [ 1; 2; 3; 16; 30; 31; 32; 33; 40 ] do
+        for blocks in [ 0; 1; 3 ] do
+            for fill in [ "random"; "zeros"; "ones" ] do
+                let value () = match fill with "zeros" -> 0UL | "ones" -> UInt64.MaxValue | _ -> next ()
+                let data = Array.init (blocks * words * 8) (fun _ -> value ())
+                let query = Array.init words (fun _ -> if fill = "random" then next () else ~~~(value ()))
+                let distances = Array.create (8 * blocks + 3) -1
+                k.HammingBlocks(ReadOnlySpan query, ReadOnlySpan data, Span distances)
+                for b in 0 .. blocks - 1 do
+                    for j in 0 .. 7 do
+                        let mutable expected = 0
+                        for w in 0 .. words - 1 do expected <- expected + Numerics.BitOperations.PopCount(data.[(b * words + w) * 8 + j] ^^^ query.[w])
+                        Assert.True((expected = distances.[8 * b + j]), $"%s{isa} words %d{words} block %d{b} row %d{j} (%s{fill}): %d{distances.[8 * b + j]} vs %d{expected}")
+                // Past the rows: untouched.
+                Assert.Equal<int[]>([| -1; -1; -1 |], distances.[8 * blocks ..])
+    let distances = Array.create 16 -1
+    Assert.Throws<ArgumentException>(fun () -> k.HammingBlocks(ReadOnlySpan(Array.zeroCreate 2), ReadOnlySpan(Array.zeroCreate 15), Span distances)) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> k.HammingBlocks(ReadOnlySpan(Array.empty), ReadOnlySpan(Array.zeroCreate 8), Span distances)) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> k.HammingBlocks(ReadOnlySpan(Array.zeroCreate 1), ReadOnlySpan(Array.zeroCreate 24), Span(distances, 0, 16))) |> ignore
+    Assert.True(distances |> Array.forall ((=) -1))

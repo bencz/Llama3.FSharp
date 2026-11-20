@@ -202,6 +202,30 @@ type Avx512VectorKernels() =
                         c.[row * cStride + col] <- s
                 r <- r + n
 
+    /// Per word, the eight rows of a block as one vector: XOR with the query word, byte counts by
+    /// nibble tables, summed per byte for up to 31 words, then per row by VPSADBW.
+    override _.HammingBlocks(query, blocks, distances) =
+        let words = query.Length
+        let count = Guards.hamming words blocks.Length distances.Length
+        let source = &MemoryMarshal.GetReference blocks
+        let half = Vector256.Create(0uy, 1uy, 1uy, 2uy, 1uy, 2uy, 2uy, 3uy, 1uy, 2uy, 2uy, 3uy, 2uy, 3uy, 3uy, 4uy,
+                                    0uy, 1uy, 1uy, 2uy, 1uy, 2uy, 2uy, 3uy, 1uy, 2uy, 2uy, 3uy, 2uy, 3uy, 3uy, 4uy)
+        let table = Vector512.Create(half, half)
+        let low = Vector512.Create(0x0Fuy)
+        for b in 0 .. count - 1 do
+            let mutable total = Vector512<uint64>.Zero
+            let mutable w = 0
+            while w < words do
+                let stop = min words (w + 31)
+                let mutable bytes = Vector512<byte>.Zero
+                while w < stop do
+                    let v = (Vector512.LoadUnsafe(&source, unativeint ((b * words + w) * 8)) ^^^ Vector512.Create query.[w]).AsByte()
+                    bytes <- bytes + Avx512BW.Shuffle(table, v &&& low) + Avx512BW.Shuffle(table, Vector512.ShiftRightLogical(v.AsUInt16(), 4).AsByte() &&& low)
+                    w <- w + 1
+                total <- total + Avx512BW.SumAbsoluteDifferences(bytes, Vector512<byte>.Zero).AsUInt64()
+            let out = distances.Slice(8 * b, 8)
+            for j in 0 .. 7 do out.[j] <- int (total.GetElement j)
+
     override _.PositiveBits(values, into) =
         let n = values.Length
         Guards.words into n

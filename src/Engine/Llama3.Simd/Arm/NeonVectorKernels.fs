@@ -1,6 +1,7 @@
 namespace Llama3.Simd
 
 open System
+open System.Runtime.InteropServices
 open System.Runtime.Intrinsics
 open System.Runtime.Intrinsics.Arm
 
@@ -44,6 +45,48 @@ type NeonVectorKernels() =
             result <- result + a.[i] * b.[i]
             i <- i + 1
         result
+
+    /// Per word, the eight rows of a block as four vectors: XOR with the query word, CNT per byte,
+    /// summed per byte for up to 31 words, then per row by pairwise widening additions.
+    override _.HammingBlocks(query, blocks, distances) =
+        let words = query.Length
+        let count = Guards.hamming words blocks.Length distances.Length
+        let source = &MemoryMarshal.GetReference blocks
+        let rows (bytes: Vector128<byte>) =
+            AdvSimd.AddPairwiseWidening(AdvSimd.AddPairwiseWidening(AdvSimd.AddPairwiseWidening bytes))
+        for b in 0 .. count - 1 do
+            let mutable t0 = Vector128<uint64>.Zero
+            let mutable t1 = Vector128<uint64>.Zero
+            let mutable t2 = Vector128<uint64>.Zero
+            let mutable t3 = Vector128<uint64>.Zero
+            let mutable w = 0
+            while w < words do
+                let stop = min words (w + 31)
+                let mutable c0 = Vector128<byte>.Zero
+                let mutable c1 = Vector128<byte>.Zero
+                let mutable c2 = Vector128<byte>.Zero
+                let mutable c3 = Vector128<byte>.Zero
+                while w < stop do
+                    let q = Vector128.Create query.[w]
+                    let at = unativeint ((b * words + w) * 8)
+                    c0 <- c0 + AdvSimd.PopCount((Vector128.LoadUnsafe(&source, at) ^^^ q).AsByte())
+                    c1 <- c1 + AdvSimd.PopCount((Vector128.LoadUnsafe(&source, at + 2un) ^^^ q).AsByte())
+                    c2 <- c2 + AdvSimd.PopCount((Vector128.LoadUnsafe(&source, at + 4un) ^^^ q).AsByte())
+                    c3 <- c3 + AdvSimd.PopCount((Vector128.LoadUnsafe(&source, at + 6un) ^^^ q).AsByte())
+                    w <- w + 1
+                t0 <- t0 + rows c0
+                t1 <- t1 + rows c1
+                t2 <- t2 + rows c2
+                t3 <- t3 + rows c3
+            let out = distances.Slice(8 * b, 8)
+            out.[0] <- int (t0.GetElement 0)
+            out.[1] <- int (t0.GetElement 1)
+            out.[2] <- int (t1.GetElement 0)
+            out.[3] <- int (t1.GetElement 1)
+            out.[4] <- int (t2.GetElement 0)
+            out.[5] <- int (t2.GetElement 1)
+            out.[6] <- int (t3.GetElement 0)
+            out.[7] <- int (t3.GetElement 1)
 
     override _.PositiveBits(values, into) =
         let n = values.Length

@@ -403,6 +403,33 @@ type PortableVectorKernels() =
                 x.[i] <- x.[i] * inv
                 i <- i + 1
 
+    override _.HammingBlocks(query, blocks, distances) =
+        let words = query.Length
+        let count = Guards.hamming words blocks.Length distances.Length
+        for b in 0 .. count - 1 do
+            let block = blocks.Slice(b * words * 8, words * 8)
+            let mutable d0, d1, d2, d3, d4, d5, d6, d7 = 0, 0, 0, 0, 0, 0, 0, 0
+            for w in 0 .. words - 1 do
+                let q = query.[w]
+                let lanes = block.Slice(w * 8, 8)
+                d0 <- d0 + BitOperations.PopCount(lanes.[0] ^^^ q)
+                d1 <- d1 + BitOperations.PopCount(lanes.[1] ^^^ q)
+                d2 <- d2 + BitOperations.PopCount(lanes.[2] ^^^ q)
+                d3 <- d3 + BitOperations.PopCount(lanes.[3] ^^^ q)
+                d4 <- d4 + BitOperations.PopCount(lanes.[4] ^^^ q)
+                d5 <- d5 + BitOperations.PopCount(lanes.[5] ^^^ q)
+                d6 <- d6 + BitOperations.PopCount(lanes.[6] ^^^ q)
+                d7 <- d7 + BitOperations.PopCount(lanes.[7] ^^^ q)
+            let out = distances.Slice(8 * b, 8)
+            out.[0] <- d0
+            out.[1] <- d1
+            out.[2] <- d2
+            out.[3] <- d3
+            out.[4] <- d4
+            out.[5] <- d5
+            out.[6] <- d6
+            out.[7] <- d7
+
     override _.PositiveBits(values, into) =
         let n = values.Length
         Guards.words into n

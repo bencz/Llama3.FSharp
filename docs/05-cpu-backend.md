@@ -41,7 +41,10 @@ variants, AVX10, NEON, DotProd). Each family has two implementations, built once
 
 - `VectorKernels`, the span kernels: `DotF32`, `Axpy`, `Add`, `Softmax`, `SoftmaxVector`,
   `SwiGlu`, `RmsNorm`, `Rope`, `DotBF16`, `Gelu`, `LayerNorm`, `Gemm`, `DecodeHalves`,
-  `DecodeInt8`, `DotHalves`, `DotInt8`, `PositiveBits`. `Gemm` is C = A B with row strides, in
+  `DecodeInt8`, `DotHalves`, `DotInt8`, `PositiveBits`, `HammingBlocks`. `HammingBlocks` gives the
+  Hamming distances from a query of W words to signatures laid out in blocks of eight rows with
+  their words transposed (word w of row 8b + j at (b W + w) 8 + j), so one vector holds a word of
+  several rows. `Gemm` is C = A B with row strides, in
   blocks of four rows by one vector of columns (each B vector loaded once for the four rows, an
   A value broadcast), every output the same chain of FMAs over its depth; `SoftmaxVector` uses
   the vector exponential and multiplies by the reciprocal of the sum (for attention over many
@@ -52,10 +55,14 @@ variants, AVX10, NEON, DotProd). Each family has two implementations, built once
   | Family | Overrides |
   |---|---|
   | `X86Avx2` | `DotF32` (four FMA chains, AVX-512F when present), `PositiveBits` (eight lanes per `vmovmskps`) |
-  | `X86Avx512Vnni` | those of AVX2, and at 512 bits (the .NET default keeps `Vector<T>` at 256): `Gelu` (eight doubles per operation), `LayerNorm`, `Gemm` (sixteen columns per vector), `DecodeHalves` and `DotHalves` (sixteen halves per conversion), `DecodeInt8` and `DotInt8` (sixty-four values per load), `PositiveBits` (sixteen per mask) |
-  | `ArmNeon` | `DotF32` (four FMLA chains), `PositiveBits` (masks ANDed with the weights 1, 2, 4, 8 shifted by 0, 4, 8, 12 bits and reduced by one `ADDV`, since `ExtractMostSignificantBits` is emulated on ARM) |
+  | `X86Avx512Vnni` | those of AVX2, and at 512 bits (the .NET default keeps `Vector<T>` at 256): `Gelu` (eight doubles per operation), `LayerNorm`, `Gemm` (sixteen columns per vector), `DecodeHalves` and `DotHalves` (sixteen halves per conversion), `DecodeInt8` and `DotInt8` (sixty-four values per load), `PositiveBits` (sixteen per mask), `HammingBlocks` (a block's eight rows per vector: byte counts by `vpshufb` nibble tables summed over up to 31 words, then `vpsadbw` per row; .NET exposes no `vpopcntq`) |
+  | `ArmNeon` | `DotF32` (four FMLA chains), `PositiveBits` (masks ANDed with the weights 1, 2, 4, 8 shifted by 0, 4, 8, 12 bits and reduced by one `ADDV`, since `ExtractMostSignificantBits` is emulated on ARM), `HammingBlocks` (`CNT` per byte summed over up to 31 words, then pairwise widening additions per row) |
 
-  Contracts across families: `DecodeHalves`, `DecodeInt8` and `PositiveBits` give the same bits;
+  The portable `HammingBlocks` uses the scalar `POPCNT`, which AVX2's nibble tables do not beat,
+  so AVX2 keeps it.
+
+  Contracts across families: `DecodeHalves`, `DecodeInt8`, `PositiveBits` and `HammingBlocks` give
+  the same bits;
   `Gemm` gives the same bits; `SoftmaxVector` is the portable code everywhere, differing only
   by the vector width and the vector exponential's ulps; `DotHalves` and `DotInt8` sum exact
   double terms (the product of two singles is exact in

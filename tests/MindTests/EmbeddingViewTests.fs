@@ -524,3 +524,111 @@ let ``calibration takes the rows ahead and leaves zero vectors out`` () =
         | ValueNone -> failwith "no calibration over 50 rows"
     finally
         Directory.Delete(root, true)
+
+/// Every embedded row the query admits, by its stored vector's similarity (highest first, the newer
+/// row on ties): what Nearest gives when every row is a candidate.
+let private exactNearest (view: EmbeddingView) (mind: Mind) (query: float32[]) (q: RecallQuery) =
+    [| for row in 0 .. mind.Table.Count - 1 do
+           let s = mind.Table.State row
+           if s.Flags &&& q.Exclude = EpisodeFlags.None && s.SaidSeconds >= q.FromSeconds && s.SaidSeconds <= q.UntilSeconds then
+               match view.Similarity(query, row), view.Vector row with
+               | ValueSome c, ValueSome v when v |> Array.exists ((<>) 0.0f) -> yield struct (row, c)
+               | _ -> () |]
+    |> Array.sortWith (fun (struct (ra, a)) (struct (rb, b)) -> if a <> b then compare b a else compare rb ra)
+    |> Array.truncate q.Count
+    |> Array.map (fun (struct (r, _)) -> r)
+
+/// An embedder whose vector for one text has no positive component (its signature is all zeros,
+/// yet it is no zero vector), passing everything else to the inner one.
+type private Negative(inner: IEmbedder, negative: string) =
+    interface IEmbedder with
+        member _.Name = inner.Name
+        member _.Pooling = inner.Pooling
+        member _.Dimensions = inner.Dimensions
+        member _.EmbeddingCapacity = inner.EmbeddingCapacity
+        member _.EmbeddingTokens(text) = inner.EmbeddingTokens text
+        member _.Embed(text, truncate) =
+            if text = negative then Array.create inner.Dimensions (-1.0f / sqrt (float32 inner.Dimensions)) else inner.Embed(text, truncate)
+
+/// The nearest episodes, in both formats: with every row a candidate, exactly the ranking by stored
+/// vectors; with the default candidates, rows of that ranking's order and similarities; suppressed
+/// episodes and those outside the time window never; rows stored as zero vectors never, a vector
+/// with no positive component (a signature of zero words) yes; rows embedded ahead of the prefix
+/// too; the same after the mind is reopened (the index rebuilt from the file).
+[<Theory; InlineData(EmbeddingFormat.Float16); InlineData(EmbeddingFormat.Int8)>]
+let ``the nearest episodes follow the stored vectors and the query's filters`` (format: EmbeddingFormat) =
+    Llama3.Backend.Cpu.CpuWorkerPool.Host.Reserve 4
+    let root = Directory.CreateTempSubdirectory("llama3-nearest-").FullName
+    try
+        let path, encoder = calibrationEncoder root
+        use encoder = encoder
+        let fingerprint = Fingerprint.ofFiles [| path |] 1
+        let words = randomText 21
+        // Every fifth message is silent (stored as a zero vector); every seventh one has no
+        // positive component.
+        let text i = if i % 5 = 4 then "a b" elif i % 7 = 6 then "the x" else words i
+        let embedder = Negative(Silent(encoder, "a b"), "the x")
+        let negatives = [| for r in 239 .. -1 .. 0 do if r % 5 <> 4 && r % 7 = 6 then yield r |]
+        let suppressed, results =
+            use mind = calibrationMind root "nearest" 240 text
+            // The last 30 episodes are said but embedded ahead of the prefix only in part.
+            let view = EmbeddingView.Open(mind, embedder, fingerprint, format)
+            view.CatchUp() |> ignore
+            let late = Array.init 30 (fun i -> mind.Say(Speaker.User, words (1000 + i), (t0 + Duration.FromMinutes(float (240 + i))).InUtc()))
+            mind.Commit() |> ignore
+            for lsn in late.[10 ..] do view.EmbedEpisode lsn |> ignore
+            let suppressed = [| for row in 0 .. 239 do if row % 9 = 0 then yield (mind.Table.State row).Lsn |]
+            for lsn in suppressed do mind.Decide(Decision.Suppress lsn, t0 + Duration.FromHours 10.0) |> ignore
+            mind.Commit() |> ignore
+            let queries = [| for row in [ 3; 50; 128; 255 ] -> (view.Vector row).Value |]
+            let window = { RecallQuery.Any with Count = 12; FromSeconds = (t0 + Duration.FromMinutes 30.0).ToUnixTimeSeconds(); UntilSeconds = (t0 + Duration.FromMinutes 200.0).ToUnixTimeSeconds() }
+            let variants =
+                [ { RecallQuery.Any with Count = 10 }
+                  { RecallQuery.Any with Count = 10; Exclude = EpisodeFlags.Suppressed }
+                  window
+                  { RecallQuery.Any with Count = 400 } ]
+            let results =
+                [ for query in queries do
+                      for q in variants do
+                          let exact = exactNearest view mind query q
+                          let all = view.Nearest(query, q, 1000)
+                          Assert.Equal<int[]>(exact, all |> Array.map _.Row)
+                          for n in all do
+                              Assert.Equal((view.Similarity(query, n.Row)).Value, n.Similarity)
+                              Assert.Equal((mind.Table.State n.Row).Lsn, n.Lsn)
+                              Assert.True(n.Row % 5 <> 4 || n.Row >= 240, $"a zero vector at row %d{n.Row}")
+                          // The default candidates: in the exact order, never more than asked.
+                          let some = view.Nearest(query, q)
+                          Assert.True(some.Length <= q.Count)
+                          let ranking = exactNearest view mind query { q with Count = Int32.MaxValue }
+                          let order = some |> Array.map (fun n -> Array.IndexOf(ranking, n.Row))
+                          Assert.True(order |> Array.forall (fun i -> i >= 0), $"%A{order}")
+                          for i in 1 .. order.Length - 1 do Assert.True(order.[i - 1] < order.[i], $"%A{order}")
+                          for i in 1 .. some.Length - 1 do Assert.True(some.[i - 1].Similarity >= some.[i].Similarity)
+                          yield all |> Array.map _.Row ]
+            // Vectors with no positive component are found: the episodes that share one rank first
+            // for it, newest first.
+            let negative = (view.Vector 6).Value
+            Assert.True(negative |> Array.forall (fun x -> x <= 0.0f) && negative |> Array.exists ((<>) 0.0f))
+            Assert.Equal<int[]>(negatives, view.Nearest(negative, { RecallQuery.Any with Count = negatives.Length }, 1000) |> Array.map _.Row)
+            // The rows embedded ahead are found; those not embedded are not.
+            let everything = view.Nearest(queries.[0], { RecallQuery.Any with Count = 1000 }, 1000) |> Array.map _.Row |> set
+            for i in 0 .. 29 do Assert.Equal(i >= 10, everything.Contains(240 + i))
+            for lsn in suppressed do
+                Assert.DoesNotContain(mind.Table.RowOf lsn, view.Nearest(queries.[1], variants.[1], 1000) |> Array.map _.Row)
+            suppressed, results
+        ignore suppressed
+        // Reopened: the index is rebuilt from the signature file and finds the same rows.
+        use mind = calibrationMind root "nearest" 0 text
+        let view = EmbeddingView.Open(mind, embedder, fingerprint, format)
+        let queries = [| for row in [ 3; 50; 128; 255 ] -> (view.Vector row).Value |]
+        let window = { RecallQuery.Any with Count = 12; FromSeconds = (t0 + Duration.FromMinutes 30.0).ToUnixTimeSeconds(); UntilSeconds = (t0 + Duration.FromMinutes 200.0).ToUnixTimeSeconds() }
+        let again =
+            [ for query in queries do
+                  for q in [ { RecallQuery.Any with Count = 10 }; { RecallQuery.Any with Count = 10; Exclude = EpisodeFlags.Suppressed }; window; { RecallQuery.Any with Count = 400 } ] ->
+                      view.Nearest(query, q, 1000) |> Array.map _.Row ]
+        Assert.Equal<int[] list>(results, again)
+        Assert.Equal<int[]>(negatives, view.Nearest((view.Vector 6).Value, { RecallQuery.Any with Count = negatives.Length }, 1000) |> Array.map _.Row)
+        Assert.Throws<ArgumentException>(fun () -> view.Nearest(Array.zeroCreate 3, RecallQuery.Any) |> ignore) |> ignore
+    finally
+        Directory.Delete(root, true)

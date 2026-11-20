@@ -377,7 +377,7 @@ in RAM only (`Persistent` false).
 | `ReadAll()` | every intact event of the file, in order (more than an array holds raises: read ranges) |
 | `Count`, `Persistent`, `Path` | events in the log, whether it reaches the file, its path |
 
-## 10. Embeddings (`Views/EmbeddingView.fs`)
+## 10. Embeddings (`Views/EmbeddingView.fs`, `Views/SignatureIndex.fs`)
 
 `EmbeddingView.Open(mind, embedder, fingerprint, format)` gives the embeddings of a mind's
 episodes under one embedder (an `IEmbedder`, block 08: an embedding model of the host or an
@@ -409,8 +409,27 @@ stored as a zero vector (it never matches and is not retried), with an `Embeddin
 | `Covers(row)`, `Prefix` | whether a row is embedded; rows below the prefix all are |
 | `Vector(row)`, `Similarity(query, row)` | the stored vector (`DecodeInt8` or `DecodeHalves`), its dot product with a unit query computed on the record in double (`DotInt8`, `DotHalves`); ValueNone for a row not embedded |
 | `Signatures(first, count, into)` | the signature words (`SignatureWords` per row) of a range of rows, read straight into `into` (zeros past the file) |
+| `Nearest(query, q, candidates)` | the `q.Count` embedded episodes nearest a unit query among those the query's flags and time window admit (a `RecallQuery`, section 7), by their stored vectors' similarity (highest first, the newer row on ties), as `Neighbor`s (row, LSN, similarity, Hamming distance); the candidates are the `candidates` rows (4 `q.Count` by default) nearest by signature |
 | `Embed(text)` | a query's embedding by the view's model |
 | `Calibrate(samples)` | the embedder's calibration on this view's episodes (below), or ValueNone with fewer than 16 embedded rows or a degenerate sample |
+
+The signatures of the embedded rows are also kept in RAM (`SignatureIndex`), loaded from
+`signatures.bin` when the view opens and set as rows are written; rows stored as zero vectors are
+left out (a signature of zero words read at opening is checked against its record). The index
+lays them out for `HammingBlocks` (block 05): chunks of 16384 rows that never move, each of 2048
+blocks of eight rows with their words transposed, and a bit per row saying whether it holds a
+signature. A query takes the sign bits of the query vector (`PositiveBits`), and the chunks run as
+one job on the host's CPU pool, admitted by the caller's priority: each chunk computes the
+distance of all its rows with one kernel call and keeps its nearest rows in a heap; once the heap
+is full, a vector of distances all farther than its worst is skipped by one comparison, and the
+query's filter (flags and time, read from the episode table from any thread) is asked only about
+rows near enough to enter. At an equal distance the later row (the newer episode) wins; the chunks'
+rows are merged in that order, so the result does not depend on the threads. The memory is the
+signature words and a bit per row; a query's own is a heap per chunk of at most the rows held.
+`Nearest` then reads the candidates' stored vectors and ranks them by exact similarity; unlike
+`RecallQuery.Run` it takes episodes never touched. It holds the view's lock for the whole query
+and its search is a job of the host's pool, so it is not called from a chunk of another job on that
+pool (the pool refuses a job inside its own once the index has more than one chunk).
 
 Records and signatures are written without forcing them to the device; a checkpoint forces both
 files before it writes the header's prefix (every 64 rows of a catch-up and when the view closes;

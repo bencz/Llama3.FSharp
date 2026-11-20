@@ -181,13 +181,30 @@ let private rank (view: EmbeddingView) (script: ScriptTurn[]) (replies: int) =
                    | ValueNone -> Array.create row nan
                yield { Similarities = similarities; Facts = [| for i in q.About -> messageRow replies i |] } |]
 
+/// How much the signatures lose: for every question, the share of the 10 episodes said before it
+/// that Nearest finds with its default candidates (40, by Hamming distance) among the 10 it finds
+/// with every episode a candidate (the exact ranking), averaged over the questions.
+let private candidateOverlap (view: EmbeddingView) (mind: Mind) (script: ScriptTurn[]) (replies: int) =
+    let shares =
+        [| for q in script do
+               if not q.About.IsEmpty then
+                   match view.Vector(messageRow replies q.Index) with
+                   | ValueSome query ->
+                       let before = { RecallQuery.Any with Count = 10; UntilSeconds = q.Said.ToInstant().ToUnixTimeSeconds() - 1L }
+                       let exact = view.Nearest(query, before, mind.Table.Count) |> Array.map _.Row |> set
+                       if not exact.IsEmpty then
+                           let found = view.Nearest(query, before) |> Array.filter (fun n -> exact.Contains n.Row)
+                           yield float found.Length / float exact.Count
+                   | ValueNone -> () |]
+    if shares.Length = 0 then nan else Array.average shares
+
 /// The report's lines: a header and one row per embedder (its file name, calibration and metrics).
-let private report (results: (string * EmbeddingCalibration voption * RecallMetrics) list) =
+let private report (results: (string * EmbeddingCalibration voption * RecallMetrics * float) list) =
     let f (x: float) = x.ToString("0.000", Globalization.CultureInfo.InvariantCulture)
     [ yield
-          "embedder\tquestions\trandom\trandom_p90\treply\tat1\tat5\tat10\tall10\tmrr\t"
+          "embedder\tquestions\trandom\trandom_p90\treply\tat1\tat5\tat10\tall10\tmrr\thamming10\t"
           + String.Join("\t", thresholds |> Array.map (fun t -> $"facts>=%s{f t}\tothers>=%s{f t}"))
-      for name, calibration, m in results ->
+      for name, calibration, m, overlap in results ->
           let anchors =
               match calibration with
               | ValueSome c -> [| f c.Random; f c.RandomP90; (match c.Reply with ValueSome r -> f r | ValueNone -> "-") |]
@@ -198,7 +215,7 @@ let private report (results: (string * EmbeddingCalibration voption * RecallMetr
               [| yield name
                  yield string m.Questions
                  yield! anchors
-                 yield! [| m.At1; m.At5; m.At10; m.All10; m.Mrr |] |> Array.map f
+                 yield! [| m.At1; m.At5; m.At10; m.All10; m.Mrr; overlap |] |> Array.map f
                  for k in 0 .. thresholds.Length - 1 do
                      yield column m.FactsAbove k
                      yield column m.OthersAbove k |]) ]
@@ -227,7 +244,7 @@ let run (options: RecallOptions) =
                 let name = Path.GetFileNameWithoutExtension path
                 eprintfn $"%s{name}: %d{embedded} episodes embedded in %.1f{sw.Elapsed.TotalSeconds} s"
                 let calibration = view.Calibrate()
-                name, calibration, score calibration (rank view script replies.Length) ]
+                name, calibration, score calibration (rank view script replies.Length), candidateOverlap view mind script replies.Length ]
         let lines = report results
         File.WriteAllLines(Path.Combine(options.Out, "recall.tsv"), lines)
         for l in lines do printfn "%s" l

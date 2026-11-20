@@ -7,7 +7,8 @@ open System
 /// inherits it and overrides what its instructions do better, so what each ISA specializes is the
 /// list of its overrides. Contracts across implementations:
 /// <list type="bullet">
-/// <item>DecodeHalves, DecodeInt8 and PositiveBits give the same bits on every ISA;</item>
+/// <item>DecodeHalves, DecodeInt8, PositiveBits and HammingBlocks give the same bits on every
+/// ISA;</item>
 /// <item>DotHalves and DotInt8 sum exact double terms, so ISAs differ only in the order of the
 /// additions; DotF32, Axpy and LayerNorm differ by rounding order;</item>
 /// <item>Gelu is within 2e-7 relative of the exact GELU on every ISA (the erfc fit, 1.2e-7, plus
@@ -65,6 +66,11 @@ type VectorKernels() =
     /// normalized by multiplying by the reciprocal of the sum; for attention over many positions
     /// (the decoder keeps Softmax).
     abstract SoftmaxVector: x: Span<float32> -> unit
+    /// Hamming distances from <paramref name="query"/> (W = query.Length words) to the rows of
+    /// signature blocks laid out transposed, eight rows per block: word w of row 8b + j at
+    /// blocks[(b * W + w) * 8 + j]. Writes distances[8b + j] for every block (blocks.Length must be
+    /// a multiple of 8 W; distances at least 8 per block). Exact integers on every ISA.
+    abstract HammingBlocks: query: ReadOnlySpan<uint64> * blocks: ReadOnlySpan<uint64> * distances: Span<int> -> unit
 
 /// Argument checks shared by the implementations, made before anything is read or written.
 module internal Guards =
@@ -89,6 +95,14 @@ module internal Guards =
             if int64 aLength < int64 (rows - 1) * int64 aStride + int64 depth then invalidArg "a" "A is shorter than its rows"
             if depth > 0 && int64 bLength < int64 (depth - 1) * int64 bStride + int64 cols then invalidArg "b" "B is shorter than its rows"
             if int64 cLength < int64 (rows - 1) * int64 cStride + int64 cols then invalidArg "c" "C is shorter than its rows"
+
+    /// A HammingBlocks call: whole blocks, room for every distance; returns the block count.
+    let hamming (words: int) (blocks: int) (distances: int) =
+        if words < 1 then invalidArg "query" "An empty query"
+        if blocks % (8 * words) <> 0 then invalidArg "blocks" "Not a whole number of eight-row blocks of the query's words"
+        let count = blocks / (8 * words)
+        if distances < 8 * count then invalidArg "distances" "Fewer distances than rows"
+        count
 
     let inline words (into: Span<uint64>) (count: int) =
         if into.Length < ((count + 63) >>> 6) then invalidArg "into" "Too few words for the values"

@@ -61,6 +61,11 @@ type EmbeddingCalibration private (random: float, p90: float, reply: float vopti
 
     override _.ToString() = $"calibration (random %g{random}, 90th %g{p90}, reply %A{reply}, %d{pairs} pairs, %d{replies} replies)"
 
+/// An episode a view found near a query: its row and LSN, the similarity of its stored vector to
+/// the query, and the Hamming distance of its signature to the query's.
+[<Struct>]
+type Neighbor = { Row: int; Lsn: uint64; Similarity: float; Distance: int }
+
 /// How an embedding view stores vectors.
 type EmbeddingFormat =
     /// One signed byte per component and a scale per vector (maximum magnitude / 127).
@@ -104,6 +109,39 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
     /// The prefix the header says (forced to the device with the rows below it).
     let mutable checkpointed = prefix0
     let mutable closed = false
+    /// The filled rows' signatures in RAM (the file is their durable copy), without the rows stored
+    /// as zero vectors (they never match): a signature of zero words is checked against its record.
+    let index =
+        let index = SignatureIndex(signatureWords, SimdKernels.Best())
+        let batch = 4096
+        let words = Array.zeroCreate<uint64> (batch * signatureWords)
+        let load (first: int) (count: int) =
+            let bytes = MemoryMarshal.AsBytes(Span(words, 0, count * signatureWords))
+            let got = RandomAccess.Read(signatures, bytes, int64 HeaderSize + int64 first * int64 signatureSize)
+            bytes.Slice(got).Clear()
+            if not BitConverter.IsLittleEndian then
+                for w in 0 .. count * signatureWords - 1 do words.[w] <- BinaryPrimitives.ReverseEndianness words.[w]
+            for r in 0 .. count - 1 do
+                let row = first + r
+                let signature = ReadOnlySpan(words, r * signatureWords, signatureWords)
+                if signature.IndexOfAnyExcept 0UL >= 0 then index.Set(row, signature)
+                else
+                    // No positive component: a zero vector, or one whose components are all
+                    // negative or zero (it still matches).
+                    let stored = Array.zeroCreate<byte> recordSize
+                    let got = RandomAccess.Read(vectors, Span stored, int64 HeaderSize + int64 row * int64 recordSize)
+                    let zero =
+                        got = recordSize
+                        && (if format = EmbeddingFormat.Int8 then BinaryPrimitives.ReadSingleLittleEndian(ReadOnlySpan(stored, 12, 4)) = 0.0f
+                            else Seq.forall (fun i -> BinaryPrimitives.ReadUInt16LittleEndian(ReadOnlySpan(stored, 24 + 2 * i, 2)) &&& 0x7FFFus = 0us) (seq { 0 .. dim - 1 }))
+                    if not zero then index.Set(row, signature)
+        let mutable first = 0
+        while first < prefix0 do
+            let count = min batch (prefix0 - first)
+            load first count
+            first <- first + count
+        for row in ahead0 do load row 1
+        index
 
     /// The span kernels of the widest instruction-set family this CPU runs (Llama3.Simd).
     static member internal Kernels = SimdKernels.Best()
@@ -237,6 +275,8 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
         EmbeddingView.Encode(format, lsn, XxHash64.HashToUInt64(ReadOnlySpan payload), vector, record, signature, components)
         for w in 0 .. signatureWords - 1 do BinaryPrimitives.WriteUInt64LittleEndian(Span(signatureBytes, 8 * w, 8), signature.[w])
         RandomAccess.Write(signatures, ReadOnlySpan signatureBytes, int64 HeaderSize + int64 row * int64 signatureSize)
+        // Zero as stored (the decoded components Encode left), as opening judges it.
+        if Array.forall (fun (x: float32) -> x = 0.0f) components then index.Clear row else index.Set(row, ReadOnlySpan signature)
         RandomAccess.Write(vectors, ReadOnlySpan record, int64 HeaderSize + int64 row * int64 recordSize)
         if row = prefix then
             prefix <- prefix + 1
@@ -416,6 +456,37 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
                 if format = EmbeddingFormat.Int8 then
                     ValueSome(EmbeddingView.Kernels.DotInt8(ReadOnlySpan query, MemoryMarshal.Cast<byte, sbyte>(bytes.Slice(24, dim)), BinaryPrimitives.ReadSingleLittleEndian(bytes.Slice 12)))
                 else ValueSome(EmbeddingView.Kernels.DotHalves(ReadOnlySpan query, bytes.Slice(24, 2 * dim))))
+
+    /// The <c>q.Count</c> embedded rows nearest to <paramref name="query"/> (unit length) among
+    /// those the query's flags and time admit, by the exact similarity of their stored vectors
+    /// (highest first; ties: the newer row). Candidates come from the signatures in RAM: the
+    /// <paramref name="candidates"/> rows (4 q.Count by default, at least q.Count) at the least
+    /// Hamming distance from the query's signature, ties to the newer row (SignatureIndex), whose
+    /// stored vectors then decide. A row stored as a zero vector is never a candidate; episodes
+    /// never touched are (unlike RecallQuery.Run, which ranks by pheromone). The view's lock is held
+    /// for the whole query, and the signatures are searched as a job of the host's CPU pool, so
+    /// Nearest is not called from a chunk of another job on that pool (SignatureIndex.Nearest).
+    member this.Nearest(query: float32[], q: RecallQuery, ?candidates: int) : Neighbor[] =
+        if query.Length <> dim then raise (ArgumentException($"A query of %d{dim} components", nameof query))
+        if q.Count < 0 then raise (ArgumentOutOfRangeException(nameof q, q.Count, "A count is not negative"))
+        let candidates = max q.Count (defaultArg candidates (if q.Count > Int32.MaxValue / 4 then Int32.MaxValue else 4 * q.Count))
+        lock gate (fun () ->
+            if closed then raise (ObjectDisposedException "EmbeddingView")
+            let bits = Array.zeroCreate<uint64> signatureWords
+            EmbeddingView.Kernels.PositiveBits(ReadOnlySpan query, Span bits)
+            let table = mind.Table
+            let accept (row: int) =
+                row < table.Count
+                && (let s = table.State row
+                    s.Flags &&& q.Exclude = EpisodeFlags.None && s.SaidSeconds >= q.FromSeconds && s.SaidSeconds <= q.UntilSeconds)
+            let found =
+                index.Nearest(ReadOnlySpan bits, candidates, accept)
+                |> Array.choose (fun m ->
+                    match this.Similarity(query, m.Row) with
+                    | ValueSome c when not (Double.IsNaN c) -> Some { Row = m.Row; Lsn = (table.State m.Row).Lsn; Similarity = c; Distance = m.Distance }
+                    | _ -> None)
+            Array.sortInPlaceWith (fun (a: Neighbor) (b: Neighbor) -> if a.Similarity <> b.Similarity then compare b.Similarity a.Similarity else compare b.Row a.Row) found
+            if found.Length > q.Count then Array.sub found 0 q.Count else found)
 
     /// The signatures of rows [<paramref name="first"/>, first + count) into
     /// <paramref name="into"/> (SignatureWords per row, row after row), read straight into it; rows
