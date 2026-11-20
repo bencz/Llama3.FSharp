@@ -92,6 +92,22 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
     /// The background catch-up of the embedding view (one at a time), and what stops it.
     let mutable background = Task.CompletedTask
     let mutable stopBackground = new CancellationTokenSource()
+    /// The mind's upkeep between turns: the records committed since the last verification are
+    /// verified (Mind.VerifyTail: each once; its result is an event), then the episode table's
+    /// snapshot is written when one is due (a cache: a failure leaves the last one). A turn stops
+    /// it between two records or two chunks of the snapshot; the snapshot holds the mind only to
+    /// copy the table.
+    let upkeep (token: CancellationToken) =
+        if not token.IsCancellationRequested && not mind.IsClosed then
+            try
+                mind.VerifyTail token |> ignore
+                if not token.IsCancellationRequested && mind.SnapshotDue then mind.Snapshot token |> ignore
+            with
+            | :? OperationCanceledException
+            | :? IOException
+            | :? UnauthorizedAccessException
+            | :? InvalidDataException
+            | :? ObjectDisposedException -> ()
     /// The CPU priority of the background catch-up (Background); a turn that waits for it lends it
     /// its own priority for the wait.
     let mutable backgroundPriority = PriorityCell CpuPriority.Background
@@ -124,14 +140,22 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
         Path.Combine(mind.Path, "kv", fingerprint.ToString() + ".kvs")
 
     member _.Mind = mind
+
+    /// Starts the mind's upkeep in the background (when the conversation opens: what a crashed or
+    /// another process committed is verified).
+    member private _.StartUpkeep() =
+        let token = stopBackground.Token
+        background <- Task.Run(fun () -> upkeep token)
     member _.Model = model
     /// LSNs of the episodes the next turn shows before its message (suppressions and episodes said
     /// since the last turn are applied when it starts).
     member _.Shown = shownLsns :> IReadOnlyList<uint64>
     /// The tokens the model's cache holds for this conversation.
     member _.CachedTokens = chat.Position
-    /// The embedding view's background catch-up started after the last turn (completed when none
-    /// runs): it embeds the episodes the turns did not (replies, messages said elsewhere).
+    /// The background work started after the last turn, or at opening (completed when none runs):
+    /// the embedding view's catch-up (it embeds the episodes the turns did not: replies, messages
+    /// said elsewhere), then the mind's upkeep (the records committed since the last verification
+    /// verified, Mind.VerifyTail; the episode table's snapshot when one is due, Mind.SnapshotDue).
     member _.Background = background
     /// The user episode not answered yet, when the mind's last episode is one said after the last
     /// reply (a turn that stopped or crashed before its reply, or a message said by another part)
@@ -325,9 +349,9 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
         with _ -> mind.Event(EventKind.SessionSaved, turn, TimeSpan.Zero, 0L, 0L, 1L)
         // The rest of the embeddings in the background, after the turn, until the next turn starts.
         // A file error stops it (an event records it); the next turn starts another.
+        let token = stopBackground.Token
         match options.Embeddings with
         | Some view ->
-            let token = stopBackground.Token
             let priority = PriorityCell CpuPriority.Background
             backgroundPriority <- priority
             background <-
@@ -338,8 +362,9 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
                     with
                     | :? ObjectDisposedException
                     | :? OperationCanceledException
-                    | :? IOException -> ())
-        | None -> ()
+                    | :? IOException -> ()
+                    upkeep token)
+        | None -> background <- Task.Run(fun () -> upkeep token)
         mind.Event(EventKind.Ended, turn, Diagnostics.Stopwatch.GetElapsedTime began, int64 result.GeneratedTokens, int64 result.PromptTokensFed, int64 reply)
         mind.Event(EventKind.Committed, turn, TimeSpan.Zero, int64 durable, 0L, 0L)
         { Turn = turn; Reply = reply; Shown = shown; Result = result }
@@ -440,13 +465,17 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
                 let s = table.State(n - 1)
                 if s.Flags.HasFlag EpisodeFlags.Assistant || s.Flags.HasFlag EpisodeFlags.Suppressed || s.Lsn <= lastReply then ValueNone
                 else read (n - 1)
-        new Conversation(mind, model, fingerprint, options, chat, shownLsns, shownRows, shownMessages, added, broken, seen, pending)
+        let c = new Conversation(mind, model, fingerprint, options, chat, shownLsns, shownRows, shownMessages, added, broken, seen, pending)
+        c.StartUpkeep()
+        c
 
     interface IDisposable with
-        /// Saves the session (a failure is recorded as an event), then closes the chat.
+        /// Stops the background work (the catch-up and the upkeep, between two episodes or records)
+        /// and waits for it, saves the session (a failure is recorded as an event), then closes the
+        /// chat.
         member this.Dispose() =
             if not closed then
-                // The background catch-up stops between two episodes and is waited for.
+                // The background work stops between two episodes or records and is waited for.
                 quiesce ()
                 stopBackground.Dispose()
                 try

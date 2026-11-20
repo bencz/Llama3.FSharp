@@ -386,10 +386,15 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   rebase, and a record naming no episode is refused before anything changes (a rebase's clearing
   included); a snapshot made at any point of a chain of Shown records (rebases, additions,
   removals) and the records after it replayed give the whole journal's state, and so does replaying
-  without a snapshot; a snapshot whose last Shown record is after its last record applied is
-  refused; snapshots round-trip (the Shown state included), and another half-life, a cut, a grown
-  file, a flipped byte anywhere, a forged parent and a forged loop of replacements with valid
-  checksums are refused; a snapshot of rows that names no record falls back to replaying
+  without a snapshot; a snapshot whose last Shown record or verified LSN is after its last record
+  applied is refused; the journal's tail is verified once, incrementally (a cancelled call raises
+  and records nothing, as a cancelled snapshot leaves the last one, a second call finds nothing and
+  records nothing, later records are verified by the next call, a forged record is reported once
+  and passed, the verified LSN survives closing in the snapshot, also written again for the
+  verification alone); snapshots round-trip (the Shown state and the verified LSN included; a
+  captured table is not changed by what the table does after the capture), and another half-life, a
+  cut, a grown file, a flipped byte anywhere, a forged parent and a forged loop of replacements
+  with valid checksums are refused; a snapshot of rows that names no record falls back to replaying
   everything; k far beyond the rows is served. A mind refuses invalid decisions appending nothing,
   keeps its table across reopenings (from the snapshot with nothing replayed, from an older
   snapshot replaying the tail, from no snapshot replaying everything, all to the same state), uses
@@ -493,41 +498,44 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   recorded after it closed, nothing raised; ranges read what the whole read gives (across chunk
   boundaries, past the end) and another reader sees each record as soon as it is recorded; eight
   concurrent writers leave every record whole and each writer's order.
-- **Conversation:** every message is the person's episode through the request's client and every
-  reply the cortex's, of the conversation's model fingerprint; a message that cannot be shown (the
-  dialogue with it past the context) and settings out of range are refused before anything is
-  recorded, nothing pending, the next turn going on with the suppression queued before them in its
-  Shown record; a conversation opened over a message another client appended without committing
-  makes it durable and owes it an answer; the template's clock is each turn's own (a dated header
-  kept by the cache within a day, rendered again from its first changed token the next day, the
-  reply a chat's under that clock); with the table's snapshot gone, replaying the Shown records
-  rebuilds the shown dialogue and the next turn feeds only its message; a conversation of five
-  turns closed after one to four turns and reopened (a new mind instance, a new model of block size
-  16 or 4), with and without reasoning, gives the uninterrupted conversation's replies and episodes
-  and feeds each turn exactly what it fed uninterrupted (only the new message), its restore event
-  saying so; a conversation never closed (the process died after one to three turns) restores the
-  cache of its last committed turn and feeds only the new message; without its session, with a
-  damaged file header (refused) or a damaged tail (its intact prefix restored, the bytes left out
-  reported) it still gives the same replies, feeding again what was not restored; a session file
-  that cannot be written leaves every turn committed and answered as without it, each turn and the
-  closing recording the failed save; episodes said by others join the shown dialogue and a
-  suppressed reply leaves it across a reopening, the next reply being the one a chat gives after
-  exactly that dialogue and the Shown record holding just the change, and a reply suppressed while
-  still pending in the change is in neither list of the next record; an episode said while a turn
-  generates joins the dialogue before that turn's reply, live and reopened, the next reply being a
-  chat's after exactly that dialogue; a Shown record intact on disk but invalid in the middle of
-  the chain makes the reopened conversation assume nothing shown, and the next turn writes a rebase
-  with the whole dialogue that the next opening reproduces; replies keep reasoning and markup as
-  the chat rendered them (both exercised); a turn cancelled before its prompt reached the model
-  keeps the user's episode, durable, shown at the next turn; a turn records its events in order
-  (its session saved inside the turn with every position new, and again on closing with nothing to
-  write) and they read back from the file after reopening; turns written as clauses build the
-  request a record builds, drive a conversation, refuse a turn without `says` or without `through`,
-  and allocate what building the records by hand allocates; a message left unanswered by a
-  cancelled turn is `Pending`, still after reopening, and `Answer` gives the uninterrupted turn's
-  reply feeding what it fed, the later turns following exactly (answering with nothing pending is
-  refused), and a pending message that is suppressed waits no more, live and after reopening; a
-  turn's stop event gives why it stopped, the prompt's tokens and the cache's.
+- **Conversation:** opening and each turn verify what was committed since the last verification in
+  the background (every record verified, a forged invalid record found and recorded), and after a
+  turn the table's snapshot is written when due (70000 decisions, all verified); every message is
+  the person's episode through the request's client and every reply the cortex's, of the
+  conversation's model fingerprint; a message that cannot be shown (the dialogue with it past the
+  context) and settings out of range are refused before anything is recorded, nothing pending, the
+  next turn going on with the suppression queued before them in its Shown record; a conversation
+  opened over a message another client appended without committing makes it durable and owes it an
+  answer; the template's clock is each turn's own (a dated header kept by the cache within a day,
+  rendered again from its first changed token the next day, the reply a chat's under that clock);
+  with the table's snapshot gone, replaying the Shown records rebuilds the shown dialogue and the
+  next turn feeds only its message; a conversation of five turns closed after one to four turns and
+  reopened (a new mind instance, a new model of block size 16 or 4), with and without reasoning,
+  gives the uninterrupted conversation's replies and episodes and feeds each turn exactly what it
+  fed uninterrupted (only the new message), its restore event saying so; a conversation never
+  closed (the process died after one to three turns) restores the cache of its last committed turn
+  and feeds only the new message; without its session, with a damaged file header (refused) or a
+  damaged tail (its intact prefix restored, the bytes left out reported) it still gives the same
+  replies, feeding again what was not restored; a session file that cannot be written leaves every
+  turn committed and answered as without it, each turn and the closing recording the failed save;
+  episodes said by others join the shown dialogue and a suppressed reply leaves it across a
+  reopening, the next reply being the one a chat gives after exactly that dialogue and the Shown
+  record holding just the change, and a reply suppressed while still pending in the change is in
+  neither list of the next record; an episode said while a turn generates joins the dialogue before
+  that turn's reply, live and reopened, the next reply being a chat's after exactly that dialogue;
+  a Shown record intact on disk but invalid in the middle of the chain makes the reopened
+  conversation assume nothing shown, and the next turn writes a rebase with the whole dialogue that
+  the next opening reproduces; replies keep reasoning and markup as the chat rendered them (both
+  exercised); a turn cancelled before its prompt reached the model keeps the user's episode,
+  durable, shown at the next turn; a turn records its events in order (its session saved inside the
+  turn with every position new, and again on closing with nothing to write) and they read back from
+  the file after reopening; turns written as clauses build the request a record builds, drive a
+  conversation, refuse a turn without `says` or without `through`, and allocate what building the
+  records by hand allocates; a message left unanswered by a cancelled turn is `Pending`, still
+  after reopening, and `Answer` gives the uninterrupted turn's reply feeding what it fed, the later
+  turns following exactly (answering with nothing pending is refused), and a pending message that
+  is suppressed waits no more, live and after reopening; a turn's stop event gives why it stopped,
+  the prompt's tokens and the cache's.
 - **Cost ruler:** the reference conversation is the same for a seed (its identity pinned) and
   changes with the seed or the length; too few turns name the minimum; for three seeds and
   lengths every question comes after the turns it names, which tell (facts, updates, late facts),

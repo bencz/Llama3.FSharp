@@ -1,6 +1,7 @@
 namespace Llama3.Mind
 
 open System
+open System.Buffers
 open System.Buffers.Binary
 open System.IO
 open System.IO.Hashing
@@ -136,6 +137,57 @@ type internal TopK(k: int) =
                 rows.[0] <- rows.[size]
                 siftDown ()
         result
+
+/// A copy of an episode table taken for its snapshot (EpisodeTable.Capture), written without
+/// holding the table. Its buffers are rented per chunk and column (no array as large as the
+/// table); disposing it returns them.
+[<Sealed>]
+type EpisodeTableImage internal (rows: int, columns: struct (byte[] * int)[][], halfLife: Duration, lastShown: uint64, shownBroken: bool) =
+    let mutable returned = false
+
+    /// The rows copied.
+    member _.Rows = rows
+
+    /// Writes the snapshot: a 64-byte header (magic "LLEPTAB1", version 3 as u16 at 8, whether the
+    /// Shown chain is broken at 10 (1 or 0), a zero byte at 11, the row count as u32 at 12, the LSN
+    /// <paramref name="verified"/> through which every record was verified at 16, the LSN of the
+    /// last record applied at 24, <paramref name="tie"/> at 32 (a hash of that record, so a snapshot
+    /// is only used over the journal it was made from), the half-life in seconds as a double at 40,
+    /// CRC-32 of the data at 48, the LSN of the last Shown record applied at 52, CRC-32 of bytes
+    /// 0..59 at 60), then each column whole (LSN, said, flags, pheromone, parent), little-endian
+    /// 8-byte values. Raises OperationCanceledException when <paramref name="cancellation"/> stops
+    /// it between two chunks.
+    member _.Write(stream: Stream, applied: uint64, tie: uint64, verified: uint64, ?cancellation: CancellationToken) =
+        if returned then raise (ObjectDisposedException "EpisodeTableImage")
+        let cancellation = defaultArg cancellation CancellationToken.None
+        let crc = Crc32()
+        let header = Array.zeroCreate<byte> 64
+        stream.Write(header, 0, header.Length)
+        for column in columns do
+            for struct (buffer, length) in column do
+                cancellation.ThrowIfCancellationRequested()
+                crc.Append(ReadOnlySpan(buffer, 0, length))
+                stream.Write(buffer, 0, length)
+        BinaryPrimitives.WriteUInt64LittleEndian(Span header, BinaryPrimitives.ReadUInt64LittleEndian("LLEPTAB1"B))
+        BinaryPrimitives.WriteUInt16LittleEndian(Span(header, 8, 2), 3us)
+        header.[10] <- (if shownBroken then 1uy else 0uy)
+        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 12, 4), uint32 rows)
+        BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 16, 8), verified)
+        BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 24, 8), applied)
+        BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 32, 8), tie)
+        BinaryPrimitives.WriteDoubleLittleEndian(Span(header, 40, 8), halfLife.TotalSeconds)
+        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 48, 4), crc.GetCurrentHashAsUInt32())
+        BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 52, 8), lastShown)
+        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 60, 4), Crc32.HashToUInt32(ReadOnlySpan(header, 0, 60)))
+        stream.Position <- 0L
+        stream.Write(header, 0, header.Length)
+
+    interface IDisposable with
+        member _.Dispose() =
+            if not returned then
+                returned <- true
+                for column in columns do
+                    for struct (buffer, _) in column do ArrayPool<byte>.Shared.Return buffer
 
 /// The state of every episode of a mind, in episode (LSN) order: when each was said, its flags,
 /// its pheromone and what replaced it. Rows live in chunks of 16384 that never move; readers on any
@@ -343,52 +395,39 @@ type EpisodeTable(halfLife: Duration) =
                     i <- i + 1
         best.Drain()
 
-    /// Writes the table as a snapshot: a 64-byte header (magic "LLEPTAB1", version 2, whether the
-    /// Shown chain is broken at 12 (1 or 0), row count at 16, the LSN of the last record applied at
-    /// 24, <paramref name="tie"/> at 32 (a hash of that record, so a snapshot is only used over the
-    /// journal it was made from), the half-life in seconds as a double at 40, CRC-32 of the data at
-    /// 48, the LSN of the last Shown record applied at 52, CRC-32 of bytes 0..59 at 60), then each
-    /// column whole (LSN, said, flags, pheromone, parent), little-endian 8-byte values. Writer only.
-    member _.WriteSnapshot(stream: Stream, applied: uint64, tie: uint64) =
+    /// A copy of the table for a snapshot (writer only): O(rows) memory copied into rented buffers,
+    /// so the file is written later (EpisodeTableImage.Write) while the table goes on changing; the
+    /// caller disposes it.
+    member _.Capture() : EpisodeTableImage =
         let n = count
-        let crc = Crc32()
-        let header = Array.zeroCreate<byte> EpisodeTable.SnapshotHeaderSize
-        stream.Write(header, 0, header.Length)
-        for column in 0 .. 4 do
-            for c in 0 .. ((n + EpisodeChunk.Rows - 1) >>> EpisodeChunk.Bits) - 1 do
-                let rows = min EpisodeChunk.Rows (n - (c <<< EpisodeChunk.Bits))
-                let bytes = EpisodeTable.ColumnBytes(chunks.[c], column, rows)
-                crc.Append(Span<byte>.op_Implicit bytes)
-                stream.Write(Span<byte>.op_Implicit bytes)
-        BinaryPrimitives.WriteUInt64LittleEndian(Span header, EpisodeTable.SnapshotMagic)
-        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 8, 4), 2u)
-        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 12, 4), (if shownBroken then 1u else 0u))
-        BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 16, 8), uint64 n)
-        BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 24, 8), applied)
-        BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 32, 8), tie)
-        BinaryPrimitives.WriteDoubleLittleEndian(Span(header, 40, 8), halfLife.TotalSeconds)
-        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 48, 4), crc.GetCurrentHashAsUInt32())
-        BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 52, 8), lastShown)
-        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 60, 4), Crc32.HashToUInt32(ReadOnlySpan(header, 0, 60)))
-        stream.Position <- 0L
-        stream.Write(header, 0, header.Length)
+        let chunkCount = (n + EpisodeChunk.Rows - 1) >>> EpisodeChunk.Bits
+        let columns =
+            Array.init 5 (fun column ->
+                Array.init chunkCount (fun c ->
+                    let rows = min EpisodeChunk.Rows (n - (c <<< EpisodeChunk.Bits))
+                    let buffer = ArrayPool<byte>.Shared.Rent(8 * rows)
+                    EpisodeTable.ColumnBytes(chunks.[c], column, rows).CopyTo(Span(buffer, 0, 8 * rows))
+                    struct (buffer, 8 * rows)))
+        new EpisodeTableImage(n, columns, halfLife, lastShown, shownBroken)
 
-    /// The table a snapshot holds, with the LSN of the last record applied and the tie, when the
-    /// snapshot is intact (both checksums), of this half-life and well-formed (LSNs strictly
-    /// increasing, flags known, parents among the episodes, the last Shown record not after the last
-    /// record applied); else nothing. Reads it once.
-    static member TryLoad(stream: Stream, halfLife: Duration) : (EpisodeTable * uint64 * uint64) voption =
+    /// The table a snapshot holds (EpisodeTableImage.Write), with the LSN of the last record
+    /// applied, the tie and the LSN verified through, when the snapshot is intact (both checksums),
+    /// of this half-life and well-formed (LSNs strictly increasing, flags known, parents among the
+    /// episodes, neither the last Shown record nor the LSN verified through after the last record
+    /// applied); else nothing. Reads it once.
+    static member TryLoad(stream: Stream, halfLife: Duration) : struct (EpisodeTable * uint64 * uint64 * uint64) voption =
         let header = Array.zeroCreate<byte> EpisodeTable.SnapshotHeaderSize
+        let u64 (at: int) = BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, at, 8))
         if stream.ReadAtLeast(Span header, header.Length, false) < header.Length then ValueNone
         elif BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan header) <> EpisodeTable.SnapshotMagic
-             || BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 8, 4)) <> 2u
-             || BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 12, 4)) > 1u
+             || BinaryPrimitives.ReadUInt16LittleEndian(ReadOnlySpan(header, 8, 2)) <> 3us
+             || header.[10] > 1uy || header.[11] <> 0uy
              || BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 60, 4)) <> Crc32.HashToUInt32(ReadOnlySpan(header, 0, 60))
              || BinaryPrimitives.ReadDoubleLittleEndian(ReadOnlySpan(header, 40, 8)) <> halfLife.TotalSeconds then ValueNone
-        elif BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 52, 8)) > BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 24, 8)) then ValueNone
+        elif u64 52 > u64 24 || u64 16 > u64 24 then ValueNone
         else
-            let rows = BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 16, 8))
-            if rows > uint64 Int32.MaxValue || stream.Length <> int64 EpisodeTable.SnapshotHeaderSize + 40L * int64 rows then ValueNone
+            let rows = BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 12, 4))
+            if rows > uint32 Int32.MaxValue || stream.Length <> int64 EpisodeTable.SnapshotHeaderSize + 40L * int64 rows then ValueNone
             else
                 let n = int rows
                 let table = EpisodeTable halfLife
@@ -404,11 +443,8 @@ type EpisodeTable(halfLife: Duration) =
                         crc.Append(Span<byte>.op_Implicit bytes)
                 if not complete || crc.GetCurrentHashAsUInt32() <> BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 48, 4)) then ValueNone
                 else
-                    table.Adopt(loaded, n, BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 52, 8)), BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 12, 4)) = 1u)
-                    if table.WellFormed() then
-                        ValueSome(table,
-                                  BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 24, 8)),
-                                  BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 32, 8)))
+                    table.Adopt(loaded, n, u64 52, header.[10] = 1uy)
+                    if table.WellFormed() then ValueSome(struct (table, u64 24, u64 32, u64 16))
                     else ValueNone
 
     /// Takes over loaded chunks (a fresh table only).

@@ -52,9 +52,10 @@ created at version 4; a mind of another version is refused at opening.
 | `Decide(decision, at)` | buffers a decision made at `at` (section 6), applies it to the table and returns its LSN; `ArgumentException`, appending nothing, when it names no episode, an episode would replace itself or close a loop of replacements, or a Touch amount is not finite and positive |
 | `Commit()` | makes everything said so far durable at once: one group commit per turn |
 | `Episode(lsn)`, `Episodes(fromLsn, visitor)` | committed episodes, one or in order |
-| `Verify()` | reads and verifies every committed record in one pass (checksums and lengths, and that each is a valid record of the format); the first problem as `Corrupt` or `InvalidRecord` |
+| `Verify(cancellation)` | reads and verifies every committed record in one pass (checksums and lengths, and that each is a valid record of the format); the first problem as `Corrupt` or `InvalidRecord`, recorded as a `Verified` event; `OperationCanceledException`, recording nothing, when the token stops it between two records. Its cost grows with the journal: a maintenance tool |
+| `VerifyTail(cancellation)`, `VerifiedLsn` | verifies the committed records after `VerifiedLsn`, once each (they read back intact, are valid records of the format, and the table applied them), advancing `VerifiedLsn` record by record, so its cost is the records since the last call and a cancelled call resumes where it stopped; the first problem is returned and recorded as a `Verified` event (none when nothing was verified); a call while another runs returns at once (the other advances `VerifiedLsn`); `OperationCanceledException` when the token stops it between two records (what it verified stays verified and is recorded); a damaged record stops it before that record, so each call reads it again; a replacement that closes a loop is reported when the table refused it at opening (the full `Verify` walks every chain); `VerifiedLsn` is kept in the table's snapshot, written again for it alone when it advanced. A conversation runs it in the background when it opens and after each turn |
 | `Table` | the episode table (section 6), readable from any thread |
-| `Snapshot()`, `SnapshotDue` | commits and writes the table's snapshot; whether the records since the last one are at least as many as the table's rows (and at least 65536), so snapshots taken when due cost O(1) per record |
+| `Snapshot(cancellation)`, `SnapshotDue` | commits and writes the table's snapshot (appends wait only for the commit and a copy of the table, O(rows) memory copied into rented buffers per chunk; the file is written without the mind's lock, under the snapshot lock that closing waits for (none is written after closing), a call while another write runs returns without writing (the next due snapshot, or closing, writes it), and a cancellation stops it between two chunks, leaving the last snapshot); whether the records since the last one are at least as many as the table's rows (and at least 65536), so snapshots taken when due cost O(1) per record |
 | `Events` | the mind's event log (section 9) |
 | `Path`, `User`, `Chat`, `LastLsn`, `DurableLsn`, `Recovery`, `Format`, `Replayed`, `Skipped` | identity, journal state, what opening read, the format on disk, the records applied to the table at opening and those it left out |
 
@@ -181,7 +182,7 @@ rewritten. Each is a journal record, dated when it was made:
 
 | Decision | Effect |
 |---|---|
-| `Touch(target, amount)` | the episode was used: deposits `amount` of pheromone |
+| `Touch(target, amount)` | the cortex attended to the episode (what its attention read of it, not that the episode was shown or reached a turn): deposits `amount` of pheromone |
 | `Suppress target` | the episode must not enter the cortex's state any more |
 | `Supersede(target, by)` | the episode is replaced by `by`: it becomes history, with `by` as its parent |
 
@@ -222,14 +223,17 @@ second, the table's unit). The builder has only custom operations over a struct 
 query desugars into direct calls of inline members: it allocates and costs what the direct call
 does.
 
-The snapshot `snap/episodes.snap` is a 64-byte header (magic `LLEPTAB1`, version 2, whether the
-Shown chain is broken, rows, the LSN of the last record applied, a hash tying it to that record,
-the half-life, CRC-32 of the data, the LSN of the last Shown record applied, CRC-32 of the header)
-and the five columns whole. It is a cache, written to a temporary file and renamed. It is used only
-when both checksums hold, its half-life is the mind's, it is not ahead of the journal, the record
-it was made at hashes to its tie (rows always name such a record), and its rows are well formed
-(LSNs increasing, known flags, parents among the episodes, no loop of replacements, checked in one
-walk per chain); otherwise the table is built from every record.
+The snapshot `snap/episodes.snap` is a 64-byte header (magic `LLEPTAB1`, version 3, whether the
+Shown chain is broken, rows, the LSN through which every record was verified, the LSN of the last
+record applied, a hash tying it to that record, the half-life, CRC-32 of the data, the LSN of the
+last Shown record applied, CRC-32 of the header) and the five columns whole. It is a cache: a copy
+of the table (`EpisodeTable.Capture`) taken under the mind's lock, written to a temporary file
+without it and renamed (of two writers, the later LSN stays). It is used only when both checksums
+hold, its half-life is the mind's, it is not ahead of the journal (nor its last Shown record or
+verified LSN ahead of its last record), the record it was made at hashes to its tie (rows always
+name such a record), and its rows are well formed (LSNs increasing, known flags, parents among the
+episodes, no loop of replacements, checked in one walk per chain); otherwise the table is built
+from every record.
 
 ## 7. What turns showed (`Episodes/Shown.fs`)
 
@@ -277,7 +281,9 @@ the next turn shows the whole dialogue and its record is a rebase. `Conversation
 system prompt every rendering starts with, `EnableThinking`, the clock replies are dated by, and
 the embedding view (section 10) each turn embeds its message into, when there is one (a view of the
 same mind, whose embedding model is not the conversation's model: the background would embed on it
-while a turn generates).
+while a turn generates). Opening also starts the mind's upkeep in the background (`Background`):
+`Mind.VerifyTail` verifies what was committed since the last verification (by a process that
+crashed, or another one), each record once.
 
 `Turn(request)` takes one turn (`TurnRequest`: the text, the client the person said it through,
 when it was said on the user's clock, the generation settings, an optional token callback and a
@@ -311,15 +317,20 @@ time of the turn (the rendered dialogue with it does not fit the context:
    Shown record with the change since the previous one, and the turn and reply join the shown
    dialogue; a turn that stopped before (cancellation, a limit) has no reply and no Shown record,
    and its user episode joins the dialogue at the next turn;
-7. everything is committed: two group commits per turn. With an embedding view, a catch-up of
-   the view starts in the background (`Background`, at `CpuPriority.Background`, while the turn
-   runs at `Interactive`: on the host's CPU pool a turn's kernels go first, block 05; a turn
-   that waits for the catch-up lends it its own priority for the wait),
-   embedding what the turns did not (the
+7. everything is committed: two group commits per turn. With an embedding view, a catch-up of the
+   view starts in the background (`Background`, at `CpuPriority.Background`, while the turn runs at
+   `Interactive`: on the host's CPU pool a turn's kernels go first, block 05; a turn that waits for
+   the catch-up lends it its own priority for the wait), embedding what the turns did not (the
    replies, messages said elsewhere) until the next turn starts: a turn stops it between two
    episodes and waits for it (at most one episode) before anything else, and closing the
    conversation does the same. A file error stops a catch-up (an event records it); the next turn
-   starts another.
+   starts another. After the catch-up (or alone, without a view), the mind's upkeep runs in the
+   background: the turn's records are verified (`Mind.VerifyTail`, each record once), then the
+   episode table's snapshot is written when one is due (`Mind.SnapshotDue`), so the records
+   replayed at opening stay bounded; a failed snapshot leaves the last one. A turn stops the upkeep
+   between two records or two chunks of a snapshot and waits for it (a record, or a chunk of 16384
+   rows); a snapshot holds the mind only while it copies the table, so a turn's `Say` waits at most
+   for that copy (O(rows) memory copied, once per snapshot).
 
 A turn's user episode is `Pending` from the moment it is said until its reply is recorded. On
 opening, the mind's last episode is `Pending` when it is a user episode said after the last reply
@@ -364,7 +375,7 @@ turns), the duration and three numbers whose meaning depends on the kind:
 |---|---|
 | `Opened` | records applied at opening, records skipped, 1 when a snapshot was used |
 | `Snapshot` | the snapshot's LSN, rows |
-| `Verified` | 1 when sound, the LSN of the first invalid record (0: none) |
+| `Verified` | 1 when sound, the LSN of the first invalid record (0: none), the records verified |
 | `CaughtUp` | the LSN a view covers, records it added |
 | `TurnBegan` | the user episode's LSN |
 | `Shown` | episodes shown, tokens the cache held before the turn |

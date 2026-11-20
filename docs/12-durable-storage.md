@@ -16,7 +16,7 @@ is a source of truth: anything else a store keeps is rebuilt from it.
 | `Commit()` | makes every appended record durable; returns the durable LSN |
 | `Scan(fromLsn, visitor)` | visits committed records in order, until the visitor returns false |
 | `Read(lsn)` | the kind and payload of one committed record |
-| `Verify()`, `Verify(check)` | reads and verifies every committed record, passing each to `check` when given (its false stops the pass); `Error(Corrupt ...)` names the file and offset of the first damage |
+| `Verify()`, `Verify(check)`, `Verify(fromLsn, check)` | reads and verifies every committed record (from `fromLsn` on when given), passing each to `check` when given (its false stops the pass); `Error(Corrupt ...)` names the file and offset of the first damage |
 | `LastLsn`, `DurableLsn`, `Recovery`, `Commits`, `Flushes` | state, what opening found and read (`IndexedSegments`, `WalkedBytes`), and commit statistics |
 
 Every member may be called from any thread. Readers see committed records only, and every read

@@ -654,9 +654,12 @@ type Journal private (directory: string, options: JournalOptions, segmentList: L
     /// the next begins): the check opening does not make on sealed segments. Each record is also
     /// passed to <paramref name="check"/>, whose false stops the verification (the caller keeps what
     /// it found). Returns where the first damage is.
-    member this.Verify(check: RecordVisitor) : Result<unit, JournalError> =
+    member this.Verify(check: RecordVisitor) : Result<unit, JournalError> = this.Verify(1UL, check)
+
+    /// Verify from <paramref name="fromLsn"/> on.
+    member this.Verify(fromLsn: uint64, check: RecordVisitor) : Result<unit, JournalError> =
         try
-            this.Scan(1UL, check)
+            this.Scan(fromLsn, check)
             Ok()
         with
         | :? InvalidDataException as ex when isDamage ex ->

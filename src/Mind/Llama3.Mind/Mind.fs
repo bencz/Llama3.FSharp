@@ -5,6 +5,7 @@ open System.Buffers
 open System.Collections
 open System.IO
 open System.IO.Hashing
+open System.Threading
 open NodaTime
 open Llama3.Storage
 
@@ -54,13 +55,26 @@ type EpisodeVisitor() =
 /// Decide append and apply under one lock, so the table's rows follow the journal; readers of the
 /// table need no lock. Commit makes everything appended durable at once (one group commit per turn).
 [<Sealed>]
-type Mind private (path: string, user: string, chat: string, claim: DirectoryClaim, journal: Journal, table: EpisodeTable, events: EventLog, format: uint32, snapshot0: uint64, replayed: uint64, skipped: uint64[]) =
+type Mind private (path: string, user: string, chat: string, claim: DirectoryClaim, journal: Journal, table: EpisodeTable, events: EventLog, format: uint32, snapshot0: uint64, verified0: uint64, replayed: uint64, skipped: uint64[]) =
     /// The views open over this mind, by directory: one instance each, closed with the mind.
     let views = Generic.Dictionary<string, struct (obj * (unit -> unit))>(StringComparer.Ordinal)
     let mutable closed = false
     let writeLock = obj ()
     /// The LSN the snapshot on disk was made at.
     let mutable snapshotLsn = snapshot0
+    /// Every record through this LSN was verified (VerifyTail), in this process or before the
+    /// snapshot that says so.
+    let mutable verifiedLsn = verified0
+    /// The records the table could not apply at opening (VerifyTail reports them).
+    let skippedSet = Generic.HashSet<uint64>(skipped)
+    /// Serializes VerifyTail callers.
+    let verifyLock = obj ()
+    /// Serializes the writing and renaming of snapshot files (closing waits for one in flight).
+    let snapshotLock = obj ()
+    /// The LSN verified through that the last snapshot written holds.
+    let mutable snapshotVerified = verified0
+    /// Set by closing under the snapshot lock: no snapshot is written after it.
+    let mutable snapshotsClosed = false
 
     /// The hash that ties a snapshot to the record it was made at: kind and payload.
     static let tie (kind: uint32) (payload: byte[]) =
@@ -220,37 +234,115 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
 
     /// Commits, then writes the episode table as of the last record to <c>snap/</c>, replacing the
     /// previous snapshot (a cache: written to a temporary file and renamed, a failure leaves the old
-    /// one or none). Appends wait meanwhile. Returns the LSN it was made at.
-    member this.Snapshot() : uint64 =
-        lock writeLock (fun () ->
-            journal.Commit() |> ignore
-            this.WriteSnapshot())
+    /// one or none). Appends wait only for the commit and a copy of the table (O(rows) memory
+    /// copied); the file is written without the mind's lock. Returns the LSN of the last snapshot
+    /// written. Raises OperationCanceledException, leaving the last snapshot, when
+    /// <paramref name="cancellation"/> stops the write.
+    member this.Snapshot(?cancellation: CancellationToken) : uint64 =
+        let captured = lock writeLock (fun () -> journal.Commit() |> ignore; this.CaptureSnapshot())
+        this.WriteCaptured(captured, defaultArg cancellation CancellationToken.None, false)
 
-    /// Writes the snapshot as of the durable LSN when it differs from the last one (writer lock held;
-    /// the table's rows are then exactly the records through that LSN, nothing being pending).
-    member private this.WriteSnapshot() : uint64 =
-            let applied = journal.DurableLsn
+    /// What a snapshot as of the durable LSN holds, when it differs from the last one (another
+    /// LSN, or more verified; writer lock held: the table's rows are then exactly the records
+    /// through that LSN, nothing pending).
+    member private _.CaptureSnapshot() : struct (EpisodeTableImage * uint64 * uint64 * uint64) voption =
+        let applied = journal.DurableLsn
+        if applied = Volatile.Read &snapshotLsn && min applied (Volatile.Read &verifiedLsn) <= Volatile.Read &snapshotVerified then ValueNone
+        else
+            let tieValue =
+                if applied = 0UL then 0UL
+                else
+                    let struct (kind, payload) = journal.Read applied
+                    tie kind payload
+            ValueSome(struct (table.Capture(), applied, tieValue, min applied (Volatile.Read &verifiedLsn)))
+
+    /// Writes a captured snapshot to <c>snap/</c> under the snapshot lock (a temporary file renamed
+    /// over the old one; a failure or a cancellation leaves the old one or none, of two writers the
+    /// later state stays); returns the LSN of the last snapshot written. Unless
+    /// <paramref name="wait"/>, a write already running makes this one return without writing (the
+    /// next due snapshot, or closing, writes it), so no caller waits for another's write.
+    member private this.WriteCaptured(captured: struct (EpisodeTableImage * uint64 * uint64 * uint64) voption, cancellation: CancellationToken, wait: bool) : uint64 =
+        match captured with
+        | ValueNone -> ()
+        | ValueSome(struct (image, applied, tieValue, verified)) ->
+            use _ = image
             let started = Diagnostics.Stopwatch.GetTimestamp()
-            if applied <> snapshotLsn then
-                let tieValue =
-                    if applied = 0UL then 0UL
-                    else
-                        let struct (kind, payload) = journal.Read applied
-                        tie kind payload
-                let file = snapshotPath path
-                Directory.CreateDirectory(Path.GetDirectoryName file) |> ignore
-                let temporary = file + "." + Guid.NewGuid().ToString "N" + ".tmp"
-                try
-                    do
-                        use stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1 <<< 16)
-                        table.WriteSnapshot(stream, applied, tieValue)
-                    File.Move(temporary, file, true)
-                    snapshotLsn <- applied
-                    this.Event(EventKind.Snapshot, 0UL, Diagnostics.Stopwatch.GetElapsedTime started, int64 applied, int64 table.Count, 0L)
-                with
-                | :? IOException
-                | :? UnauthorizedAccessException -> try File.Delete temporary with _ -> ()
-            snapshotLsn
+            let file = snapshotPath path
+            let entered = if wait then (Monitor.Enter snapshotLock; true) else Monitor.TryEnter snapshotLock
+            if entered then
+              try
+                if not snapshotsClosed && (applied > Volatile.Read &snapshotLsn || (applied = snapshotLsn && verified > snapshotVerified)) then
+                    Directory.CreateDirectory(Path.GetDirectoryName file) |> ignore
+                    let temporary = file + "." + Guid.NewGuid().ToString "N" + ".tmp"
+                    try
+                        do
+                            use stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1 <<< 16)
+                            image.Write(stream, applied, tieValue, verified, cancellation)
+                        File.Move(temporary, file, true)
+                        Volatile.Write(&snapshotLsn, applied)
+                        Volatile.Write(&snapshotVerified, verified)
+                        this.Event(EventKind.Snapshot, 0UL, Diagnostics.Stopwatch.GetElapsedTime started, int64 applied, int64 image.Rows, 0L)
+                    with
+                    | :? IOException
+                    | :? UnauthorizedAccessException -> try File.Delete temporary with _ -> ()
+                    | :? OperationCanceledException ->
+                        (try File.Delete temporary with _ -> ())
+                        reraise ()
+              finally Monitor.Exit snapshotLock
+        Volatile.Read &snapshotLsn
+
+    /// Every record through this LSN was verified (VerifyTail).
+    member _.VerifiedLsn = Volatile.Read &verifiedLsn
+
+    /// Verifies the committed records after VerifiedLsn, once each: they read back intact (the
+    /// journal's checksums and lengths) and are valid records of the mind's format that the table
+    /// applied (a record it could not apply at opening is reported). VerifiedLsn advances record by
+    /// record, so the work is O(records since the last call) and a cancelled call resumes where it
+    /// stopped. Records the first problem as a Verified event (none when there was nothing to
+    /// verify) and returns it. Background work: a conversation runs it after each turn and when it
+    /// opens. Raises OperationCanceledException when <paramref name="cancellation"/> stops it
+    /// between two records.
+    member this.VerifyTail(?cancellation: CancellationToken) : Result<unit, MindError> =
+        let cancellation = defaultArg cancellation CancellationToken.None
+        // Another call running advances VerifiedLsn for both: this one returns at once instead of
+        // waiting for it (a turn that stops its caller never waits for another caller's run).
+        if not (Monitor.TryEnter verifyLock) then Ok()
+        else
+        try
+            let started = Diagnostics.Stopwatch.GetTimestamp()
+            let from = Volatile.Read &verifiedLsn + 1UL
+            let until = journal.DurableLsn
+            if from > until then Ok()
+            else
+                let isEpisode = Mind.SpeakerIn table
+                let mutable failure = None
+                let mutable count = 0L
+                let check =
+                    { new RecordVisitor() with
+                        member _.Visit(lsn, kind, payload) =
+                            if lsn > until || cancellation.IsCancellationRequested then false
+                            else
+                                if failure.IsNone then
+                                    match Mind.RecordProblem(format, lsn, kind, payload, isEpisode) with
+                                    | ValueSome reason -> failure <- Some(InvalidRecord(lsn, reason))
+                                    | ValueNone ->
+                                        if skippedSet.Contains lsn then
+                                            failure <- Some(InvalidRecord(lsn, "the episode table could not apply it"))
+                                count <- count + 1L
+                                Volatile.Write(&verifiedLsn, lsn)
+                                true }
+                let result =
+                    match journal.Verify(from, check), failure with
+                    | Error(JournalError.Corrupt(file, offset, reason)), _ -> Error(Corrupt(file, offset, reason))
+                    | Error(JournalError.Unreadable(p, reason)), _ -> Error(Unavailable(p, reason))
+                    | Ok(), Some e -> Error e
+                    | Ok(), None -> Ok()
+                let firstProblem = match result with Error(InvalidRecord(lsn, _)) -> int64 lsn | _ -> 0L
+                if count > 0L || result.IsError then
+                    this.Event(EventKind.Verified, 0UL, Diagnostics.Stopwatch.GetElapsedTime started, (if result.IsOk then 1L else 0L), firstProblem, count)
+                cancellation.ThrowIfCancellationRequested()
+                result
+        finally Monitor.Exit verifyLock
 
     /// The committed episode <paramref name="lsn"/>. Raises ArgumentException when the record is of
     /// another known kind, InvalidDataException when it is damaged or of no kind of the format.
@@ -328,9 +420,12 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
 
     /// Reads and verifies every committed record, in one pass: the journal's checksums and lengths
     /// (Journal.Verify) and that each record is a valid record of the mind's format (decisions name
-    /// earlier episodes). Returns the first problem found. Its cost grows with the conversation: a
-    /// host runs it as background work.
-    member this.Verify() : Result<unit, MindError> =
+    /// earlier episodes, replacements close no loop). Returns the first problem found. Its cost
+    /// grows with the conversation: a maintenance tool (conversations run VerifyTail). Raises
+    /// OperationCanceledException, recording nothing, when <paramref name="cancellation"/> stops it
+    /// between two records.
+    member this.Verify(?cancellation: CancellationToken) : Result<unit, MindError> =
+        let cancellation = defaultArg cancellation CancellationToken.None
         let started = Diagnostics.Stopwatch.GetTimestamp()
         let mutable failure = None
         // Valid episodes are rows of the table; replacements are followed in a map of their own,
@@ -359,13 +454,14 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                 if loops target by then failure <- Some(InvalidRecord(lsn, $"replacing %d{target} by %d{by} closes a loop"))
                                 else parents.[target] <- by
                             | _ -> ()
-                    failure.IsNone }
+                    failure.IsNone && not cancellation.IsCancellationRequested }
         let result =
             match journal.Verify check, failure with
             | Error(JournalError.Corrupt(file, offset, reason)), _ -> Error(Corrupt(file, offset, reason))
             | Error(JournalError.Unreadable(p, reason)), _ -> Error(Unavailable(p, reason))
             | Ok(), Some e -> Error e
             | Ok(), None -> Ok()
+        cancellation.ThrowIfCancellationRequested()
         let firstProblem = match result with Error(InvalidRecord(lsn, _)) -> int64 lsn | _ -> 0L
         this.Event(EventKind.Verified, 0UL, Diagnostics.Stopwatch.GetElapsedTime started, (if result.IsOk then 1L else 0L), firstProblem, 0L)
         result
@@ -382,22 +478,22 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                 else
                     use stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 1 <<< 16)
                     match EpisodeTable.TryLoad(stream, halfLife) with
-                    | ValueSome(t, applied, tieValue) when applied <= journal.DurableLsn ->
+                    | ValueSome(struct (t, applied, tieValue, verified)) when applied <= journal.DurableLsn ->
                         let tied =
                             applied = 0UL
                             || (let struct (kind, payload) = journal.Read applied
                                 tie kind payload = tieValue)
                         // Rows imply records: a snapshot of rows names the last record it applied.
                         let rowsFit = if t.Count = 0 then true else applied > 0UL && (t.State(t.Count - 1)).Lsn <= applied
-                        if tied && rowsFit then ValueSome(struct (t, applied)) else ValueNone
+                        if tied && rowsFit then ValueSome(struct (t, applied, verified)) else ValueNone
                     | _ -> ValueNone
             with
             | :? IOException
             | :? UnauthorizedAccessException -> ValueNone
-        let struct (table, from) =
+        let struct (table, from, verified) =
             match loaded with
-            | ValueSome(struct (t, applied)) -> struct (t, applied)
-            | ValueNone -> struct (EpisodeTable halfLife, 0UL)
+            | ValueSome(struct (t, applied, verified)) -> struct (t, applied, verified)
+            | ValueNone -> struct (EpisodeTable halfLife, 0UL, 0UL)
         let skipped = Generic.List<uint64>()
         let mutable replayed = 0UL
         journal.Scan(from + 1UL, { new RecordVisitor() with
@@ -430,7 +526,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                                  if named decision.Target then table.Apply(decision, at) else skipped.Add lsn
                                              | Error _ -> skipped.Add lsn
                                          true })
-        struct (table, from, replayed, skipped.ToArray())
+        struct (table, from, verified, replayed, skipped.ToArray())
 
     /// Opens (creating when missing) the mind of chat <paramref name="chat"/> of user
     /// <paramref name="user"/> under <paramref name="root"/>, and claims it. A mind written by a newer
@@ -491,13 +587,13 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                 | Error e ->
                                     (journal :> IDisposable).Dispose()
                                     Error e
-                                | Ok(struct (table, snapshot, replayed, skipped)) ->
+                                | Ok(struct (table, snapshot, verified, replayed, skipped)) ->
                                     let events =
                                         try EventLog.Open(path, options.EventRing)
                                         with _ ->
                                             (journal :> IDisposable).Dispose()
                                             reraise ()
-                                    let mind = new Mind(path, user, chat, claim, journal, table, events, version, snapshot, replayed, skipped)
+                                    let mind = new Mind(path, user, chat, claim, journal, table, events, version, snapshot, verified, replayed, skipped)
                                     try mind.Event(EventKind.Opened, 0UL, Diagnostics.Stopwatch.GetElapsedTime openedAt, int64 replayed, int64 skipped.Length, (if snapshot > 0UL then 1L else 0L))
                                     with _ ->
                                         (mind :> IDisposable).Dispose()
@@ -535,12 +631,15 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                         // commits a turn.
                         lock writeLock (fun () ->
                             if journal.LastLsn = journal.DurableLsn then
-                                try this.WriteSnapshot() |> ignore
+                                try this.WriteCaptured(this.CaptureSnapshot(), CancellationToken.None, true) |> ignore
                                 with
                                 | :? IOException
                                 | :? InvalidDataException
                                 | :? ObjectDisposedException -> ())
                 finally
+                    // A background snapshot still writing finishes (renamed or not) before the
+                    // claim is released, and none starts after.
+                    lock snapshotLock (fun () -> snapshotsClosed <- true)
                     try
                         try (events :> IDisposable).Dispose()
                         finally (journal :> IDisposable).Dispose()

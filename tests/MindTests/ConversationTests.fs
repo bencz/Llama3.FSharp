@@ -327,15 +327,18 @@ let ``a turn records its events in order, and closing records the saved session`
     let turn =
         use model = f.Load 16
         use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+        c.Background.Wait()
         c.Turn(request 0 texts.[0])
     let events = mind.Events.Recent 64
-    let kinds = events |> Array.map _.Kind |> Array.filter (fun k -> k <> EventKind.Opened && k <> EventKind.Snapshot)
+    // Opening's own events and the background verification's come at their own times.
+    let background (k: EventKind) = k = EventKind.Opened || k = EventKind.Snapshot || k = EventKind.Verified
+    let kinds = events |> Array.map _.Kind |> Array.filter (background >> not)
     Assert.Equal<EventKind[]>(
         [| EventKind.TurnBegan; EventKind.Restored; EventKind.Shown; EventKind.FirstToken; EventKind.Stopped; EventKind.SessionSaved
            EventKind.Ended; EventKind.Committed; EventKind.SessionSaved |],
         kinds)
     for e in events do
-        if e.Kind <> EventKind.Opened && e.Kind <> EventKind.Snapshot && e.Kind <> EventKind.SessionSaved then
+        if not (background e.Kind) && e.Kind <> EventKind.SessionSaved then
             Assert.Equal(turn.Turn, e.Turn)
 
     let ended = events |> Array.find (fun e -> e.Kind = EventKind.Ended)
@@ -472,6 +475,12 @@ let ``a broken chain of Shown records is rebased by the next turn`` () =
         use mind = f.Mind "broken"
         use model = f.Load 16
         use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+        // The upkeep started at opening verifies what was committed since, finds the invalid
+        // record and records it.
+        c.Background.Wait()
+        let verified = mind.Events.Recent 1024 |> Array.findBack (fun e -> e.Kind = EventKind.Verified)
+        Assert.Equal(0L, verified.A)
+        Assert.True(verified.B > int64 outcomes.[1].Shown)
         // The chain cannot be trusted: nothing is assumed shown until the next turn shows it all.
         Assert.Empty c.Shown
         let third = c.Turn(request 2 texts.[2])
@@ -628,3 +637,28 @@ let ``a conversation opened over an uncommitted message makes it durable and owe
     | ValueSome e -> Assert.Equal(aside, e.Lsn)
     | ValueNone -> failwith "the uncommitted message is not pending"
     Assert.Equal<uint64[]>([| first.Turn; first.Reply |], Seq.toArray c.Shown)
+
+/// The background work a conversation owns: when it opens and after each turn, the records
+/// committed since the last verification are verified (each once), and after a turn the episode
+/// table's snapshot is written when one is due; closing stops the work without an error.
+[<Fact>]
+let ``a conversation verifies what is committed and writes the table's snapshot when it is due`` () =
+    use f = new Fixture(false)
+    use mind = f.Mind "background"
+    use model = f.Load 16
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    let first = c.Turn(request 0 texts.[0])
+    c.Background.Wait()
+    Assert.Equal(mind.DurableLsn, mind.VerifiedLsn)
+    // As many records as make a snapshot due.
+    for i in 1 .. 70000 do mind.Decide(Decision.Touch(first.Turn, 1.0f), t0 + Duration.FromSeconds(float i)) |> ignore
+    mind.Commit() |> ignore
+    Assert.True mind.SnapshotDue
+    let second = c.Turn(request 1 texts.[1])
+    c.Background.Wait()
+    Assert.Equal(mind.DurableLsn, mind.VerifiedLsn)
+    Assert.False mind.SnapshotDue
+    let snapshot = mind.Events.Recent 1024 |> Array.findBack (fun e -> e.Kind = EventKind.Snapshot)
+    Assert.True(uint64 snapshot.A >= second.Shown)
+    let verified = mind.Events.Recent 1024 |> Array.findBack (fun e -> e.Kind = EventKind.Verified)
+    Assert.True(verified.C >= 70000L)

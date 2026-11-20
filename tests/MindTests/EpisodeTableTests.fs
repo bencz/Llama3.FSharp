@@ -151,12 +151,13 @@ let ``snapshots round-trip, and damaged, foreign or forged ones are refused`` ()
     table.BreakShown()
     let bytes =
         use stream = new MemoryStream()
-        table.WriteSnapshot(stream, 123456UL, 0xABCDEFUL)
+        (use image = table.Capture() in image.Write(stream, 123456UL, 0xABCDEFUL, 120000UL))
         stream.ToArray()
     match EpisodeTable.TryLoad(new MemoryStream(bytes), halfLife) with
-    | ValueSome(loaded, applied, tie) ->
+    | ValueSome(struct (loaded, applied, tie, verified)) ->
         Assert.Equal(123456UL, applied)
         Assert.Equal(0xABCDEFUL, tie)
+        Assert.Equal(120000UL, verified)
         Assert.Equal(100000UL, loaded.LastShown)
         Assert.True(loaded.ShownBroken)
         Assert.Equal(table.Count, loaded.Count)
@@ -181,7 +182,7 @@ let ``snapshots round-trip, and damaged, foreign or forged ones are refused`` ()
         t.Add(2UL, t0, Speaker.User) |> ignore
         t.Apply(Decision.Supersede(1UL, 2UL), t0)
         use stream = new MemoryStream()
-        t.WriteSnapshot(stream, 2UL, 0UL)
+        (use image = t.Capture() in image.Write(stream, 2UL, 0UL, 0UL))
         let b = stream.ToArray()
         // The parent column starts after four columns of two rows; row 0's parent becomes 7.
         let parentAt = 64 + 4 * 16
@@ -198,10 +199,35 @@ let ``snapshots round-trip, and damaged, foreign or forged ones are refused`` ()
         Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, 0, 60)))
         b
     refused "a Shown record after the last record applied" late halfLife
+    // Forged: verified past the last record applied.
+    let ahead =
+        let b = Array.copy bytes
+        Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(Span(b, 16, 8), 123457UL)
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, 0, 60)))
+        b
+    refused "verified past the last record applied" ahead halfLife
 
 /// Shown records set the rows' Shown flags: added ones are flagged, removed ones cleared, a rebase
 /// clears every row first; the last record applied is kept, and a broken chain is broken until a
 /// rebase. The other flags of a row never change.
+/// A captured table is a copy: changes made after the capture are not in its snapshot.
+[<Fact>]
+let ``a capture is not changed by what the table does after it`` () =
+    let table = EpisodeTable halfLife
+    for i in 1 .. 5 do table.Add(uint64 i, t0, Speaker.User) |> ignore
+    use image = table.Capture()
+    table.Apply(Decision.Suppress 2UL, t0)
+    table.Add(6UL, t0, Speaker.User) |> ignore
+    let bytes =
+        use stream = new MemoryStream()
+        image.Write(stream, 5UL, 0UL, 5UL)
+        stream.ToArray()
+    match EpisodeTable.TryLoad(new MemoryStream(bytes), halfLife) with
+    | ValueSome(struct (loaded, _, _, _)) ->
+        Assert.Equal(5, loaded.Count)
+        Assert.False((loaded.State 1).Flags.HasFlag EpisodeFlags.Suppressed)
+    | ValueNone -> failwith "refused"
+
 [<Fact>]
 let ``Shown records set the Shown flags and a rebase starts them again`` () =
     let table = EpisodeTable halfLife
@@ -504,7 +530,7 @@ let ``forged loops, rows without records and huge k are handled`` () =
         t.Add(2UL, t0, Speaker.User) |> ignore
         t.Apply(Decision.Supersede(1UL, 2UL), t0)
         use stream = new MemoryStream()
-        t.WriteSnapshot(stream, 3UL, 0UL)
+        (use image = t.Capture() in image.Write(stream, 3UL, 0UL, 0UL))
         // Row 1's parent becomes 1 (the parent column starts after four columns of two rows), and
         // its flags gain Superseded.
         reseal (stream.ToArray()) (fun b ->
@@ -641,3 +667,94 @@ let ``recall queries select what direct calls select, and allocate the same`` ()
     Assert.Equal(
         measure (fun () -> table.Strongest(8, EpisodeFlags.Suppressed, start, Int64.MaxValue)),
         measure (fun () -> recall table { strongest 8; excluding EpisodeFlags.Suppressed; saidSince since }))
+
+/// VerifyTail verifies each committed record once, after the last one verified: a second call
+/// finds nothing (and records nothing), later records are verified by the next call, a cancelled
+/// call raises and records nothing (as does a cancelled snapshot), a forged record is reported once
+/// and passed, and the LSN verified through survives closing in the snapshot, also when nothing
+/// new was committed since the last one.
+[<Fact>]
+let ``the tail of the journal is verified once, incrementally`` () =
+    let root = tempRoot ()
+    try
+        let path =
+            let m = openMind root
+            try
+                for i in 0 .. 9 do say m i |> ignore
+                m.Commit() |> ignore
+                Assert.Equal(0UL, m.VerifiedLsn)
+                let eventsBefore = m.Events.Recent 1024 |> Array.filter (fun e -> e.Kind = EventKind.Verified) |> Array.length
+                use cancelled = new Threading.CancellationTokenSource()
+                cancelled.Cancel()
+                Assert.Throws<OperationCanceledException>(fun () -> m.VerifyTail cancelled.Token |> ignore) |> ignore
+                Assert.Throws<OperationCanceledException>(fun () -> m.Snapshot cancelled.Token |> ignore) |> ignore
+                Assert.Equal(0UL, m.VerifiedLsn)
+                Assert.Equal(eventsBefore, m.Events.Recent 1024 |> Array.filter (fun e -> e.Kind = EventKind.Verified) |> Array.length)
+                Assert.Equal(Ok(), m.VerifyTail())
+                Assert.Equal(m.DurableLsn, m.VerifiedLsn)
+                let verified = m.Events.Recent 1024 |> Array.filter (fun e -> e.Kind = EventKind.Verified)
+                Assert.Equal(eventsBefore + 1, verified.Length)
+                Assert.Equal(1L, verified.[verified.Length - 1].A)
+                Assert.True(verified.[verified.Length - 1].C >= 9L)
+                // Nothing new: nothing verified, nothing recorded.
+                Assert.Equal(Ok(), m.VerifyTail())
+                Assert.Equal(verified.Length, m.Events.Recent 1024 |> Array.filter (fun e -> e.Kind = EventKind.Verified) |> Array.length)
+                say m 10 |> ignore
+                m.Commit() |> ignore
+                Assert.Equal(Ok(), m.VerifyTail())
+                let last = m.Events.Recent 1024 |> Array.findBack (fun e -> e.Kind = EventKind.Verified)
+                Assert.Equal(1L, last.C)
+                m.Path
+            finally
+                close m
+        // A decision about no episode, forged with valid checksums: reported once, then passed.
+        match Llama3.Storage.Journal.Open(Path.Combine(path, Mind.JournalDirectory)) with
+        | Ok j ->
+            let payload = Array.zeroCreate<byte> DecisionCodec.Size
+            DecisionCodec.encode (Span payload) (Decision.Suppress 999UL) t0
+            j.Append(MindRecord.Suppress, ReadOnlySpan payload) |> ignore
+            j.Commit() |> ignore
+            (j :> IDisposable).Dispose()
+        | Error e -> failwith $"%A{e}"
+        let m = openMind root
+        try
+            // The snapshot written at closing says what was verified; only the forged record is new.
+            Assert.Equal(m.DurableLsn - 1UL, m.VerifiedLsn)
+            match m.VerifyTail() with
+            | Error(InvalidRecord(lsn, _)) -> Assert.Equal(m.DurableLsn, lsn)
+            | other -> failwith $"%A{other}"
+            Assert.Equal(m.DurableLsn, m.VerifiedLsn)
+            Assert.Equal(Ok(), m.VerifyTail())
+        finally
+            close m
+        // Reopened with nothing new: the snapshot written at closing holds the verification.
+        let m = openMind root
+        try
+            Assert.Equal(m.DurableLsn, m.VerifiedLsn)
+        finally
+            close m
+    finally
+        Directory.Delete(root, true)
+    // A mind closed before verifying, then reopened, verified and closed with nothing new: the
+    // snapshot is written again for the verification alone.
+    let root = tempRoot ()
+    try
+        do
+            let m = openMind root
+            for i in 0 .. 4 do say m i |> ignore
+            m.Commit() |> ignore
+            close m
+        do
+            let m = openMind root
+            Assert.Equal(0UL, m.VerifiedLsn)
+            Assert.Equal(0UL, m.Replayed)
+            Assert.Equal(Ok(), m.VerifyTail())
+            close m
+        let m = openMind root
+        try
+            Assert.Equal(m.DurableLsn, m.VerifiedLsn)
+            Assert.Equal(0UL, m.Replayed)
+        finally
+            close m
+    finally
+        Directory.Delete(root, true)
