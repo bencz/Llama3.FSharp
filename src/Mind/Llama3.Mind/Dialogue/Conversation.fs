@@ -53,9 +53,10 @@ type TurnOutcome =
 /// reasoning and markup, records what the turn showed (Shown) and commits. The conversation's cache
 /// is saved to <c>kv/&lt;model fingerprint&gt;.kvs</c> in the mind after every committed turn (only
 /// what the turn changed) and when it is closed, and restored before its first turn, so a
-/// conversation reopened in another process, also after a crash, continues token by token:
-/// the shown dialogue is rebuilt from the Shown records, renders the tokens the session holds, and
-/// only the new message is fed.
+/// conversation reopened in another process, also after a crash, continues where its cache
+/// stopped: the shown dialogue is rebuilt from the Shown records and the next turn feeds what its
+/// rendering does not share with the tokens the session holds (only the new message, unless the
+/// template's clock renders differently at the new turn).
 ///
 /// It is the cost ruler's baseline: it shows the whole dialogue (a context window), so a turn's
 /// cost grows with the conversation. No recall selects what is shown: every rendering is the
@@ -64,20 +65,23 @@ type TurnOutcome =
 ///
 /// The dialogue shown is every episode of the mind that is not suppressed, in journal order:
 /// episodes said by others between two turns join it, suppressed ones leave it. Each turn costs a
-/// rendering of the whole shown dialogue (the template's) and a pass over it for suppressions;
-/// what a Shown record stores is the change since the previous one.
+/// rendering of the whole shown dialogue (the template's; the check before recording the message
+/// and the send share it) and two passes over it for suppressions (before and after recording the
+/// message); what a Shown record stores is the change since the previous one.
 ///
 /// Not thread-safe: one turn at a time. The mind and the model stay owned by the caller.
 [<Sealed>]
 type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerprint, options: ConversationOptions, chat: ChatSession,
                            shownLsns: List<uint64>, shownRows: List<int>, shownMessages: List<ChatMessage>,
-                           added0: List<uint64>, rebase0: bool, clock0: DateTime voption, seen0: uint64, pending0: Episode voption) =
+                           added0: List<uint64>, rebase0: bool, seen0: uint64, pending0: Episode voption) =
     /// Episodes joined since the last Shown record (increasing) and those that left it.
     let added = added0
     let removed = List<uint64>()
     /// The next Shown record states the whole set (the chain read at opening was broken).
     let mutable rebase = rebase0
-    let mutable clock = clock0
+    /// The system prompt every rendering starts with, one object for the whole conversation (the
+    /// chat reuses a checked rendering only over the same message objects).
+    let systemMessages = options.SystemPrompt |> Option.map (fun s -> ChatMessage.Create(System, s)) |> Option.toList
     /// The highest LSN considered for showing; the shown lists hold every episode up to it that
     /// is shown.
     let mutable seen = seen0
@@ -194,12 +198,17 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
                                                  true })
             seen <- before - 1UL
 
-    /// Takes a turn: see the type. Raises what the chat raises (ContextOverflowException when the
-    /// dialogue does not fit the context); the user's episode is recorded and durable whatever
-    /// happens after it, and stays Pending until a reply is recorded.
+    /// Takes a turn: see the type. A message the conversation cannot show at the time of the turn
+    /// (the rendered dialogue with it does not fit the context: ContextOverflowException) or
+    /// settings out of range are refused before anything is recorded.
+    /// Otherwise the user's episode is recorded and durable whatever happens after it, and stays
+    /// Pending until a reply is recorded.
     member this.Turn(request: TurnRequest) : TurnOutcome =
         if closed then raise (ObjectDisposedException "Conversation")
         let began = Diagnostics.Stopwatch.GetTimestamp()
+        this.Refresh(mind.DurableLsn + 1UL)
+        chat.Load(Seq.append systemMessages shownMessages, request.Said.LocalDateTime.ToDateTimeUnspecified())
+        chat.Check(request.Text, request.Settings)
         let turn = mind.Say(EpisodeOrigin.Person request.Client, request.Text, request.Said)
         mind.Commit() |> ignore
         mind.Event(EventKind.TurnBegan, turn, Diagnostics.Stopwatch.GetElapsedTime began, int64 turn, 0L, 0L)
@@ -239,15 +248,10 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
             | :? UnauthorizedAccessException -> ()
         | None -> ()
         this.Refresh turn
-        let turnClock =
-            match clock with
-            | ValueSome c -> c
-            | ValueNone ->
-                let c = saidLocal.ToDateTimeUnspecified()
-                clock <- ValueSome c
-                c
-        let system = options.SystemPrompt |> Option.map (fun s -> ChatMessage.Create(System, s)) |> Option.toList
-        chat.Load(Seq.append system shownMessages, turnClock)
+        // The template's clock is the turn's own (the person's clock when the message was said):
+        // a header that shows only the date renders the same all day, so the cache keeps it.
+        let turnClock = saidLocal.ToDateTimeUnspecified()
+        chat.Load(Seq.append systemMessages shownMessages, turnClock)
         if not restoreTried then
             restoreTried <- true
             let started = Diagnostics.Stopwatch.GetTimestamp()
@@ -363,57 +367,63 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
 
     /// Opens the conversation of <paramref name="mind"/> with <paramref name="model"/>, whose
     /// content fingerprint is <paramref name="fingerprint"/>: the shown dialogue is rebuilt from the
-    /// mind's Shown records (one pass over the journal). Records the mind skips are left out.
+    /// mind's Shown records, as the episode table holds them (its Shown flags and the last record
+    /// applied): the journal is read only for that record and the episodes shown. Records the mind
+    /// skips are left out.
     static member Open(mind: Mind, model: Llama3Model, fingerprint: Fingerprint, ?options: ConversationOptions) =
         let options = defaultArg options ConversationOptions.Default
+        // What was appended becomes durable first (a turn's commit would make it so too), so the
+        // table's rows and flags are exactly the committed records the journal can read back.
+        let durable = mind.Commit()
         let table = mind.Table
-        let speaker = Mind.SpeakerIn table
-        let format = mind.Format
-        let episodes = Dictionary<uint64, Episode>()
-        let mutable lastEpisode = ValueNone
-        let shownSet = SortedSet<uint64>()
-        let mutable last = ValueNone
-        // A Shown record that is not valid breaks the chain of changes until the next rebase.
-        let mutable broken = false
-        mind.Records(1UL, { new RecordVisitor() with
-                              member _.Visit(lsn, kind, payload) =
-                                  if kind = MindRecord.Episode then
-                                      if MindRecord.isKnown format kind && (Mind.EpisodeProblem payload).IsNone then
-                                          let e = EpisodeCodec.decode lsn payload
-                                          episodes.[lsn] <- e
-                                          lastEpisode <- ValueSome e
-                                  elif kind = MindRecord.Shown then
-                                      match ShownCodec.decode payload with
-                                      | Ok shown when (Mind.RecordProblem(format, lsn, kind, payload, speaker)).IsNone ->
-                                          if shown.Rebase then
-                                              shownSet.Clear()
-                                              broken <- false
-                                          for e in shown.Removed do shownSet.Remove e |> ignore
-                                          for e in shown.Added do shownSet.Add e |> ignore
-                                          last <- ValueSome shown
-                                      | _ -> broken <- true
-                                  true })
+        // The table holds what the Shown records say (its Shown flags, the last record applied,
+        // whether the chain since the last rebase broke): nothing of the journal is read but the
+        // last record and the episodes shown.
+        // Anything appended after that commit (by another thread meanwhile) is left out.
+        let last =
+            let lsn = table.LastShown
+            if lsn = 0UL || lsn > durable then ValueNone
+            else
+                // A record that does not read back intact is a broken chain.
+                try
+                    let struct (_, payload) = mind.Record lsn
+                    match ShownCodec.decode (ReadOnlySpan payload) with
+                    | Ok shown -> ValueSome shown
+                    | Error _ -> ValueNone
+                with :? InvalidDataException -> ValueNone
+        let broken = table.ShownBroken || (table.LastShown <> 0UL && last.IsNone)
+        let committedRows =
+            let mutable n = table.Count
+            while n > 0 && (table.State(n - 1)).Lsn > durable do n <- n - 1
+            n
         let shownLsns = List<uint64>()
         let shownRows = List<int>()
         let shownMessages = List<ChatMessage>()
         let added = List<uint64>()
-        let struct (clock, seen) =
+        /// The episode of a row, when it reads intact (an LSN that names no readable episode is
+        /// left out).
+        let read (row: int) =
+            try ValueSome(mind.Episode((table.State row).Lsn)) with :? InvalidDataException -> ValueNone
+        let show (row: int) =
+            match read row with
+            | ValueSome e ->
+                shownLsns.Add e.Lsn
+                shownRows.Add row
+                shownMessages.Add(toMessage e)
+            | ValueNone -> ()
+        let seen =
             match last with
             | ValueSome shown when not broken ->
-                // What the last turn showed, then its message and reply: the cache's dialogue. An
-                // LSN that names no readable episode is left out (the mind skips it too).
-                for lsn in Seq.append shownSet [ shown.Turn; shown.Reply ] do
-                    match episodes.TryGetValue lsn with
-                    | true, e ->
-                        shownLsns.Add lsn
-                        shownRows.Add(table.RowOf lsn)
-                        shownMessages.Add(toMessage e)
-                    | _ -> ()
+                // What the last turn showed, then its message and reply: the cache's dialogue.
+                for row in 0 .. committedRows - 1 do
+                    if (table.State row).Flags.HasFlag EpisodeFlags.Shown then show row
+                for lsn in [ shown.Turn; shown.Reply ] do
+                    let row = table.RowOf lsn
+                    if row >= 0 && not ((table.State row).Flags.HasFlag EpisodeFlags.Shown) then show row
                 added.Add shown.Turn
                 added.Add shown.Reply
-                struct (ValueSome shown.Clock, shown.Turn)
-            | ValueSome shown -> struct (ValueSome shown.Clock, 0UL)
-            | ValueNone -> struct (ValueNone, 0UL)
+                shown.Turn
+            | _ -> 0UL
         match options.Embeddings with
         | Some view when not (obj.ReferenceEquals(view.Mind, mind)) -> invalidArg (nameof options) "The embedding view is another mind's"
         | Some view when obj.ReferenceEquals(box view.Embedder, box model) ->
@@ -424,11 +434,13 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
         let chat = model.CreateChat(enableThinking = options.EnableThinking)
         let lastReply = match last with ValueSome shown -> shown.Reply | ValueNone -> 0UL
         let pending =
-            match lastEpisode with
-            | ValueSome e when e.Speaker = Speaker.User && e.Lsn > lastReply && (Mind.SpeakerIn table e.Lsn).IsSome
-                               && not ((table.State(table.RowOf e.Lsn)).Flags.HasFlag EpisodeFlags.Suppressed) -> ValueSome e
-            | _ -> ValueNone
-        new Conversation(mind, model, fingerprint, options, chat, shownLsns, shownRows, shownMessages, added, broken, clock, seen, pending)
+            let n = committedRows
+            if n = 0 then ValueNone
+            else
+                let s = table.State(n - 1)
+                if s.Flags.HasFlag EpisodeFlags.Assistant || s.Flags.HasFlag EpisodeFlags.Suppressed || s.Lsn <= lastReply then ValueNone
+                else read (n - 1)
+        new Conversation(mind, model, fingerprint, options, chat, shownLsns, shownRows, shownMessages, added, broken, seen, pending)
 
     interface IDisposable with
         /// Saves the session (a failure is recorded as an event), then closes the chat.

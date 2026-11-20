@@ -156,7 +156,9 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                 match Mind.ShownProblem(shown, Mind.SpeakerIn table) with
                 | ValueSome reason -> raise (ArgumentException(reason, nameof shown))
                 | ValueNone -> ()
-                journal.Append(MindRecord.Shown, ReadOnlySpan(buffer, 0, size)))
+                let lsn = journal.Append(MindRecord.Shown, ReadOnlySpan(buffer, 0, size))
+                table.ApplyShown(lsn, shown)
+                lsn)
         finally
             ArrayPool<byte>.Shared.Return buffer
 
@@ -408,10 +410,14 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                                  let struct (said, speaker) = EpisodeCodec.decodeHeader payload
                                                  table.Add(lsn, said, speaker) |> ignore
                                          elif kind = MindRecord.Shown then
-                                             // What turns showed changes no episode's state; one
-                                             // that names no episodes is left out of reads too.
-                                             if (Mind.RecordProblem(version, lsn, kind, payload, Mind.SpeakerIn table)).IsSome then
+                                             // What turns showed sets the rows' Shown flags; a
+                                             // record the table cannot apply breaks the chain.
+                                             match ShownCodec.decode payload with
+                                             | Ok shown when shown.Reply < lsn && (Mind.ShownProblem(shown, Mind.SpeakerIn table)).IsNone ->
+                                                 table.ApplyShown(lsn, shown)
+                                             | _ ->
                                                  skipped.Add lsn
+                                                 table.BreakShown()
                                          else
                                              // Decisions name earlier episodes: rows already added.
                                              let named (e: uint64) = e < lsn && table.RowOf e >= 0

@@ -19,6 +19,9 @@ type EpisodeFlags =
     | Suppressed = 2UL
     /// Replaced by another episode (its Parent).
     | Superseded = 4UL
+    /// In what the last Shown record says the conversation shows before its turn (the episodes the
+    /// records since the last rebase added and did not remove).
+    | Shown = 8UL
 
 /// One episode's state as the table holds it.
 [<Struct>]
@@ -145,6 +148,11 @@ type internal TopK(k: int) =
 type EpisodeTable(halfLife: Duration) =
     let mutable chunks: EpisodeChunk[] = Array.Empty<EpisodeChunk>()
     let mutable count = 0
+    /// The LSN of the last Shown record applied (0: none).
+    let mutable lastShown = 0UL
+    /// A Shown record since the last rebase could not be applied: the Shown flags are not a
+    /// chain the conversation can trust.
+    let mutable shownBroken = false
 
     let chunkOf (row: int) = (Volatile.Read &chunks).[row >>> EpisodeChunk.Bits]
 
@@ -226,6 +234,42 @@ type EpisodeTable(halfLife: Duration) =
             Volatile.Write(&chunk.Parent.[i], by)
             Volatile.Write(&chunk.Flags.[i], chunk.Flags.[i] ||| uint64 EpisodeFlags.Superseded)
 
+    /// The LSN of the last Shown record applied (0: none).
+    member _.LastShown = Volatile.Read &lastShown
+
+    /// Whether a Shown record since the last rebase could not be applied, so the Shown flags are
+    /// not a chain to trust (the next record must be a rebase).
+    member _.ShownBroken = Volatile.Read &shownBroken
+
+    /// Applies Shown record <paramref name="lsn"/>, whose LSNs are rows of the table (writer only):
+    /// a rebase clears every row's Shown flag first (O(rows); a rebase is rare), then the added
+    /// episodes are flagged and the removed ones cleared (O(changes log rows)).
+    member this.ApplyShown(lsn: uint64, shown: Shown) =
+        // Every LSN is checked before anything changes: a refusal leaves the table as it was.
+        for e in Seq.append shown.Added shown.Removed do
+            if this.RowOf e < 0 then raise (InvalidDataException $"Shown record %d{lsn} names LSN %d{e}, which is no episode")
+        let set (e: uint64) (on: bool) =
+            let row = this.RowOf e
+            let chunk = chunkOf row
+            let i = row &&& (EpisodeChunk.Rows - 1)
+            let bit = uint64 EpisodeFlags.Shown
+            Volatile.Write(&chunk.Flags.[i], (if on then chunk.Flags.[i] ||| bit else chunk.Flags.[i] &&& ~~~bit))
+        if shown.Rebase then
+            let n = count
+            let bit = ~~~(uint64 EpisodeFlags.Shown)
+            for row in 0 .. n - 1 do
+                let chunk = chunkOf row
+                let i = row &&& (EpisodeChunk.Rows - 1)
+                if chunk.Flags.[i] &&& ~~~bit <> 0UL then Volatile.Write(&chunk.Flags.[i], chunk.Flags.[i] &&& bit)
+            Volatile.Write(&shownBroken, false)
+        for e in shown.Added do set e true
+        for e in shown.Removed do set e false
+        Volatile.Write(&lastShown, lsn)
+
+    /// Records that a Shown record could not be applied (writer only): until a rebase, the Shown
+    /// flags are not to be trusted. LastShown stays the last record applied.
+    member _.BreakShown() = Volatile.Write(&shownBroken, true)
+
     /// Whether superseding <paramref name="target"/> by <paramref name="by"/> would close a loop
     /// (by is target, or target already replaces by, directly or through others). O(chain length).
     member this.WouldLoop(target: uint64, by: uint64) =
@@ -299,10 +343,11 @@ type EpisodeTable(halfLife: Duration) =
                     i <- i + 1
         best.Drain()
 
-    /// Writes the table as a snapshot: a 64-byte header (magic "LLEPTAB1", version 1, row count at
-    /// 16, the LSN of the last record applied at 24, <paramref name="tie"/> at 32 (a hash of that
-    /// record, so a snapshot is only used over the journal it was made from), the half-life in
-    /// seconds as a double at 40, CRC-32 of the data at 48, CRC-32 of bytes 0..59 at 60), then each
+    /// Writes the table as a snapshot: a 64-byte header (magic "LLEPTAB1", version 2, whether the
+    /// Shown chain is broken at 12 (1 or 0), row count at 16, the LSN of the last record applied at
+    /// 24, <paramref name="tie"/> at 32 (a hash of that record, so a snapshot is only used over the
+    /// journal it was made from), the half-life in seconds as a double at 40, CRC-32 of the data at
+    /// 48, the LSN of the last Shown record applied at 52, CRC-32 of bytes 0..59 at 60), then each
     /// column whole (LSN, said, flags, pheromone, parent), little-endian 8-byte values. Writer only.
     member _.WriteSnapshot(stream: Stream, applied: uint64, tie: uint64) =
         let n = count
@@ -316,26 +361,31 @@ type EpisodeTable(halfLife: Duration) =
                 crc.Append(Span<byte>.op_Implicit bytes)
                 stream.Write(Span<byte>.op_Implicit bytes)
         BinaryPrimitives.WriteUInt64LittleEndian(Span header, EpisodeTable.SnapshotMagic)
-        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 8, 4), 1u)
+        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 8, 4), 2u)
+        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 12, 4), (if shownBroken then 1u else 0u))
         BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 16, 8), uint64 n)
         BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 24, 8), applied)
         BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 32, 8), tie)
         BinaryPrimitives.WriteDoubleLittleEndian(Span(header, 40, 8), halfLife.TotalSeconds)
         BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 48, 4), crc.GetCurrentHashAsUInt32())
+        BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 52, 8), lastShown)
         BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 60, 4), Crc32.HashToUInt32(ReadOnlySpan(header, 0, 60)))
         stream.Position <- 0L
         stream.Write(header, 0, header.Length)
 
     /// The table a snapshot holds, with the LSN of the last record applied and the tie, when the
     /// snapshot is intact (both checksums), of this half-life and well-formed (LSNs strictly
-    /// increasing, flags known, parents among the episodes); else nothing. Reads it once.
+    /// increasing, flags known, parents among the episodes, the last Shown record not after the last
+    /// record applied); else nothing. Reads it once.
     static member TryLoad(stream: Stream, halfLife: Duration) : (EpisodeTable * uint64 * uint64) voption =
         let header = Array.zeroCreate<byte> EpisodeTable.SnapshotHeaderSize
         if stream.ReadAtLeast(Span header, header.Length, false) < header.Length then ValueNone
         elif BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan header) <> EpisodeTable.SnapshotMagic
-             || BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 8, 4)) <> 1u
+             || BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 8, 4)) <> 2u
+             || BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 12, 4)) > 1u
              || BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 60, 4)) <> Crc32.HashToUInt32(ReadOnlySpan(header, 0, 60))
              || BinaryPrimitives.ReadDoubleLittleEndian(ReadOnlySpan(header, 40, 8)) <> halfLife.TotalSeconds then ValueNone
+        elif BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 52, 8)) > BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 24, 8)) then ValueNone
         else
             let rows = BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 16, 8))
             if rows > uint64 Int32.MaxValue || stream.Length <> int64 EpisodeTable.SnapshotHeaderSize + 40L * int64 rows then ValueNone
@@ -354,7 +404,7 @@ type EpisodeTable(halfLife: Duration) =
                         crc.Append(Span<byte>.op_Implicit bytes)
                 if not complete || crc.GetCurrentHashAsUInt32() <> BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 48, 4)) then ValueNone
                 else
-                    table.Adopt(loaded, n)
+                    table.Adopt(loaded, n, BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 52, 8)), BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 12, 4)) = 1u)
                     if table.WellFormed() then
                         ValueSome(table,
                                   BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, 24, 8)),
@@ -362,16 +412,18 @@ type EpisodeTable(halfLife: Duration) =
                     else ValueNone
 
     /// Takes over loaded chunks (a fresh table only).
-    member private _.Adopt(loaded: EpisodeChunk[], n: int) =
+    member private _.Adopt(loaded: EpisodeChunk[], n: int, shownAt: uint64, broken: bool) =
         Volatile.Write(&chunks, loaded)
         Volatile.Write(&count, n)
+        lastShown <- shownAt
+        shownBroken <- broken
 
     /// Whether the rows are a valid table: LSNs strictly increasing, only known flags, a pheromone
     /// that is finite or never set, parents that are episodes of the table and no loop of
     /// replacements (each chain walked once: O(n log n)).
     member private this.WellFormed() =
         let n = count
-        let known = uint64 (EpisodeFlags.Assistant ||| EpisodeFlags.Suppressed ||| EpisodeFlags.Superseded)
+        let known = uint64 (EpisodeFlags.Assistant ||| EpisodeFlags.Suppressed ||| EpisodeFlags.Superseded ||| EpisodeFlags.Shown)
         let mutable ok = true
         let mutable previous = 0UL
         let mutable row = 0

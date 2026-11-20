@@ -118,8 +118,9 @@ with its reasoning) and the tokens whose KV is in the cache (`History`).
   the first changed token; a template that renders them unchanged costs only the new turn.
 - **Shared model:** every session and single-prompt generation marks the cache as its own; a
   session whose cache was overwritten by someone else feeds its whole conversation again.
-- **One clock per conversation:** the template's `strftime_now` reads the time the conversation
-  started (or was reset), so a header that shows the date does not change between turns.
+- **The session's clock:** the template's `strftime_now` reads the time the session started (or
+  was reset), or the clock `Load` gives, so a header that shows the date does not change between
+  turns unless the caller moves the clock.
 - **Replies keep their markup:** an assistant turn is stored with its reasoning and with the
   ranges the model wrote as control or user-defined tokens, which render as those tokens again.
 - **Transactional turns:** the conversation changes only when the whole prompt reached the model.
@@ -129,6 +130,11 @@ with its reasoning) and the tokens whose KV is in the cache (`History`).
   was written (keeping the old tail when nothing was written), so the next turn reuses whatever the
   cache holds. If the run throws, `History` claims nothing past the tokens it had fed. The message
   can simply be sent again.
+- **Checking a turn:** `Check(message, settings)` raises what `Send` would raise before feeding
+  anything for that message (a rendering that does not fit the context, settings out of range)
+  and changes nothing in the conversation or the cache; it keeps its rendering, which the next
+  `Send` reuses when the messages (the same ones, by reference), the message and the clock are the
+  ones it checked, and renders again otherwise.
 - **Loading a conversation:** `Load(messages, started)` replaces the messages (system prompt
   included) and the clock, keeping the cache: the next turn feeds only what differs. `Started` is
   the clock.

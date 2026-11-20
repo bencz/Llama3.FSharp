@@ -6,9 +6,9 @@ open System.Buffers.Binary
 /// What a turn showed the model: the episodes rendered before the turn's user episode, as a change
 /// to what the previous turn showed (the Shown record before it in the journal; nothing before the
 /// first) or, for a rebase, whole, and the clock the chat template read. A rebase restarts the
-/// chain: records before it (an invalid one included) do not count. The model's cache after the turn holds exactly
-/// the rendering of the shown episodes, the user episode and the reply, so a conversation reopened
-/// from this record renders the same tokens and continues where its cache stopped.
+/// chain: records before it (an invalid one included) do not count. The model's cache after the
+/// turn holds exactly the rendering of the shown episodes, the user episode and the reply, so a
+/// conversation reopened from this record knows the dialogue its cache holds.
 type Shown =
     { /// The turn's user episode.
       Turn: uint64

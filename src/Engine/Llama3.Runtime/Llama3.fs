@@ -166,8 +166,7 @@ type Llama3Model internal
 /// holds exactly what the template produces (a template that rewrites earlier turns, such as one
 /// that drops old reasoning, costs a re-feed from the first changed token, never a wrong cache).
 /// If another generation used the model in between, the whole conversation is fed again. The
-/// template's clock (strftime_now) reads the time the conversation started, so a header that shows
-/// the date stays the same for the whole conversation.
+/// template's clock (strftime_now) reads the time the session started, or the clock Load gives.
 and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol, systemPrompt: string option, enableThinking: bool) =
     let owner = model.NewOwner()
     /// Tokens whose KV is in the cache, in position order.
@@ -177,6 +176,24 @@ and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol
     /// The session file this conversation restored from or saved to, kept open so each save
     /// appends only what changed.
     let mutable session: KvSessionLog voption = ValueNone
+    /// The last rendering Check made: the messages it rendered (by reference), the new message, the
+    /// clock and the tokens. Send reuses it when nothing changed since.
+    let mutable rendered: struct (ChatMessage[] * string * DateTime * int[]) voption = ValueNone
+
+    /// The tokens of the conversation with <paramref name="message"/> as the next user turn.
+    let render (message: string) =
+        match rendered with
+        | ValueSome(struct (held, m, clock, tokens))
+            when m = message && clock = started && held.Length = messages.Count
+                 && (let mutable same = true
+                     for i in 0 .. held.Length - 1 do
+                         if not (obj.ReferenceEquals(held.[i], messages.[i])) then same <- false
+                     same) -> tokens
+        | _ ->
+            protocol.Encode(
+                Seq.append messages [ ChatMessage.Create(User, message) ],
+                { RenderOptions.Default with EnableThinking = Some enableThinking; Now = started }
+            )
 
     /// The log of <paramref name="path"/> for <paramref name="fingerprint"/>: the one held when it
     /// is that file of that model, else a new one (the previous one closed); a segment size given
@@ -250,17 +267,26 @@ and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol
             Ok restored
         | Error e -> Error e
 
+    /// Raises what Send would raise before feeding anything for <paramref name="message"/> under
+    /// <paramref name="settings"/> (ContextOverflowException when the rendered conversation with it
+    /// does not fit the context, ArgumentOutOfRangeException for settings out of range), and
+    /// changes nothing.
+    /// The rendering is kept: a Send of the same message over the same messages and clock reuses it.
+    member _.Check(message: string, ?settings: GenerationSettings) =
+        let settings = defaultArg settings GenerationSettings.Default
+        let tokens = render message
+        rendered <- ValueSome(struct (messages.ToArray(), message, started, tokens))
+        // What fits depends only on the whole rendering's length (the cached part counts too).
+        Decoding.validate model.Engine 0 tokens.Length settings
+
     /// Feeds the new turn and generates the reply. The turn is transactional: if it stops before
     /// the whole prompt reached the model (cancellation, token limit) or throws, the conversation
     /// is left as before the call, so the message can simply be sent again.
     member _.Send(message: string, ?settings: GenerationSettings, ?onToken: GeneratedToken -> unit, ?cancellation: CancellationToken) =
         let settings = defaultArg settings GenerationSettings.Default
         let user = ChatMessage.Create(User, message)
-        let tokens =
-            protocol.Encode(
-                Seq.append messages [ user ],
-                { RenderOptions.Default with EnableThinking = Some enableThinking; Now = started }
-            )
+        let tokens = render message
+        rendered <- ValueNone
         if model.CacheOwner <> owner then history.Clear()
         // Keep the longest prefix the cache already holds; at least one token is fed so the last
         // one yields logits.

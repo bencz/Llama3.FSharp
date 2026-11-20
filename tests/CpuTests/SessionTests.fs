@@ -134,6 +134,43 @@ let ``a prompt longer than the context raises ContextOverflowException without s
         Assert.Equal(0, chat.Position)
         Assert.NotEqual(Cancelled, (chat.Send("short", greedy 2)).StopReason))
 
+/// Check raises what Send would (a rendering past the context, settings out of range) and changes
+/// nothing; a Send after it reuses its rendering only when the messages, the message and the clock
+/// are the ones it checked: another loaded conversation, message or clock is rendered again, so
+/// each Send gives what a session that never checked gives.
+[<Fact>]
+let ``a check changes nothing and its rendering is reused only when nothing changed`` () =
+    withModel id (fun model ->
+        let clock = DateTime(2026, 3, 4, 5, 6, 7)
+        let a = [ ChatMessage.Create(User, "primeira"); ChatMessage.Create(Assistant, "resposta") ]
+        // As many messages as a: only their contents tell them apart.
+        let b = [ ChatMessage.Create(User, "outra conversa"); ChatMessage.Create(Assistant, "outra resposta") ]
+        use chat = model.CreateChat()
+        Assert.Throws<ContextOverflowException>(fun () -> chat.Check(String.replicate 200 "word ", greedy 4)) |> ignore
+        Assert.Throws<ArgumentOutOfRangeException>(fun () -> chat.Check("x", greedy 0)) |> ignore
+        Assert.Equal(0, chat.Position)
+        let unchecked (messages: ChatMessage list) (text: string) =
+            use fresh = model.CreateChat()
+            fresh.Load(messages, clock)
+            let r = fresh.Send(text, greedy 4)
+            r.Text, r.PromptTokens
+        let send (messages: ChatMessage list) (text: string) =
+            let r = chat.Send(text, greedy 4)
+            Assert.Equal(unchecked messages text, (r.Text, r.PromptTokens))
+        // Checked, then sent over the same conversation.
+        chat.Load(a, clock)
+        chat.Check("ola", greedy 4)
+        send a "ola"
+        // Checked over one conversation, sent over another loaded since.
+        chat.Load(a, clock)
+        chat.Check("ola", greedy 4)
+        chat.Load(b, clock)
+        send b "ola"
+        // Checked with one message, sent with another.
+        chat.Load(a, clock)
+        chat.Check("ola", greedy 4)
+        send a "tchau")
+
 [<Fact>]
 let ``streamed pieces reassemble the result and limits are validated`` () =
     withModel id (fun model ->

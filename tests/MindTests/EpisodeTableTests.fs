@@ -145,6 +145,10 @@ let ``snapshots round-trip, and damaged, foreign or forged ones are refused`` ()
         let lsn = (table.State row).Lsn
         if rng.Next 2 = 0 then table.Apply(Decision.Touch(lsn, 1.5f), t0)
         if row > 0 && rng.Next 9 = 0 then table.Apply(Decision.Supersede((table.State(row - 1)).Lsn, lsn), t0)
+    // What turns showed: some rows flagged, a broken chain after the last record applied.
+    let shownRows = [| for row in 0 .. table.Count - 1 do if rng.Next 3 = 0 then yield (table.State row).Lsn |]
+    table.ApplyShown(100000UL, { Turn = 1UL; Reply = 2UL; Clock = DateTime(2026, 1, 1); Rebase = true; Added = shownRows; Removed = [||] })
+    table.BreakShown()
     let bytes =
         use stream = new MemoryStream()
         table.WriteSnapshot(stream, 123456UL, 0xABCDEFUL)
@@ -153,6 +157,8 @@ let ``snapshots round-trip, and damaged, foreign or forged ones are refused`` ()
     | ValueSome(loaded, applied, tie) ->
         Assert.Equal(123456UL, applied)
         Assert.Equal(0xABCDEFUL, tie)
+        Assert.Equal(100000UL, loaded.LastShown)
+        Assert.True(loaded.ShownBroken)
         Assert.Equal(table.Count, loaded.Count)
         for row in 0 .. table.Count - 1 do Assert.Equal(table.State row, loaded.State row)
     | ValueNone -> failwith "a good snapshot was refused"
@@ -164,7 +170,7 @@ let ``snapshots round-trip, and damaged, foreign or forged ones are refused`` ()
     refused "cut" bytes.[.. bytes.Length - 9] halfLife
     refused "empty" [||] halfLife
     refused "grown" (Array.append bytes [| 0uy |]) halfLife
-    for at in [ 0; 9; 17; 25; 33; 41; 49; 61; 64; 70000; bytes.Length / 2; bytes.Length - 1 ] do
+    for at in [ 0; 9; 12; 17; 25; 33; 41; 49; 53; 61; 64; 70000; bytes.Length / 2; bytes.Length - 1 ] do
         let b = Array.copy bytes
         b.[at] <- b.[at] ^^^ 0x10uy
         refused $"byte %d{at}" b halfLife
@@ -185,6 +191,54 @@ let ``snapshots round-trip, and damaged, foreign or forged ones are refused`` ()
         Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, 0, 60)))
         b
     refused "forged parent" forged halfLife
+    // Forged: a last Shown record after the last record applied, with both checksums made right.
+    let late =
+        let b = Array.copy bytes
+        Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(Span(b, 52, 8), 123457UL)
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, 0, 60)))
+        b
+    refused "a Shown record after the last record applied" late halfLife
+
+/// Shown records set the rows' Shown flags: added ones are flagged, removed ones cleared, a rebase
+/// clears every row first; the last record applied is kept, and a broken chain is broken until a
+/// rebase. The other flags of a row never change.
+[<Fact>]
+let ``Shown records set the Shown flags and a rebase starts them again`` () =
+    let table = EpisodeTable halfLife
+    for i in 1 .. 10 do table.Add(uint64 i, t0, (if i % 2 = 0 then Speaker.Assistant else Speaker.User)) |> ignore
+    table.Apply(Decision.Suppress 3UL, t0)
+    let shown () = [| for row in 0 .. table.Count - 1 do if (table.State row).Flags.HasFlag EpisodeFlags.Shown then yield (table.State row).Lsn |]
+    let record (rebase: bool) (added: uint64[]) (removed: uint64[]) =
+        { Turn = 9UL; Reply = 10UL; Clock = DateTime(2026, 1, 1); Rebase = rebase; Added = added; Removed = removed }
+    Assert.Equal(0UL, table.LastShown)
+    table.ApplyShown(11UL, record false [| 1UL; 2UL; 3UL; 4UL |] [||])
+    Assert.Equal<uint64[]>([| 1UL; 2UL; 3UL; 4UL |], shown ())
+    table.ApplyShown(12UL, record false [| 5UL; 6UL |] [| 2UL; 3UL |])
+    Assert.Equal<uint64[]>([| 1UL; 4UL; 5UL; 6UL |], shown ())
+    Assert.Equal(12UL, table.LastShown)
+    Assert.True((table.State 2).Flags.HasFlag EpisodeFlags.Suppressed)
+    Assert.True((table.State 3).Flags.HasFlag EpisodeFlags.Assistant)
+    table.BreakShown()
+    Assert.True(table.ShownBroken)
+    Assert.Equal(12UL, table.LastShown)
+    // A record that is not a rebase keeps the chain broken; a rebase starts again.
+    table.ApplyShown(13UL, record false [| 7UL |] [||])
+    Assert.True(table.ShownBroken)
+    table.ApplyShown(14UL, record true [| 2UL; 8UL |] [||])
+    Assert.False(table.ShownBroken)
+    Assert.Equal<uint64[]>([| 2UL; 8UL |], shown ())
+    Assert.Equal(14UL, table.LastShown)
+    Assert.True((table.State 2).Flags.HasFlag EpisodeFlags.Suppressed)
+    Assert.True((table.State 7).Flags.HasFlag EpisodeFlags.Assistant)
+    // A record naming no episode is refused before anything changes, a rebase's clearing included.
+    let before = [| for row in 0 .. table.Count - 1 -> table.State row |]
+    Assert.ThrowsAny<IO.InvalidDataException>(fun () -> table.ApplyShown(15UL, record true [| 1UL; 3UL; 99UL |] [||])) |> ignore
+    Assert.ThrowsAny<IO.InvalidDataException>(fun () -> table.ApplyShown(15UL, record false [| 4UL |] [| 98UL |])) |> ignore
+    Assert.Equal<EpisodeState[]>(before, [| for row in 0 .. table.Count - 1 -> table.State row |])
+    Assert.Equal(14UL, table.LastShown)
+    table.BreakShown()
+    Assert.ThrowsAny<IO.InvalidDataException>(fun () -> table.ApplyShown(16UL, record true [| 99UL |] [||])) |> ignore
+    Assert.True(table.ShownBroken)
 
 let private tempRoot () = Directory.CreateTempSubdirectory("llama3-episodes-").FullName
 
@@ -339,6 +393,59 @@ let ``older minds are refused, and closing never commits`` () =
         Assert.Equal(1, m.Table.Count)
         Assert.Equal(Ok(), m.Verify())
         close m
+    finally
+        Directory.Delete(root, true)
+
+/// A snapshot made at any point of a chain of Shown records (rebases, additions, removals) and the
+/// records after it replayed give the state the whole journal gives: the
+/// Shown flags, the last Shown record and whether the chain is broken.
+[<Fact>]
+let ``Shown state replayed over a snapshot from any point equals the whole journal's`` () =
+    let root = tempRoot ()
+    try
+        let snapshots = Collections.Generic.List<byte[]>()
+        let final, path =
+            let m = openMind root
+            for i in 0 .. 11 do say m i |> ignore
+            m.Commit() |> ignore
+            let snap () =
+                m.Snapshot() |> ignore
+                snapshots.Add(File.ReadAllBytes(Path.Combine(m.Path, Mind.SnapshotDirectory, "episodes.snap")))
+            let record (turn: uint64) (rebase: bool) (added: uint64[]) (removed: uint64[]) =
+                m.RecordShown { Turn = turn; Reply = turn + 1UL; Clock = DateTime(2026, 1, 1); Rebase = rebase; Added = added; Removed = removed } |> ignore
+                m.Commit() |> ignore
+                snap ()
+            snap ()
+            record 3UL true [| 1UL; 2UL |] [||]
+            record 5UL false [| 3UL; 4UL |] [| 1UL |]
+            say m 12 |> ignore
+            say m 13 |> ignore
+            m.Commit() |> ignore
+            record 7UL false [| 5UL; 6UL |] [| 2UL; 4UL |]
+            record 9UL true [| 1UL; 8UL |] [||]
+            record 11UL false [| 9UL; 10UL |] [| 8UL |]
+            let state = [| for row in 0 .. m.Table.Count - 1 -> m.Table.State row |], m.Table.LastShown, m.Table.ShownBroken
+            let p = m.Path
+            close m
+            state, p
+        let snapPath = Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap")
+        for i, snapshot in Array.indexed (snapshots.ToArray()) do
+            File.WriteAllBytes(snapPath, snapshot)
+            let m = openMind root
+            try
+                if i < snapshots.Count - 1 then Assert.True(m.Replayed > 0UL, $"snapshot %d{i}")
+                let state = [| for row in 0 .. m.Table.Count - 1 -> m.Table.State row |], m.Table.LastShown, m.Table.ShownBroken
+                Assert.Equal(final, state)
+            finally
+                close m
+        // Without a snapshot: the whole journal replayed gives the same.
+        File.Delete snapPath
+        let m = openMind root
+        try
+            let state = [| for row in 0 .. m.Table.Count - 1 -> m.Table.State row |], m.Table.LastShown, m.Table.ShownBroken
+            Assert.Equal(final, state)
+        finally
+            close m
     finally
         Directory.Delete(root, true)
 

@@ -183,10 +183,11 @@ let private metadataOf (model: HostModel) : (string * MetaValue) list =
 let rec writeModel (directory: string) (stem: string) (model: HostModel) (parts: int) : string =
     writeModelWith directory stem model parts []
 
-/// writeModel with extra metadata (an embedding model's pooling_type, its tokenizer's EOS flag).
+/// writeModel with extra metadata (an embedding model's pooling_type, its tokenizer's EOS flag, a
+/// chat template); an extra key replaces the default one.
 and writeModelWith (directory: string) (stem: string) (model: HostModel) (parts: int) (extra: (string * MetaValue) list) : string =
     let tensors = tensorsOf model
-    let metadata = metadataOf model @ extra
+    let metadata = (metadataOf model |> List.filter (fun (key, _) -> not (List.exists (fun (k, _) -> k = key) extra))) @ extra
     if parts <= 1 then
         let path = Path.Combine(directory, $"%s{stem}.gguf")
         writeFile path metadata tensors

@@ -41,10 +41,15 @@ let private request (i: int) (text: string) =
       OnToken = None
       Cancellation = CancellationToken.None }
 
-type private Fixture(thinking: bool) =
+type private Fixture(thinking: bool, template: string option) =
     let root = Directory.CreateTempSubdirectory("llama3-conversation-").FullName
-    let modelPath = writeModel root "chat" (ReferenceModel.synthetic 41 GgmlType.Q8_0 false) 1
+    let modelPath =
+        writeModelWith root "chat" (ReferenceModel.synthetic 41 GgmlType.Q8_0 false) 1
+            [ match template with
+              | Some t -> "tokenizer.chat_template", MetaValue.Str t
+              | None -> () ]
     let fingerprint = Fingerprint.ofFiles [| modelPath |] 1
+    new(thinking: bool) = new Fixture(thinking, None)
     member _.Root = root
     member _.Fingerprint = fingerprint
     member _.Options = { ConversationOptions.Default with SystemPrompt = Some "sistema"; EnableThinking = thinking; Clock = SteppingClock t0 }
@@ -226,7 +231,8 @@ let private replyAfter (f: Fixture) (dialogue: Episode list) (clock: DateTime) (
 [<Fact>]
 let ``episodes said by others join the shown dialogue, suppressed ones leave it, across reopenings`` () =
     use f = new Fixture(false)
-    let clock = ((request 0 "").Said.LocalDateTime).ToDateTimeUnspecified()
+    // The template's clock is each turn's own: the third turn's here.
+    let clock = ((request 2 "").Said.LocalDateTime).ToDateTimeUnspecified()
     use mind = f.Mind "others"
     let first, aside, second =
         use model = f.Load 16
@@ -414,7 +420,8 @@ let ``turn clauses build the request a record builds, and allocate the same`` ()
 [<Fact>]
 let ``an episode said while a turn generates joins the dialogue in journal order, live and reopened`` () =
     use f = new Fixture(false)
-    let clock = ((request 0 "").Said.LocalDateTime).ToDateTimeUnspecified()
+    // The template's clock is each turn's own: the third turn's here.
+    let clock = ((request 2 "").Said.LocalDateTime).ToDateTimeUnspecified()
     use mind = f.Mind "during"
     let mutable during = 0UL
     let live, turns =
@@ -523,3 +530,101 @@ let ``a message left unanswered is answered after reopening, as the uninterrupte
     Assert.Throws<InvalidOperationException>(fun () -> c2.Answer(greedy 6) |> ignore) |> ignore
     use again = Conversation.Open(other, model, f.Fingerprint, f.Options)
     Assert.Equal(ValueNone, again.Pending)
+
+/// The template's clock is each turn's own: a header showing the date renders the same all day, so
+/// a later turn of the same day feeds only what is new, and the first turn of another day renders
+/// the new date (its header changed: everything from the first changed token is fed again). Each reply is a chat's
+/// after the same dialogue under that turn's clock.
+[<Fact>]
+let ``the template's clock is the turn's own, and the cache keeps a header that does not change`` () =
+    let dated =
+        "{{ strftime_now('%Y-%m-%d') }}\n{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+        + "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+    use f = new Fixture(false, Some dated)
+    use mind = f.Mind "clock"
+    use model = f.Load 16
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    let at (minutes: float) = (t0 + Duration.FromMinutes minutes).InZone zone
+    let morning = c.Turn({ request 0 texts.[0] with Said = at 0.0 })
+    let sameDay = c.Turn({ request 1 texts.[1] with Said = at 30.0 })
+    let nextDay = c.Turn({ request 2 texts.[2] with Said = at (24.0 * 60.0) })
+    Assert.Equal(morning.Result.PromptTokens, morning.Result.PromptTokensFed)
+    Assert.True(sameDay.Result.PromptTokensFed < sameDay.Result.PromptTokens, "the same day keeps the cached header")
+    // The next day keeps at most the part of the header the two dates share.
+    let header = model.Tokenizer.Encode((at (24.0 * 60.0)).LocalDateTime.ToString("yyyy-MM-dd", Globalization.CultureInfo.InvariantCulture) + "\n")
+    Assert.True(nextDay.Result.PromptTokens - nextDay.Result.PromptTokensFed < header.Length, "the next day renders a new header")
+    // The next day's reply is a chat's after that dialogue under the next day's clock.
+    let dialogue = [ morning.Turn; morning.Reply; sameDay.Turn; sameDay.Reply ] |> List.map mind.Episode
+    Assert.Equal(replyAfter f dialogue ((at (24.0 * 60.0)).LocalDateTime.ToDateTimeUnspecified()) texts.[2], nextDay.Result.Text)
+
+/// A message the conversation cannot show (the dialogue with it does not fit the context), or a turn
+/// with settings out of range, is refused before anything is recorded: the mind holds nothing of
+/// it, nothing is pending, and the next turn goes on as if it had never been sent.
+[<Fact>]
+let ``a message that cannot be shown is refused before it is recorded`` () =
+    use f = new Fixture(false)
+    use mind = f.Mind "too-long"
+    use model = f.Load 16
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    let first = c.Turn(request 0 texts.[0])
+    // A suppression queued for the next Shown record survives the refused turns.
+    mind.Decide(Decision.Suppress first.Reply, t0 + Duration.FromMinutes 5.0) |> ignore
+    mind.Commit() |> ignore
+    let last = mind.LastLsn
+    let book = String.Join(" ", Array.init 3000 (fun i -> $"palavra%d{i}"))
+    Assert.Throws<ContextOverflowException>(fun () -> c.Turn(request 1 book) |> ignore) |> ignore
+    Assert.Throws<ArgumentOutOfRangeException>(fun () -> c.Turn({ request 1 texts.[1] with Settings = { (greedy 6) with MaxNewTokens = 0 } }) |> ignore) |> ignore
+    Assert.Equal(last, mind.LastLsn)
+    Assert.Equal(ValueNone, c.Pending)
+    let second = c.Turn(request 1 texts.[1])
+    Assert.Equal<uint64[]>([| first.Turn; second.Turn; second.Reply |], Seq.toArray c.Shown)
+    Assert.True(second.Reply > 0UL)
+    let struct (_, payload) = mind.Record second.Shown
+    match ShownCodec.decode (ReadOnlySpan payload) with
+    | Ok shown ->
+        Assert.Equal<uint64[]>([| first.Turn |], shown.Added)
+        Assert.Equal<uint64[]>([||], shown.Removed)
+    | Error e -> failwith e
+
+/// The shown dialogue comes back from the journal alone: with the episode table's snapshot gone
+/// (a crash before closing), replaying the Shown records rebuilds what the last turn showed, and
+/// the next turn feeds only its own message.
+[<Fact>]
+let ``the shown dialogue is rebuilt by replaying the Shown records without a snapshot`` () =
+    use f = new Fixture(false)
+    let outcomes =
+        use mind = f.Mind "replay"
+        use model = f.Load 16
+        use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+        [ c.Turn(request 0 texts.[0]); c.Turn(request 1 texts.[1]) ]
+    let path =
+        use mind = f.Mind "replay"
+        mind.Path
+    File.Delete(Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap"))
+    use mind = f.Mind "replay"
+    Assert.True(mind.Replayed > 0UL)
+    use model = f.Load 16
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    let expected = [| for o in outcomes do yield o.Turn; yield o.Reply |]
+    Assert.Equal<uint64[]>(expected, Seq.toArray c.Shown)
+    let third = c.Turn(request 2 texts.[2])
+    Assert.True(third.Result.PromptTokensFed < third.Result.PromptTokens, "the session restored the cache")
+
+/// A message another client said without committing it yet is the conversation's pending message
+/// when it opens: opening makes what was appended durable, and the table's last row is read back.
+[<Fact>]
+let ``a conversation opened over an uncommitted message makes it durable and owes it an answer`` () =
+    use f = new Fixture(false)
+    use mind = f.Mind "uncommitted"
+    use model = f.Load 16
+    let first =
+        use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+        c.Turn(request 0 texts.[0])
+    let aside = mind.Say(EpisodeTests.person, "dito por outro cliente", (t0 + Duration.FromMinutes 20.0).InZone zone)
+    Assert.True(mind.DurableLsn < aside)
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    Assert.True(mind.DurableLsn >= aside)
+    match c.Pending with
+    | ValueSome e -> Assert.Equal(aside, e.Lsn)
+    | ValueNone -> failwith "the uncommitted message is not pending"
+    Assert.Equal<uint64[]>([| first.Turn; first.Reply |], Seq.toArray c.Shown)

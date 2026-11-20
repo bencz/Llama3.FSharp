@@ -192,11 +192,16 @@ are zero. Decoding accepts exactly what encoding produces.
 
 The `EpisodeTable` is the state the journal implies, one row per episode in LSN order, in chunks of
 16384 rows that never move, each column a contiguous array (struct of arrays): LSN, when it was
-said (Unix seconds), flags (`Assistant`, `Suppressed`, `Superseded`), pheromone, parent. Readers on
-any thread need no lock: the chunk table and the row count are published with release writes, and
-each column value is one aligned 8-byte word. Costs: adding a row O(1), finding an episode's row
-O(log n) (binary search on the LSN column), applying a decision O(1), following a replacement chain
-O(chain) (a chain that loops, only possible in forged state, raises instead of spinning).
+said (Unix seconds), flags (`Assistant`, `Suppressed`, `Superseded`, `Shown`), pheromone, parent.
+Readers on any thread need no lock: the chunk table and the row count are published with release
+writes, and each column value is one aligned 8-byte word. Costs: adding a row O(1), finding an
+episode's row O(log n) (binary search on the LSN column), applying a decision O(1), following a
+replacement chain O(chain) (a chain that loops, only possible in forged state, raises instead of
+spinning). Shown records set the `Shown` flags (section 7): the episodes added are flagged and
+those removed cleared, a rebase clearing every row first (O(rows); a rebase is rare); the table
+keeps the LSN of the last Shown record applied (`LastShown`) and whether one since the last rebase
+could not be applied (`ShownBroken`, cleared by a rebase), so what the last turn showed is known
+without reading the journal.
 
 The pheromone is a sum of deposits that halve every half-life H. The table keeps `L = log2(sum(a_i *
 2^((t_i - origin) / H)))` (origin 2000-01-01), so the strength at t is `2^(L - (t - origin) / H)`:
@@ -217,23 +222,24 @@ second, the table's unit). The builder has only custom operations over a struct 
 query desugars into direct calls of inline members: it allocates and costs what the direct call
 does.
 
-The snapshot `snap/episodes.snap` is a 64-byte header (magic `LLEPTAB1`, version, rows, the LSN of
-the last record applied, a hash tying it to that record, the half-life, CRC-32 of the data, CRC-32
-of the header) and the five columns whole. It is a cache, written to a temporary file and renamed.
-It is used only when both checksums hold, its half-life is the mind's, it is not ahead of the
-journal, the record it was made at hashes to its tie (rows always name such a record), and its rows
-are well formed (LSNs increasing, known flags, parents among the episodes, no loop of replacements,
-checked in one walk per chain); otherwise the table is built from every record.
+The snapshot `snap/episodes.snap` is a 64-byte header (magic `LLEPTAB1`, version 2, whether the
+Shown chain is broken, rows, the LSN of the last record applied, a hash tying it to that record,
+the half-life, CRC-32 of the data, the LSN of the last Shown record applied, CRC-32 of the header)
+and the five columns whole. It is a cache, written to a temporary file and renamed. It is used only
+when both checksums hold, its half-life is the mind's, it is not ahead of the journal, the record
+it was made at hashes to its tie (rows always name such a record), and its rows are well formed
+(LSNs increasing, known flags, parents among the episodes, no loop of replacements, checked in one
+walk per chain); otherwise the table is built from every record.
 
 ## 7. What turns showed (`Episodes/Shown.fs`)
 
-A `Shown` record (kind 5) says what a turn showed the model: the episodes rendered before
-the turn's user episode, as a change to what the previous Shown record in the journal showed
-(nothing before the first) or, for a rebase, whole, and the clock the chat template read. A rebase
-restarts the chain: records before it, an invalid one included, no longer count. After the turn the model's cache
-holds exactly the rendering of the shown episodes, the user episode and the reply, so a
-conversation reopened from the last record renders the same tokens. Storing the change keeps a
-record's size independent of the conversation's length.
+A `Shown` record (kind 5) says what a turn showed the model: the episodes rendered before the
+turn's user episode, as a change to what the previous Shown record in the journal showed (nothing
+before the first) or, for a rebase, whole, and the clock the chat template read. A rebase restarts
+the chain: records before it, an invalid one included, no longer count. After the turn the model's
+cache holds exactly the rendering of the shown episodes, the user episode and the reply, so a
+conversation reopened from the last record knows the dialogue its cache holds. Storing the change
+keeps a record's size independent of the conversation's length.
 
 | Field | Meaning |
 |---|---|
@@ -259,20 +265,27 @@ conversation. No recall selects what is shown: every rendering is the system pro
 every non-suppressed episode of the mind in journal order, and `Shown` records which episodes those
 were.
 
-`Conversation.Open(mind, model, fingerprint, options)` binds a mind to a model (`Llama3Model`, block
-08) whose content fingerprint is `fingerprint` (section 5). Opening rebuilds the dialogue the next
-turn shows from the Shown records (one pass over the journal): the episodes the last record showed,
-then its turn and reply (an LSN that names no readable episode is left out). When a Shown record
-after the last rebase is invalid, the chain cannot be trusted: nothing is taken as shown, the next
-turn shows the whole dialogue and its record is a rebase. `ConversationOptions`: the system prompt every rendering starts with,
-`EnableThinking`, the clock replies are dated by, and the embedding view (section 10) each turn
-embeds its message into, when there is one (a view of the same mind, whose embedding model is not
-the conversation's model: the background would embed on it while a turn generates).
+`Conversation.Open(mind, model, fingerprint, options)` binds a mind to a model (`Llama3Model`,
+block 08) whose content fingerprint is `fingerprint` (section 5). Opening commits what was appended
+(other parts' records too, as a turn's commit does; anything appended after that commit is left
+out), then rebuilds the dialogue the next turn shows from the Shown records as the episode table
+holds them (section 6): the rows flagged `Shown`, then the last record's turn and reply (an LSN
+that names no readable episode is left out); the journal is read only for that record and the
+episodes shown, never scanned. When a Shown record after the last rebase is invalid (`ShownBroken`)
+or the last one does not read back intact, the chain cannot be trusted: nothing is taken as shown,
+the next turn shows the whole dialogue and its record is a rebase. `ConversationOptions`: the
+system prompt every rendering starts with, `EnableThinking`, the clock replies are dated by, and
+the embedding view (section 10) each turn embeds its message into, when there is one (a view of the
+same mind, whose embedding model is not the conversation's model: the background would embed on it
+while a turn generates).
 
 `Turn(request)` takes one turn (`TurnRequest`: the text, the client the person said it through,
 when it was said on the user's clock, the generation settings, an optional token callback and a
 cancellation token). The message is the person's episode (`Person client`), the reply the cortex's
-(`Cortex` of the conversation's model fingerprint):
+(`Cortex` of the conversation's model fingerprint). A message the conversation cannot show at the
+time of the turn (the rendered dialogue with it does not fit the context:
+`ContextOverflowException`) or settings out of range are refused before anything is recorded
+(`ChatSession.Check`, whose rendering the send reuses when nothing changed in between). Otherwise:
 
 1. the user's episode is recorded and committed: it is durable before the model runs, whatever
    happens after; with an embedding view, it is embedded now when it fits one passage (whatever
@@ -282,9 +295,12 @@ cancellation token). The message is the person's episode (`Person client`), the 
    parts of the system (also while the last turn generated: they go before its reply) join it at
    their place in journal order unless suppressed, and shown episodes suppressed since leave it.
    The dialogue shown is every episode that is not suppressed, in journal order;
-3. the dialogue is loaded into the chat (`ChatSession.Load`) with the template clock: the first
-   turn's local time on the user's clock, kept for the whole conversation and carried by every
-   Shown record;
+3. the dialogue is loaded into the chat (`ChatSession.Load`) with the template clock: the turn's
+   local time on the user's clock (carried by its Shown record), so a header that shows only the
+   date renders the same all day and the cache keeps it; the first turn of another day renders the
+   new date and feeds the dialogue again from its first changed token (with a dated header, the
+   whole dialogue once a day; a template that shows the time of day does it every turn). The
+   episodes are rendered as the template renders messages: when each was said is not shown;
 4. before the first turn after opening, the cache is restored from the session file
    `kv/<fingerprint>.kvs` (block 08): its intact segments; a missing, damaged or foreign file, or a
    torn tail, only means feeding what was not restored;
@@ -327,9 +343,10 @@ its mind is open (a failure recorded the same way, under turn 0, never raised), 
 chat. The mind and the
 model belong to the caller. A conversation is used by one turn at a time.
 
-Each turn renders the whole shown dialogue (the template's work) and makes one pass over it for
-suppressions, so a turn's rendering cost grows with the dialogue; feeding stays proportional to what
-is new.
+Each turn renders the whole shown dialogue once (the template's work; the check before recording
+the message and the send share the rendering) and makes two passes over it for suppressions (before
+and after recording the message), so a turn's rendering cost grows with the dialogue; feeding stays
+proportional to what is new, except when the template's clock renders a changed header (step 3).
 
 A turn can be written as clauses of the `turn` computation expression:
 `c.Turn(turn { says "hello" said; through "cli"; maxTokens 64; sampling SamplingSettings.Greedy })`, with
