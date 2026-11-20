@@ -67,7 +67,7 @@ let ``a conversation over years keeps every episode dated on the speaker's clock
               Speaker.User, "em quais cidades eu j\u00e1 morei?", at "Asia/Kathmandu" 2026 11 19 23 59 ]
         do
             let m = openOk root "alice" "casa"
-            for speaker, text, time in said do m.Say(speaker, text, time) |> ignore
+            for speaker, text, time in said do m.Say(EpisodeTests.originOf speaker, text, time) |> ignore
             Assert.Equal(5UL, m.Commit())
             close m
         let m = openOk root "alice" "casa"
@@ -102,14 +102,14 @@ let ``a turn is durable whole or not at all`` () =
         let commitFile = Path.Combine(root, "bob", "chat", Mind.JournalDirectory, JournalFormat.CommitFileName)
         do
             let m = openOk root "bob" "chat"
-            m.Say(Speaker.User, "primeiro", at "UTC" 2026 1 1 0 0) |> ignore
-            m.Say(Speaker.Assistant, "ok", at "UTC" 2026 1 1 0 1) |> ignore
+            m.Say(EpisodeTests.person, "primeiro", at "UTC" 2026 1 1 0 0) |> ignore
+            m.Say(EpisodeTests.cortex, "ok", at "UTC" 2026 1 1 0 1) |> ignore
             m.Commit() |> ignore
             let before = File.ReadAllBytes commitFile
             // A second turn whose commit never returned: its records reach the disk, its commit
             // slot does not (the commit file is put back as it was).
-            m.Say(Speaker.User, "segundo", at "UTC" 2026 1 2 0 0) |> ignore
-            m.Say(Speaker.Assistant, "ok de novo", at "UTC" 2026 1 2 0 1) |> ignore
+            m.Say(EpisodeTests.person, "segundo", at "UTC" 2026 1 2 0 0) |> ignore
+            m.Say(EpisodeTests.cortex, "ok de novo", at "UTC" 2026 1 2 0 1) |> ignore
             m.Commit() |> ignore
             close m
             File.WriteAllBytes(commitFile, before)
@@ -117,7 +117,7 @@ let ``a turn is durable whole or not at all`` () =
             let m = openOk root "bob" "chat"
             Assert.Equal<string[]>([| "primeiro"; "ok" |], episodes m |> Array.map _.Text)
             // Never committed at all: gone too.
-            m.Say(Speaker.User, "terceiro", at "UTC" 2026 1 3 0 0) |> ignore
+            m.Say(EpisodeTests.person, "terceiro", at "UTC" 2026 1 3 0 0) |> ignore
             Assert.Equal(3UL, m.LastLsn)
             Assert.Equal(2UL, m.DurableLsn)
             Assert.Throws<ArgumentOutOfRangeException>(fun () -> m.Episode 3UL |> ignore) |> ignore
@@ -139,9 +139,9 @@ let ``a mind has one owner at a time and minds are independent`` () =
         // Same user, other chat; same chat name, other user; a name that differs only in case.
         let others = [ openOk root "alice" "other"; openOk root "carol" "chat"; openOk root "Alice" "chat" ]
         for m in others do
-            m.Say(Speaker.User, m.User + "/" + m.Chat, at "UTC" 2026 5 5 5 5) |> ignore
+            m.Say(EpisodeTests.person, m.User + "/" + m.Chat, at "UTC" 2026 5 5 5 5) |> ignore
             m.Commit() |> ignore
-        a.Say(Speaker.User, "alice/chat", at "UTC" 2026 5 5 5 5) |> ignore
+        a.Say(EpisodeTests.person, "alice/chat", at "UTC" 2026 5 5 5 5) |> ignore
         a.Commit() |> ignore
         Assert.Equal(4, (a :: others) |> List.map _.Path |> List.distinct |> List.length)
         for m in a :: others do close m
@@ -193,26 +193,30 @@ let ``hostile names stay inside the root and invalid ones are refused`` () =
         Directory.Delete(root, true)
 
 [<Fact>]
-let ``text or zones that cannot be stored are refused and nothing is appended`` () =
+let ``text, zones or clients that cannot be stored are refused and nothing is appended`` () =
     let root = tempRoot ()
     try
         let m = openOk root "erin" "chat"
         try
-            m.Say(Speaker.User, "antes", at "UTC" 2026 1 1 0 0) |> ignore
+            m.Say(EpisodeTests.person, "antes", at "UTC" 2026 1 1 0 0) |> ignore
             // Built at run time: the compiler turns a lone surrogate in a literal into U+FFFD.
             let lone (code: int) = string (char code)
             for text in [ lone 0xD800; "abc" + lone 0xDC00; lone 0xDBFF ] do
-                Assert.Throws<ArgumentException>(fun () -> m.Say(Speaker.User, text, at "UTC" 2026 1 1 0 0) |> ignore) |> ignore
-            Assert.Throws<ArgumentNullException>(fun () -> m.Say(Speaker.User, null, at "UTC" 2026 1 1 0 0) |> ignore) |> ignore
+                Assert.Throws<ArgumentException>(fun () -> m.Say(EpisodeTests.person, text, at "UTC" 2026 1 1 0 0) |> ignore) |> ignore
+            Assert.Throws<ArgumentNullException>(fun () -> m.Say(EpisodeTests.person, null, at "UTC" 2026 1 1 0 0) |> ignore) |> ignore
             // A zone whose id cannot be stored (a custom provider's).
             for id in [ "Zona/S\u00e3o"; "a\tb" ] do
                 let when' = Instant.FromUnixTimeSeconds(1_800_000_000L).InZone(OddZone id)
-                Assert.Throws<ArgumentException>(fun () -> m.Say(Speaker.User, "x", when') |> ignore) |> ignore
+                Assert.Throws<ArgumentException>(fun () -> m.Say(EpisodeTests.person, "x", when') |> ignore) |> ignore
+            // A client whose name cannot be stored, and no origin at all.
+            for client in [ ""; String('a', 256); "caf\u00e9" ] do
+                Assert.Throws<ArgumentException>(fun () -> m.Say(EpisodeOrigin.Person client, "x", at "UTC" 2026 1 1 0 0) |> ignore) |> ignore
+            Assert.Throws<ArgumentNullException>(fun () -> m.Say(Unchecked.defaultof<EpisodeOrigin>, "x", at "UTC" 2026 1 1 0 0) |> ignore) |> ignore
             Assert.Equal(1UL, m.LastLsn)
-            m.Say(Speaker.Assistant, "depois", at "UTC" 2026 1 1 0 1) |> ignore
+            m.Say(EpisodeTests.cortex, "depois", at "UTC" 2026 1 1 0 1) |> ignore
             // A Windows-style id with spaces is stored as it is.
             let windows = Instant.FromUnixTimeSeconds(1_800_000_000L).InZone(OddZone "E. South America Standard Time")
-            m.Say(Speaker.User, "fuso do Windows", windows) |> ignore
+            m.Say(EpisodeTests.person, "fuso do Windows", windows) |> ignore
             m.Commit() |> ignore
             Assert.Equal<string[]>([| "antes"; "depois"; "fuso do Windows" |], episodes m |> Array.map _.Text)
             Assert.Equal("E. South America Standard Time", (m.Episode 3UL).ZoneId)
@@ -235,19 +239,18 @@ let ``invalid records are found by verification and reads, never returned`` () =
     let make (name: string) =
         let root = tempRoot ()
         let m = openOk root "frank" name
-        m.Say(Speaker.User, "verdade", at "UTC" 2026 1 1 0 0) |> ignore
+        m.Say(EpisodeTests.person, "verdade", at "UTC" 2026 1 1 0 0) |> ignore
         m.Commit() |> ignore
         let path = m.Path
         close m
         root, path
-    let good = EpisodeTests.encodeOf Speaker.User (Instant.FromUnixTimeSeconds 0L) "UTC" Offset.Zero "x"
+    let good = EpisodeTests.encodeOf EpisodeTests.person (Instant.FromUnixTimeSeconds 0L) "UTC" Offset.Zero "x"
     let shown (turn: uint64) (reply: uint64) (added: uint64[]) =
         let s = { Turn = turn; Reply = reply; Clock = DateTime(2026, 1, 1); Rebase = false; Added = added; Removed = [||] }
         let b = Array.zeroCreate<byte> (ShownCodec.encodedSize s)
         ShownCodec.encode (Span b) s
         b
-    // Intact on disk (valid checksums), invalid in the mind's format: a newer build would have
-    // raised the format marker before writing any of these.
+    // Intact on disk (valid checksums), invalid in the mind's format.
     let cases =
         [ "unknown kind", 99u, good
           "episode version 9", MindRecord.Episode, (let b = Array.copy good in b.[0] <- 9uy; b)
@@ -269,7 +272,7 @@ let ``invalid records are found by verification and reads, never returned`` () =
                 let m = openOk root "frank" chat
                 // Replayed after the snapshot: the record the table cannot apply is skipped.
                 Assert.Equal<uint64[]>([| 2UL |], m.Skipped)
-                m.Say(Speaker.Assistant, "depois", at "UTC" 2026 1 1 0 2) |> ignore
+                m.Say(EpisodeTests.cortex, "depois", at "UTC" 2026 1 1 0 2) |> ignore
                 m.Commit() |> ignore
                 close m
             let m = openOk root "frank" chat
@@ -300,7 +303,7 @@ let ``a mind of a newer format, or with a damaged or missing marker, is refused 
     try
         let path =
             let m = openOk root "kate" "chat"
-            m.Say(Speaker.User, "ola", at "UTC" 2026 3 3 3 3) |> ignore
+            m.Say(EpisodeTests.person, "ola", at "UTC" 2026 3 3 3 3) |> ignore
             m.Commit() |> ignore
             let p = m.Path
             close m
@@ -352,7 +355,7 @@ let ``opening a long conversation reads only its last segment`` () =
             | Ok m ->
                 let start = Instant.FromUtc(2020, 1, 1, 0, 0)
                 for i in 0 .. count - 1 do
-                    m.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), $"mensagem %d{i}", start.Plus(Duration.FromHours(float i)).InZone(tz "America/Sao_Paulo")) |> ignore
+                    m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), $"mensagem %d{i}", start.Plus(Duration.FromHours(float i)).InZone(tz "America/Sao_Paulo")) |> ignore
                     if i % 2 = 1 then m.Commit() |> ignore
                 m.Commit() |> ignore
                 close m
@@ -386,12 +389,12 @@ let ``concurrent speakers keep their own order and large conversations reopen wh
                            Task.Run(fun () ->
                                for i in 0 .. perThread - 1 do
                                    let when' = Instant.FromUnixTimeSeconds(1_700_000_000L + int64 i).InZone(DateTimeZone.ForOffset(Offset.FromHours(t - 4)))
-                                   m.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), $"%d{t}:%d{i}:" + String('\u00e7', i % 40), when') |> ignore
+                                   m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), $"%d{t}:%d{i}:" + String('\u00e7', i % 40), when') |> ignore
                                    if i % 5 = 0 then m.Commit() |> ignore
                                m.Commit() |> ignore) |]
                 Task.WaitAll tasks
                 // One huge episode at the end: a 2 MB paste in four scripts.
-                m.Say(Speaker.User, String.replicate 200000 "a\u00e9\u4e2d\ud83d\ude00", at "UTC" 2026 1 1 0 0) |> ignore
+                m.Say(EpisodeTests.person, String.replicate 200000 "a\u00e9\u4e2d\ud83d\ude00", at "UTC" 2026 1 1 0 0) |> ignore
                 m.Commit() |> ignore
                 close m
         match Mind.Open(root, "grace", "busy", { MindOptions.Default with Journal = { SegmentBytes = 1L <<< 16 } }) with
@@ -422,7 +425,7 @@ let ``a damaged journal byte, an unusable root and damage after opening are repo
     try
         let path =
             let m = openOk root "henry" "chat"
-            for i in 1 .. 10 do m.Say(Speaker.User, $"episodio %d{i}", at "UTC" 2026 2 2 2 i) |> ignore
+            for i in 1 .. 10 do m.Say(EpisodeTests.person, $"episodio %d{i}", at "UTC" 2026 2 2 2 i) |> ignore
             m.Commit() |> ignore
             let p = m.Path
             close m
@@ -469,7 +472,7 @@ let ``episodes can be read from any point and a visitor can stop`` () =
     try
         let m = openOk root "iris" "chat"
         try
-            for i in 1 .. 50 do m.Say((if i % 2 = 1 then Speaker.User else Speaker.Assistant), string i, at "America/Sao_Paulo" 2026 6 1 12 i) |> ignore
+            for i in 1 .. 50 do m.Say((if i % 2 = 1 then EpisodeTests.person else EpisodeTests.cortex), string i, at "America/Sao_Paulo" 2026 6 1 12 i) |> ignore
             m.Commit() |> ignore
             let from = Collect()
             m.Episodes(37UL, from)
@@ -512,7 +515,7 @@ let ``a crash at any step of creating a mind leaves a mind that opens`` () =
             let m = openOk root "mia" chat
             try
                 Assert.Equal(0UL, m.DurableLsn)
-                m.Say(Speaker.User, "primeira", at "UTC" 2026 4 4 4 4) |> ignore
+                m.Say(EpisodeTests.person, "primeira", at "UTC" 2026 4 4 4 4) |> ignore
                 m.Commit() |> ignore
             finally
                 close m

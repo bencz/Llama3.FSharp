@@ -35,6 +35,7 @@ let private greedy n = { GenerationSettings.Default with MaxNewTokens = n; Sampl
 
 let private request (i: int) (text: string) =
     { Text = text
+      Client = "test"
       Said = (t0 + Duration.FromMinutes(float (10 * i))).InZone zone
       Settings = greedy 6
       OnToken = None
@@ -70,6 +71,10 @@ let private uninterrupted (f: Fixture) (chat: string) =
     use model = f.Load 16
     use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
     let outcomes = texts |> List.mapi (fun i t -> c.Turn(request i t))
+    // A person said each message through the request's client; the cortex, this model, each reply.
+    for o in outcomes do
+        Assert.Equal(EpisodeOrigin.Person "test", (mind.Episode o.Turn).Origin)
+        Assert.Equal(EpisodeOrigin.Cortex f.Fingerprint, (mind.Episode o.Reply).Origin)
     outcomes |> List.map _.Result.Text,
     outcomes |> List.map _.Result.PromptTokensFed,
     [| for o in outcomes do
@@ -227,8 +232,8 @@ let ``episodes said by others join the shown dialogue, suppressed ones leave it,
         use model = f.Load 16
         use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
         let first = c.Turn(request 0 texts.[0])
-        // Said outside the turns (another area, another device), then one suppressed.
-        let aside = mind.Say(Speaker.User, "uma nota ao lado", (t0 + Duration.FromMinutes 5.0).InZone zone)
+        // Said by the person outside the turns (through another client or device), then one suppressed.
+        let aside = mind.Say(EpisodeTests.person, "uma nota ao lado", (t0 + Duration.FromMinutes 5.0).InZone zone)
         mind.Commit() |> ignore
         let second = c.Turn(request 1 texts.[1])
         Assert.Equal<uint64[]>([| first.Turn; first.Reply; aside; second.Turn; second.Reply |], Seq.toArray c.Shown)
@@ -359,6 +364,7 @@ let ``turn clauses build the request a record builds, and allocate the same`` ()
     let viaDsl =
         turn {
             says "ol\u00e1" said
+            through "test"
             maxTokens 12
             sampling SamplingSettings.Greedy
             streaming onToken
@@ -366,25 +372,28 @@ let ``turn clauses build the request a record builds, and allocate the same`` ()
         }
     let byHand =
         { Text = "ol\u00e1"
+          Client = "test"
           Said = said
           Settings = { GenerationSettings.Default with MaxNewTokens = 12; Sampling = SamplingSettings.Greedy }
           OnToken = Some onToken
           Cancellation = cts.Token }
     Assert.Equal(byHand.Text, viaDsl.Text)
+    Assert.Equal(byHand.Client, viaDsl.Client)
     Assert.Equal(byHand.Said, viaDsl.Said)
     Assert.Equal(byHand.Settings, viaDsl.Settings)
     Assert.Equal(byHand.Cancellation, viaDsl.Cancellation)
     Assert.True(obj.ReferenceEquals(byHand.OnToken.Value, viaDsl.OnToken.Value))
     // The settings clause replaces them whole; later clauses refine them.
-    let whole = turn { says "x" said; maxTokens 3; settings GenerationSettings.Default; maxTokens 5 }
+    let whole = turn { says "x" said; through "test"; maxTokens 3; settings GenerationSettings.Default; maxTokens 5 }
     Assert.Equal({ GenerationSettings.Default with MaxNewTokens = 5 }, whole.Settings)
-    Assert.Throws<ArgumentException>(fun () -> turn { maxTokens 3 } |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> turn { through "test"; maxTokens 3 } |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> turn { says "x" said; maxTokens 3 } |> ignore) |> ignore
     // A turn built by clauses drives a conversation like one built by hand.
     use f = new Fixture(false)
     use mind = f.Mind "dsl"
     use model = f.Load 16
     use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
-    let o = c.Turn(turn { says texts.[0] (request 0 "").Said; maxTokens 6; sampling SamplingSettings.Greedy; streaming onToken })
+    let o = c.Turn(turn { says texts.[0] (request 0 "").Said; through "test"; maxTokens 6; sampling SamplingSettings.Greedy; streaming onToken })
     Assert.Equal(o.Result.GeneratedTokens, seen.Count)
     // Allocation: the request and one settings record, as building them by hand at best.
     let measure (f: unit -> TurnRequest) =
@@ -392,9 +401,10 @@ let ``turn clauses build the request a record builds, and allocate the same`` ()
         let before = GC.GetAllocatedBytesForCurrentThread()
         for _ in 1 .. 1000 do f () |> ignore
         GC.GetAllocatedBytesForCurrentThread() - before
-    let viaClauses () = turn { says "x" said; maxTokens 9; sampling SamplingSettings.Greedy; cancelledBy cts.Token }
+    let viaClauses () = turn { says "x" said; through "test"; maxTokens 9; sampling SamplingSettings.Greedy; cancelledBy cts.Token }
     let viaRecords () =
         { Text = "x"
+          Client = "test"
           Said = said
           Settings = { GenerationSettings.Default with MaxNewTokens = 9; Sampling = SamplingSettings.Greedy }
           OnToken = None
@@ -411,9 +421,9 @@ let ``an episode said while a turn generates joins the dialogue in journal order
         use model = f.Load 16
         use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
         let first = c.Turn(request 0 texts.[0])
-        // Another part of the system speaks while the second turn generates.
+        // The person says something through another client while the second turn generates.
         let saying (_: GeneratedToken) =
-            if during = 0UL then during <- mind.Say(Speaker.User, "dito no meio", (t0 + Duration.FromMinutes 11.0).InZone zone)
+            if during = 0UL then during <- mind.Say(EpisodeTests.person, "dito no meio", (t0 + Duration.FromMinutes 11.0).InZone zone)
         let second = c.Turn({ request 1 texts.[1] with OnToken = Some saying })
         Assert.True(second.Turn < during && during < second.Reply)
         let third = c.Turn(request 2 texts.[2])

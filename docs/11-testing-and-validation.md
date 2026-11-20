@@ -201,36 +201,40 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   and in another one (`flock(1)`), until released; file replacement leaves no temporary file.
 - **Mind:** plain names are kept and every other one (uppercase, dots, separators, device names,
   NUL, every script) is hashed to `%` and 64 hex digits; empty names and lone surrogates are
-  refused; case and Unicode form make different names; 50000 random names of thirteen scripts map to
-  distinct segments that stay inside the root. Episodes round-trip exactly for texts of every script
-  (surrogate pairs, combining marks, NUL, controls, right-to-left), instants to the nanosecond
-  across NodaTime's whole range and zones with odd offsets, and a reading whose local time leaves
-  the range is refused; every malformed payload (each field out of range, cut, grown, invalid or
-  overlong UTF-8, an encoded surrogate, sizes that do not add up) is refused, in encoding version 2
-  and in version 1, whose payloads still read as the same episodes. Reasoning and markup round-trip
-  for texts of every script; markup that does not fit its text (empty, reversed, overlapping, past
-  the end, reasoning markup without reasoning) is refused before encoding and when decoding. Shown
-  records round-trip (empty lists, the extremes of LSNs and clock, thousands of LSNs, a rebase); each invalid
-  field is refused before encoding and, written past that check, when decoding, as are cuts,
-  growth, reserved bytes, an unknown flag, a rebase that removes, negative and moved counts and
-  clocks out of range. A conversation over five years and three zones, across a
-  daylight-saving change, reopens with every episode dated on the speaker's clock; a turn whose
-  commit did not return vanishes whole; a mind has one owner (in this process and in another one)
-  while other minds of the same user or chat name stay independent; hostile names stay inside the
-  root; text or zones (from a custom provider) that cannot be stored append nothing and Windows ids
-  with spaces are stored; a flipped byte in the journal's last segment refuses the open; a format
-  marker of a newer version, of version 0, damaged, cut, empty, with reserved bytes set or missing
-  next to a journal refuses the open with every file unchanged and the claim released; records
-  intact on disk but invalid for the format (unknown kind, another episode version, bad text, empty)
-  are found by `Verify` at their LSN and by reads, while the episodes around them still read, and
-  Shown records naming no reply, naming themselves or cut are found by `Verify`, skipped at opening
-  and passed over by reads of episodes; a
-  conversation of 20000 episodes in more than 20 segments opens through the indexes, reading only
-  its last segment; every state a crash can leave while a mind is created (its directory and lock
-  only, the marker with its temporary file left, the marker without a journal, an empty journal)
-  opens and works; a root that is a file is unavailable; damage made while a mind is open is
-  reported by reads, never returned; episodes are read from any point and a visitor can stop; eight
-  concurrent speakers keep their order and a 2 MB episode reopens whole.
+  refused; case and Unicode form make different names; 50000 random names of thirteen scripts map
+  to distinct segments that stay inside the root. Episodes round-trip exactly for texts of every
+  script (surrogate pairs, combining marks, NUL, controls, right-to-left), instants to the
+  nanosecond across NodaTime's whole range, zones with odd offsets and every origin (a person
+  through clients of one and of 255 characters, the cortex of a model), and a reading whose local
+  time leaves the range is refused; every malformed payload (each field out of range, cut, grown,
+  invalid or overlong UTF-8, an encoded surrogate, sizes that do not add up, another encoding
+  version, an unknown origin, a client's name empty, of 256 bytes (the sizes kept consistent), past
+  the payload or not printable ASCII, a cortex model of other than 16 bytes, the reserved field
+  set) is refused; origins that cannot be stored (an empty client, one of 256 characters, one
+  outside printable ASCII) are refused before encoding, and a mind refuses them in `Say` (and a
+  missing origin) appending nothing. Reasoning and markup round-trip for texts of every script;
+  markup that does not fit its text (empty, reversed, overlapping, past the end, reasoning markup
+  without reasoning) is refused before encoding and when decoding. Shown records round-trip (empty
+  lists, the extremes of LSNs and clock, thousands of LSNs, a rebase); each invalid field is
+  refused before encoding and, written past that check, when decoding, as are cuts, growth,
+  reserved bytes, an unknown flag, a rebase that removes, negative and moved counts and clocks out
+  of range. A conversation over five years and three zones, across a daylight-saving change,
+  reopens with every episode dated on the speaker's clock; a turn whose commit did not return
+  vanishes whole; a mind has one owner (in this process and in another one) while other minds of
+  the same user or chat name stay independent; hostile names stay inside the root; text or zones
+  (from a custom provider) that cannot be stored append nothing and Windows ids with spaces are
+  stored; a flipped byte in the journal's last segment refuses the open; a format marker of a newer
+  version, of version 0, damaged, cut, empty, with reserved bytes set or missing next to a journal
+  refuses the open with every file unchanged and the claim released; records intact on disk but
+  invalid for the format (unknown kind, another episode version, bad text, empty) are found by
+  `Verify` at their LSN and by reads, while the episodes around them still read, and Shown records
+  naming no reply, naming themselves or cut are found by `Verify`, skipped at opening and passed
+  over by reads of episodes; a conversation of 20000 episodes in more than 20 segments opens
+  through the indexes, reading only its last segment; every state a crash can leave while a mind is
+  created (its directory and lock only, the marker with its temporary file left, the marker without
+  a journal, an empty journal) opens and works; a root that is a file is unavailable; damage made
+  while a mind is open is reported by reads, never returned; episodes are read from any point and a
+  visitor can stop; eight concurrent speakers keep their order and a 2 MB episode reopens whole.
 - **llama2.c tokenizer:** the ids are those of the reference algorithm (kept in the tests) for
   3000 random texts of thirteen Unicode ranges and controls, edge and adversarial inputs (empty,
   spaces, long runs, lone surrogates, NUL, emoji runs), at the full vocabulary and at 300 pieces;
@@ -374,20 +378,17 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   70000 rows with many ties, suppressed and superseded rows, for k from 0 to past the row count,
   four exclusions and three time ranges; readers beside a writer always see consistent rows;
   snapshots round-trip, and another half-life, a cut, a grown file, a flipped byte anywhere, a
-  forged
-parent and a forged loop of replacements with valid checksums are refused; a snapshot of rows that
-names no record falls back to replaying everything; k far beyond the rows is served. A mind refuses
-invalid decisions appending nothing, keeps its table across reopenings (from the snapshot with
-nothing replayed, from an older snapshot replaying the tail, from no snapshot replaying everything,
-all to the same state), uses a snapshot only over the journal it was made from (another text, or a
-journal behind it), raises a format 1 mind of version 1 episodes to format 2 at its first decision
-and to format 3 at its first episode (the old and new episodes both read and verify), finds a
-version 2 episode under a marker of format 2 invalid (skipped, reported by Verify, refused by
-reads), never commits when it closes, skips at opening the records the table cannot apply (a decision about no episode, a
-replacement closing a loop) while Verify reports the first of them, and is released when it closes
-even if its last record went bad. Recall queries written as clauses (in any order, repeated,
-intersecting intervals) select what direct calls select over 50000 rows under random filters, and
-allocate the same.
+  forged parent and a forged loop of replacements with valid checksums are refused; a snapshot of
+  rows that names no record falls back to replaying everything; k far beyond the rows is served. A
+  mind refuses invalid decisions appending nothing, keeps its table across reopenings (from the
+  snapshot with nothing replayed, from an older snapshot replaying the tail, from no snapshot
+  replaying everything, all to the same state), uses a snapshot only over the journal it was made
+  from (another text, or a journal behind it), refuses a mind of an older format (1, 2 or 3) at
+  opening without changing its marker, never commits when it closes, skips at opening the records
+  the table cannot apply (a decision about no episode, a replacement closing a loop) while Verify
+  reports the first of them, and is released when it closes even if its last record went bad.
+  Recall queries written as clauses (in any order, repeated, intersecting intervals) select what
+  direct calls select over 50000 rows under random filters, and allocate the same.
 - **Embedding view:** every committed episode is embedded (each short text one passage, its index
   its order) with a signature that is the signs of what is stored and its similarity to its own
   text near 1, while a pending episode is never embedded; the turn's message is embedded while
@@ -463,14 +464,15 @@ allocate the same.
   holds rows across the chunk boundary and chunks apart, Set and Clear say whether they changed
   anything; readers beside one writer setting rows across four chunks see every row set also held
   by the index and every distance the words' own; clearing rows in chunks never allocated, or rows
-  not held, changes nothing.- **Recall measurement:** the metrics on hand-built similarities
-  (pessimistic ranks with ties, a fact without a vector, all10, the reciprocal rank, calibrated
-  threshold counts, none without a calibration); on a synthetic encoder and the 300-turn script
-  every question is ranked, a second run finds the mind whole, a ruler's replies follow their
-  messages at the rows `messageRow` gives, a run stopped while saying is completed, and another
-  script, other replies, a ruler of another script or with other messages, a missing ruler (not
-  created) and a repeated embedder are refused; the command line of `bench recall` and its
-  refusals.
+  not held, changes nothing.
+- **Recall measurement:** the metrics on hand-built similarities (pessimistic ranks with ties, a
+  fact without a vector, all10, the reciprocal rank, calibrated threshold counts, none without a
+  calibration); on a synthetic encoder and the 300-turn script every question is ranked, a second
+  run finds the mind whole, the script's messages are a person's through the bench's client, a
+  ruler's replies follow their messages at the rows `messageRow` gives with their origin (the
+  cortex that generated them), a run stopped while saying is completed, and another script, other
+  replies, a ruler of another script or with other messages, a missing ruler (not created) and a
+  repeated embedder are refused; the command line of `bench recall` and its refusals.
 - **Events:** events round-trip through the file and the RAM ring (reopened with another ring
   size); a torn tail is cut at the last intact record whether it was cut inside a record, grown with
   garbage, zeroed at the end or flipped in its last record, and appends continue right after it; a
@@ -480,32 +482,34 @@ allocate the same.
   recorded after it closed, nothing raised; ranges read what the whole read gives (across chunk
   boundaries, past the end) and another reader sees each record as soon as it is recorded; eight
   concurrent writers leave every record whole and each writer's order.
-- **Conversation:** a conversation of five turns closed after one to four turns and reopened (a
-  new mind instance, a new model of block size 16 or 4), with and without reasoning, gives the
-  uninterrupted conversation's replies and episodes and feeds each turn exactly what it fed
-  uninterrupted (only the new message), its restore event saying so; a conversation never closed
-  (the process died after one to three turns) restores the cache of its last committed turn and
-  feeds only the new message; without its session, with a damaged file header (refused) or a
-  damaged tail (its intact prefix restored, the bytes left out reported) it still gives the same
-  replies, feeding again what was not restored; a session file that cannot be written leaves every
-  turn committed and answered as without it, each turn and the closing recording the failed save; episodes said by
-  others join the shown dialogue and a suppressed reply leaves it across a reopening, the next reply
-  being the one a chat gives after exactly that dialogue and the Shown record holding just the
-  change, and a reply suppressed while still pending in the change is in neither list of the next
-  record; an episode said while a turn generates joins the dialogue before that turn's reply, live
-  and reopened, the next reply being a chat's after exactly that dialogue; a Shown record intact on
-  disk but invalid in the middle of the chain makes the reopened conversation assume nothing shown,
-  and the next turn writes a rebase with the whole dialogue that the next opening reproduces; replies keep reasoning and markup as the chat rendered them (both exercised); a turn
-  cancelled before its prompt reached the model keeps the user's episode, durable, shown at the
-  next turn; a turn records its events in order (its session saved inside the turn with every position
-  new, and again on closing with nothing to write) and they read back from the file after
-  reopening;
-  turns written as clauses build the request a record builds, drive a conversation, refuse a turn
-  without `says`, and allocate what building the records by hand allocates; a message left
-  unanswered by a cancelled turn is `Pending`, still after reopening, and `Answer` gives the
-  uninterrupted turn's reply feeding what it fed, the later turns following exactly (answering with
-  nothing pending is refused), and a pending message that is suppressed waits no more, live and
-  after reopening; a turn's stop event gives why it stopped, the prompt's tokens and the cache's.
+- **Conversation:** every message is the person's episode through the request's client and every
+  reply the cortex's, of the conversation's model fingerprint; a conversation of five turns closed
+  after one to four turns and reopened (a new mind instance, a new model of block size 16 or 4),
+  with and without reasoning, gives the uninterrupted conversation's replies and episodes and feeds
+  each turn exactly what it fed uninterrupted (only the new message), its restore event saying so;
+  a conversation never closed (the process died after one to three turns) restores the cache of its
+  last committed turn and feeds only the new message; without its session, with a damaged file
+  header (refused) or a damaged tail (its intact prefix restored, the bytes left out reported) it
+  still gives the same replies, feeding again what was not restored; a session file that cannot be
+  written leaves every turn committed and answered as without it, each turn and the closing
+  recording the failed save; episodes said by others join the shown dialogue and a suppressed reply
+  leaves it across a reopening, the next reply being the one a chat gives after exactly that
+  dialogue and the Shown record holding just the change, and a reply suppressed while still pending
+  in the change is in neither list of the next record; an episode said while a turn generates joins
+  the dialogue before that turn's reply, live and reopened, the next reply being a chat's after
+  exactly that dialogue; a Shown record intact on disk but invalid in the middle of the chain makes
+  the reopened conversation assume nothing shown, and the next turn writes a rebase with the whole
+  dialogue that the next opening reproduces; replies keep reasoning and markup as the chat rendered
+  them (both exercised); a turn cancelled before its prompt reached the model keeps the user's
+  episode, durable, shown at the next turn; a turn records its events in order (its session saved
+  inside the turn with every position new, and again on closing with nothing to write) and they
+  read back from the file after reopening; turns written as clauses build the request a record
+  builds, drive a conversation, refuse a turn without `says` or without `through`, and allocate
+  what building the records by hand allocates; a message left unanswered by a cancelled turn is
+  `Pending`, still after reopening, and `Answer` gives the uninterrupted turn's reply feeding what
+  it fed, the later turns following exactly (answering with nothing pending is refused), and a
+  pending message that is suppressed waits no more, live and after reopening; a turn's stop event
+  gives why it stopped, the prompt's tokens and the cache's.
 - **Cost ruler:** the reference conversation is the same for a seed (its identity pinned) and
   changes with the seed or the length; too few turns name the minimum; for three seeds and
   lengths every question comes after the turns it names, which tell (facts, updates, late facts),
@@ -574,11 +578,12 @@ the cache-miss rule of damaged view records, the closed state of views, the unkn
 catch-ups and the versions in the view key; the SIMD filters of the top-k scan, the log-sum-exp of
 deposits, the loop check of replacements, the snapshot's tie to its journal, the rule that a
 snapshot's rows name a record, the loop check of loaded snapshots and of Verify, the no-commit rule
-of closing, the tie of episode encoding version 2 to format 3, the disjointness check of Shown
-records, the cut of a torn event tail, and in the conversation the restore before the first turn,
-the reply in the reopened dialogue, the turn and reply in the next Shown change, the removal of
-suppressed episodes (also pending ones), the scan of episodes said during a turn, the rebase of a
-broken chain, the unbuffered writes of the event log and the end of Pending at a reply; for the
+of closing, the origin rules of the episode codec (a client of 1 to 255 printable bytes, a model of
+16), the refusal of older minds, the speaker of an episode's header, the disjointness check of
+Shown records, the cut of a torn event tail, and in the conversation the restore before the first
+turn, the reply in the reopened dialogue, the turn and reply in the next Shown change, the removal
+of suppressed episodes (also pending ones), the scan of episodes said during a turn, the rebase of
+a broken chain, the unbuffered writes of the event log and the end of Pending at a reply; for the
 cost ruler the answer of a pending turn on resume, the rebuild of missing rows and of missing
 transcript lines, the cut of a torn line, the stop between turns, the resolution of relative dates,
 the session opened by the move, the start boundary of whole words and the all-groups rule; the stop

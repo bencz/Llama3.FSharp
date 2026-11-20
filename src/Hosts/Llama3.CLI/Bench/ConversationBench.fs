@@ -198,6 +198,7 @@ and private runChecked (model: Llama3Model) (settings: GenerationSettings) (opti
                     let outcome =
                         conversation.Turn(
                             { Text = t.Text
+                              Client = BenchClient
                               Said = t.Said
                               Settings = settings
                               OnToken = None

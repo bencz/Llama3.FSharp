@@ -246,6 +246,11 @@ let dateForms (d: LocalDate) =
 /// The first instant of the conversation, on the user's first clock.
 let start = LocalDateTime(2025, 1, 6, 9, 12).InZoneStrictly(DateTimeZoneProviders.Tzdb.["America/Sao_Paulo"])
 
+/// The client the benches' scripted person says the script's messages through (their episodes'
+/// origin).
+[<Literal>]
+let BenchClient = "bench"
+
 /// Builds the reference conversation of <paramref name="turns"/> user messages from
 /// <paramref name="seed"/>. Raises ArgumentException when the story does not fit.
 let build (turns: int) (seed: uint64) : ScriptTurn[] =

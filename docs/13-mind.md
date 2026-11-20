@@ -38,21 +38,17 @@ Inside a mind:
 | `events.bin` | the mind's events (section 9), telemetry |
 
 The format marker is 32 bytes (magic `LLMIND01`, version u32, 16 reserved zero bytes, CRC-32 of
-bytes 0..27 at 28). It is written atomically and durably before the journal exists; a build that
-writes records an older build cannot read raises it before writing them. This build reads versions
-1 to 3 and writes version 3. Version 1 holds episodes of encoding version 1 (record kind 1); version
-2 adds decisions (kinds 2 Touch, 3 Suppress, 4 Supersede); version 3 adds episodes of encoding
-version 2 (reasoning and markup) and Shown records (kind 5, section 7). A mind is created at
-version 3; an older mind is raised before the first record it cannot hold is written (to 2 by a
-decision, to 3 by an episode, since every episode is now written in encoding version 2, or a Shown
-record).
+bytes 0..27 at 28). It is written atomically and durably before the journal exists. This build
+reads and writes version 4: episodes of encoding version 3 (record kind 1, with their origin),
+decisions (kinds 2 Touch, 3 Suppress, 4 Supersede) and Shown records (kind 5, section 7). A mind is
+created at version 4; a mind of another version is refused at opening.
 
 ## 2. The mind (`Mind.fs`)
 
 | Member | Meaning |
 |---|---|
-| `Mind.Open(root, user, chat, options)` | claims and opens the mind, creating it when missing; `Error` with `InvalidName`, `Busy` (another owner has it), `Unavailable`, `Corrupt` (its files are damaged on disk) or `NewerFormat`. `MindOptions`: the journal's options and the pheromone's half-life (14 days by default) |
-| `Say(speaker, text, said, ?reasoning, ?textMarkup, ?reasoningMarkup)` | buffers an episode (with the reasoning that preceded it and the character ranges written as control tokens, when there are), adds it to the episode table and returns its LSN; nothing is durable yet |
+| `Mind.Open(root, user, chat, options)` | claims and opens the mind, creating it when missing; `Error` with `InvalidName`, `Busy` (another owner has it), `Unavailable`, `Corrupt` (its files are damaged on disk), `NewerFormat` or `OlderFormat`. `MindOptions`: the journal's options and the pheromone's half-life (14 days by default) |
+| `Say(origin, text, said, ?reasoning, ?textMarkup, ?reasoningMarkup)` | buffers an episode said by `origin` (a person through a client, or the cortex; with the reasoning that preceded it and the character ranges written as control tokens, when there are), adds it to the episode table and returns its LSN; nothing is durable yet |
 | `Decide(decision, at)` | buffers a decision made at `at` (section 6), applies it to the table and returns its LSN; `ArgumentException`, appending nothing, when it names no episode, an episode would replace itself or close a loop of replacements, or a Touch amount is not finite and positive |
 | `Commit()` | makes everything said so far durable at once: one group commit per turn |
 | `Episode(lsn)`, `Episodes(fromLsn, visitor)` | committed episodes, one or in order |
@@ -65,19 +61,20 @@ record).
 Opening removes temporary files a crash left, checks the format marker, opens the journal (whose
 cost grows with its number of segments, not with their bytes, block 12) and builds the episode
 table: from the snapshot when it can be used, applying only the records after it, else from every
-record once. A marker above this build's version is `NewerFormat`; a damaged marker, one naming
-version 0, or a missing one next to a journal, is `Corrupt`. Either way the mind is not opened,
-nothing is changed and the claim is released. Records are verified when they are read: a damaged
-episode, or a record of no kind of the format, raises `InvalidDataException` from `Episode` and
-`Episodes` and is never returned. A record after the snapshot that the table cannot apply at opening
-(not a valid record of the format, a decision naming no earlier episode, a replacement closing a
-loop, a Shown record whose turn, reply or episodes are not earlier episodes of the right speakers)
-is left out of it and listed in `Skipped`. `Verify` reads everything, also checking that each
-decision and Shown record names earlier episodes and that no replacement closes a loop, and is run
-by a host as background work. A turn is durable whole or not at all: the episodes of a turn whose commit did not
-return are cut on the next open (block 12). Closing writes the table's snapshot when nothing is
-pending, and never commits. `Say` and `Decide` append and apply under one lock, so the table's rows
-follow the journal; every member may be called from any thread.
+record once. A marker above this build's version is `NewerFormat`, one below it `OlderFormat`; a
+damaged marker, one naming version 0, or a missing one next to a journal, is `Corrupt`. Either way
+the mind is not opened, nothing is changed and the claim is released. Records are verified when
+they are read: a damaged episode, or a record of no kind of the format, raises
+`InvalidDataException` from `Episode` and `Episodes` and is never returned. A record after the
+snapshot that the table cannot apply at opening (not a valid record of the format, a decision
+naming no earlier episode, a replacement closing a loop, a Shown record whose turn, reply or
+episodes are not earlier episodes of the right speakers) is left out of it and listed in `Skipped`.
+`Verify` reads everything, also checking that each decision and Shown record names earlier episodes
+and that no replacement closes a loop, and is run by a host as background work. A turn is durable
+whole or not at all: the episodes of a turn whose commit did not return are cut on the next open
+(block 12). Closing writes the table's snapshot when nothing is pending, and never commits. `Say`
+and `Decide` append and apply under one lock, so the table's rows follow the journal; every member
+may be called from any thread.
 
 ## 3. Episodes (`Episodes/Episode.fs`)
 
@@ -87,7 +84,7 @@ a mind is derived from.
 | Field | Meaning |
 |---|---|
 | `Lsn` | its place in the journal: unique, and the order in which the mind received it |
-| `Speaker` | `User` or `Assistant` |
+| `Origin` | who said it (`EpisodeOrigin`): `Person client`, a person typing through the client named (printable ASCII, 1 to 255 bytes), or `Cortex model`, the model (its content fingerprint) whose generation it is. These are the only sources of what a conversation says and no other kind of origin exists: code that is neither (an area, an auxiliary model, a summary) never calls `Say`, and an origin claimed is recorded with the episode. `Say` is called by the conversation (the person's message through the request's client, the cortex's reply) and by hosts recording a person's message |
 | `Said` | the instant it was said (not when it was processed), to the nanosecond |
 | `ZoneId` | the speaker's zone: a tzdb id or a fixed-offset id |
 | `Offset` | the UTC offset the speaker's clock showed then, kept as it was: a later tzdb that redraws the zone's history does not move it |
@@ -95,20 +92,22 @@ a mind is derived from.
 | `Reasoning` | the reasoning that preceded a reply (models that reason), when there was one |
 | `TextMarkup`, `ReasoningMarkup` | character ranges `[start, end)` of the text and of the reasoning that the model wrote as control or user-defined tokens: they render as those tokens again, the rest is data |
 | `Local` | the local date and time the speaker saw (`Said` at `Offset`) |
+| `Speaker` | `User` for a person, `Assistant` for the cortex (`Origin.Speaker`) |
 
 `Say` takes the time as a NodaTime `ZonedDateTime`, so the reading always comes from a valid
 clock. It refuses (with `ArgumentException`, appending nothing) text or reasoning that is not
 well-formed Unicode, markup ranges that are not increasing, disjoint, non-empty and inside their
-text, and zone ids that are not printable ASCII (spaces included: Windows ids hold them).
+text, zone ids that are not printable ASCII (spaces included: Windows ids hold them) and client
+names that are empty, longer than 255 characters or not printable ASCII.
 
 ### Record format
 
-Journal record kind 1 (`MindRecord.Episode`), little endian. Encoding version 2 (written):
+Journal record kind 1 (`MindRecord.Episode`), little endian, encoding version 3:
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 1 | version (2) |
-| 1 | 1 | speaker (1 user, 2 assistant) |
+| 0 | 1 | version (3) |
+| 1 | 1 | origin (1 a person, 2 the cortex) |
 | 2 | 2 | zone id length in bytes |
 | 4 | 4 | UTC offset in seconds (within +-18 h) |
 | 8 | 8 | Unix seconds of the instant (floored) |
@@ -117,18 +116,16 @@ Journal record kind 1 (`MindRecord.Episode`), little endian. Encoding version 2 
 | 24 | 4 | reasoning length in bytes + 1 (0: no reasoning) |
 | 28 | 2 | text markup ranges |
 | 30 | 2 | reasoning markup ranges |
-| 32 | n | zone id (printable ASCII, 0x20 to 0x7E) |
-| 32+n | | text (UTF-8), reasoning (UTF-8), then each range as two u32 (start, end), the text's first |
-
-Encoding version 1 (read): bytes 0 to 19 as above with version 1, then the zone id and the text
-(UTF-8) to the end of the payload; no reasoning, no markup.
+| 32 | 2 | origin length in bytes (a person: the client's name, 1 to 255; the cortex: 16) |
+| 34 | 2 | zero |
+| 36 | n | zone id (printable ASCII, 0x20 to 0x7E) |
+| 36+n | m | origin: the client's name (printable ASCII), or the model's content fingerprint |
+| 36+n+m | | text (UTF-8), reasoning (UTF-8), then each range as two u32 (start, end), the text's first |
 
 Decoding accepts exactly what encoding produces from a valid clock reading: every field is
 range-checked (the instant, and the local time it shows at the offset, within NodaTime's range),
 texts must be well-formed UTF-8, the sizes must add up to the payload and markup ranges must be
-valid over their text (in UTF-16 characters), so a damaged payload is refused, never misread. A
-mind holds encoding version 2 only from format 3 on: in an older format such an episode is an
-invalid record.
+valid over their text (in UTF-16 characters), so a damaged payload is refused, never misread.
 
 ## 4. Views (`Views/TokenView.fs`)
 
@@ -230,7 +227,7 @@ checked in one walk per chain); otherwise the table is built from every record.
 
 ## 7. What turns showed (`Episodes/Shown.fs`)
 
-A `Shown` record (kind 5, format 3) says what a turn showed the model: the episodes rendered before
+A `Shown` record (kind 5) says what a turn showed the model: the episodes rendered before
 the turn's user episode, as a change to what the previous Shown record in the journal showed
 (nothing before the first) or, for a rebase, whole, and the clock the chat template read. A rebase
 restarts the chain: records before it, an invalid one included, no longer count. After the turn the model's cache
@@ -267,8 +264,10 @@ turn shows the whole dialogue and its record is a rebase. `ConversationOptions`:
 embeds its message into, when there is one (a view of the same mind, whose embedding model is not
 the conversation's model: the background would embed on it while a turn generates).
 
-`Turn(request)` takes one turn (`TurnRequest`: the text, when it was said on the user's clock, the
-generation settings, an optional token callback and a cancellation token):
+`Turn(request)` takes one turn (`TurnRequest`: the text, the client the person said it through,
+when it was said on the user's clock, the generation settings, an optional token callback and a
+cancellation token). The message is the person's episode (`Person client`), the reply the cortex's
+(`Cortex` of the conversation's model fingerprint):
 
 1. the user's episode is recorded and committed: it is durable before the model runs, whatever
    happens after; with an embedding view, it is embedded now when it fits one passage (whatever
@@ -328,10 +327,10 @@ suppressions, so a turn's rendering cost grows with the dialogue; feeding stays 
 is new.
 
 A turn can be written as clauses of the `turn` computation expression:
-`c.Turn(turn { says "hello" said; maxTokens 64; sampling SamplingSettings.Greedy })`, with
+`c.Turn(turn { says "hello" said; through "cli"; maxTokens 64; sampling SamplingSettings.Greedy })`, with
 `settings` (whole settings; refinements before it are dropped), `streaming f` and `cancelledBy
 token`. The clauses build a struct `TurnDraft` through inline members (no closures) and `Run`
-builds the request and at most one settings record; a turn without `says` is refused.
+builds the request and at most one settings record; a turn without `says` or `through` is refused.
 
 ## 9. Events (`Events/EventLog.fs`)
 

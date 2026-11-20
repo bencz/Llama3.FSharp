@@ -23,6 +23,9 @@ type MindError =
     /// The mind holds records of a newer format than this build reads (MindFormat.Version): a
     /// newer build wrote it. Opening refuses instead of misreading or extending it.
     | NewerFormat of path: string * version: uint32
+    /// The mind holds records of an older format than this build reads (MindFormat.Version): an
+    /// older build wrote it. Opening refuses instead of misreading it.
+    | OlderFormat of path: string * version: uint32
 
 /// How a mind is opened.
 type MindOptions =
@@ -51,12 +54,11 @@ type EpisodeVisitor() =
 /// Decide append and apply under one lock, so the table's rows follow the journal; readers of the
 /// table need no lock. Commit makes everything appended durable at once (one group commit per turn).
 [<Sealed>]
-type Mind private (path: string, user: string, chat: string, claim: DirectoryClaim, journal: Journal, table: EpisodeTable, events: EventLog, format0: uint32, snapshot0: uint64, replayed: uint64, skipped: uint64[]) =
+type Mind private (path: string, user: string, chat: string, claim: DirectoryClaim, journal: Journal, table: EpisodeTable, events: EventLog, format: uint32, snapshot0: uint64, replayed: uint64, skipped: uint64[]) =
     /// The views open over this mind, by directory: one instance each, closed with the mind.
     let views = Generic.Dictionary<string, struct (obj * (unit -> unit))>(StringComparer.Ordinal)
     let mutable closed = false
     let writeLock = obj ()
-    let mutable format = format0
     /// The LSN the snapshot on disk was made at.
     let mutable snapshotLsn = snapshot0
 
@@ -110,20 +112,15 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     /// Whether this mind's format holds records of <paramref name="kind"/>.
     member internal _.Knows(kind: uint32) = MindRecord.isKnown format kind
 
-    /// Raises the mind's format marker to <paramref name="version"/> (durably) when it is lower:
-    /// before a record only that format holds is appended. Writer lock held.
-    member private _.Require(version: uint32) =
-        if format < version then
-            MindFormat.write path version
-            format <- version
-
-    /// Records that <paramref name="speaker"/> said <paramref name="text"/> at <paramref name="said"/>,
+    /// Records that <paramref name="origin"/> (a person through a client, or the cortex: the only
+    /// sources of what a conversation says) said <paramref name="text"/> at <paramref name="said"/>,
     /// on the speaker's clock, with the reasoning that preceded it and the character ranges of text
     /// and reasoning the model wrote as control tokens, when there are; returns the episode's LSN.
     /// Not durable until a Commit covers it. Raises ArgumentException, appending nothing, for text
-    /// that is not well-formed Unicode, markup that does not fit its text, or a zone whose id cannot
-    /// be stored. A mind of an older format is raised to format 3 (durably) first.
-    member this.Say(speaker: Speaker, text: string, said: ZonedDateTime, ?reasoning: string, ?textMarkup: struct (int * int)[], ?reasoningMarkup: struct (int * int)[]) : uint64 =
+    /// that is not well-formed Unicode, markup that does not fit its text, a zone whose id or a
+    /// client whose name cannot be stored.
+    member _.Say(origin: EpisodeOrigin, text: string, said: ZonedDateTime, ?reasoning: string, ?textMarkup: struct (int * int)[], ?reasoningMarkup: struct (int * int)[]) : uint64 =
+        ArgumentNullException.ThrowIfNull origin
         ArgumentNullException.ThrowIfNull text
         let reasoning = match reasoning with Some r -> ArgumentNullException.ThrowIfNull r; ValueSome r | None -> ValueNone
         let textMarkup = defaultArg textMarkup (Array.Empty())
@@ -132,15 +129,14 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
         match EpisodeCodec.zoneIdProblem zoneId with
         | ValueSome reason -> raise (ArgumentException(reason, nameof said))
         | ValueNone -> ()
-        let size = EpisodeCodec.encodedSize zoneId text reasoning textMarkup reasoningMarkup
+        let size = EpisodeCodec.encodedSize origin zoneId text reasoning textMarkup reasoningMarkup
         let buffer = ArrayPool<byte>.Shared.Rent size
         try
             let instant = said.ToInstant()
-            EpisodeCodec.encode (Span(buffer, 0, size)) speaker instant zoneId said.Offset text reasoning textMarkup reasoningMarkup
+            EpisodeCodec.encode (Span(buffer, 0, size)) origin instant zoneId said.Offset text reasoning textMarkup reasoningMarkup
             lock writeLock (fun () ->
-                this.Require 3u
                 let lsn = journal.Append(MindRecord.Episode, ReadOnlySpan(buffer, 0, size))
-                table.Add(lsn, instant, speaker) |> ignore
+                table.Add(lsn, instant, origin.Speaker) |> ignore
                 lsn)
         finally
             ArrayPool<byte>.Shared.Return buffer
@@ -148,7 +144,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     /// Records what a turn showed the model; returns the record's LSN. Not durable until a Commit
     /// covers it. Raises ArgumentException, appending nothing, when the turn is not a user episode,
     /// the reply not an assistant episode, or a listed LSN no episode of the mind.
-    member internal this.RecordShown(shown: Shown) : uint64 =
+    member internal _.RecordShown(shown: Shown) : uint64 =
         match ShownCodec.problem shown with
         | ValueSome reason -> raise (ArgumentException(reason, nameof shown))
         | ValueNone -> ()
@@ -160,7 +156,6 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                 match Mind.ShownProblem(shown, Mind.SpeakerIn table) with
                 | ValueSome reason -> raise (ArgumentException(reason, nameof shown))
                 | ValueNone -> ()
-                this.Require 3u
                 journal.Append(MindRecord.Shown, ReadOnlySpan(buffer, 0, size)))
         finally
             ArrayPool<byte>.Shared.Return buffer
@@ -182,18 +177,15 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
             | Some e -> ValueSome $"LSN %d{e} is no episode"
             | None -> ValueNone
 
-    /// Why <paramref name="payload"/> is not an episode a mind of <paramref name="version"/> holds.
-    static member internal EpisodeProblem(version: uint32, payload: ReadOnlySpan<byte>) =
-        if payload.Length > 0 && MindRecord.formatFor MindRecord.Episode payload.[0] > version then
-            ValueSome $"an episode encoding (version %d{payload.[0]}) the mind's format %d{version} does not hold"
-        else EpisodeCodec.problem payload
+    /// Why <paramref name="payload"/> is not an episode a mind holds.
+    static member internal EpisodeProblem(payload: ReadOnlySpan<byte>) = EpisodeCodec.problem payload
 
     /// Records <paramref name="decision"/>, made at <paramref name="at"/>, and applies it to the
     /// episode table; returns its LSN. Not durable until a Commit covers it. Raises
     /// ArgumentException, appending nothing, when it names no episode of the mind, when an episode
     /// would replace itself or close a loop of replacements, or when a Touch amount is not finite
-    /// and positive. A mind of format 1 is raised to format 2 (durably) first.
-    member this.Decide(decision: Decision, at: Instant) : uint64 =
+    /// and positive.
+    member _.Decide(decision: Decision, at: Instant) : uint64 =
         match DecisionCodec.problem decision with
         | ValueSome reason -> raise (ArgumentException(reason, nameof decision))
         | ValueNone -> ()
@@ -209,7 +201,6 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                 if table.WouldLoop(target, by) then
                     raise (ArgumentException($"Replacing %d{target} by %d{by} would close a loop of replacements", nameof decision))
             | _ -> ()
-            this.Require 2u
             let lsn = journal.Append(DecisionCodec.kindOf decision, ReadOnlySpan(payload, 0, DecisionCodec.Size))
             table.Apply(decision, at)
             lsn)
@@ -272,7 +263,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
             raise (InvalidDataException $"Record %d{lsn} of '%s{path}' is of no known kind (%d{kind})")
         if kind <> MindRecord.Episode then
             raise (ArgumentException($"Record %d{lsn} is not an episode", nameof lsn))
-        match Mind.EpisodeProblem(format, payload) with
+        match Mind.EpisodeProblem payload with
         | ValueSome reason -> raise (InvalidDataException $"Episode %d{lsn} of '%s{path}' is damaged: %s{reason}")
         | ValueNone -> EpisodeCodec.decode lsn payload
 
@@ -305,7 +296,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                           raise (InvalidDataException $"Record %d{lsn} of '%s{path}' is of no known kind (%d{kind})")
                                       elif kind <> MindRecord.Episode then true
                                       else
-                                          match Mind.EpisodeProblem(format, payload) with
+                                          match Mind.EpisodeProblem payload with
                                           | ValueSome reason -> raise (InvalidDataException $"Episode %d{lsn} of '%s{path}' is damaged: %s{reason}")
                                           | ValueNone -> visitor.Visit(EpisodeCodec.decode lsn payload) })
 
@@ -315,7 +306,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     static member internal RecordProblem(version: uint32, lsn: uint64, kind: uint32, payload: ReadOnlySpan<byte>, episode: uint64 -> Speaker voption) =
         let episodes (e: uint64) = (episode e).IsSome
         if not (MindRecord.isKnown version kind) then ValueSome $"no record kind %d{kind} in format %d{version}"
-        elif kind = MindRecord.Episode then Mind.EpisodeProblem(version, payload)
+        elif kind = MindRecord.Episode then Mind.EpisodeProblem payload
         elif kind = MindRecord.Shown then
             match ShownCodec.decode payload with
             | Error reason -> ValueSome reason
@@ -412,7 +403,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                          replayed <- replayed + 1UL
                                          if not (MindRecord.isKnown version kind) then skipped.Add lsn
                                          elif kind = MindRecord.Episode then
-                                             if (Mind.EpisodeProblem(version, payload)).IsSome then skipped.Add lsn
+                                             if (Mind.EpisodeProblem payload).IsSome then skipped.Add lsn
                                              else
                                                  let struct (said, speaker) = EpisodeCodec.decodeHeader payload
                                                  table.Add(lsn, said, speaker) |> ignore
@@ -437,7 +428,8 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
 
     /// Opens (creating when missing) the mind of chat <paramref name="chat"/> of user
     /// <paramref name="user"/> under <paramref name="root"/>, and claims it. A mind written by a newer
-    /// build (a format marker above MindFormat.Version) is refused, as is a damaged or missing
+    /// build (a format marker above MindFormat.Version) is refused, as is one an older build wrote
+    /// (a marker below it) and a damaged or missing
     /// marker next to a journal; nothing is changed and the claim is released. Records the episode
     /// table cannot apply are left out of it (Skipped).
     static member Open(root: string, user: string, chat: string, ?options: MindOptions) : Result<Mind, MindError> =
@@ -466,6 +458,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                 match MindFormat.decode (ReadOnlySpan(File.ReadAllBytes formatPath)) with
                                 | Error reason -> Error(Corrupt(formatPath, 0L, reason))
                                 | Ok version when version > MindFormat.Version -> Error(NewerFormat(path, version))
+                                | Ok version when version < MindFormat.Version && version > 0u -> Error(OlderFormat(path, version))
                                 | Ok 0u -> Error(Corrupt(formatPath, 0L, "the format file names version 0"))
                                 | Ok version -> Ok version
                             elif Directory.Exists journalPath then

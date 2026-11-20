@@ -38,7 +38,7 @@ type private Fixture() =
             Directory.Delete(root, true)
 
 let private say (m: Mind) (i: int) (text: string) =
-    m.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), text, (t0 + Duration.FromMinutes(float i)).InUtc())
+    m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), text, (t0 + Duration.FromMinutes(float i)).InUtc())
 
 let private texts = [| "eu moro em Curitiba"; "hello there"; "\u4f60\u597d"; "a much longer message about bridges and tides"; "x"; "fim" |]
 
@@ -212,7 +212,7 @@ let ``a conversation embeds each turn's message on the turn's path`` () =
     let greedy = { GenerationSettings.Default with MaxNewTokens = 4; Sampling = SamplingSettings.Greedy }
     let turns =
         [ for i, text in List.indexed [ "first message"; "second one" ] ->
-              c.Turn(turn { says text ((t0 + Duration.FromMinutes(float (10 * i))).InUtc()); settings greedy }) ]
+              c.Turn(turn { says text ((t0 + Duration.FromMinutes(float (10 * i))).InUtc()); through "test"; settings greedy }) ]
     for o in turns do
         Assert.True(view.Covers(mind.Table.RowOf o.Turn))
         let e = mind.Events.Recent 128 |> Array.find (fun e -> e.Kind = EventKind.Embedded && e.Turn = o.Turn)
@@ -481,7 +481,7 @@ let private calibrationMind (root: string) (chat: string) (count: int) (text: in
     | Error e -> failwith $"%A{e}"
     | Ok mind ->
         for i in 0 .. count - 1 do
-            mind.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), text i, (t0 + Duration.FromMinutes(float i)).InUtc()) |> ignore
+            mind.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), text i, (t0 + Duration.FromMinutes(float i)).InUtc()) |> ignore
         mind.Commit() |> ignore
         mind
 
@@ -509,7 +509,7 @@ let ``a view calibrates its embedder on its own episodes`` () =
         view.CatchUp() |> ignore
         Assert.Equal(ValueNone, view.Calibrate())
         for i in 8 .. 59 do
-            mind.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), text i, (t0 + Duration.FromMinutes(float i)).InUtc()) |> ignore
+            mind.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), text i, (t0 + Duration.FromMinutes(float i)).InUtc()) |> ignore
         mind.Commit() |> ignore
         view.CatchUp() |> ignore
         match view.Calibrate 512 with
@@ -562,7 +562,7 @@ let ``calibration takes the rows ahead and leaves episodes without passages out`
         use mind = calibrationMind root "ahead" 20 (randomText 5)
         let view = EmbeddingView.Open(mind, encoder, fingerprint, EmbeddingFormat.Float16)
         view.CatchUp() |> ignore
-        let late = Array.init 40 (fun i -> mind.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), randomText (100 + i) 0, (t0 + Duration.FromMinutes(float (20 + i))).InUtc()))
+        let late = Array.init 40 (fun i -> mind.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), randomText (100 + i) 0, (t0 + Duration.FromMinutes(float (20 + i))).InUtc()))
         mind.Commit() |> ignore
         // Rows 50..59 embedded ahead of the prefix (20), as a turn's EmbedEpisode does.
         for lsn in late.[30..] do Assert.True(view.EmbedEpisode lsn)
@@ -658,7 +658,7 @@ let ``the nearest episodes follow the stored vectors and the query's filters`` (
             // The last 30 episodes are said but embedded ahead of the prefix only in part.
             let view = EmbeddingView.Open(mind, embedder, fingerprint, format)
             view.CatchUp() |> ignore
-            let late = Array.init 30 (fun i -> mind.Say(Speaker.User, words (1000 + i), (t0 + Duration.FromMinutes(float (240 + i))).InUtc()))
+            let late = Array.init 30 (fun i -> mind.Say(EpisodeTests.person, words (1000 + i), (t0 + Duration.FromMinutes(float (240 + i))).InUtc()))
             mind.Commit() |> ignore
             for lsn in late.[10 ..] do view.EmbedEpisode lsn |> ignore
             let suppressed = [| for row in 0 .. 239 do if row % 9 = 0 then yield (mind.Table.State row).Lsn |]

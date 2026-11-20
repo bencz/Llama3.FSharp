@@ -8,20 +8,18 @@ open Llama3.Storage
 
 /// The format marker of a mind: the file <c>format</c> in the mind's directory, naming the version
 /// of the record formats the mind holds. It is written (atomically and durably) before the mind's
-/// journal exists, and a build that writes records an older build cannot read raises it first, so
-/// an older build refuses such a mind at opening without reading its records.
+/// journal exists, so a build refuses a mind of another format at opening without reading its
+/// records.
 ///
 /// Layout (32 bytes, little endian): magic u64 "LLMIND01", version u32, 16 reserved zero bytes,
 /// CRC-32 of bytes 0..27 at 28.
 module MindFormat =
 
-    /// The newest record format version this build reads and writes. Version 1 holds episodes;
-    /// version 2 adds decisions; version 3 adds episodes of encoding version 2 (reasoning and
-    /// markup) and the record of what a turn showed the model (MindRecord). A mind is created at
-    /// this version; an older mind is raised (durably) before the first record it could not hold is
-    /// written.
+    /// The record format version this build reads and writes: episodes (encoding version 3, with
+    /// their origin), decisions and the record of what a turn showed the model (MindRecord). A mind
+    /// is created at this version; a mind of another version is refused at opening.
     [<Literal>]
-    let Version = 3u
+    let Version = 4u
 
     [<Literal>]
     let FileName = "format"
@@ -54,35 +52,26 @@ module MindFormat =
 /// The kinds of record in a mind's journal.
 module MindRecord =
 
-    /// An episode (EpisodeCodec). Format 1 and later.
+    /// An episode (EpisodeCodec).
     [<Literal>]
     let Episode = 1u
 
-    /// A decision (DecisionCodec): pheromone deposited on an episode. Format 2 and later.
+    /// A decision (DecisionCodec): pheromone deposited on an episode.
     [<Literal>]
     let Touch = 2u
 
-    /// A decision: an episode suppressed. Format 2 and later.
+    /// A decision: an episode suppressed.
     [<Literal>]
     let Suppress = 3u
 
-    /// A decision: an episode replaced by another. Format 2 and later.
+    /// A decision: an episode replaced by another.
     [<Literal>]
     let Supersede = 4u
 
-    /// What a turn showed the model (ShownCodec). Format 3 and later.
+    /// What a turn showed the model (ShownCodec).
     [<Literal>]
     let Shown = 5u
 
     /// Whether a mind of format <paramref name="version"/> may hold records of <paramref name="kind"/>.
     let isKnown (version: uint32) (kind: uint32) =
-        kind = Episode
-        || (version >= 2u && (kind = Touch || kind = Suppress || kind = Supersede))
-        || (version >= 3u && kind = Shown)
-
-    /// The format a mind needs to hold a record of <paramref name="kind"/> whose payload starts
-    /// with <paramref name="firstByte"/> (an episode's encoding version).
-    let formatFor (kind: uint32) (firstByte: byte) =
-        if kind = Episode then (if firstByte >= 2uy then 3u else 1u)
-        elif kind = Shown then 3u
-        else 2u
+        version = MindFormat.Version && kind >= Episode && kind <= Shown

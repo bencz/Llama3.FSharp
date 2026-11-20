@@ -42,7 +42,7 @@ let private texts =
        String.replicate 300 "palavra " |]
 
 let private say (m: Mind) (i: int) (text: string) =
-    m.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), text, Instant.FromUnixTimeSeconds(1_700_000_000L + int64 i).InUtc()) |> ignore
+    m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), text, Instant.FromUnixTimeSeconds(1_700_000_000L + int64 i).InUtc()) |> ignore
 
 let private snapshot (dir: string) =
     Directory.GetFiles(dir, "*", SearchOption.AllDirectories)
@@ -307,7 +307,7 @@ let ``views refuse work after their mind closes, read beside a catch-up, and are
             let again = openView m sentencePiece.Value sentencePieceFingerprint.Value
             Assert.NotSame(v, again)
             Assert.Equal(400UL, again.Covered)
-            m.Say(Speaker.User, "mais uma", Instant.FromUnixTimeSeconds(1_800_000_000L).InUtc()) |> ignore
+            m.Say(EpisodeTests.person, "mais uma", Instant.FromUnixTimeSeconds(1_800_000_000L).InUtc()) |> ignore
             m.Commit() |> ignore
             Assert.Equal(401UL, again.CatchUp())
         finally
@@ -361,7 +361,7 @@ let ``a view that cannot be read is not removed, and records of no kind stop a c
         | Error e -> failwith $"%A{e}"
         let m = openMind root "chat"
         try
-            m.Say(Speaker.User, "depois", Instant.FromUnixTimeSeconds(1_800_000_000L).InUtc()) |> ignore
+            m.Say(EpisodeTests.person, "depois", Instant.FromUnixTimeSeconds(1_800_000_000L).InUtc()) |> ignore
             m.Commit() |> ignore
             let v = openView m sentencePiece.Value sentencePieceFingerprint.Value
             Assert.Throws<InvalidDataException>(fun () -> v.CatchUp() |> ignore) |> ignore

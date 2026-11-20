@@ -148,7 +148,7 @@ let ``a run interrupted mid-turn resumes where it stopped and gives the uninterr
         do
             match Llama3.Mind.Mind.Open(Path.Combine(parts, "minds"), "bench", "reference") with
             | Ok m ->
-                m.Say(Llama3.Mind.Speaker.User, script.[0].Text, script.[0].Said) |> ignore
+                m.Say(EpisodeOrigin.Person ReferenceConversation.BenchClient, script.[0].Text, script.[0].Said) |> ignore
                 m.Commit() |> ignore
                 (m :> IDisposable).Dispose()
             | Error e -> failwith $"%A{e}"
@@ -253,8 +253,8 @@ let private fakeRuler (dir: string) (script: ScriptTurn[]) (turns: int) (said: i
     | Ok mind ->
         use mind = mind
         for i in 0 .. said - 1 do
-            mind.Say(Speaker.User, script.[i].Text, script.[i].Said) |> ignore
-            if i < answered then mind.Say(Speaker.Assistant, $"reply %d{i}", script.[i].Said.PlusMinutes 1) |> ignore
+            mind.Say(EpisodeTests.person, script.[i].Text, script.[i].Said) |> ignore
+            if i < answered then mind.Say(EpisodeTests.cortex, $"reply %d{i}", script.[i].Said.PlusMinutes 1) |> ignore
         mind.Commit() |> ignore
     | Error e -> failwith $"%A{e}"
 
@@ -311,9 +311,13 @@ let ``the recall measurement ranks every question and reruns on the same mind`` 
         Assert.Equal(337, episodes.Length)
         for t in script do
             let e = episodes.[RecallBench.messageRow 37 t.Index]
-            Assert.Equal(Speaker.User, e.Speaker)
+            Assert.Equal(EpisodeOrigin.Person ReferenceConversation.BenchClient, e.Origin)
             Assert.Equal(t.Text, e.Text)
-            if t.Index < 37 then Assert.Equal($"reply %d{t.Index}", episodes.[RecallBench.messageRow 37 t.Index + 1].Text)
+            if t.Index < 37 then
+                // The ruler's reply, with its origin: the cortex that generated it.
+                let r = episodes.[RecallBench.messageRow 37 t.Index + 1]
+                Assert.Equal($"reply %d{t.Index}", r.Text)
+                Assert.Equal(EpisodeTests.cortex, r.Origin)
         // The same mind without the replies (or with others) is another measurement.
         Assert.Equal(2, RecallBench.run { withReplies with Replies = None })
         // A run stopped while saying: what it said is completed.
@@ -321,7 +325,7 @@ let ``the recall measurement ranks every question and reruns on the same mind`` 
         match Mind.Open(Path.Combine(partial, "minds"), "bench", "recall") with
         | Ok mind ->
             use mind = mind
-            for t in script.[.. 9] do mind.Say(Speaker.User, t.Text, t.Said) |> ignore
+            for t in script.[.. 9] do mind.Say(EpisodeOrigin.Person ReferenceConversation.BenchClient, t.Text, t.Said) |> ignore
             mind.Commit() |> ignore
         | Error e -> failwith $"%A{e}"
         Assert.Equal(0, RecallBench.run { options with Out = partial })
@@ -335,7 +339,7 @@ let ``the recall measurement ranks every question and reruns on the same mind`` 
         match Mind.Open(Path.Combine(forged, "minds"), "bench", "reference") with
         | Ok mind ->
             use mind = mind
-            mind.Say(Speaker.User, "not the script", ReferenceConversation.start) |> ignore
+            mind.Say(EpisodeTests.person, "not the script", ReferenceConversation.start) |> ignore
             mind.Commit() |> ignore
         | Error e -> failwith $"%A{e}"
         Assert.Equal(2, RecallBench.run { options with Out = Path.Combine(root, "o2"); Replies = Some forged })

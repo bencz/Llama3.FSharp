@@ -28,6 +28,9 @@ type ConversationOptions =
 /// One turn to take: what the user said, when, on the user's clock, and how to reply.
 type TurnRequest =
     { Text: string
+      /// The client the person said it through (printable ASCII, 1 to 255 bytes: its episode's
+      /// origin, EpisodeOrigin.Person).
+      Client: string
       Said: ZonedDateTime
       Settings: GenerationSettings
       /// Called with each generated token as it comes (None: nothing streamed).
@@ -192,7 +195,7 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
     member this.Turn(request: TurnRequest) : TurnOutcome =
         if closed then raise (ObjectDisposedException "Conversation")
         let began = Diagnostics.Stopwatch.GetTimestamp()
-        let turn = mind.Say(Speaker.User, request.Text, request.Said)
+        let turn = mind.Say(EpisodeOrigin.Person request.Client, request.Text, request.Said)
         mind.Commit() |> ignore
         mind.Event(EventKind.TurnBegan, turn, Diagnostics.Stopwatch.GetElapsedTime began, int64 turn, 0L, 0L)
         this.Respond(turn, request.Text, request.Said.LocalDateTime, request.Said.Zone, request.Settings, request.OnToken, request.Cancellation, began)
@@ -269,7 +272,7 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
                 let answer = chat.Messages.[before + 1]
                 let said = options.Clock.GetCurrentInstant().InZone zone
                 let reply =
-                    mind.Say(Speaker.Assistant, answer.Content, said,
+                    mind.Say(EpisodeOrigin.Cortex fingerprint, answer.Content, said,
                              ?reasoning = answer.Reasoning,
                              textMarkup = structRanges answer.ContentMarkup,
                              reasoningMarkup = structRanges answer.ReasoningMarkup)
@@ -370,7 +373,7 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
         mind.Records(1UL, { new RecordVisitor() with
                               member _.Visit(lsn, kind, payload) =
                                   if kind = MindRecord.Episode then
-                                      if MindRecord.isKnown format kind && (Mind.EpisodeProblem(format, payload)).IsNone then
+                                      if MindRecord.isKnown format kind && (Mind.EpisodeProblem payload).IsNone then
                                           let e = EpisodeCodec.decode lsn payload
                                           episodes.[lsn] <- e
                                           lastEpisode <- ValueSome e
@@ -444,6 +447,7 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
 type TurnDraft =
     { Text: string
       Said: ZonedDateTime
+      Client: string
       /// The settings the refinements apply to.
       Base: GenerationSettings
       MaxNewTokens: int voption
@@ -453,16 +457,17 @@ type TurnDraft =
 
 /// The <c>turn</c> computation expression: a TurnRequest written as clauses.
 ///
-/// <code>conversation.Turn(turn { says "hello" said; maxTokens 64; sampling SamplingSettings.Greedy })</code>
+/// <code>conversation.Turn(turn { says "hello" said; through "cli"; maxTokens 64; sampling SamplingSettings.Greedy })</code>
 ///
 /// Only custom operations: a turn desugars into direct calls of the inline members below (no
 /// closures) over a struct draft, and Run allocates the request and at most one settings record,
-/// no more than building them by hand. Run refuses a turn that says nothing.
+/// no more than building them by hand. Run refuses a turn that says nothing or names no client.
 [<Struct>]
 type TurnBuilder =
     member inline _.Yield(()) =
         { Text = null
           Said = Unchecked.defaultof<ZonedDateTime>
+          Client = null
           Base = GenerationSettings.Default
           MaxNewTokens = ValueNone
           Sampling = ValueNone
@@ -472,6 +477,10 @@ type TurnBuilder =
     /// The user says <paramref name="text"/> at <paramref name="said"/>, on the user's clock.
     [<CustomOperation("says")>]
     member inline _.Says(d: TurnDraft, text: string, said: ZonedDateTime) = { d with Text = text; Said = said }
+
+    /// The person says it through the client <paramref name="client"/>.
+    [<CustomOperation("through")>]
+    member inline _.Through(d: TurnDraft, client: string) = { d with Client = client }
 
     /// The generation settings, whole (refinements before this clause are dropped).
     [<CustomOperation("settings")>]
@@ -496,6 +505,7 @@ type TurnBuilder =
 
     member _.Run(d: TurnDraft) : TurnRequest =
         if isNull d.Text then invalidArg "says" "A turn says something: the says clause is missing"
+        if isNull d.Client then invalidArg "through" "A person says a turn through a client: the through clause is missing"
         let settings =
             match d.MaxNewTokens, d.Sampling with
             | ValueNone, ValueNone -> d.Base
@@ -503,6 +513,7 @@ type TurnBuilder =
             | ValueNone, ValueSome s -> { d.Base with Sampling = s }
             | ValueSome n, ValueSome s -> { d.Base with MaxNewTokens = n; Sampling = s }
         { Text = d.Text
+          Client = d.Client
           Said = d.Said
           Settings = settings
           OnToken = d.OnToken

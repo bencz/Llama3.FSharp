@@ -105,8 +105,9 @@ let messageRow (replies: int) (turn: int) = turn + min turn replies
 /// Why a run stops: the exit code and the message.
 exception private Refused of code: int * message: string
 
-/// The replies of a cost ruler's output, in turn order: its script.tsv must be this script's, and
-/// its mind's messages the script's.
+/// The replies of a cost ruler's output, in turn order, as its mind holds them (with their origin,
+/// the cortex that generated them): its script.tsv must be this script's, and its mind's messages
+/// the script's.
 let private rulerReplies (dir: string) (script: ScriptTurn[]) (options: RecallOptions) =
     let scriptPath = Path.Combine(dir, "script.tsv")
     if not (File.Exists scriptPath) then raise (Refused(2, $"%s{dir} is not a cost ruler's output (no script.tsv)"))
@@ -127,16 +128,18 @@ let private rulerReplies (dir: string) (script: ScriptTurn[]) (options: RecallOp
         if users.Count > script.Length || replies.Count > users.Count
            || Seq.exists2 (fun (u: Episode) (t: ScriptTurn) -> u.Text <> t.Text) users script then
             raise (Refused(2, $"the mind of the ruler in %s{dir} holds turns that are not the script's"))
-        [| for r in replies -> r.Text |]
+        replies.ToArray()
 
-/// The mind of the measurement: every message of the script at its date, each of the first
-/// replies a minute after its message. What it holds must begin the same sequence (a run stopped
-/// while saying it is completed); anything else is another run's and refused.
-let private measurementMind (root: string) (script: ScriptTurn[]) (replies: string[]) =
+/// The mind of the measurement: every message of the script at its date, said through the bench's
+/// client, each of the first replies a minute after its message, from the cortex that generated it.
+/// What it holds must begin the same sequence (a run stopped while saying it is completed); anything
+/// else is another run's and refused.
+let private measurementMind (root: string) (script: ScriptTurn[]) (replies: Episode[]) =
     let expected =
         [| for t in script do
-               yield struct (Speaker.User, t.Text, t.Said)
-               if t.Index < replies.Length then yield struct (Speaker.Assistant, replies.[t.Index], t.Said.PlusMinutes 1) |]
+               yield struct (EpisodeOrigin.Person BenchClient, t.Text, t.Said)
+               if t.Index < replies.Length then
+                   yield struct (replies.[t.Index].Origin, replies.[t.Index].Text, t.Said.PlusMinutes 1) |]
     match Mind.Open(root, "bench", "recall") with
     | Error e -> raise (Refused(1, $"the measurement mind cannot be opened: %A{e}"))
     | Ok mind ->
@@ -147,13 +150,13 @@ let private measurementMind (root: string) (script: ScriptTurn[]) (replies: stri
                                        held.Add e
                                        true })
             let matches (i: int) =
-                let struct (speaker, text, _) = expected.[i]
-                held.[i].Speaker = speaker && held.[i].Text = text
+                let struct (origin, text, _) = expected.[i]
+                held.[i].Origin = origin && held.[i].Text = text
             if held.Count > expected.Length || not (Seq.forall matches (seq { 0 .. held.Count - 1 })) then
                 raise (Refused(2, $"%s{root} holds another measurement (another script or other replies); use another --out"))
             for i in held.Count .. expected.Length - 1 do
-                let struct (speaker, text, said) = expected.[i]
-                mind.Say(speaker, text, said) |> ignore
+                let struct (origin, text, said) = expected.[i]
+                mind.Say(origin, text, said) |> ignore
             mind.Commit() |> ignore
             mind
         with _ ->

@@ -73,12 +73,13 @@ stack trace.
 
 ## 4. The cost ruler (`bench conversation`)
 
-`llama3 bench conversation` runs the reference conversation through a mind's `Conversation`
-(block 13), which shows the whole dialogue every turn: the baseline a bounded working memory has
-to flatten. Replies are greedy unless a sampling option (`--temp`, `--top-k`, `--top-p`, `--min-p`,
-`--repeat-penalty`, `--seed`) is given, and each is bounded by `-n` (512 by default); the run stops
-when a turn does not fit `--ctx`. The first Ctrl+C stops the run after the turn in flight, so every
-recorded reply is whole; a second one ends the process at once, as a crash would.
+`llama3 bench conversation` runs the reference conversation through a mind's `Conversation` (block
+13), which shows the whole dialogue every turn: the baseline a bounded working memory has to
+flatten. The script's messages are said by a person through the client `bench`. Replies are greedy
+unless a sampling option (`--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--seed`)
+is given, and each is bounded by `-n` (512 by default); the run stops when a turn does not fit
+`--ctx`. The first Ctrl+C stops the run after the turn in flight, so every recorded reply is whole;
+a second one ends the process at once, as a crash would.
 
 The reference conversation (`ReferenceConversation.build turns seed`) is the same for a seed and a
 length, whatever the runtime (its generator is SplitMix64), and is identified by an XxHash64 of its
@@ -135,12 +136,13 @@ the engine (`Llama3.load` with the command line's model options).
 
 With `--replies`, a cost ruler's output (its `script.tsv` header must be this script's and its
 mind's messages the script's), the replies its mind holds join the messages they answer, a minute
-after each. The run's mind (`<out>/minds`, user `bench`, chat `recall`) holds every message of the
-script at its date, each of the first replies after its message: what it already holds must begin
-that sequence (a run stopped while saying it is completed), and a mind of another script or with
-other replies is refused, as are a missing ruler, a ruler of another script and an `--embedder`
-given twice (exit code 2). Each embedder embeds every episode in a float16 view of that mind
-(kept, so a later run embeds nothing again) and calibrates it (`Calibrate`, block 13).
+after each, with their origin (the cortex that generated them). The run's mind (`<out>/minds`, user
+`bench`, chat `recall`) holds every message of the script at its date, said by a person through the
+client `bench`, each of the first replies after its message: what it already holds must begin that
+sequence (a run stopped while saying it is completed), and a mind of another script or with other
+replies is refused, as are a missing ruler, a ruler of another script and an `--embedder` given
+twice (exit code 2). Each embedder embeds every episode in a float16 view of that mind (kept, so a
+later run embeds nothing again) and calibrates it (`Calibrate`, block 13).
 
 Every question (a turn with `About`) is then ranked against every episode said before it: the query
 is the stored vectors of all the question's passages, and an episode's similarity is the best of

@@ -194,7 +194,7 @@ let private openMind (root: string) =
     | Error e -> failwith $"%A{e}"
 
 let private say (m: Mind) (i: int) =
-    m.Say((if i % 2 = 0 then Speaker.User else Speaker.Assistant), $"episodio %d{i}", t0.Plus(Duration.FromHours(float i)).InUtc())
+    m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), $"episodio %d{i}", t0.Plus(Duration.FromHours(float i)).InUtc())
 
 [<Fact>]
 let ``a mind decides about its episodes, refuses what is not valid and keeps it all across reopenings`` () =
@@ -267,7 +267,7 @@ let ``a snapshot is used only over the journal it was made from`` () =
                 match Mind.Open(other, "nina", "chat") with
                 | Ok m -> m
                 | Error e -> failwith $"%A{e}"
-            for i in 0 .. 19 do m.Say(Speaker.User, $"outro %d{i}", t0.InUtc()) |> ignore
+            for i in 0 .. 19 do m.Say(EpisodeTests.person, $"outro %d{i}", t0.InUtc()) |> ignore
             m.Decide(Decision.Touch(5UL, 1.0f), t0) |> ignore
             m.Commit() |> ignore
             let p = m.Path
@@ -306,82 +306,39 @@ let ``a snapshot is used only over the journal it was made from`` () =
         Directory.Delete(root, true)
         Directory.Delete(other, true)
 
-/// Version 1 episodes appended straight to a mind's journal, as earlier builds wrote them.
-let private forgeVersion1 (mindPath: string) (count: int) =
-    match Llama3.Storage.Journal.Open(Path.Combine(mindPath, Mind.JournalDirectory)) with
-    | Ok j ->
-        for i in 0 .. count - 1 do
-            let payload = EpisodeTests.encodeVersion1 Speaker.User (t0 + Duration.FromMinutes(float i)) "UTC" Offset.Zero $"antigo %d{i}"
-            j.Append(MindRecord.Episode, ReadOnlySpan payload) |> ignore
-        j.Commit() |> ignore
-        (j :> IDisposable).Dispose()
-    | Error e -> failwith $"%A{e}"
-
+/// A mind of an older format (a marker an older build wrote, whatever its records) is refused at
+/// opening, nothing changed; pending records are never committed by closing.
 [<Fact>]
-let ``older minds are raised by the first record they cannot hold, and closing never commits`` () =
-    let root = tempRoot ()
-    try
-        // A mind as a format 1 build left it: its marker, its version 1 episodes.
-        let path =
-            let m = openMind root
-            let p = m.Path
-            close m
-            p
-        let format = Path.Combine(path, MindFormat.FileName)
-        File.WriteAllBytes(format, MindFormat.encode 1u)
-        forgeVersion1 path 4
-        let m = openMind root
-        Assert.Equal(1u, m.Format)
-        Assert.Equal(4, m.Table.Count)
-        Assert.Equal(Ok(), m.Verify())
-        m.Decide(Decision.Touch(2UL, 1.0f), t0) |> ignore
-        Assert.Equal(2u, m.Format)
-        Assert.Equal(Ok 2u, MindFormat.decode (ReadOnlySpan(File.ReadAllBytes format)))
-        m.Commit() |> ignore
-        // A version 2 episode needs format 3: raised before it is appended.
-        let v2 = m.Say(Speaker.Assistant, "novo", ZonedDateTime(t0 + day, DateTimeZone.Utc), "pensei")
-        Assert.Equal(3u, m.Format)
-        Assert.Equal(Ok 3u, MindFormat.decode (ReadOnlySpan(File.ReadAllBytes format)))
-        m.Commit() |> ignore
-        // Pending when closed: neither committed nor in the snapshot.
-        say m 4 |> ignore
-        let pending = m.LastLsn
-        close m
-        let m = openMind root
-        Assert.True(m.DurableLsn < pending)
-        Assert.Equal(5, m.Table.Count)
-        Assert.Equal("antigo 3", (m.Episode 4UL).Text)
-        Assert.Equal(ValueSome "pensei", (m.Episode v2).Reasoning)
-        Assert.Equal(Ok(), m.Verify())
-        close m
-    finally
-        Directory.Delete(root, true)
-
-[<Fact>]
-let ``a version 2 episode in a mind whose marker says format 2 is invalid`` () =
+let ``older minds are refused, and closing never commits`` () =
     let root = tempRoot ()
     try
         let path =
             let m = openMind root
             say m 0 |> ignore
-            m.Say(Speaker.User, "com marca\u00e7\u00e3o", ZonedDateTime(t0, DateTimeZone.Utc)) |> ignore
             m.Commit() |> ignore
             let p = m.Path
             close m
             p
-        // The marker lowered by hand: the episodes it holds are of a newer encoding.
-        File.WriteAllBytes(Path.Combine(path, MindFormat.FileName), MindFormat.encode 2u)
-        File.Delete(Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap"))
+        let format = Path.Combine(path, MindFormat.FileName)
+        let current = File.ReadAllBytes format
+        for older in [ 1u; 2u; 3u ] do
+            File.WriteAllBytes(format, MindFormat.encode older)
+            match Mind.Open(root, "nina", "chat") with
+            | Error(OlderFormat(_, v)) -> Assert.Equal(older, v)
+            | other -> failwith $"format %d{older}: %A{other}"
+            Assert.Equal(Ok older, MindFormat.decode (ReadOnlySpan(File.ReadAllBytes format)))
+        File.WriteAllBytes(format, current)
         let m = openMind root
-        try
-            Assert.Equal(0, m.Table.Count)
-            Assert.Equal<uint64[]>([| 1UL; 2UL |], m.Skipped)
-            match m.Verify() with
-            | Error(InvalidRecord(1UL, _)) -> ()
-            | other -> failwith $"%A{other}"
-            Assert.ThrowsAny<InvalidDataException>(fun () -> m.Episode 1UL |> ignore) |> ignore
-        finally
-            close m
+        Assert.Equal(MindFormat.Version, m.Format)
+        // Pending when closed: neither committed nor in the snapshot.
+        say m 1 |> ignore
+        let pending = m.LastLsn
+        close m
+        let m = openMind root
+        Assert.True(m.DurableLsn < pending)
+        Assert.Equal(1, m.Table.Count)
+        Assert.Equal(Ok(), m.Verify())
+        close m
     finally
         Directory.Delete(root, true)
 
