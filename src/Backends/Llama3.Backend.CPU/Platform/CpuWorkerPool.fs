@@ -127,16 +127,23 @@ type CpuPriorityScope private () =
     /// The calling thread's effective priority.
     static member Current = CpuPriorityScope.Cell.Priority
 
+    static member internal Restore(previous: PriorityCell) = CpuPriorityScope.current <- previous
+
     /// Runs the calling thread under <paramref name="cell"/> until the result is disposed, which
-    /// restores the previous cell.
-    static member Enter(cell: PriorityCell) : IDisposable =
+    /// restores the previous cell. Entering allocates nothing.
+    static member Enter(cell: PriorityCell) : CpuPriorityRestore =
         if isNull cell then nullArg (nameof cell)
         let previous = CpuPriorityScope.current
         CpuPriorityScope.current <- cell
-        { new IDisposable with member _.Dispose() = CpuPriorityScope.current <- previous }
+        new CpuPriorityRestore(previous)
 
     /// Runs the calling thread at <paramref name="priority"/> (a new cell) until disposed.
-    static member Enter(priority: CpuPriority) : IDisposable = CpuPriorityScope.Enter(PriorityCell priority)
+    static member Enter(priority: CpuPriority) : CpuPriorityRestore = CpuPriorityScope.Enter(PriorityCell priority)
+
+/// Disposing it restores the cell a CpuPriorityScope replaced.
+and [<Struct>] CpuPriorityRestore internal (previous: PriorityCell) =
+    interface IDisposable with
+        member _.Dispose() = CpuPriorityScope.Restore previous
 
 /// The claims of one job's chunks by node: one contiguous range per node, sized in proportion to
 /// the node's workers (so, when every worker takes part, each node works on the same rows of a

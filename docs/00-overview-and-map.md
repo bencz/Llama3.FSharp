@@ -28,10 +28,11 @@ multi-GPU placement, and weight streaming from pinned host memory. It started as
 ```
 Llama3.CLI (+ Llama3.Mind) -> Llama3.Runtime ----------> Llama3.Backend.CPU  --+
 (src/Hosts)                  (planning, execution,  +-> Llama3.Backend.CUDA --+--> Llama3.Core
-                              generation, facade)   |                                (formats, model,
+                              sequence engine,      |                                (formats, model,
+                              generation, facade)   |
                                                     +---------------------------------> tokenizers,
                                                                                          transformer,
-Llama3.Kv (paged KV bookkeeping, depends on nothing)                                     device abstraction)
+Llama3.Kv (paged KV bookkeeping, depends on nothing) <-- Llama3.Runtime                    device abstraction)
 Llama3.Storage (journal, directory claims, atomic files; depends on nothing)
 Llama3.Simd (instruction-set layer; depends on nothing) <-- Llama3.Core (so every project), Llama3.Backend.CPU, Llama3.Mind
 Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage, Llama3.Simd, Llama3.Core
@@ -41,11 +42,11 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
   pipeline of stages over whatever backends it is given.
 - Backends implement `IComputeBackend` (and optionally `IWeightStreaming`).
 - `Llama3.Runtime` discovers devices, estimates memory, plans placement, builds the execution
-  engine and exposes the public API (`Llama3.load`, `Llama3Model`, `ChatSession`).
+  engine and the sequence engine that runs every sequence of a model over it, and exposes the
+  public API (`Llama3.load`, `Llama3Model`, `ChatSession`).
 - `Llama3.Kv` is the host bookkeeping of a paged KV cache (blocks, prefix sharing, sessions,
-  recurrent state slots). It is a standalone library, tested on its own against a simulated
-  device; the runtime's single-sequence path does not use it (it attends over the identity block
-  table of the paged pools).
+  recurrent state slots). It depends on nothing and is tested on its own against a simulated
+  device; the runtime's sequence engine keeps every sequence through it.
 - `Llama3.Storage` keeps durable state: the crash-safe append-only journal, directory claims and
   atomic file replacement.
 - `Llama3.Simd` is the instruction-set layer: the ISA families and their detection, the span
@@ -63,7 +64,7 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 |---|---|---|
 | `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, encoder model, GGUF, fingerprints, tokenizers (BPE, SentencePiece, unigram), text by Unicode data, Jinja interpreter and chat protocol, loading (decoders, encoders), sampler, device abstraction, transformer | 02, 03, 04, 08 |
 | `src/Engine/Llama3.Kv` | block pool, chained hashing, sequences, sessions, recurrent state slots | 09 |
-| `src/Engine/Llama3.Runtime` | options, device manager, memory estimate and scheduler, execution engine, generation, public facade, embedders (`IEmbedder`, `EncoderEmbedder`) | 07, 08 |
+| `src/Engine/Llama3.Runtime` | options, device manager, memory estimate and scheduler, execution engine, the sequence engine (admission, batching, the KV pool), generation, sessions in files, public facade, embedders (`IEmbedder`, `EncoderEmbedder`) | 07, 08 |
 | `src/Engine/Llama3.Simd` | ISA families and detection, lanes, span kernels and weight-format kernels per family (portable, x86, ARM), dispatch | 05 |
 | `src/Engine/Llama3.Storage` | journal (segments, records, commit file, group commit, recovery), directory claims, atomic file replacement | 12 |
 | `src/Mind/Llama3.Mind` | user and chat names, the mind's directory, claim and format marker, episodes, decisions and Shown records and their formats, the episode table, its snapshot and recall, model fingerprints, views (token, embedding by passages, the signature index), events, the conversation | 13 |
@@ -85,7 +86,7 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 | [05 CPU backend](05-cpu-backend.md) | the instruction-set layer (`Llama3.Simd`: families, span and weight kernels, int8 activations), autotune, worker pool, topology, encoder kernels |
 | [06 CUDA backend](06-cuda-backend.md) | ILGPU kernels, device layouts, uploads, weight streaming |
 | [07 Runtime planning and execution](07-runtime-planning-and-execution.md) | options, devices, memory estimate, placement plans, execution engine, facade |
-| [08 Generation, sessions and sampling](08-generation-sessions-and-sampling.md) | decode loop, chat sessions, sampler, thinking channel |
+| [08 Generation, sessions and sampling](08-generation-sessions-and-sampling.md) | the sequence engine, generating, chat sessions and their files, sampler, thinking channel |
 | [09 KV bookkeeping](09-kv-bookkeeping.md) | `Llama3.Kv`: blocks, prefix sharing, sessions, recurrent state |
 | [10 Command line](10-cli.md) | `llama3` options and behavior |
 | [11 Testing and validation](11-testing-and-validation.md) | test suites, references, golden output, ARM64, deliberate-bug checks |
@@ -103,5 +104,5 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 | Host model | the model's tensors on the host (`HostModel`), possibly views into a mapped file |
 | Block | `BlockSize` consecutive token positions of a paged KV pool (every hosted layer, keys and values) |
 | Step | one run of the decoder over a batch of rows (tokens of any number of sequences) |
-| Session | in `Llama3.Kv`, a sequence kept between two requests; in the runtime, `ChatSession` is a multi-turn chat over the single-sequence KV |
+| Session | a sequence kept between two requests (`Llama3.Kv`, parked in the sequence engine's pool); `ChatSession` is a multi-turn chat kept as one |
 | Provenance | where a token came from (system, prompt, sampled, injected, spliced; none for memory) |

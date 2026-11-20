@@ -2,7 +2,7 @@
 /// states exactly as the float64 reference does, by the last token or the mean, scaled to unit
 /// length; the result does not depend on how the text is split into steps; the tokenizer's EOS is
 /// appended when the model asks for it; models that cannot embed refuse; a conversation on the
-/// same model stays exact after an embedding used its cache.
+/// same model stays exact, feeding what it fed alone, with embeddings between its turns.
 module Llama3.Tests.EmbeddingTests
 
 open System
@@ -100,22 +100,23 @@ let ``models that cannot embed refuse, and a conversation stays exact after an e
         let expected = unit (Array.last (ReferenceModel.hiddenStates host cut))
         let actual = model.Embed(long, truncate = true)
         Assert.True(Array.forall2 (fun (a: float32) e -> abs (float a - e) < 2e-5) actual expected)
-        // Embeddings from several threads take turns on the model.
+        // Embeddings from several threads, batched by the engine.
         let parallel' = Array.init 8 (fun i -> Threading.Tasks.Task.Run(fun () -> model.Embed(texts.[i % texts.Length]))) |> Array.map _.Result
         for i in 0 .. 7 do Assert.True(ReadOnlySpan(parallel'.[i]).SequenceEqual(ReadOnlySpan(model.Embed texts.[i % texts.Length])))
         // The empty text is its EOS alone.
         Assert.Equal<int[]>([| model.Info.Tokenizer.EosId.Value |], model.EmbeddingTokens "")
         Assert.Equal(model.Config.Dim, (model.Embed "").Length)
-        // A chat on the same model: an embedding between its turns makes it feed its dialogue
-        // again, and its replies are those of a chat that never shared the model.
+        // A chat on the same model: an embedding between its turns runs as a sequence of its own,
+        // and the chat's replies and fed tokens are those of a chat that never shared the model.
         let greedy = { GenerationSettings.Default with MaxNewTokens = 5; Sampling = SamplingSettings.Greedy }
         let replies (interleave: bool) =
             use m = Llama3.load (options 8) last
             use chat = m.CreateChat()
             [ for t in [ "one"; "two"; "three" ] do
                   if interleave then m.Embed "something else entirely" |> ignore
-                  yield (chat.Send(t, greedy)).Text ]
-        Assert.Equal<string list>(replies false, replies true))
+                  let r = chat.Send(t, greedy)
+                  yield r.Text, r.PromptTokensFed ]
+        Assert.Equal<(string * int) list>(replies false, replies true))
 
 [<Fact>]
 let ``a step that fails inside an embedding leaves the engine giving logits`` () =
@@ -125,6 +126,7 @@ let ``a step that fails inside an embedding leaves the engine giving logits`` ()
         { Mode = CpuOnly
           Gpus = []
           Capacity = 64
+          PoolTokens = 64
           Layers = Array.init n (fun i -> { Layer = i; Attention = OnCpu; Ffn = OnCpu; Weights = Resident; KvCache = OnCpu })
           Output = OnCpu
           GpuBudgets = Array.empty

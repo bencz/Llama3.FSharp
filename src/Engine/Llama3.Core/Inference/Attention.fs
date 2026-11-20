@@ -52,7 +52,8 @@ type StepLimits =
 /// allocated per step). Row t computes token <c>Tokens[t]</c> at <c>Positions[t]</c>, writes its K
 /// and V into slot <c>Slots[t]</c> and attends over the first <c>Lengths[t]</c> positions of the
 /// block table starting at <c>TableOffsets[t]</c> in <c>Tables</c>. The logits of the rows listed
-/// in <c>SampleRows</c> are returned in that order.
+/// in <c>SampleRows</c> are returned in that order, or, with <c>Hidden</c>, every row's final
+/// normalized hidden state.
 [<Sealed>]
 type StepBatch(limits: StepLimits) =
     let limits = limits.Validate()
@@ -67,6 +68,10 @@ type StepBatch(limits: StepLimits) =
     member val Rows = 0 with get, set
     member val TableLength = 0 with get, set
     member val SampleCount = 0 with get, set
+    /// When set, the step gives the final normalized hidden state of every row
+    /// (<c>Transformer.Hidden</c>) instead of logits: the classifier is not run and nothing is
+    /// sampled.
+    member val Hidden = false with get, set
 
 /// Scratch for one MoE FFN evaluation over the rows of a step on a device. Routing runs on the
 /// host; the rows routed to each expert are gathered, multiplied and scattered into a

@@ -355,7 +355,7 @@ let ``a turn records its events in order, and closing records the saved session`
     Assert.Equal(0L, saves.[1].B)
     Assert.Equal(0UL, saves.[1].Turn)
     let stopped = events |> Array.find (fun e -> e.Kind = EventKind.Stopped)
-    Assert.Equal((match turn.Result.StopReason with EndOfTurn -> 1L | TokenLimit -> 2L | ContextFull -> 3L | Cancelled -> 4L), stopped.A)
+    Assert.Equal((match turn.Result.StopReason with EndOfTurn -> 1L | TokenLimit -> 2L | ContextFull -> 3L | Cancelled -> 4L | Halted -> 5L), stopped.A)
     Assert.Equal(int64 turn.Result.PromptTokens, stopped.B)
     Assert.Equal(saved.A, stopped.C)
     // They are in the mind's event file too, after it is closed and reopened.

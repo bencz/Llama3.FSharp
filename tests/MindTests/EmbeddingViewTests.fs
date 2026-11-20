@@ -364,7 +364,7 @@ let ``torn, deleted and damaged files are recovered or rebuilt`` () =
     reopen (fun v -> Assert.Equal(texts.Length, v.Prefix))
 
 [<Fact>]
-let ``an episode with nothing to embed has no passage, and a conversation's model is not its embedder`` () =
+let ``an episode with nothing to embed has no passage`` () =
     use f = new Fixture()
     // An embedding model that adds neither BOS nor EOS: the empty text has no token.
     let bare = writeModelWith f.Root "bare" (ReferenceModel.synthetic 29 GgmlType.Q8_0 false) 1 [ "qwen3.pooling_type", U32 3u ]
@@ -380,9 +380,6 @@ let ``an episode with nothing to embed has no passage, and a conversation's mode
     Assert.Equal(0, passageOf view 1)
     Assert.Equal(1, view.PassageCount)
     Assert.DoesNotContain(mind.Events.Recent 32, fun e -> e.Kind = EventKind.EmbeddingFailed)
-    // The embedding model as the conversation's own model: the background would run beside turns.
-    Assert.Throws<ArgumentException>(fun () ->
-        Conversation.Open(mind, embedder, Fingerprint.ofFiles [| bare |] 1, { ConversationOptions.Default with Embeddings = Some view }) |> ignore) |> ignore
 
 /// A view of an encoder served on the CPU (bge-m3's kind): every row is the encoder's embedding
 /// as stored, its score the double sum over the stored components, its signature their signs;

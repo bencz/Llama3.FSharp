@@ -344,6 +344,32 @@ let ``sessions whose blocks are all in use are not destroyed for nothing`` () =
     d.Verify keepAlive
 
 [<Fact>]
+let ``a session whose last block a live sequence holds gives the private blocks under it`` () =
+    let m = KvManager(config 18 4 18)
+    let d = SimulatedDevice m
+    let tokens = [| 1 .. 37 |]
+    // Opened before anything is registered: each computes its own blocks.
+    let live = openSeq m { request tokens with Priority = 30 }
+    let s = openSeq m { request tokens with Priority = 30; Session = ValueSome "S" }
+    Assert.True(d.Compute(live, 36))
+    Assert.True(d.Compute(s, 32))
+    m.Park(s, "S")
+    // Resumed on a block boundary, the session matches the live sequence's registered block 8.
+    let s = openSeq m { request tokens with Priority = 30; Session = ValueSome "S" }
+    Assert.Equal(36, s.Computed)
+    Assert.Equal(live.Blocks.[8], s.Blocks.[8])
+    Assert.NotEqual(live.Blocks.[7], s.Blocks.[7])
+    m.Park(s, "S")
+    Assert.Equal(1, m.Stats.FreeBlocks)
+    // Dropping the session's reference to block 8 loses nothing; the three blocks under it that
+    // the request still lacks are freed, and no more.
+    let x = openSeq m (request [| 100 .. 115 |])
+    Assert.True(d.Compute(x, 16))
+    Assert.Equal(20, (m.TryGetSession "S").Value.Computed)
+    d.Verify live
+    d.Verify x
+
+[<Fact>]
 let ``blocks shared by two yielding sessions count as freeable`` () =
     let m = KvManager(config 4 4 4)
     let d = SimulatedDevice m

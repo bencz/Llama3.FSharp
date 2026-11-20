@@ -59,11 +59,12 @@ backend. Every pool of a model has the same blocks and block size.
 
 `StepLimits` bounds a step (`MaxRows`, `MaxTableEntries`, `MaxSamples`). A `StepBatch` is the
 host description of one step, filled by the caller and reused (nothing is allocated per step): per
-row the token, position, slot, table offset and length; the block tables; and the rows whose logits
-are returned. `Transformer.Step batch` validates the batch (every count within both limits, block
-ids in the pool, each row's length equal to its position + 1 and covered by its table, each row's
-slot the one its table gives for its position, no slot written twice in the step), so a step can
-never touch another sequence's KV, and runs it:
+row the token, position, slot, table offset and length; the block tables; and either the rows whose
+logits are returned or, with `Hidden`, every row's final normalized hidden state
+(`Transformer.Hidden row`; such a step samples nothing). `Transformer.Step batch` validates the
+batch (every count within both limits, block ids in the pool, each row's length equal to its
+position + 1 and covered by its table, each row's slot the one its table gives for its position, no
+slot written twice in the step), so a step can never touch another sequence's KV, and runs it:
 
 1. The embedding rows are read on the host and uploaded to the first stage's device. Each device
    that runs attention or holds KV receives the step's indices once per step; the classifier's
@@ -74,10 +75,12 @@ never touch another sequence's KV, and runs it:
    attention, output projection, residual add); then the FFN (dense SwiGLU, or MoE routing as
    below).
 3. The sampled rows are gathered, normalized and multiplied by the classifier; their logits are
-   downloaded into buffers reused across steps (`Transformer.Logits i`).
+   downloaded into buffers reused across steps (`Transformer.Logits i`). A `Hidden` step instead
+   normalizes every row and downloads it (no gather, no classifier).
 
 `Forward(token, position, computeLogits)` and `Prefill(tokens, first, count, start, lastLogits)`
-run a single sequence over the identity block table (block i holds positions i * BlockSize ..):
+run a single sequence over the identity block table (block i holds positions i * BlockSize ..), for
+a transformer no sequence engine (block 08) owns:
 `Prefill` feeds a token range in steps of up to `MaxRows` rows and returns the logits of the last
 token when asked. `Embed(tokens, pooling)` feeds a text from position 0 the same way, but the
 steps whose rows it pools give the final normalized hidden state of every row instead of logits

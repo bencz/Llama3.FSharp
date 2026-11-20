@@ -1,10 +1,12 @@
 # Generation, chat sessions and sampling
 
-> Block on producing text: the decode loop shared by single prompts and chats, the transactional
-> chat session and its sessions in files, the thinking channel, stop conditions and the sampler.
-> Code: `src/Engine/Llama3.Runtime/Generation/Generation.fs`, `src/Engine/Llama3.Runtime/Llama3.fs`,
-> `src/Engine/Llama3.Runtime/Sessions/KvSession.fs`, `src/Engine/Llama3.Runtime/Embedding/`,
-> `src/Engine/Llama3.Core/Sampling/Sampler.fs`.
+> Block on producing text: the sequence engine every sequence of a model runs on (admission,
+> continuous batching by priority, the KV pool, preemption, the hook between two tokens), the
+> client side of a generation shared by single prompts and chats, the transactional chat session
+> and its sessions in files, the thinking channel, stop conditions and the sampler.
+> Code: `src/Engine/Llama3.Runtime/Serving/`, `src/Engine/Llama3.Runtime/Generation/`,
+> `src/Engine/Llama3.Runtime/Llama3.fs`, `src/Engine/Llama3.Runtime/Sessions/KvSession.fs`,
+> `src/Engine/Llama3.Runtime/Embedding/`, `src/Engine/Llama3.Core/Sampling/Sampler.fs`.
 
 ## 1. Settings
 
@@ -24,33 +26,107 @@
 model's recommended sampling (`general.sampling.*`, see [02](02-models-formats-and-loading.md)).
 `MaxNewTokens` and `MaxTotalTokens` must be positive.
 
-## 2. The decode loop (`Decoding.run`)
+## 2. The sequence engine (`Serving/SequenceEngine.fs`, `Serving/Admission.fs`)
 
-Feeds the given tokens from a start position, then samples until a stop condition:
+`SequenceEngine(execution, stopMask)` hosts every sequence of a model: it owns the bookkeeping of
+the execution engine's paged KV pool (`Llama3.Kv`, block 09: one block per `BlockSize` positions,
+the pool's blocks, every block a session may pin) and runs the sequences on a thread of its own, in
+steps of the transformer (block 04) that batch them. Only it steps that execution engine.
+`Capacity` is the positions one sequence may reach (the plan's context), `PoolTokens` what the
+pool holds for every sequence together.
 
-- the prompt is fed in steps of up to `StepTokens` tokens (the CPU reads each weight row once per
-  step);
-  only the step holding the last prompt token computes logits, and cancellation and the token
-  limit are checked between steps; echoed prompt tokens are delivered to the stream after their
-  step and are not part of the result's text;
-- each sampled token is decoded through `Utf8StreamDecoder` and delivered as a `GeneratedToken`
-  (token, text, channel, position, whether it is an echoed prompt token); bytes of an incomplete
-  UTF-8 sequence left at the end are flushed into the stream too;
-- stop reasons: `EndOfTurn` (a stop token was sampled, checked with one bit of `ModelInfo.StopMask`;
-  it is not fed), `TokenLimit` (`MaxNewTokens` or `MaxTotalTokens`), `ContextFull` (the KV capacity)
-  and `Cancelled` (the cancellation token);
-- one cache slot stays free for the first sampled token; tokens that would not fit in the context
-  raise `ContextOverflowException` before anything is fed;
+- **Admission:** work enters through a lock-free multi-producer queue (an intrusive queue of the
+  work itself: a client swaps it in as the head with one atomic exchange and links its
+  predecessor to it), so admitting never waits for the engine or another client; the engine's
+  thread sleeps only when no work is queued or running, and a client wakes it.
+- **Steps:** each step carries, priority level by level (`CpuPriority`: `Interactive` first, then
+  `Normal`, then `Background`) and in admission order within a level, first the sequences with
+  one token to feed (decoding) and then chunks of the others (prefill), up to `StepTokens` rows; a
+  sequence whose last token is in the step is sampled from that row's logits (so the execution
+  engine's steps must allow sampling every row: `MaxSamples` at least `MaxRows`). A step either
+  returns logits or gives hidden states (embeddings): the most urgent level with work decides, and
+  when it holds both kinds they take turns. The step's CPU kernels run at the priority of its most
+  urgent sequence. The copies the bookkeeping lists (copy-on-write) are replayed on every pool
+  before the step.
+- **The pool:** a sequence reuses the registered blocks of its prefix (blocks wholly within its
+  `SharedTokens` are shared with every sequence holding the same tokens; the later ones only within
+  its `Salt`) and continues its session's parked sequence (the longest common prefix keeps its keys
+  and values). When blocks run short, parked sessions no more urgent than the sequence give blocks
+  back (block 09); a sequence that still lacks them preempts running sequences less urgent than it
+  (they are parked, under their session or one of their own, and continue later from what is left
+  of them, recomputing the rest exactly); a composition looks for such runs from where its last
+  search stopped, so it scans every run once at most. Runs that stopped give their blocks back
+  first; then, when nothing can run and equals hold the blocks, the most recently admitted give way
+  until the oldest of the most urgent runs that could not get blocks reserves the rows to the end
+  of its block. A sequence nothing can make room for (the blocks are held by more urgent sessions)
+  fails alone with `KvPoolExhaustedException`; while a session restore holds blocks, nothing gives
+  way and nothing fails: the engine sleeps until the restore's next call. One that continues a
+  session is parked under it with what it holds.
+- **The hook between two tokens** (`ITokenHook.After(tokens, sampled)`) runs on the engine's thread
+  after a sequence samples a token that is not a stop token: `Proceed` (the token is fed),
+  `Inject tokens` (fed after it, provenance `Injected`, before the next sample) or `Halt` (the
+  sequence stops after it: `StopReason.Halted`). Proceeding costs nothing beyond the call; a hook
+  must not block or call the engine. An injected token outside the vocabulary fails that sequence.
+  Injected tokens are published at once; when a limit (`MaxNewTokens`, the context) stops the
+  sequence before the next step, they stay in the sequence unfed.
+- **Failures:** a step that fails fails the runs in it (their sequences are released, their
+  sessions included); the other runs go on. A run whose sampling or hook fails fails alone and
+  keeps its session's computed keys and values. A failure of the engine itself fails every run,
+  and every later call raises `InvalidOperationException`. Disposing the engine stops its thread;
+  runs not completed fail with `ObjectDisposedException`, as does any later admission.
+
+`Submit(job)` admits a sequence to generate from (`GenerationJob`: its tokens, `SharedTokens`,
+`Salt` from `SequenceEngine.NewSalt`, the session it continues and is parked under at the end, or
+none (released at the end), the generation settings, the priority, the hook and a cancellation
+token). Tokens outside the vocabulary, tokens that leave no position for a sampled token
+(`ContextOverflowException`), settings out of range, a priority that is not a `CpuPriority` and a
+session name that is empty or starts with U+0001 (the engine's own names) are refused before
+admission. The run
+(`SequenceRun`) publishes, readable from any thread, the tokens it samples or injects (`Published`,
+`Token i`), how far its request was fed (`Reached`), and its `Outcome` once completed: the stop
+reason, the request tokens its sequence already held (`Cached`), the request rows it fed (fed again
+after a preemption: counted again), whether every request token reached the model
+(`PromptComplete`), the tokens sampled, the prompt time (admission to the first logits) and the
+generation time, whether it opened its sequence (`Opened`: a run cancelled before its first step
+leaves its session as it was: the engine opened no sequence for it) and the tokens whose keys and
+values the sequence held at the end
+(`Computed`). `WaitBeyond(tokens, fed)` blocks until there is more; `Abandon()` stops the run
+before its next step. Cancellation and abandonment are checked for every run before each step,
+whether or not the step has room for it. `Embed(tokens, pooling, priority)`
+and `Logits(tokens, priority)` run sequences of their own (a new salt: nothing shared) and return
+the pooled embedding (the last token's, or the mean of every token's in float64, scaled to unit
+length; a causal model refuses CLS, rank and no pooling) or the logits of every position.
+`SessionTokens`, `SessionLength` and `ReleaseSession` read and drop what a session holds; `Stats`
+is the pool's occupancy. Nothing on the engine's per-token path allocates in steady state (the
+arrays that grow with a sequence double).
+
+## 3. Generating (`Generation/Decoding.fs`)
+
+The client side of a generation submits the job and, on the calling thread, turns what the run
+publishes into text until it completes:
+
+- the prompt (its tokens, the cached part included) must leave one position free for the first
+  sampled token, else `ContextOverflowException` before anything is submitted; settings out of
+  range are refused the same way;
+- each published token is decoded through `Utf8StreamDecoder` and delivered as a `GeneratedToken`
+  (token, text, channel, position, whether it is an echoed prompt token); echoed prompt tokens
+  (`EchoPrompt`) are delivered as the run reaches them and are not part of the result's text;
+  bytes of an incomplete UTF-8 sequence left at the end are flushed into the stream too;
+- stop reasons: `EndOfTurn` (a stop token was sampled, checked with one bit of
+  `ModelInfo.StopMask`; it is not fed or published), `TokenLimit` (`MaxNewTokens` sampled tokens,
+  or `MaxTotalTokens` positions, the prompt included), `ContextFull` (the context), `Cancelled`
+  (the cancellation token) and `Halted` (the hook); a callback that raises abandons the run (the
+  engine stops it as cancelled) and the exception propagates;
 - a control token the model writes as output (one that is not a stop token) keeps its token text;
   control and user-defined tokens the model writes are recorded as character ranges of the answer
   and thinking text (`TextMarkup`, `ThinkingMarkup`), so a chat session renders them as the same
   tokens on the next turn;
 - the result (`GenerationResult`) carries the answer text, the thinking text, the prompt's tokens
-  (for a chat turn, the whole rendered conversation, its cached part included) and those fed, the
-  generated tokens, the prompt time (feeding the prompt, the step that yields
-  the first logits included) and the generation time (from the first sampled token), the stop
-  reason and the final position. The prompt rate is the tokens fed over the prompt time; the
-  decode rate is the tokens generated after the first over the generation time.
+  (for a chat turn, the whole rendered conversation) and the rows of them fed, the generated tokens,
+  the prompt time and the generation time (from the first sampled token), the stop reason and the
+  final position (the tokens whose keys and values the sequence holds). The prompt rate is the
+  tokens fed over the prompt time; the decode rate is the tokens generated after the first over
+  the generation time. Both times include waiting for the other sequences of each step.
 
 ### Thinking channel
 
@@ -63,23 +139,30 @@ the state before the echoed tokens and their delimiters switch it. `EnableThinki
 template as `enable_thinking`; what it changes is up to the template (a hybrid reasoning model's
 template, for instance, pre-fills an empty reasoning block when it is off).
 
-## 3. Single prompts
+## 4. Single prompts
+
+A `Llama3Model`'s generations, chats and embeddings may run from any number of threads at once:
+each is a sequence of its engine (`Engine`), at the CPU priority of the thread that starts it
+(`CpuPriorityScope`).
 
 `GenerateStream(prompt, settings, onToken, cancellation)` builds the prompt (the chat protocol
 rendering the optional system prompt and the user message with the generation prompt, when the model
-has one and `UseChatTemplate` allows it; otherwise BOS plus the encoded text) and runs the loop from
-position 0. `Generate` returns the answer text. `Forward(token, position)` exposes raw logits.
+has one and `UseChatTemplate` allows it; otherwise BOS plus the encoded text) and generates from it
+as a sequence of its own: its shared part is the rendering of the system prompt followed by an empty
+user message, as far as it agrees with the prompt (the part every prompt with that system prompt
+starts with; nothing without a system prompt or when the template cannot render it alone), and the
+rest has a new salt. `Generate` returns the answer text. `Logits(tokens)` gives the raw logits of
+every position of a token sequence fed from position 0 (tests, introspection).
 
 `Embed(text, truncate)` gives an embedding model's embedding of a text (`Config.Dim` components,
 unit length): the tokens of `EmbeddingTokens(text)` (BOS and EOS around the encoded text when the
-model adds them) pooled as its metadata says (block 04). With `truncate`, a text longer than
-`EmbeddingCapacity` keeps its first `EmbeddingCapacity - 1` tokens and then its last one (its EOS
-when the model adds one). Embeddings are serialized on the model, so several threads may embed
-(generation must not run beside them). It uses the model's cache from position 0, so a
-conversation on the same model feeds its dialogue again at its next turn, exactly. A model without
-pooling, or with a pooling a causal model cannot embed with (CLS, rank), raises
-`InvalidOperationException`; a text longer than the cache raises `ContextOverflowException`
-(without `truncate`, or when the cache holds fewer than two tokens), and
+model adds them) pooled as its metadata says (section 2), computed as a sequence of its own (batched
+with other embeddings; generations on the same model run in other steps). `EmbeddingCapacity` is a
+sequence's capacity. With `truncate`, a text longer than it keeps its first `EmbeddingCapacity - 1`
+tokens and then its last one (its EOS when the model adds one). A model without pooling, or with a
+pooling a causal model cannot embed with (CLS, rank), raises `InvalidOperationException`; a text
+longer than a sequence raises `ContextOverflowException` (without `truncate`, or when a sequence
+holds fewer than two tokens), and
 an empty text of a model that adds neither BOS nor EOS raises `ArgumentException`.
 
 `IEmbedder` (`Embedding/Embedder.fs`) is what reads text into vectors for the rest of the system:
@@ -101,23 +184,32 @@ scaled to unit length. `EmbedTokens` embeds given tokens (each in the vocabulary
 capacity). Working buffers grow to the longest text (doubling, at most the capacity) and are
 reused; only a step's rows are read, so an embedding does not depend on earlier texts or on the
 thread count. Calls are serialized by a `PriorityLock` (block 05: a caller that waits lends its CPU
-priority to the running embedding), as `Llama3Model.Embed` is; a disposed encoder raises
-`ObjectDisposedException`.
+priority to the running embedding); a disposed encoder raises `ObjectDisposedException`.
 
-## 4. Chat sessions (`ChatSession`)
+## 5. Chat sessions (`ChatSession`)
 
-`CreateChat(systemPrompt, enableThinking)` (models with a usable chat protocol only). The session
-keeps the conversation (`Messages`: the system prompt, then user and assistant turns, each reply
-with its reasoning) and the tokens whose KV is in the cache (`History`).
+`CreateChat(systemPrompt, enableThinking)` (models with a usable chat protocol only). The chat is a
+session of the model's engine (a name and a salt of its own, unique in the process): between turns
+its parked sequence holds the keys and values of the conversation's tokens. It keeps the
+conversation (`Messages`: the system prompt, then user and assistant turns, each reply with its
+reasoning) and the tokens its session held when the last turn ended or its file was restored
+(`History`, `Position`; the engine may have taken blocks back since).
 
 - **Each turn renders the whole conversation** with the chat protocol (the new user message and the
-  generation prompt included), keeps the longest prefix of `History` that equals the rendered tokens
-  and feeds the rest; at least one token is fed so the last one yields logits. The cache therefore
-  always holds exactly what the template renders. A template that renders earlier turns differently
-  once they are history (dropping old reasoning, or an empty reasoning block) costs a re-feed from
-  the first changed token; a template that renders them unchanged costs only the new turn.
-- **Shared model:** every session and single-prompt generation marks the cache as its own; a
-  session whose cache was overwritten by someone else feeds its whole conversation again.
+  generation prompt included) and continues the session with it: the engine keeps the longest
+  prefix the session holds that equals the rendered tokens and feeds the rest; at least one token
+  is fed so the last one yields logits. The session therefore always holds exactly what the
+  template renders. A template that renders earlier turns differently once they are history
+  (dropping old reasoning, or an empty reasoning block) costs a re-feed from the first changed
+  token; a template that renders them unchanged costs only the new turn. The shared part of a
+  rendering (its blocks shared with every conversation of the same system messages) is computed as
+  for single prompts, from the leading system messages.
+- **Pressure:** under pressure the session gives blocks back to work at least as urgent (block 09);
+  the next turn feeds again what it lost, or, when the chat has a session file whose tokens extend
+  the session's (below), restores it from the file first (a file that cannot be read is skipped,
+  and a restore whose device writes fail leaves the session empty, fed again by the turn; a
+  session the pool could not give more than the last restore did is not restored again until the
+  session or the file changes).
 - **The session's clock:** the template's `strftime_now` reads the time the session started (or
   was reset), or the clock `Load` gives, so a header that shows the date does not change between
   turns unless the caller moves the clock.
@@ -126,36 +218,52 @@ with its reasoning) and the tokens whose KV is in the cache (`History`).
 - **Transactional turns:** the conversation changes only when the whole prompt reached the model.
   Settings and the context size are checked before anything changes; a prompt longer than the
   context raises `ContextOverflowException` without side effects. If a turn is cancelled or stops
-  on a limit while feeding, the messages are unchanged and `History` follows every token whose KV
-  was written (keeping the old tail when nothing was written), so the next turn reuses whatever the
-  cache holds. If the run throws, `History` claims nothing past the tokens it had fed. The message
-  can simply be sent again.
+  on a limit while feeding, the messages are unchanged and the session keeps every token whose
+  keys and values were written (a turn cancelled before the engine opened its sequence leaves it
+  as it was), so
+  the next turn reuses whatever it holds. If the run throws, `History` is read back from the
+  engine (empty after a step that failed, the engine having dropped the session, or when the
+  engine itself failed). The message can simply be sent again.
 - **Checking a turn:** `Check(message, settings)` raises what `Send` would raise before feeding
   anything for that message (a rendering that does not fit the context, settings out of range)
-  and changes nothing in the conversation or the cache; it keeps its rendering, which the next
+  and changes nothing in the conversation or the session; it keeps its rendering, which the next
   `Send` reuses when the messages (the same ones, by reference), the message and the clock are the
   ones it checked, and renders again otherwise.
 - **Loading a conversation:** `Load(messages, started)` replaces the messages (system prompt
-  included) and the clock, keeping the cache: the next turn feeds only what differs. `Started` is
-  the clock.
+  included) and the clock, keeping the session: the next turn feeds only what differs. `Started`
+  is the clock. `Reset()` drops the session, forgets its file (closed, left as it is) and starts
+  again; disposing the chat drops the session and closes the file.
 
 ### Sessions in files (`KvSessionLog`)
 
-`SaveSession(path, fingerprint)` brings the session file up to the cache a conversation holds: its
-tokens and their keys and values (a conversation that has not sent anything saves an empty
-session), and returns the tokens the file holds and the positions it wrote (`KvSaved`).
-`HoldsCache` says whether the model's cache still holds them (no other generation used the model
-since the conversation's last turn), else saving raises. `RestoreSession(path, fingerprint)` puts
-the file's intact segments back into the model's cache for this conversation and returns the tokens
-restored and the bytes of the file it left out (`KvRestored`), or why it could not
-(`KvSessionError`: `Missing`, `Damaged` for a file that is not a session or a damaged file header,
-`Foreign` for another model, other engine numerics (block 07), another geometry or another version
-of the file format, `TooLong` for more tokens than the engine's capacity). Everything is verified
-before the conversation takes the cache, so a refusal changes nothing: neither this conversation's
-tokens nor the cache another conversation holds. A conversation loaded with its messages and clock
-and restored continues exactly as if it had never stopped on the same ISA family and devices
+`SaveSession(path, fingerprint)` brings the session file up to the keys and values the chat's
+session holds (`KvSessionLog.Sync`: a chat that has not sent anything saves an empty session), and
+returns the tokens the file holds and the positions it wrote (`KvSaved`). `RestoreSession(path,
+fingerprint)` puts the file's intact segments back into the chat's session (`KvSessionLog.Restore`)
+and returns the tokens restored and the bytes of the file it left out (`KvRestored`), or why it
+could not (`KvSessionError`: `Missing`, `Damaged` for a file that is not a session or a damaged
+file header, `Foreign` for another model, other engine numerics (block 07), another geometry or
+another version of the file format, `TooLong` for more tokens than a sequence may hold).
+Everything is verified before the engine is touched, so a refusal changes nothing: neither this
+conversation's session nor any other. A conversation loaded with its messages and clock and
+restored continues exactly as if it had never stopped on the same ISA family and devices
 (elsewhere within the rounding differences block 07 leaves unkeyed), feeding only what the restore
 did not put back. The chat keeps the file's log open between saves.
+
+Every device access of a log (`KvSessionLog`, `KvSessionTarget` names the session restored to, its
+salt, how many of the file's tokens are shared, and the priority that makes room) runs on the
+engine's thread between two steps, a group of blocks at a time; the file is read and written on the
+caller's thread. A save reads the tokens the session holds, then their blocks through the session's
+block table, as long as the session still parks that sequence with those positions computed (a
+session that gives blocks back while it is read ends the save at the last whole segment read); it
+never shortens a file that holds the session's tokens followed by more (a session that gave blocks
+back keeps the file that restores it; bytes past the file's intact segments are cut), and a log
+that knows nothing of its file writes it again from its header. A restore replaces the session's
+parked sequence by one holding the file's tokens: blocks the prefix cache holds for them are
+reused, the pool makes room for the rest at the target's priority, block by block, as far as it
+can (the tokens past that are left out), the blocks are written from the file, committed (full
+blocks are sealed for sharing: the file's keys and values are the ones the engine computes for
+those tokens under those numerics) and parked under the session.
 
 The file is a log of segments: a 64-byte header (magic `LLKVLOG1`, version, layers, KV heads, head
 dim, the model's content fingerprint, the engine's numerics, CRC-32 of the header), then segments,
@@ -163,7 +271,8 @@ each a 64-byte header (magic `LLKVSEG1`, its first position, its position count,
 body, its chain, CRC-32 of the header) and a body: its tokens, then for each run (a layer, K or V,
 a KV head) the run's float32 rows of its positions. Each segment starts where the previous one ends
 and holds at most 16 MiB (at least one position; `SaveSession` takes another bound). The layout
-does not depend on the block size or on the device each layer's cache is on, so a session restores
+depends neither on the block size, nor on the blocks a sequence holds, nor on the device each
+layer's cache is on, so a session restores
 into any plan of the same model and numerics (a plan splitting the cache between devices and a
 CPU-only one exchange the same bytes); a save under other numerics writes the file again from its
 header. A segment's chain is XxHash64 of its tokens seeded with the previous segment's chain (0 for
@@ -178,18 +287,18 @@ save), then forces the file to the device; a save with nothing new writes nothin
 fails forgets only the segments it appended (what precedes its cut was forced to the device by an
 earlier save), so the next save cuts the file there again; a save that started the file from its
 header and failed starts the next one from the header again. Restoring closes the log's own handle
-before it maps the file. A save therefore costs what changed plus at most one segment (when the
-tokens change inside the last segment kept), never the whole conversation. A restore keeps the
+before it maps the file. A save therefore writes what changed plus at most one segment (when the
+tokens change inside the last segment kept), never the whole conversation; it reads the session's
+tokens (four bytes each) and compares them with the file's. A restore keeps the
 segments up to the first one that is torn, damaged or out of place (a header that fails its CRC, a
 position or a chain that does not follow, a body past the end of the file or failing its hash; the
 body hashes are checked in parallel) and leaves the rest out, so a crash during a save costs at
 most what that save was writing; it derives key summaries from the keys when the pool keeps them,
-exactly as the kernel computes them. Rows past the last token and blocks not used are left out of
-the file; a device pool is not cleared, so they hold whatever its memory held, and nothing attends
-to them. The file must not be changed by another process while it is restored (it is mapped).
-`KvSession.save` and `KvSession.restore` save and restore a whole engine sequence at once.
+exactly as the kernel computes them. Rows past the last token are left out of the file; a device
+pool is not cleared, so they hold whatever its memory held, and nothing attends to them. The file
+must not be changed by another process while it is restored (it is mapped).
 
-## 5. Sampler (`Sampler.fs`)
+## 6. Sampler (`Sampler.fs`)
 
 `SamplingSettings`: `Temperature` (0 = greedy argmax), `TopK` (0 = off), `TopP` (1 = off), `MinP`
 (relative to the most likely token; 0 = off), `RepetitionPenalty` over the last `RepetitionWindow`

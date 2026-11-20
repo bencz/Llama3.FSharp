@@ -246,9 +246,9 @@ from every record.
 A `Shown` record (kind 5) says what a turn showed the model: the episodes rendered before the
 turn's user episode, as a change to what the previous Shown record in the journal showed (nothing
 before the first) or, for a rebase, whole, and the clock the chat template read. A rebase restarts
-the chain: records before it, an invalid one included, no longer count. After the turn the model's
-cache holds exactly the rendering of the shown episodes, the user episode and the reply, so a
-conversation reopened from the last record knows the dialogue its cache holds. Storing the change
+the chain: records before it, an invalid one included, no longer count. After the turn the
+conversation's session holds exactly the rendering of the shown episodes, the user episode and the
+reply, so a conversation reopened from the last record knows the dialogue its session holds. Storing the change
 keeps a record's size independent of the conversation's length.
 
 | Field | Meaning |
@@ -286,8 +286,7 @@ or the last one does not read back intact, the chain cannot be trusted: nothing 
 the next turn shows the whole dialogue and its record is a rebase. `ConversationOptions`: the
 system prompt every rendering starts with, `EnableThinking`, the clock replies are dated by, and
 the embedding view (section 10) each turn embeds its message into, when there is one (a view of the
-same mind, whose embedding model is not the conversation's model: the background would embed on it
-while a turn generates). Opening also starts the mind's upkeep in the background (`Background`):
+same mind). Opening also starts the mind's upkeep in the background (`Background`):
 `Mind.VerifyTail` verifies what was committed since the last verification (by a process that
 crashed, or another one), each record once.
 
@@ -309,14 +308,17 @@ time of the turn (the rendered dialogue with it does not fit the context:
    The dialogue shown is every episode that is not suppressed, in journal order;
 3. the dialogue is loaded into the chat (`ChatSession.Load`) with the template clock: the turn's
    local time on the user's clock (carried by its Shown record), so a header that shows only the
-   date renders the same all day and the cache keeps it; the first turn of another day renders the
+   date renders the same all day and the session keeps it; the first turn of another day renders the
    new date and feeds the dialogue again from its first changed token (with a dated header, the
    whole dialogue once a day; a template that shows the time of day does it every turn). The
    episodes are rendered as the template renders messages: when each was said is not shown;
-4. before the first turn after opening, the cache is restored from the session file
-   `kv/<fingerprint>.kvs` (block 08): its intact segments; a missing, damaged or foreign file, or a
-   torn tail, only means feeding what was not restored;
-5. the chat sends the message, feeding only the tokens the cache does not hold;
+4. before the first turn after opening, the conversation's session (a session of the model's
+   engine, block 08) is restored from the session file `kv/<fingerprint>.kvs`: its intact
+   segments; a missing, damaged or foreign file, or a torn tail, only means feeding what was not
+   restored (recorded as a `Restored` event). A later turn whose session gave blocks back to more
+   urgent work restores them from the file inside the chat's send (block 08; not recorded);
+5. the chat sends the message at the priority of a live turn (`Interactive`), feeding only the
+   tokens the session does not hold;
 6. when the whole prompt reached the model, the reply is recorded (a reply cut by cancellation
    too: it was shown) as an assistant episode (with its
    reasoning and markup as the chat rendered them, dated by the clock in the user's zone) and a
@@ -347,13 +349,13 @@ id or else the offset the clock showed), without saying it again; a new `Turn` i
 said, before its own message.
 
 `TurnOutcome` gives the turn's and the reply's LSNs, the Shown record's LSN (0 without a reply) and
-the generation result. `SaveSession()` brings the session file up to the cache when the cache still
-holds the conversation (`ChatSession.HoldsCache`; after another generation on the model it leaves
-the file, which still holds a prefix of the dialogue): it appends only what changed and forces the
-file to the device, and returns what the file holds and what it wrote. It raises
+the generation result. `SaveSession()` brings the session file up to the keys and values the
+conversation's session holds (nothing before the conversation held anything): it appends only what
+changed and forces the file to the device, never shortens a file that holds more than a session
+that gave blocks back, and returns what the file holds and what it wrote. It raises
 `ObjectDisposedException` once the mind is closed (the file lives under its claim). Every committed
 turn saves the session right after its commit, so a process that dies after a turn (never closing
-the conversation) reopens with the cache of that turn. The turn is committed before it saves: a
+the conversation) reopens with the keys and values of that turn. The turn is committed before it saves: a
 save that fails for any reason (a file, a device, memory) is recorded (`SessionSaved` under the
 turn, C = 1) and the turn returns its outcome as usual. Closing the conversation saves it too while
 its mind is open (a failure recorded the same way, under turn 0, never raised), then closes its
@@ -384,12 +386,12 @@ turns), the duration and three numbers whose meaning depends on the kind:
 | `Verified` | 1 when sound, the LSN of the first invalid record (0: none), the records verified |
 | `CaughtUp` | the LSN a view covers, records it added |
 | `TurnBegan` | the user episode's LSN |
-| `Shown` | episodes shown, tokens the cache held before the turn |
+| `Shown` | episodes shown, `ChatSession.Position` before the turn (what the session held after its last turn or restore) |
 | `Restored` | tokens restored, 0 when restored else why not (1 damaged header, 2 foreign, 3 too long, 4 none), bytes of the file left out (a torn or damaged tail) |
 | `FirstToken` | the first token's position |
 | `Embedded` | episodes embedded (EmbeddingView), the view's prefix after; on the turn's path its turn is the message |
 | `EmbeddingFailed` | an episode's row, and 1 when its text could not be read (it has no passage), 0 when a file error stopped the catch-up |
-| `Stopped` | why generation stopped (1 end of turn, 2 token limit, 3 context full, 4 cancelled), the prompt's tokens, the tokens the cache holds after the turn |
+| `Stopped` | why generation stopped (1 end of turn, 2 token limit, 3 context full, 4 cancelled, 5 halted by the hook between two tokens), the prompt's tokens, the tokens the conversation's session holds after the turn |
 | `Ended` | reply tokens, prompt tokens fed, the reply's LSN |
 | `SessionSaved` | tokens the file holds, positions written, 1 when the save failed (under the turn that saved, 0 on closing) |
 | `Committed` | the durable LSN |

@@ -53,6 +53,7 @@ let private estimate =
       FfnWeights = Array.create 10 (mib 70)
       IsMoe = false
       KvPerLayer = mib 10
+      KvPerToken = 10240L
       Output = mib 200
       Workspace = mib 10
       Embedding = mib 200 }
@@ -75,6 +76,46 @@ let private plan options gpuFree =
     match Scheduler.plan options estimate 1024 [ fakeGpu 0, gpuFree ] staging with
     | Ok p -> p
     | Error e -> failwith e
+
+/// The KV pool: one context in whole blocks with keys and values in host memory; on GPUs, one
+/// context plus the whole blocks the fewest-room GPU's budget still takes for its layers; the
+/// given size in whole blocks, never less than a context; and the step limits of a plan.
+[<Fact>]
+let ``the KV pool takes what the GPUs that hold keys and values leave`` () =
+    let bs = ModelOptions.Default.KvBlockSize
+    // CPU-held keys and values: one context.
+    let cpu = plan { ModelOptions.Default with ExecutionMode = CpuOnly } (free (mib 100000))
+    Assert.Equal(1024, cpu.PoolTokens)
+    // A small GPU holding the tail layers: the CPU holds the others' keys and values.
+    Assert.Equal(1024, (plan ModelOptions.Default (free (mib 760))).PoolTokens)
+    /// What the blocks a GPU takes beyond one context cost it (whole blocks, each layer's pool
+    /// padded once).
+    let growth (p: ExecutionPlan) (g: int) (tokens: int) =
+        let layers = p.Layers |> Array.filter (fun l -> l.KvCache = OnGpu g) |> Array.length |> int64
+        if layers = 0L then 0L else layers * int64 (tokens - 1024) * estimate.KvPerToken + layers * 512L
+    /// The pool fits every GPU's budget, and one block more would not fit one of them.
+    let fitsExactly (p: ExecutionPlan) =
+        let gpus = [ 0 .. p.GpuBudgets.Length - 1 ]
+        Assert.True(p.PoolTokens > 1024)
+        for g in gpus do Assert.True(p.GpuBytes.[g] + growth p g p.PoolTokens <= p.GpuBudgets.[g], $"GPU%d{g}")
+        Assert.Contains(gpus, fun g -> p.GpuBytes.[g] + growth p g (p.PoolTokens + bs) > p.GpuBudgets.[g])
+    // Everything on one GPU: what its budget leaves, in whole blocks, for its ten layers.
+    fitsExactly (plan ModelOptions.Default (free (mib 4000)))
+    // Two GPUs: the fewest blocks over them (each holds the keys and values of its layers).
+    let two = planWith ModelOptions.Default estimate [ 4000; 900 ]
+    Assert.True(two.Layers |> Array.exists (fun l -> l.KvCache = OnGpu 0) && two.Layers |> Array.exists (fun l -> l.KvCache = OnGpu 1))
+    fitsExactly two
+    // A GPU with no room beyond the plan: one context.
+    Assert.Equal(1024, (plan ModelOptions.Default (free (mib 760))).PoolTokens)
+    // Given: in whole blocks, at least a context.
+    let given = plan { ModelOptions.Default with KvPoolTokens = Some 5000 } (free (mib 4000))
+    Assert.Equal(5008, given.PoolTokens)
+    Assert.Throws<ArgumentOutOfRangeException>(fun () -> plan { ModelOptions.Default with KvPoolTokens = Some 1000 } (free (mib 4000)) |> ignore) |> ignore
+    // A step: StepTokens rows, every one may be sampled, the tables of as many whole contexts.
+    let limits = Scheduler.stepLimits ModelOptions.Default 1000
+    Assert.Equal(ModelOptions.Default.StepTokens, limits.MaxRows)
+    Assert.Equal(ModelOptions.Default.StepTokens, limits.MaxSamples)
+    Assert.Equal(ModelOptions.Default.StepTokens * 63, limits.MaxTableEntries)
 
 [<Fact>]
 let ``CpuOnly never touches the GPU`` () =
@@ -274,6 +315,7 @@ let ``forward passes and sampling allocate nothing in steady state`` (quantized:
         { Mode = CpuOnly
           Gpus = []
           Capacity = 512
+          PoolTokens = 512
           Layers = Array.init n (fun i -> { Layer = i; Attention = OnCpu; Ffn = OnCpu; Weights = Resident; KvCache = OnCpu })
           Output = OnCpu
           GpuBudgets = Array.empty
@@ -311,6 +353,7 @@ let ``steps that could touch another sequence's KV are rejected`` () =
         { Mode = CpuOnly
           Gpus = []
           Capacity = 64
+          PoolTokens = 64
           Layers = Array.init n (fun i -> { Layer = i; Attention = OnCpu; Ffn = OnCpu; Weights = Resident; KvCache = OnCpu })
           Output = OnCpu
           GpuBudgets = Array.empty

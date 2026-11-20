@@ -62,6 +62,7 @@ let ``every placement matches the float64 reference`` (placement: string, dtype:
         { Mode = Hybrid
           Gpus = []
           Capacity = 64
+          PoolTokens = 64
           Layers = layers
           Output = output
           GpuBudgets = [| 0L; 0L |]
@@ -127,6 +128,7 @@ let ``architecture variants match the float64 reference on every placement`` (va
         { Mode = Hybrid
           Gpus = []
           Capacity = 64
+          PoolTokens = 64
           Layers = layers
           Output = output
           GpuBudgets = [| 0L |]
@@ -157,7 +159,7 @@ let ``architecture variants match the float64 reference on every placement`` (va
 let ``routing observer reports the experts each MoE layer selected`` () =
     let model, _ = modelAndReference GgmlType.Q8_0 true
     let plan =
-        { Mode = CpuOnly; Gpus = []; Capacity = 64; Layers = Array.init 3 (fun i -> layer i OnCpu OnCpu Resident OnCpu)
+        { Mode = CpuOnly; Gpus = []; Capacity = 64; PoolTokens = 64; Layers = Array.init 3 (fun i -> layer i OnCpu OnCpu Resident OnCpu)
           Output = OnCpu; GpuBudgets = [||]; GpuBytes = [||]; StagingBytes = 0L; Notes = [] }
     use cpu = new CpuBackend({ CpuOptions.Default with Threads = 2; QuantizedActivations = false })
     use engine = ExecutionEngine.Create(model, plan, cpu, [||])
@@ -209,6 +211,7 @@ let ``a sequence computes the same logits alone and in a batch`` (placement: str
         { Mode = Hybrid
           Gpus = []
           Capacity = 64
+          PoolTokens = 64
           Layers = layers
           Output = output
           GpuBudgets = [| 0L; 0L |]

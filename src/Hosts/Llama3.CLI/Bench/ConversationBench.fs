@@ -62,6 +62,7 @@ let row (script: ScriptTurn) (events: MindEvent[]) (reply: string) (bytesPerToke
         | 2L -> "length"
         | 3L -> "context"
         | 4L -> "cancelled"
+        | 5L -> "halted"
         | other -> string other
     String.Join(
         "\t",

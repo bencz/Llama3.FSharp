@@ -239,11 +239,15 @@ type KvManager(config: KvConfig) =
 
     /// Plans what the candidates may drop. A block is releasable when only candidates park it and
     /// dropping it gains something: nothing live holds it, or (<paramref name="unpinOnly"/>) live
-    /// holders are allowed, or it is a credited block of the requester. For each candidate: the tail
-    /// it may drop (releasable blocks), and the part of that tail it holds alone (dropping it gains at
-    /// once, whatever the others do). Also returns the distinct blocks that dropping every releasable
-    /// tail gains. Dropping blocks a live sequence or a protected session also holds would destroy a
-    /// session for nothing, so tails stop at the first block that is not releasable.
+    /// holders are allowed, or it is a credited block of the requester. A block a live sequence
+    /// holds is passed over: dropping a session's reference to it loses nothing (the live holder
+    /// keeps it, and its registration, which the session matches again when it resumes) and reaches
+    /// the blocks under it. For each candidate: the tail it may drop (down to its deepest releasable
+    /// block reached that way), and the tail that gains at once whatever the others do (down to the
+    /// deepest block it holds alone, passing only live-held blocks). Also returns the distinct blocks
+    /// that dropping every such tail gains. Dropping a block only a protected session also holds
+    /// would destroy a session for nothing, so tails stop at the first block that is neither
+    /// releasable nor live-held.
     let planTrim (list: List<struct (string * Sequence)>) (unpinOnly: bool) =
         candidateRefs.Clear()
         for struct (_, s) in list do
@@ -258,12 +262,13 @@ type KvManager(config: KvConfig) =
             let struct (_, s) = list.[i]
             let mutable k = s.BlockCount - 1
             let mutable alone = true
-            while k >= 0 && releasable s.Blocks.[k] do
+            while k >= 0 && (releasable s.Blocks.[k] || pool.LiveRefs s.Blocks.[k] > 0) do
                 let b = s.Blocks.[k]
-                dropRefs.[b] <- (match dropRefs.TryGetValue b with | true, n -> n + 1 | _ -> 1)
-                if alone && pool.ParkedRefs b = 1 then exclusive.[i] <- exclusive.[i] + 1 else alone <- false
+                if releasable b then
+                    dropRefs.[b] <- (match dropRefs.TryGetValue b with | true, n -> n + 1 | _ -> 1)
+                    suffixes.[i] <- s.BlockCount - k
+                    if alone && pool.ParkedRefs b = 1 then exclusive.[i] <- s.BlockCount - k else alone <- false
                 k <- k - 1
-            suffixes.[i] <- s.BlockCount - 1 - k
         let mutable gained = 0
         for KeyValue(b, n) in dropRefs do
             if n = pool.ParkedRefs b then gained <- gained + 1

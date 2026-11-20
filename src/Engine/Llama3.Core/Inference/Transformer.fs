@@ -118,9 +118,7 @@ type Transformer
     let writtenSlots = HashSet<int>()
     let observers = ResizeArray<IForwardObserver>()
     let mutable hidden = Array.empty<float32>
-    /// When set, a step gives the final normalized hidden state of every row (into pooled) instead
-    /// of sampling logits: the classifier is not run.
-    let mutable hiddenOutput = false
+    /// The final normalized hidden state of every row of the last step run with Hidden.
     let pooled = Array.zeroCreate<float32> (limits.MaxRows * config.Dim)
     let mutable summaryCount = 0
     let mutable step = 0L
@@ -374,6 +372,8 @@ type Transformer
             if not (writtenSlots.Add slot) then
                 raise (ArgumentOutOfRangeException("Slots", slot, $"Row %d{t} writes a slot another row of the step writes"))
         let samples = batch.SampleCount
+        if batch.Hidden && samples <> 0 then
+            raise (ArgumentOutOfRangeException("SampleCount", samples, "A step that gives hidden states samples nothing"))
         if samples < 0 || samples > limits.MaxSamples || samples > own.MaxSamples then
             raise (ArgumentOutOfRangeException("SampleCount", samples, $"A step samples 0 to %d{min limits.MaxSamples own.MaxSamples} rows"))
         for i in 0 .. samples - 1 do
@@ -433,7 +433,7 @@ type Transformer
                     for o in 0 .. observers.Count - 1 do
                         if observers.[o].CaptureHiddenStates then observers.[o].OnHiddenState(stage.Layer, batch.Positions.[t], copy)
         let samples = batch.SampleCount
-        if hiddenOutput then
+        if batch.Hidden then
             // Every row's final normalized hidden state: no gather, no classifier.
             let ws = workspace output.Backend
             transfer current ws rows
@@ -499,6 +499,12 @@ type Transformer
     /// Logits of the <paramref name="sample"/>-th sampled row of the last step.
     member _.Logits(sample: int) : float32[] = rowLogits.[sample]
 
+    /// The final normalized hidden state of row <paramref name="row"/> of the last step run with
+    /// <c>StepBatch.Hidden</c> (Config.Dim floats, reused by the next such step).
+    member _.Hidden(row: int) : ReadOnlySpan<float32> =
+        if row < 0 || row >= limits.MaxRows then raise (ArgumentOutOfRangeException(nameof row, row, "Row outside a step"))
+        ReadOnlySpan(pooled, row * config.Dim, config.Dim)
+
     /// One token of a single sequence (identity block table). Returns the logits buffer (reused
     /// across calls) or ValueNone when <paramref name="computeLogits"/> is false.
     member _.Forward(token: int, position: int, computeLogits: bool) : float32[] voption =
@@ -555,7 +561,7 @@ type Transformer
                 single.SampleCount <- 0
                 let last = fed + rows = n
                 // Only the steps whose rows are pooled give hidden states.
-                hiddenOutput <- pooling = MeanPooling || last
+                single.Hidden <- pooling = MeanPooling || last
                 runStep single |> ignore
                 if pooling = MeanPooling then
                     for r in 0 .. rows - 1 do
@@ -564,7 +570,7 @@ type Transformer
                     for d in 0 .. config.Dim - 1 do sum.[d] <- float pooled.[(rows - 1) * config.Dim + d]
                 fed <- fed + rows
         finally
-            hiddenOutput <- false
+            single.Hidden <- false
         if pooling = MeanPooling then
             for d in 0 .. config.Dim - 1 do sum.[d] <- sum.[d] / float n
         let mutable norm = 0.0

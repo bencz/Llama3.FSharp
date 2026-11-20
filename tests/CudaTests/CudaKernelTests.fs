@@ -299,6 +299,7 @@ type CudaKernelTests(fixture: GpuFixture) =
             { Mode = (if split then Llama3.Hybrid else Llama3.CpuOnly)
               Gpus = []
               Capacity = 64
+              PoolTokens = 64
               Layers = Array.init placements.Length (fun i ->
                   let at = if split then placements.[i] else OnCpu
                   { Layer = i; Attention = at; Ffn = at; Weights = Resident; KvCache = at })
@@ -307,55 +308,95 @@ type CudaKernelTests(fixture: GpuFixture) =
               GpuBytes = Array.empty
               StagingBytes = 0L
               Notes = [] }
-        let engine split blockSize =
-            ExecutionEngine.Create(model, planOf split, cpu, [| Some gpu |], { Blocks = 64 / blockSize; BlockSize = blockSize; KeySummaries = true })
-        /// What a pool holds for positions 0 .. n-1: each used block's rows below n (device pools
-        /// are not cleared, so rows past n and unused blocks hold whatever the memory held), then
-        /// the used blocks' key summaries.
-        let blocksOf (e: ExecutionEngine) (n: int) =
-            [| for struct (backend, pool, _) in e.KvLayers |> Array.distinctBy (fun (struct (_, p, _)) -> p) ->
-                   let bs, hd, heads = pool.BlockSize, pool.HeadDim, pool.KvHeads
-                   let used = (n + bs - 1) / bs
-                   let blockFloats = pool.Layers * 2 * heads * bs * hd
-                   let summaryFloats = pool.Layers * heads * 2 * hd
-                   let all = Array.zeroCreate<float32> (used * (blockFloats + summaryFloats))
-                   backend.ReadBlocks(pool, Array.init used id, used, all)
-                   [| for b in 0 .. used - 1 do
-                          let rows = min bs (n - b * bs)
-                          for run in 0 .. pool.Layers * 2 * heads - 1 do
-                              yield! all.[b * blockFloats + run * bs * hd .. b * blockFloats + run * bs * hd + rows * hd - 1]
-                      yield! all.[used * blockFloats ..] |] |]
+        /// A sequence engine over a plan (split between the GPU and the CPU, or CPU-only).
+        let served split blockSize =
+            let execution = ExecutionEngine.Create(model, planOf split, cpu, [| Some gpu |], { Blocks = 64 / blockSize; BlockSize = blockSize; KeySummaries = true })
+            struct (execution, new SequenceEngine(execution, Array.empty))
+        let close (struct (execution: ExecutionEngine, engine: SequenceEngine)) =
+            (engine :> IDisposable).Dispose()
+            (execution :> IDisposable).Dispose()
+        /// What each pool holds for positions 0 .. n-1 of session "s", in its table's order: each
+        /// block's rows below n (device pools are not cleared, so rows past n hold whatever the
+        /// memory held), then the blocks' key summaries.
+        let blocksOf (engine: SequenceEngine) (n: int) =
+            engine.Invoke(fun () ->
+                let ids = (engine.Manager.TryGetSession "s").Value.Blocks.ToArray()
+                [| for struct (backend, pool, _) in engine.Execution.KvLayers |> Array.distinctBy (fun (struct (_, p, _)) -> LanguagePrimitives.PhysicalHash p) ->
+                       let bs, hd, heads = pool.BlockSize, pool.HeadDim, pool.KvHeads
+                       let used = (n + bs - 1) / bs
+                       let blockFloats = pool.Layers * 2 * heads * bs * hd
+                       let all = Array.zeroCreate<float32> (used * (blockFloats + pool.Layers * heads * 2 * hd))
+                       backend.ReadBlocks(pool, ids.[.. used - 1], used, all)
+                       [| for b in 0 .. used - 1 do
+                              let rows = min bs (n - b * bs)
+                              for run in 0 .. pool.Layers * 2 * heads - 1 do
+                                  yield! all.[b * blockFloats + run * bs * hd .. b * blockFloats + run * bs * hd + rows * hd - 1]
+                          yield! all.[used * blockFloats ..] |] |])
         let rng = Random 5
         let tokens = Array.init 30 (fun _ -> rng.Next(1, model.Config.VocabSize))
         let n = 13
-        let feed (e: ExecutionEngine) first last = [| for p in first .. last -> (e.Forward(tokens.[p], p, true)).Value |]
+        let greedy k = { Llama3.GenerationSettings.Default with MaxNewTokens = k; Sampling = SamplingSettings.Greedy }
+        let job (prompt: int[]) k =
+            { Tokens = prompt; SharedTokens = 0; Salt = 1UL; Session = ValueSome "s"; Settings = greedy k
+              Priority = CpuPriority.Normal; Hook = ValueNone; Cancellation = Threading.CancellationToken.None }
+        let run (engine: SequenceEngine) (prompt: int[]) k =
+            let r = engine.Submit(job prompt k)
+            r.WaitBeyond(Int32.MaxValue, Int32.MaxValue)
+            r.Outcome |> ignore
+        /// The logits of every step continuing session "s" with all the tokens.
+        let continuation (struct (execution: ExecutionEngine, engine: SequenceEngine)) =
+            let rows = Collections.Generic.List<float32[]>()
+            let recorder =
+                { new IForwardObserver with
+                    member _.CaptureHiddenStates = false
+                    member _.OnHiddenState(_, _, _) = ()
+                    member _.OnExpertRouting(_, _, _, _) = ()
+                    member _.OnLogits(_, logits) = rows.Add(Array.copy logits) }
+            engine.Invoke(fun () -> execution.Transformer.AddObserver recorder)
+            run engine tokens 3
+            engine.Invoke(fun () -> execution.Transformer.RemoveObserver recorder)
+            rows.ToArray()
+        let target = { Session = "s"; Salt = 1UL; SharedOf = (fun _ -> 0); Priority = CpuPriority.Normal }
+        let restore (struct (_, engine: SequenceEngine)) (path: string) =
+            use log = new KvSessionLog(path, fp)
+            match log.Restore(engine, target) with
+            | Ok r -> Assert.Equal(n, r.Tokens)
+            | Error e -> failwith $"%A{e}"
+        let save (struct (_, engine: SequenceEngine)) (path: string) =
+            use log = new KvSessionLog(path, fp)
+            log.Sync(engine, "s") |> ignore
         let dir = IO.Directory.CreateTempSubdirectory("llama3-kvsession-cuda-").FullName
         try
             let fromSplit = IO.Path.Combine(dir, "split.kvs")
             let fromCpu = IO.Path.Combine(dir, "cpu.kvs")
-            use uninterrupted = engine true 4
-            feed uninterrupted 0 (n - 1) |> ignore
-            KvSession.save uninterrupted fp tokens.[.. n - 1] fromSplit
-            do
-                use cpuOnly = engine false 8
-                match KvSession.restore cpuOnly fp fromSplit ignore with
-                | Ok back -> Assert.Equal<int[]>(tokens.[.. n - 1], back)
-                | Error e -> failwith $"%A{e}"
-                KvSession.save cpuOnly fp tokens.[.. n - 1] fromCpu
-            Assert.True(ReadOnlySpan(IO.File.ReadAllBytes fromSplit).SequenceEqual(ReadOnlySpan(IO.File.ReadAllBytes fromCpu)))
-            use restored = engine true 4
-            match KvSession.restore restored fp fromCpu ignore with
-            | Ok _ -> ()
-            | Error e -> failwith $"%A{e}"
-            let expected = blocksOf uninterrupted n
-            let actual = blocksOf restored n
-            Assert.Equal(2, expected.Length)
-            for p in 0 .. expected.Length - 1 do
-                Assert.True(ReadOnlySpan(expected.[p]).SequenceEqual(ReadOnlySpan actual.[p]), $"pool %d{p}")
-            let a = feed uninterrupted n (tokens.Length - 1)
-            let b = feed restored n (tokens.Length - 1)
-            for p in 0 .. a.Length - 1 do
-                Assert.True(ReadOnlySpan(a.[p]).SequenceEqual(ReadOnlySpan b.[p]), $"position %d{n + p}")
+            let uninterrupted = served true 4
+            try
+                let struct (_, engine) = uninterrupted
+                run engine tokens.[.. n - 1] 1
+                save uninterrupted fromSplit
+                do
+                    let cpuOnly = served false 8
+                    try
+                        restore cpuOnly fromSplit
+                        save cpuOnly fromCpu
+                    finally close cpuOnly
+                Assert.True(ReadOnlySpan(IO.File.ReadAllBytes fromSplit).SequenceEqual(ReadOnlySpan(IO.File.ReadAllBytes fromCpu)))
+                let restored = served true 4
+                try
+                    restore restored fromCpu
+                    let struct (_, back) = restored
+                    let expected = blocksOf engine n
+                    let actual = blocksOf back n
+                    Assert.Equal(2, expected.Length)
+                    for p in 0 .. expected.Length - 1 do
+                        Assert.True(ReadOnlySpan(expected.[p]).SequenceEqual(ReadOnlySpan actual.[p]), $"pool %d{p}")
+                    let a = continuation uninterrupted
+                    let b = continuation restored
+                    Assert.Equal(a.Length, b.Length)
+                    for p in 0 .. a.Length - 1 do
+                        Assert.True(ReadOnlySpan(a.[p]).SequenceEqual(ReadOnlySpan b.[p]), $"step %d{p}")
+                finally close restored
+            finally close uninterrupted
         finally
             IO.Directory.Delete(dir, true)
 

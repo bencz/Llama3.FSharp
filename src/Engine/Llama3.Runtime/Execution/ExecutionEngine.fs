@@ -32,13 +32,13 @@ type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, res
 
     /// <paramref name="gpus"/> is aligned with <c>plan.Gpus</c>; entries the plan does not use may
     /// be None. Every pool has <c>kv.Blocks</c> blocks; steps are bounded by <paramref name="limits"/>.
-    /// Without them: blocks for <c>plan.Capacity</c> tokens of one sequence, and the block size
-    /// and step size of <see cref="ModelOptions.Default"/>.
+    /// Without them: blocks for <c>plan.PoolTokens</c> tokens, and the block size and step limits of
+    /// <see cref="ModelOptions.Default"/> (Scheduler.stepLimits).
     static member Create(model: HostModel, plan: ExecutionPlan, cpu: IComputeBackend, gpus: IComputeBackend option[], ?kv: KvLayout, ?limits: StepLimits) =
         let defaults = Llama3.ModelOptions.Default
         let kv =
-            defaultArg kv { Blocks = Numerics.divUp plan.Capacity defaults.KvBlockSize; BlockSize = defaults.KvBlockSize; KeySummaries = false }
-        let limits = defaultArg limits { MaxRows = defaults.StepTokens; MaxTableEntries = kv.Blocks; MaxSamples = 1 }
+            defaultArg kv { Blocks = Numerics.divUp plan.PoolTokens defaults.KvBlockSize; BlockSize = defaults.KvBlockSize; KeySummaries = false }
+        let limits = defaultArg limits (Scheduler.stepLimits defaults plan.Capacity)
         let config = model.Config
         let backendOf placement =
             match placement with

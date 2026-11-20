@@ -9,22 +9,25 @@ open System.IO.Hashing
 open System.Runtime.InteropServices
 open System.Threading.Tasks
 open Microsoft.Win32.SafeHandles
+open Llama3.Backend.Cpu
 open Llama3.Core
+open Llama3.Kv
 
-/// Why a session file could not be restored. The engine's cache is then unknown past position 0.
+/// Why a session file could not be restored (nothing was changed).
 type KvSessionError =
     /// Not a session file, or a damaged file header.
     | Damaged of reason: string
     /// A session of another model (content fingerprint), of other engine numerics, of another
     /// geometry or of another version of the file format.
     | Foreign of reason: string
-    /// More tokens than the engine's cache holds.
+    /// More tokens than a sequence of the engine may hold.
     | TooLong of tokens: int * capacity: int
     /// No session file.
     | Missing of path: string
 
-/// What a restore put back: the tokens of positions 0 .. Tokens - 1, and the bytes of the file past
-/// its last intact segment (a write a crash tore, or damage), which were left out.
+/// What a restore put back: the tokens of positions 0 .. Tokens - 1 (the file's intact segments, as
+/// far as the KV pool could make room for them), and the bytes of the file past its last intact
+/// segment (a write a crash tore, or damage), which were left out.
 [<Struct>]
 type KvRestored = { Tokens: int; Dropped: int64 }
 
@@ -37,9 +40,20 @@ type KvSaved = { Tokens: int; Written: int }
 [<Struct>]
 type internal KvSegment = { First: int; Count: int; Offset: int64; Chain: uint64 }
 
-/// The keys and values of one sequence (positions 0 .. n-1 over the identity block table) kept in a
-/// file as a log of segments, restored into an engine bit for bit, and brought up to date by
-/// appending only what changed, so saving after every turn costs the turn, not the conversation.
+/// Where a session file is restored to: the engine session it becomes, with the prefix-cache
+/// namespace of that session's sequences (GenerationJob), and the urgency that makes room for it.
+type KvSessionTarget =
+    { Session: string
+      Salt: uint64
+      /// The shared tokens (GenerationJob.SharedTokens) of a sequence holding the given tokens.
+      SharedOf: int[] -> int
+      Priority: CpuPriority }
+
+/// The keys and values of an engine session (SequenceEngine: the computed tokens of the sequence
+/// parked under it) kept in a file as a log of segments, restored into the session bit for bit, and
+/// brought up to date by appending only what changed, so saving after every turn costs the turn,
+/// not the conversation. Every device access runs on the engine's thread, between two steps, a
+/// group of blocks at a time; the file is read and written on the caller's.
 ///
 /// File: a 64-byte header (magic "LLKVLOG1", version 2, layers at 16, KV heads at 20, head dim at
 /// 24, the model's content fingerprint at 32, the engine's numerics at 48
@@ -50,8 +64,9 @@ type internal KvSegment = { First: int; Count: int; Offset: int64; Chain: uint64
 /// in that order) the run's float32 rows of its positions, [position][head dim]. Each segment
 /// starts where the previous one ends; a segment holds at most <c>segmentBytes</c> (16 MiB by
 /// default, at least one position), which bounds what a save rewrites when the tokens change inside
-/// the last segment kept. The layout does not depend on the block size or on the device each
-/// layer's cache is on, so a session restores into any plan of the same model and numerics.
+/// the last segment kept. The layout depends neither on the block size, nor on the blocks a
+/// sequence holds, nor on the device each layer's cache is on, so a session restores into any plan
+/// of the same model and numerics.
 ///
 /// A segment's chain is XxHash64 of its tokens seeded with the previous segment's chain (0 for the
 /// first): it stands for every token from position 0, which is what a row's keys and values depend
@@ -60,11 +75,12 @@ type internal KvSegment = { First: int; Count: int; Offset: int64; Chain: uint64
 ///
 /// Restoring keeps the segments up to the first that is torn, damaged or out of place (a header
 /// that fails its CRC, a position that does not follow, a chain that does not follow, a body past
-/// the end of the file or failing its hash) and leaves the rest out. Saving compares the tokens to save with the tokens the file holds, keeps
-/// the segments inside their common prefix, cuts the file after them and appends segments for the
-/// rest, then forces the file to the device: a crash loses at most the save in flight. A save that
-/// fails forgets only the segments it appended: the next one cuts the file there again. Not
-/// thread-safe; one log per file (the owner's claim on the directory keeps other writers out).
+/// the end of the file or failing its hash) and leaves the rest out. Saving reads the tokens the
+/// session holds, compares them with the tokens the file holds, keeps the segments inside their
+/// common prefix, cuts the file after them and appends segments for the rest, then forces the file
+/// to the device: a crash loses at most the save in flight. A save that fails forgets only the
+/// segments it appended: the next one cuts the file there again. Not thread-safe; one log per file
+/// (the owner's claim on the directory keeps other writers out).
 [<Sealed>]
 type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) =
     let mutable segmentBytes = defaultArg segmentBytes (16L <<< 20)
@@ -100,13 +116,13 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
         struct (blocks, int blockFloats, int summaryFloats)
 
     /// The geometry every layer shares.
-    static let geometry (engine: ExecutionEngine) =
-        let struct (_, pool, _) = engine.KvLayers.[0]
-        struct (engine.KvLayers.Length, pool.KvHeads, pool.HeadDim, pool.BlockSize)
+    static let geometry (engine: SequenceEngine) =
+        let struct (_, pool, _) = engine.Execution.KvLayers.[0]
+        struct (engine.Execution.KvLayers.Length, pool.KvHeads, pool.HeadDim, pool.BlockSize)
 
     /// The pools and, for each, its model layers in pool-layer order.
-    static let poolsOf (engine: ExecutionEngine) =
-        engine.KvLayers
+    static let poolsOf (engine: SequenceEngine) =
+        engine.Execution.KvLayers
         |> Array.mapi (fun layer (struct (backend, pool, poolLayer)) -> struct (layer, backend, pool, poolLayer))
         |> Array.groupBy (fun (struct (_, _, pool, _)) -> pool)
         |> Array.map (fun (pool, members) ->
@@ -202,12 +218,16 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
     /// The segments the file holds.
     member _.Segments = segments.Count
 
-    /// Restores the file into <paramref name="engine"/>: returns what it put back, or why it cannot.
-    /// The header, the model, the numerics, the geometry, every segment kept and the capacity are
-    /// verified (the hashes in parallel) before <paramref name="claim"/> is called and the cache is
-    /// written; a refusal changes nothing in the engine. The log then knows the file's intact segments
-    /// (even when the engine is too small for them), so the next Sync keeps what still matches.
-    member _.Restore(engine: ExecutionEngine, claim: unit -> unit) : Result<KvRestored, KvSessionError> =
+    /// Restores the file into session <paramref name="target"/> of <paramref name="engine"/>:
+    /// returns what it put back, or why it cannot. The header, the model, the numerics, the
+    /// geometry, every segment kept and the capacity are verified (the hashes in parallel) before
+    /// the engine is touched; a refusal changes nothing. Then the session's parked sequence, if any,
+    /// is replaced by one holding the file's tokens: blocks the prefix cache holds for them are
+    /// reused, the KV pool makes room for the rest at the target's priority (as far as it can, in
+    /// whole blocks; the tokens past what it holds are left out), and they are written from the
+    /// file a group of blocks at a time. The log then knows the file's intact segments (even when
+    /// the engine holds fewer of them), so the next Sync keeps what still matches.
+    member _.Restore(engine: SequenceEngine, target: KvSessionTarget) : Result<KvRestored, KvSessionError> =
         if disposed then raise (ObjectDisposedException "KvSessionLog")
         let struct (layers, kvHeads, headDim, blockSize) = geometry engine
         let runs = layers * 2 * kvHeads
@@ -256,90 +276,169 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                             let s = segments.[kept - 1]
                             s.Offset + int64 HeaderSize + bodyBytes runs headDim s.Count
                     let n = tokens.Count
-                    let capacity = min engine.Plan.Capacity engine.Transformer.CacheCapacity
-                    if n > capacity then Error(TooLong(n, capacity))
+                    let dropped = file.Length - intactEnd
+                    if n > engine.Capacity then Error(TooLong(n, engine.Capacity))
+                    elif n = 0 then
+                        engine.ReleaseSession target.Session
+                        Ok { Tokens = 0; Dropped = dropped }
                     else
-                        // Verified: only now does the caller give up what the cache held.
-                        claim ()
-                        let firsts = segments |> Seq.map _.First |> Array.ofSeq
-                        /// Rows [position, position + count) of a run, from the segments that hold
-                        /// them, into destination[start ..].
-                        let copyRows (run: int) (position: int) (count: int) (destination: float32[]) (start: int) =
-                            let mutable p = position
-                            let mutable at = 0
-                            while p < position + count do
-                                let i = let k = Array.BinarySearch(firsts, p) in if k >= 0 then k else ~~~k - 1
-                                let s = segments.[i]
-                                let take = min (position + count) (s.First + s.Count) - p
-                                let offset = s.Offset + int64 HeaderSize + rowOffset s.Count headDim run (p - s.First)
-                                file.Slice(offset, 4 * take * headDim).CopyTo(MemoryMarshal.AsBytes(Span(destination, start + at * headDim, take * headDim)))
-                                p <- p + take
-                                at <- at + take
-                        let blocks = (n + blockSize - 1) / blockSize
-                        for struct (backend, pool, members) in poolsOf engine do
-                            let struct (groupBlocks, blockFloats, summaryFloats) = grouping pool
-                            let ids = Array.zeroCreate<int> groupBlocks
-                            let buffer = ArrayPool<float32>.Shared.Rent(groupBlocks * (blockFloats + summaryFloats))
-                            try
-                                let mutable first = 0
-                                while first < blocks do
-                                    let count = min groupBlocks (blocks - first)
-                                    Array.Clear(buffer, 0, count * (blockFloats + summaryFloats))
-                                    for i in 0 .. count - 1 do
-                                        ids.[i] <- first + i
-                                        let block = first + i
-                                        let rows = min blockSize (n - block * blockSize)
-                                        for struct (layer, poolLayer) in members do
-                                            for kind in 0 .. 1 do
-                                                for head in 0 .. kvHeads - 1 do
-                                                    let start = i * blockFloats + ((poolLayer * 2 + kind) * kvHeads + head) * blockSize * headDim
-                                                    copyRows (runIndex kvHeads layer kind head) (block * blockSize) rows buffer start
-                                        // Key summaries (min and max of each dimension over the block's
-                                        // rows), derived from the keys just read, as SummarizeKeys does.
-                                        if summaryFloats > 0 then
-                                            for poolLayer in 0 .. pool.Layers - 1 do
-                                                for head in 0 .. kvHeads - 1 do
-                                                    let keys = i * blockFloats + ((poolLayer * 2) * kvHeads + head) * blockSize * headDim
-                                                    let summary = count * blockFloats + i * summaryFloats + (poolLayer * kvHeads + head) * 2 * headDim
-                                                    for d in 0 .. headDim - 1 do
-                                                        let mutable lo = buffer.[keys + d]
-                                                        let mutable hi = lo
-                                                        for r in 1 .. rows - 1 do
-                                                            let v = buffer.[keys + r * headDim + d]
-                                                            if v < lo then lo <- v
-                                                            if v > hi then hi <- v
-                                                        buffer.[summary + d] <- lo
-                                                        buffer.[summary + headDim + d] <- hi
-                                    backend.WriteBlocks(pool, ids, count, buffer)
-                                    first <- first + count
-                            finally
-                                ArrayPool<float32>.Shared.Return buffer
-                        Ok { Tokens = n; Dropped = file.Length - intactEnd }
+                        let held = tokens.ToArray()
+                        let shared = max 0 (min n (target.SharedOf held))
+                        let manager () = engine.Manager
+                        // Verified: the session's sequence is replaced by one holding the file's
+                        // tokens; blocks the prefix cache holds for them are kept, room is made
+                        // for the rest, block by block, as far as the pool gives it.
+                        let struct (sequence, start, count, ids) =
+                            engine.Invoke(fun () ->
+                                let m = manager ()
+                                m.ReleaseSession target.Session
+                                let request =
+                                    { Tokens = held
+                                      Provenance = Array.init n (fun i -> if i < shared then Provenance.System else Provenance.Prompt)
+                                      Salt = target.Salt
+                                      SaltOffset = shared
+                                      ExtraKey = 0UL
+                                      Session = ValueNone
+                                      Priority = int target.Priority }
+                                match m.Open request with
+                                | ValueNone -> invalidOp "The KV pool has no state slot for the session"
+                                | ValueSome s ->
+                                  try
+                                    let start = s.Computed
+                                    let wanted = n - start
+                                    // All of it, else the most whole blocks the pool gives: a
+                                    // binary search (a reservation that fails changes nothing,
+                                    // one that succeeds is kept and only grows).
+                                    let mutable count = 0
+                                    if m.Reserve(s, wanted) then count <- wanted
+                                    else
+                                        let mutable lo = 0
+                                        let mutable hi = (wanted - 1) / blockSize
+                                        while lo < hi do
+                                            let mid = (lo + hi + 1) / 2
+                                            if m.Reserve(s, mid * blockSize) then lo <- mid else hi <- mid - 1
+                                        count <- lo * blockSize
+                                    let first = start / blockSize
+                                    let ids = s.Blocks.Slice(first, (start + count + blockSize - 1) / blockSize - first).ToArray()
+                                    engine.BeginRestore()
+                                    struct (s, start, count, ids)
+                                  with _ ->
+                                    m.Release s
+                                    reraise ())
+                        /// The restore's hold on the engine ends once (EndRestore).
+                        let mutable held = true
+                        try
+                            let firsts = segments |> Seq.map _.First |> Array.ofSeq
+                            /// Rows [position, position + count) of a run, from the segments that hold
+                            /// them, into destination[start ..].
+                            let copyRows (run: int) (position: int) (count: int) (destination: float32[]) (start: int) =
+                                let mutable p = position
+                                let mutable at = 0
+                                while p < position + count do
+                                    let i = let k = Array.BinarySearch(firsts, p) in if k >= 0 then k else ~~~k - 1
+                                    let s = segments.[i]
+                                    let take = min (position + count) (s.First + s.Count) - p
+                                    let offset = s.Offset + int64 HeaderSize + rowOffset s.Count headDim run (p - s.First)
+                                    file.Slice(offset, 4 * take * headDim).CopyTo(MemoryMarshal.AsBytes(Span(destination, start + at * headDim, take * headDim)))
+                                    p <- p + take
+                                    at <- at + take
+                            let restoredEnd = start + count
+                            for struct (backend, pool, members) in poolsOf engine do
+                                let struct (groupBlocks, blockFloats, summaryFloats) = grouping pool
+                                let group = Array.zeroCreate<int> groupBlocks
+                                let buffer = ArrayPool<float32>.Shared.Rent(groupBlocks * (blockFloats + summaryFloats))
+                                try
+                                    let mutable first = 0
+                                    while first < ids.Length do
+                                        let blocks = min groupBlocks (ids.Length - first)
+                                        Array.Clear(buffer, 0, blocks * (blockFloats + summaryFloats))
+                                        for i in 0 .. blocks - 1 do
+                                            group.[i] <- ids.[first + i]
+                                            let blockStart = start + (first + i) * blockSize
+                                            let rows = min blockSize (restoredEnd - blockStart)
+                                            for struct (layer, poolLayer) in members do
+                                                for kind in 0 .. 1 do
+                                                    for head in 0 .. kvHeads - 1 do
+                                                        let at = i * blockFloats + ((poolLayer * 2 + kind) * kvHeads + head) * blockSize * headDim
+                                                        copyRows (runIndex kvHeads layer kind head) blockStart rows buffer at
+                                            // Key summaries (min and max of each dimension over the block's
+                                            // rows), derived from the keys just read, as SummarizeKeys does.
+                                            if summaryFloats > 0 then
+                                                for poolLayer in 0 .. pool.Layers - 1 do
+                                                    for head in 0 .. kvHeads - 1 do
+                                                        let keys = i * blockFloats + ((poolLayer * 2) * kvHeads + head) * blockSize * headDim
+                                                        let summary = blocks * blockFloats + i * summaryFloats + (poolLayer * kvHeads + head) * 2 * headDim
+                                                        for d in 0 .. headDim - 1 do
+                                                            let mutable lo = buffer.[keys + d]
+                                                            let mutable hi = lo
+                                                            for r in 1 .. rows - 1 do
+                                                                let v = buffer.[keys + r * headDim + d]
+                                                                if v < lo then lo <- v
+                                                                if v > hi then hi <- v
+                                                            buffer.[summary + d] <- lo
+                                                            buffer.[summary + headDim + d] <- hi
+                                        engine.Invoke(fun () -> backend.WriteBlocks(pool, group, blocks, buffer))
+                                        first <- first + blocks
+                                finally
+                                    ArrayPool<float32>.Shared.Return buffer
+                            engine.Invoke(fun () ->
+                                let m = manager ()
+                                held <- false
+                                engine.EndRestore()
+                                m.Commit(sequence, count)
+                                m.Park(sequence, target.Session))
+                            Ok { Tokens = restoredEnd; Dropped = dropped }
+                        with _ ->
+                            // What was written is unknown: the sequence is given up.
+                            (try
+                                engine.Invoke(fun () ->
+                                    if held then
+                                        held <- false
+                                        engine.EndRestore()
+                                    if sequence.Owner = Live then (manager ()).Release sequence)
+                             with _ -> ())
+                            reraise ()
 
-    /// Brings the file up to <paramref name="current"/>, the tokens whose keys and values occupy
-    /// positions 0 .. current.Count - 1 of <paramref name="engine"/>: the segments inside the common
-    /// prefix of the file's tokens and these are kept, the file is cut after them, segments for the
-    /// rest are appended, and the file is forced to the device. Returns the tokens the file holds
-    /// and the positions written. Nothing is written when the file already holds exactly these
-    /// tokens. A failed save leaves a file whose intact segments restore a prefix, and this log
-    /// knowing the segments before the cut it made, so the next save starts from that cut. Segments
-    /// this log knows of other numerics than the engine's are not kept: the file starts again from
-    /// its header.
-    member _.Sync(engine: ExecutionEngine, current: IReadOnlyList<int>) : KvSaved =
+    /// Brings the file up to session <paramref name="session"/> of <paramref name="engine"/>: the
+    /// tokens whose keys and values its parked sequence holds. The segments inside the common prefix
+    /// of the file's tokens and these are kept, the file is cut after them, segments for the rest
+    /// are appended, and the file is forced to the device. Returns the tokens the file holds and the
+    /// positions written. Nothing is written when the file holds the session's tokens followed by
+    /// more or none (a session that gave blocks back under pressure never shortens the file that
+    /// restores it; bytes past the file's intact segments are cut); a log that knows nothing of its
+    /// file writes it again from its header. When
+    /// the session gives blocks back while it is read (its sequence was trimmed under pressure, or
+    /// resumed), the save ends at the last whole segment read. A failed save leaves a file whose
+    /// intact segments restore a prefix, and this log knowing the segments before the cut it made,
+    /// so the next save starts from that cut. Segments this log knows of other numerics than the
+    /// engine's are not kept: the file starts again from its header.
+    member _.Sync(engine: SequenceEngine, session: string) : KvSaved =
         ensureOpen ()
         let struct (layers, kvHeads, headDim, blockSize) = geometry engine
         let runs = layers * 2 * kvHeads
+        let manager () = engine.Manager
+        let struct (sequence, current) =
+            engine.Invoke(fun () ->
+                match (manager ()).TryGetSession session with
+                | ValueSome s -> struct (ValueSome s, s.Tokens.Slice(0, s.Computed).ToArray())
+                | ValueNone -> struct (ValueNone, Array.empty))
         // Segments of other numerics are not kept: the file starts again.
         if intactEnd > 0L && knownNumerics <> engine.Numerics then forget ()
-        let n = current.Count
+        let n = current.Length
         let mutable common = 0
         let limit = min n tokens.Count
         while common < limit && tokens.[common] = current.[common] do common <- common + 1
         let mutable keep = segments.Count
         while keep > 0 && segments.[keep - 1].First + segments.[keep - 1].Count > common do keep <- keep - 1
         let keptPositions = if keep = 0 then 0 else segments.[keep - 1].First + segments.[keep - 1].Count
-        if intactEnd > 0L && keep = segments.Count && keptPositions = n && RandomAccess.GetLength handle = intactEnd then
-            { Tokens = n; Written = 0 }
+        // The file holds these tokens, or more after them: a session that gave blocks back never
+        // shortens its file (the file is what restores it); bytes past its intact segments (a save
+        // a crash tore) are cut.
+        if intactEnd > 0L && common = n then
+            if RandomAccess.GetLength handle <> intactEnd then
+                RandomAccess.SetLength(handle, intactEnd)
+                RandomAccess.FlushToDisk handle
+            { Tokens = tokens.Count; Written = 0 }
         else
             // Where this save cut the file: what precedes it was made durable by an earlier save.
             let mutable cutEnd = 0L
@@ -366,7 +465,12 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                     cutSegments <- keep
                     cutPositions <- keptPositions
                     RandomAccess.SetLength(handle, cut)
-                let perSegment = int (max 1L (min (int64 Int32.MaxValue) ((segmentBytes - int64 HeaderSize) / (4L * (1L + int64 runs * int64 headDim)))))
+                // Positions per segment: as many as SegmentBytes holds, at least one, and no more than
+                // one array holds.
+                let positionBytes = 4L * (1L + int64 runs * int64 headDim)
+                let largest = (int64 Array.MaxLength - int64 HeaderSize) / positionBytes
+                if largest < 1L then invalidOp "One position is larger than an array can hold"
+                let perSegment = int (max 1L (min largest ((segmentBytes - int64 HeaderSize) / positionBytes)))
                 // One block buffer per pool for the whole save, sized to a segment's blocks (a group
                 // at most), and one block id list.
                 let pools =
@@ -377,9 +481,21 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                         let blocks = int (min (int64 groupBlocks) touched)
                         struct (backend, pool, members, blocks, blockFloats, ArrayPool<float32>.Shared.Rent(blocks * (blockFloats + summaryFloats))))
                 let ids = Array.zeroCreate<int> (pools |> Array.fold (fun m (struct (_, _, _, b, _, _)) -> max m b) 1)
+                /// Reads blocks [b0, b0 + group) of the session's sequence on the engine's thread,
+                /// while the session still parks that sequence with positions to end computed.
+                let read (backend: IComputeBackend) (pool: IKvPool) (b0: int) (group: int) (buffer: float32[]) (finish: int) =
+                    engine.Invoke(fun () ->
+                        match (manager ()).TryGetSession session, sequence with
+                        | ValueSome s, ValueSome held when obj.ReferenceEquals(s, held) && s.Computed >= finish ->
+                            let blocks = s.Blocks
+                            for i in 0 .. group - 1 do ids.[i] <- blocks.[b0 + i]
+                            backend.ReadBlocks(pool, ids, group, buffer)
+                            true
+                        | _ -> false)
                 try
                 let mutable first = tokens.Count
-                while first < n do
+                let mutable reading = true
+                while reading && first < n do
                     let count = min perSegment (n - first)
                     let size = int64 HeaderSize + bodyBytes runs headDim count
                     if size > int64 Array.MaxLength then invalidOp "One position is larger than an array can hold"
@@ -388,47 +504,49 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                     try
                         let body = Span(segment, HeaderSize, int size - HeaderSize)
                         for p in 0 .. count - 1 do BinaryPrimitives.WriteInt32LittleEndian(body.Slice(4 * p), current.[first + p])
-                        let floats = MemoryMarshal.Cast<byte, float32>(body)
                         let firstBlock = first / blockSize
                         let lastBlock = (first + count - 1) / blockSize
                         for struct (backend, pool, members, groupBlocks, blockFloats, buffer) in pools do
                                 let mutable b0 = firstBlock
-                                while b0 <= lastBlock do
+                                while reading && b0 <= lastBlock do
                                     let group = min groupBlocks (lastBlock - b0 + 1)
-                                    for i in 0 .. group - 1 do ids.[i] <- b0 + i
-                                    backend.ReadBlocks(pool, ids, group, buffer)
-                                    for i in 0 .. group - 1 do
-                                        let block = b0 + i
-                                        let rowStart = max first (block * blockSize)
-                                        let rowEnd = min (first + count) ((block + 1) * blockSize)
-                                        let rows = rowEnd - rowStart
-                                        for struct (layer, poolLayer) in members do
-                                            for kind in 0 .. 1 do
-                                                for head in 0 .. kvHeads - 1 do
-                                                    let source = i * blockFloats + ((poolLayer * 2 + kind) * kvHeads + head) * blockSize * headDim + (rowStart - block * blockSize) * headDim
-                                                    let target = int (rowOffset count headDim (runIndex kvHeads layer kind head) (rowStart - first) / 4L)
-                                                    ReadOnlySpan(buffer, source, rows * headDim).CopyTo(floats.Slice(target, rows * headDim))
-                                    b0 <- b0 + group
-                        let h = Span(segment, 0, HeaderSize)
-                        h.Clear()
-                        BinaryPrimitives.WriteUInt64LittleEndian(h, segmentMagic)
-                        BinaryPrimitives.WriteInt32LittleEndian(h.Slice 8, first)
-                        BinaryPrimitives.WriteInt32LittleEndian(h.Slice 12, count)
-                        chain <- chainOf (if segments.Count = 0 then 0UL else segments.[segments.Count - 1].Chain) (Span<byte>.op_Implicit (body.Slice(0, 4 * count)))
-                        BinaryPrimitives.WriteUInt64LittleEndian(h.Slice 16, XxHash64.HashToUInt64(Span<byte>.op_Implicit body))
-                        BinaryPrimitives.WriteUInt64LittleEndian(h.Slice 24, chain)
-                        BinaryPrimitives.WriteUInt32LittleEndian(h.Slice 60, Crc32.HashToUInt32(Span<byte>.op_Implicit (h.Slice(0, 60))))
-                        RandomAccess.Write(handle, ReadOnlySpan(segment, 0, int size), intactEnd)
+                                    if not (read backend pool b0 group buffer (first + count)) then reading <- false
+                                    else
+                                        let floats = MemoryMarshal.Cast<byte, float32>(Span(segment, HeaderSize, int size - HeaderSize))
+                                        for i in 0 .. group - 1 do
+                                            let block = b0 + i
+                                            let rowStart = max first (block * blockSize)
+                                            let rowEnd = min (first + count) ((block + 1) * blockSize)
+                                            let rows = rowEnd - rowStart
+                                            for struct (layer, poolLayer) in members do
+                                                for kind in 0 .. 1 do
+                                                    for head in 0 .. kvHeads - 1 do
+                                                        let source = i * blockFloats + ((poolLayer * 2 + kind) * kvHeads + head) * blockSize * headDim + (rowStart - block * blockSize) * headDim
+                                                        let target = int (rowOffset count headDim (runIndex kvHeads layer kind head) (rowStart - first) / 4L)
+                                                        ReadOnlySpan(buffer, source, rows * headDim).CopyTo(floats.Slice(target, rows * headDim))
+                                        b0 <- b0 + group
+                        if reading then
+                            let h = Span(segment, 0, HeaderSize)
+                            h.Clear()
+                            BinaryPrimitives.WriteUInt64LittleEndian(h, segmentMagic)
+                            BinaryPrimitives.WriteInt32LittleEndian(h.Slice 8, first)
+                            BinaryPrimitives.WriteInt32LittleEndian(h.Slice 12, count)
+                            chain <- chainOf (if segments.Count = 0 then 0UL else segments.[segments.Count - 1].Chain) (Span<byte>.op_Implicit (body.Slice(0, 4 * count)))
+                            BinaryPrimitives.WriteUInt64LittleEndian(h.Slice 16, XxHash64.HashToUInt64(Span<byte>.op_Implicit body))
+                            BinaryPrimitives.WriteUInt64LittleEndian(h.Slice 24, chain)
+                            BinaryPrimitives.WriteUInt32LittleEndian(h.Slice 60, Crc32.HashToUInt32(Span<byte>.op_Implicit (h.Slice(0, 60))))
+                            RandomAccess.Write(handle, ReadOnlySpan(segment, 0, int size), intactEnd)
                     finally
                         ArrayPool<byte>.Shared.Return segment
-                    segments.Add { First = first; Count = count; Offset = intactEnd; Chain = chain }
-                    for p in 0 .. count - 1 do tokens.Add current.[first + p]
-                    intactEnd <- intactEnd + size
-                    first <- first + count
+                    if reading then
+                        segments.Add { First = first; Count = count; Offset = intactEnd; Chain = chain }
+                        for p in 0 .. count - 1 do tokens.Add current.[first + p]
+                        intactEnd <- intactEnd + size
+                        first <- first + count
                 finally
                     for struct (_, _, _, _, _, buffer) in pools do ArrayPool<float32>.Shared.Return buffer
                 RandomAccess.FlushToDisk handle
-                { Tokens = n; Written = n - keptPositions }
+                { Tokens = tokens.Count; Written = tokens.Count - keptPositions }
             with _ ->
                 if cutEnd = 0L then
                     // The header itself may not have been written: the next save starts from it.
@@ -445,19 +563,3 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
             if not disposed then
                 disposed <- true
                 if not (isNull handle) then handle.Dispose()
-
-/// One-shot saving and restoring of a session file (KvSessionLog).
-[<RequireQualifiedAccess>]
-module KvSession =
-
-    /// Writes the cache of positions 0 .. tokens.Length - 1 of <paramref name="engine"/> and the
-    /// tokens they hold to <paramref name="path"/>, replacing what the file held.
-    let save (engine: ExecutionEngine) (fingerprint: Fingerprint) (tokens: int[]) (path: string) =
-        use log = new KvSessionLog(path, fingerprint)
-        log.Sync(engine, tokens) |> ignore
-
-    /// Restores a session file into <paramref name="engine"/>: the tokens whose keys and values
-    /// now occupy positions 0 .. n-1 (KvSessionLog.Restore), or why it cannot.
-    let restore (engine: ExecutionEngine) (fingerprint: Fingerprint) (path: string) (claim: unit -> unit) : Result<int[], KvSessionError> =
-        use log = new KvSessionLog(path, fingerprint)
-        log.Restore(engine, claim) |> Result.map (fun _ -> Seq.toArray log.HeldTokens)

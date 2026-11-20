@@ -26,6 +26,7 @@ let private cpuLogits (model: HostModel) =
         { Mode = CpuOnly
           Gpus = []
           Capacity = 32
+          PoolTokens = 32
           Layers = Array.init n (fun i -> { Layer = i; Attention = OnCpu; Ffn = OnCpu; Weights = Resident; KvCache = OnCpu })
           Output = OnCpu
           GpuBudgets = Array.empty

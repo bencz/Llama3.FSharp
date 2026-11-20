@@ -80,15 +80,22 @@ let ``a turn cancelled while its prompt is being fed leaves the conversation unc
         Assert.Equal<int[]>(refHistory, history chat))
 
 [<Fact>]
-let ``interleaved sessions replay their history and stay exact`` () =
+let ``interleaved sessions keep their own keys and values and stay exact`` () =
     withModel id (fun model ->
         let refFirst, refSecond, refHistory = reference model
+        let refFed =
+            use chat = model.CreateChat()
+            chat.Send("hello there", greedy 4) |> ignore
+            (chat.Send("and again", greedy 4)).PromptTokensFed
         use a = model.CreateChat()
         use b = model.CreateChat()
         Assert.Equal(refFirst, (a.Send("hello there", greedy 4)).Text)
         b.Send("something unrelated", greedy 6) |> ignore
         model.Generate("raw text", { greedy 3 with UseChatTemplate = Some false }) |> ignore
-        Assert.Equal(refSecond, (a.Send("and again", greedy 4)).Text)
+        let second = a.Send("and again", greedy 4)
+        Assert.Equal(refSecond, second.Text)
+        // The other sequences left a's session in place: only the new turn is fed.
+        Assert.Equal(refFed, second.PromptTokensFed)
         Assert.Equal<int[]>(refHistory, history a))
 
 [<Fact>]

@@ -18,6 +18,6 @@ type IEmbedder =
     /// The tokens a text is embedded from (with the BOS and EOS the model adds).
     abstract EmbeddingTokens: text: string -> int[]
     /// The embedding of a text; with <paramref name="truncate"/>, a text longer than the capacity
-    /// keeps its first EmbeddingCapacity - 1 tokens and then its last one. Calls are serialized
-    /// on the model.
+    /// keeps its first EmbeddingCapacity - 1 tokens and then its last one. Any thread may call it:
+    /// an EncoderEmbedder serializes the calls, a Llama3Model batches them.
     abstract Embed: text: string * truncate: bool -> float32[]

@@ -1,17 +1,21 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <Description>Execution runtime: device discovery, memory planning, scheduling and the public Llama3 API.</Description>
+    <Description>Execution runtime: device discovery, memory planning, the sequence engine and the public Llama3 API.</Description>
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="AssemblyInfo.fs" />
     <Compile Include="Configuration/Options.fs" />
     <Compile Include="Devices/DeviceManager.fs" />
     <Compile Include="Planning/MemoryManager.fs" />
     <Compile Include="Planning/Scheduler.fs" />
     <Compile Include="Execution/ExecutionEngine.fs" />
-    <Compile Include="Sessions/KvSession.fs" />
     <Compile Include="Generation/Generation.fs" />
+    <Compile Include="Serving/Admission.fs" />
+    <Compile Include="Serving/SequenceEngine.fs" />
+    <Compile Include="Sessions/KvSession.fs" />
+    <Compile Include="Generation/Decoding.fs" />
     <Compile Include="Embedding/Embedder.fs" />
     <Compile Include="Llama3.fs" />
     <Compile Include="Embedding/EncoderEmbedder.fs" />
@@ -19,6 +23,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Llama3.Core\Llama3.Core.fsproj" />
+    <ProjectReference Include="..\Llama3.Kv\Llama3.Kv.fsproj" />
     <ProjectReference Include="..\..\Backends\Llama3.Backend.CPU\Llama3.Backend.CPU.fsproj" />
     <ProjectReference Include="..\..\Backends\Llama3.Backend.CUDA\Llama3.Backend.CUDA.fsproj" />
   </ItemGroup>

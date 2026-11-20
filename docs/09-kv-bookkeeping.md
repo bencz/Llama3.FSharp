@@ -5,9 +5,9 @@
 > state slots. It never touches KV data: a backend following it uses the block tables and replays
 > the copies it lists. It depends on nothing else in the solution and is tested on its own against
 > a simulated device. Its block tables and copies are what the paged pools of the backends consume
-> (see [04](04-transformer-and-device-abstraction.md)); the runtime's single-sequence path does not
-> use it (it attends over the identity block table), and no supported architecture is
-> recurrent. Code: `src/Engine/Llama3.Kv`.
+> (see [04](04-transformer-and-device-abstraction.md)); the runtime's sequence engine keeps every
+> sequence of a model through it (see [08](08-generation-sessions-and-sampling.md)). No supported
+> architecture is recurrent. Code: `src/Engine/Llama3.Kv`.
 
 ## 1. Concepts
 
@@ -108,7 +108,10 @@ With another salt, offset or key the parked sequence is released and a fresh one
   trimmed.
 - **Trimming order** (budget and pressure): least recently used sessions first; first the tails each
   session holds alone (every dropped block gains at once), then, if still short, the shared tails
-  the plan allows. Tails stop at the first block that dropping would not gain.
+  the plan allows. A tail passes blocks a live sequence holds (dropping the session's reference
+  loses nothing: the live holder keeps the block and its registration, which the session matches
+  again when it resumes, while the registrations under it stay current), ends at its deepest block that dropping gains, and stops at the first
+  block that is neither (one a protected session also holds).
 - **Failure memo:** a failed plan is remembered; a later request no more urgent, needing no fewer
   blocks and with nothing in its write range to take back fails at once until something changes.
 - **State slots:** when `Open` or `Fork` of a recurrent model needs a live state slot, yielding

@@ -48,15 +48,18 @@ type TurnOutcome =
       Result: GenerationResult }
 
 /// A mind's conversation with a model. Every turn records the user's episode (durable before the
-/// model runs), renders the dialogue the model is shown with the chat template, feeds only the
-/// tokens the model's cache does not hold yet, records the reply as an assistant episode with its
-/// reasoning and markup, records what the turn showed (Shown) and commits. The conversation's cache
-/// is saved to <c>kv/&lt;model fingerprint&gt;.kvs</c> in the mind after every committed turn (only
-/// what the turn changed) and when it is closed, and restored before its first turn, so a
-/// conversation reopened in another process, also after a crash, continues where its cache
-/// stopped: the shown dialogue is rebuilt from the Shown records and the next turn feeds what its
-/// rendering does not share with the tokens the session holds (only the new message, unless the
-/// template's clock renders differently at the new turn).
+/// model runs), renders the dialogue the model is shown with the chat template, continues the
+/// conversation's session in the model's engine (ChatSession: only the tokens its keys and values
+/// do not hold yet are fed, at the priority of a live turn), records the reply as an assistant
+/// episode with its reasoning and markup, records what the turn showed (Shown) and commits. The
+/// session's keys and values are saved to <c>kv/&lt;model fingerprint&gt;.kvs</c> in the mind after
+/// every committed turn (only what the turn changed) and when it is closed, and restored before its
+/// first turn (and, inside the chat's send, whenever the engine took blocks of the session back for
+/// more urgent work and the file extends what it holds), so a
+/// conversation reopened in another process, also after a crash, continues where its keys and
+/// values stopped: the shown dialogue is rebuilt from the Shown records and the next turn feeds
+/// what its rendering does not share with the tokens the session holds (only the new message,
+/// unless the template's clock renders differently at the new turn).
 ///
 /// It is the cost ruler's baseline: it shows the whole dialogue (a context window), so a turn's
 /// cost grows with the conversation. No recall selects what is shown: every rendering is the
@@ -150,7 +153,7 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
     /// LSNs of the episodes the next turn shows before its message (suppressions and episodes said
     /// since the last turn are applied when it starts).
     member _.Shown = shownLsns :> IReadOnlyList<uint64>
-    /// The tokens the model's cache holds for this conversation.
+    /// The tokens the conversation's session held after its last turn or restore (ChatSession.Position).
     member _.CachedTokens = chat.Position
     /// The background work started after the last turn, or at opening (completed when none runs):
     /// the embedding view's catch-up (it embeds the episodes the turns did not: replies, messages
@@ -339,6 +342,7 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
             | TokenLimit -> 2L
             | ContextFull -> 3L
             | Cancelled -> 4L
+            | Halted -> 5L
         mind.Event(EventKind.Stopped, turn, Diagnostics.Stopwatch.GetElapsedTime began, stopCode, int64 result.PromptTokens, int64 chat.Position)
         let durable = mind.Commit()
         // The cache follows the turn to its session file (only what the turn changed), so a crash
@@ -369,11 +373,11 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
         mind.Event(EventKind.Committed, turn, TimeSpan.Zero, int64 durable, 0L, 0L)
         { Turn = turn; Reply = reply; Shown = shown; Result = result }
 
-    /// Brings the conversation's session file up to its cache (ChatSession.SaveSession: what the
-    /// file holds of it is kept, the rest appended and forced to the device), when the cache still
-    /// holds the conversation (another generation on the model since the last turn leaves the file
-    /// as it is). Every committed turn does it; closing does it too. Returns the tokens the file
-    /// holds and the positions written, or ValueNone when nothing was saved.
+    /// Brings the conversation's session file up to the keys and values its session holds
+    /// (ChatSession.SaveSession: what the file holds of them is kept, the rest appended and forced
+    /// to the device). Every committed turn does it; closing does it too. Returns the tokens the
+    /// file holds and the positions written, or ValueNone when the conversation has not held
+    /// anything yet.
     member this.SaveSession() : KvSaved voption = this.SaveSessionOf 0UL
 
     /// SaveSession, its event recorded under <paramref name="turn"/> (0 outside a turn).
@@ -382,7 +386,7 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
         // The session lives in the mind's directory: only while the mind holds its claim.
         if mind.IsClosed then raise (ObjectDisposedException "Mind")
         let started = Diagnostics.Stopwatch.GetTimestamp()
-        if chat.Position = 0 || not chat.HoldsCache then ValueNone
+        if chat.Position = 0 then ValueNone
         else
             let path = Conversation.SessionPath(mind, fingerprint)
             Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
@@ -439,7 +443,7 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
         let seen =
             match last with
             | ValueSome shown when not broken ->
-                // What the last turn showed, then its message and reply: the cache's dialogue.
+                // What the last turn showed, then its message and reply: the session's dialogue.
                 for row in 0 .. committedRows - 1 do
                     if (table.State row).Flags.HasFlag EpisodeFlags.Shown then show row
                 for lsn in [ shown.Turn; shown.Reply ] do
@@ -451,9 +455,6 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
             | _ -> 0UL
         match options.Embeddings with
         | Some view when not (obj.ReferenceEquals(view.Mind, mind)) -> invalidArg (nameof options) "The embedding view is another mind's"
-        | Some view when obj.ReferenceEquals(box view.Embedder, box model) ->
-            // The background would embed on the model while a turn generates on it.
-            invalidArg (nameof options) "The embedding view's model is the conversation's model"
         | _ -> ()
         // The system prompt is part of every rendering (Load), not of the chat.
         let chat = model.CreateChat(enableThinking = options.EnableThinking)

@@ -81,12 +81,16 @@ type ModelOptions =
       GpuLayers: int option
       Offload: OffloadStrategy
       KvCache: KvCachePlacement
-      /// KV-cache capacity in tokens (None = min(model context, 4096)).
+      /// Positions one sequence may reach (None = min(model context, 4096)).
       ContextLength: int option
+      /// Tokens the KV pool holds for every sequence together, at least ContextLength (None =
+      /// derived from memory: what the budget of the GPUs that hold keys and values leaves after
+      /// the plan, at least one context; one context when some layer keeps them in host memory).
+      KvPoolTokens: int option
       /// Tokens per KV block (a power of two).
       KvBlockSize: int
-      /// Tokens per forward step: prompts are fed in steps of up to this many tokens (the CPU
-      /// reads each weight row once per step instead of once per token).
+      /// Rows of a forward step, shared by the sequences decoding (one each) and chunks of prompts;
+      /// each may be sampled (the CPU reads each weight row once per step, not once per row).
       StepTokens: int
       /// CPU integer dot products for quantized weights (faster, slightly less precise).
       QuantizedCpuActivations: bool
@@ -114,6 +118,7 @@ type ModelOptions =
           Offload = CpuCompute
           KvCache = WithCompute
           ContextLength = None
+          KvPoolTokens = None
           KvBlockSize = 16
           StepTokens = 128
           QuantizedCpuActivations = true

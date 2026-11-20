@@ -26,6 +26,12 @@ let private requireModel (path: string option) =
         skipUnavailable "Model not found (set LLAMA3_MODELS_DIR)"
         ""
 
+/// Loads a model with a KV pool of one context: a GPU's pool would otherwise take what the plan
+/// leaves of its memory, and the test processes run beside each other on the same GPU.
+let private load (options: ModelOptions) (path: string) =
+    let capacity = (Llama3.plan options path).Capacity
+    Llama3.load { options with KvPoolTokens = Some capacity } path
+
 let private cpuExact = { ModelOptions.Default with ExecutionMode = CpuOnly; QuantizedCpuActivations = false }
 
 /// Execution configurations exercised against llama3.cu's output.
@@ -43,15 +49,16 @@ let private storiesOptions (name: string) =
     | "gpu" -> { o with ExecutionMode = GpuOnly; UseCpuFallback = false }
     | "hybrid-3-layers" -> { o with ExecutionMode = Hybrid; GpuLayers = Some 3; UseCpuFallback = false }
     | "gpu-kv-host" -> { o with ExecutionMode = GpuOnly; KvCache = HostMemory; UseCpuFallback = false }
-    // 49 MiB: classifier + KV fit, layers do not -> all six layers stream through two slots.
-    | "gpu-streamed" -> { o with ExecutionMode = GpuOnly; GpuMemoryLimitMB = Some 49; UseCpuFallback = false }
-    | "hybrid-streamed" -> { o with ExecutionMode = Hybrid; Offload = StreamWeights; GpuMemoryLimitMB = Some 52; UseCpuFallback = false }
+    // 66 MiB: classifier, the workspace (logits of a step's sampled rows included) and KV fit,
+    // layers do not -> all six layers stream through two slots.
+    | "gpu-streamed" -> { o with ExecutionMode = GpuOnly; GpuMemoryLimitMB = Some 66; UseCpuFallback = false }
+    | "hybrid-streamed" -> { o with ExecutionMode = Hybrid; Offload = StreamWeights; GpuMemoryLimitMB = Some 69; UseCpuFallback = false }
     | other -> failwith other
 
 [<Theory; MemberData(nameof storiesConfigurations)>]
 let ``stories15M reproduces llama3.cu output`` (configuration: string) =
     if configuration <> "cpu" && configuration <> "cpu-portable" then requireGpu ()
-    use model = Llama3.load (storiesOptions configuration) storiesModel
+    use model = load (storiesOptions configuration) storiesModel
     // llama3.cu prints the echoed prompt and then the continuation: compare the stream.
     let printed = Text.StringBuilder()
     model.GenerateStream("I have a dream", GenerationSettings.Legacy, fun t -> printed.Append(t.Text) |> ignore) |> ignore
@@ -62,12 +69,14 @@ let ``stories15M reproduces llama3.cu output`` (configuration: string) =
 [<Fact>]
 let ``stories15M logits agree between CPU and GPU at every position`` () =
     requireGpu ()
-    use cpu = Llama3.load cpuExact storiesModel
-    use gpu = Llama3.load { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false } storiesModel
+    use cpu = load cpuExact storiesModel
+    use gpu = load { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false } storiesModel
     let tokens = [| 1; 306; 505; 263; 12561; 29889; 940; 12561 |]
+    let cpuLogits = cpu.Logits tokens
+    let gpuLogits = gpu.Logits tokens
     for pos in 0 .. tokens.Length - 1 do
-        let a = cpu.Forward(tokens.[pos], pos)
-        let b = gpu.Forward(tokens.[pos], pos)
+        let a = cpuLogits.[pos]
+        let b = gpuLogits.[pos]
         Assert.True(relativeError b a < 1e-4f, $"position %d{pos}: %g{relativeError b a}")
         Assert.Equal(argmax a, argmax b)
 
@@ -104,10 +113,11 @@ let ``Qwen3-0.6B F32 matches the NumPy float64 reference`` (configuration: strin
         | _ ->
             requireGpu ()
             { ModelOptions.Default with GpuLayers = Some 14; UseCpuFallback = false; ContextLength = Some 64; QuantizedCpuActivations = false }
-    use model = Llama3.load options path
+    use model = load options path
     let r = reference.Value
+    let all = model.Logits r.Tokens
     for pos in 0 .. r.Tokens.Length - 1 do
-        let logits = model.Forward(r.Tokens.[pos], pos)
+        let logits = all.[pos]
         Assert.Equal(r.TopIds.[pos].[0], argmax logits)
         for k in 0 .. r.TopIds.[pos].Length - 1 do
             let expected = r.TopLogits.[pos].[k]
@@ -120,8 +130,8 @@ let ``Qwen3 Q8_0: the GPU and the exact CPU path agree`` () =
     requireGpu ()
     let r = reference.Value
     let run options =
-        use model = Llama3.load { options with ContextLength = Some 64 } path
-        [| for pos in 0 .. r.Tokens.Length - 1 -> model.Forward(r.Tokens.[pos], pos) |]
+        use model = load { options with ContextLength = Some 64 } path
+        model.Logits r.Tokens
     let exact = run cpuExact
     let gpu = run { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false }
     for pos in 0 .. r.Tokens.Length - 1 do
@@ -137,8 +147,8 @@ let ``Qwen3 Q8_0: the integer CPU path stays close to the exact path at every po
     let path = requireModel (qwen3Q8 ())
     let r = reference.Value
     let run options =
-        use model = Llama3.load { options with ContextLength = Some 64 } path
-        [| for pos in 0 .. r.Tokens.Length - 1 -> model.Forward(r.Tokens.[pos], pos) |]
+        use model = load { options with ContextLength = Some 64 } path
+        model.Logits r.Tokens
     let exact = run cpuExact
     let quantized = run { ModelOptions.Default with ExecutionMode = CpuOnly }
     let plain = run { ModelOptions.Default with ExecutionMode = CpuOnly; CpuOutliers = OutlierPolicy.Off }
@@ -153,26 +163,34 @@ let ``Qwen3 Q8_0: the integer CPU path stays close to the exact path at every po
     Assert.True(agreement >= r.Tokens.Length - 1, $"int8 top-1 agreement %d{agreement}/%d{r.Tokens.Length}")
 
 // ------------------------------------------------------------------------------------------------
-// Chat sessions: incremental KV reuse must equal a full replay
+// Chat sessions: a session's keys and values, kept between turns, equal a full replay's
 // ------------------------------------------------------------------------------------------------
 
 [<Fact>]
-let ``chat continuation equals replaying the conversation from scratch`` () =
+let ``a chat continued on its session equals one interrupted by another generation and one replayed from scratch`` () =
     let path = requireModel (qwen3Q8 ())
     let options = { ModelOptions.Default with ContextLength = Some 512 }
-    use model = Llama3.load options path
+    use model = load options path
     let settings = { GenerationSettings.Default with Sampling = SamplingSettings.Greedy; MaxNewTokens = 24 }
     // Session A runs both turns back to back (second turn reuses the KV cache).
     use a = model.CreateChat()
     let a1 = a.Send("Diga um número entre 1 e 10.", settings)
     let a2 = a.Send("Agora some 5 a ele.", settings)
-    // Session B is interrupted by another generation, which forces a full replay on turn 2.
+    // Session B is interrupted by another generation, which runs as a sequence of its own and
+    // leaves B's session in place: turn 2 feeds only what A's turn 2 fed.
     use b = model.CreateChat()
     let b1 = b.Send("Diga um número entre 1 e 10.", settings)
     model.Generate("Unrelated prompt", settings) |> ignore
     let b2 = b.Send("Agora some 5 a ele.", settings)
     Assert.Equal(a1.Text, b1.Text)
     Assert.Equal(a2.Text, b2.Text)
+    Assert.Equal(a2.PromptTokensFed, b2.PromptTokensFed)
+    // Session C holds nothing: the conversation is loaded and fed whole at its second turn.
+    use c = model.CreateChat()
+    c.Load(a.Messages |> Seq.take 2, a.Started)
+    let c2 = c.Send("Agora some 5 a ele.", settings)
+    Assert.Equal(a2.Text, c2.Text)
+    Assert.Equal(c2.PromptTokens, c2.PromptTokensFed)
     Assert.Equal<int seq>(a.History, b.History)
 
 // ------------------------------------------------------------------------------------------------
@@ -183,7 +201,7 @@ let ``chat continuation equals replaying the conversation from scratch`` () =
 let ``Qwen3-30B-A3B MoE answers a factual question with op-level hybrid placement`` () =
     if Environment.GetEnvironmentVariable "LLAMA3_SLOW_TESTS" <> "1" then Assert.Skip "Set LLAMA3_SLOW_TESTS=1 to run"
     let path = requireModel (tryModel [ "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf" ])
-    use model = Llama3.load { ModelOptions.Default with ContextLength = Some 512 } path
+    use model = load { ModelOptions.Default with ContextLength = Some 512 } path
     let settings = { GenerationSettings.Default with Sampling = SamplingSettings.Greedy; MaxNewTokens = 40 }
     let answer = model.Generate("Qual é a capital do Brasil? Responda com uma palavra.", settings)
     Assert.Contains("Bras", answer)
@@ -226,7 +244,7 @@ let ``Qwen3-Embedding matches the NumPy float64 reference`` (configuration: stri
         | _ ->
             requireGpu ()
             { ModelOptions.Default with GpuLayers = Some 14; UseCpuFallback = false; QuantizedCpuActivations = false }, 1e-3
-    use model = Llama3.load { options with ContextLength = Some 64 } path
+    use model = load { options with ContextLength = Some 64 } path
     for r in embeddingReference.Value do
         Assert.Equal<int[]>(r.Tokens, model.EmbeddingTokens r.Text)
         let actual = model.Embed r.Text

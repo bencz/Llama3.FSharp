@@ -1,7 +1,8 @@
 /// KV sessions in files: a conversation saved, the process "restarted" (a new engine, other block
 /// sizes), restored and continued exactly as if it had never stopped; damaged, foreign, oversized
-/// and missing files refused without touching the cache another conversation holds; an engine
-/// restored with the keys, values and key summaries of the uninterrupted one, bit for bit.
+/// and missing files refused without touching what another conversation holds; a restored
+/// session holding the keys, values and key summaries of the uninterrupted one, bit for bit; saves
+/// that fail or meet a session giving its blocks back.
 module Llama3.Tests.KvSessionTests
 
 open System
@@ -334,30 +335,20 @@ let ``blocks moved through the host keep their data and the summaries the kernel
         Assert.Throws<ArgumentOutOfRangeException>(fun () -> cpu.ReadBlocks(pool, [| 6 |], 1, moved)) |> ignore
         Assert.Throws<ArgumentException>(fun () -> cpu.ReadBlocks(pool, [| 0; 1 |], 2, Array.zeroCreate 10)) |> ignore
 
-/// An engine over the synthetic model with key summaries, its KV blocks read whole.
-let private engineWith (model: HostModel) (cpu: IComputeBackend) (blockSize: int) =
-    let plan =
-        { Mode = CpuOnly
-          Gpus = []
-          Capacity = 64
-          Layers = Array.init model.Config.NumLayers (fun i -> { Layer = i; Attention = OnCpu; Ffn = OnCpu; Weights = Resident; KvCache = OnCpu })
-          Output = OnCpu
-          GpuBudgets = Array.empty
-          GpuBytes = Array.empty
-          StagingBytes = 0L
-          Notes = [] }
-    ExecutionEngine.Create(model, plan, cpu, Array.empty, { Blocks = 64 / blockSize; BlockSize = blockSize; KeySummaries = true })
+/// A restore target: session "s" of salt 1, nothing shared.
+let private target = { Session = "s"; Salt = 1UL; SharedOf = (fun _ -> 0); Priority = Llama3.Backend.Cpu.CpuPriority.Normal }
 
-/// Every block of the engine's pools as ReadBlocks gives them (data, then summaries).
-let private blocksOf (engine: ExecutionEngine) =
-    [| for struct (backend, pool, _) in engine.KvLayers |> Array.distinctBy (fun (struct (_, p, _)) -> p) ->
-           let perBlock = pool.Layers * 2 * pool.KvHeads * pool.BlockSize * pool.HeadDim + pool.Layers * pool.KvHeads * 2 * pool.HeadDim
-           let all = Array.zeroCreate<float32> (pool.Blocks * perBlock)
-           backend.ReadBlocks(pool, Array.init pool.Blocks id, pool.Blocks, all)
-           all |]
+/// Records the logits of every sampled row.
+type private LogitsRecorder() =
+    member val Rows = Collections.Generic.List<float32[]>()
+    interface IForwardObserver with
+        member _.CaptureHiddenStates = false
+        member _.OnHiddenState(_, _, _) = ()
+        member _.OnExpertRouting(_, _, _, _) = ()
+        member this.OnLogits(_, logits) = this.Rows.Add(Array.copy logits)
 
 [<Fact>]
-let ``a restored engine holds the keys, values and key summaries of the uninterrupted one`` () =
+let ``a restored session holds the keys, values and key summaries of the uninterrupted one`` () =
     inTempDirectory (fun dir ->
         let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
         use backend = new Llama3.Backend.Cpu.CpuBackend({ Llama3.Backend.Cpu.CpuOptions.Default with Threads = 1; QuantizedActivations = false })
@@ -367,46 +358,56 @@ let ``a restored engine holds the keys, values and key summaries of the uninterr
         let tokens = Array.init 40 (fun _ -> rng.Next(1, model.Config.VocabSize))
         // 18 tokens: a partial last block under every block size used.
         let n = 18
-        let feed (engine: ExecutionEngine) first last =
-            [| for p in first .. last -> (engine.Forward(tokens.[p], p, true)).Value |]
         let c = model.Config
         let positionBytes = 4L * (1L + int64 c.NumLayers * 2L * int64 c.NumKvHeads * int64 c.HeadDim)
+        /// The continuation of session "s" after the 18 tokens: the logits of every step.
+        let continuation (served: SequenceEngineTests.Served) =
+            let recorder = LogitsRecorder()
+            served.Engine.Invoke(fun () -> served.Execution.Transformer.AddObserver recorder)
+            SequenceEngineTests.finish (served.Engine.Submit(SequenceEngineTests.jobOf tokens (ValueSome "s") (SequenceEngineTests.greedyOf 3) Llama3.Backend.Cpu.CpuPriority.Normal)) |> ignore
+            served.Engine.Invoke(fun () -> served.Execution.Transformer.RemoveObserver recorder)
+            recorder.Rows.ToArray()
         // One segment, and segments of 3 and 7 positions written over two saves (10 positions,
         // then 18): segments crossing block boundaries, rows of one block from two segments.
         for savedBlock, restoredBlock, segmentPositions in [ 4, 8, 0; 8, 4, 0; 16, 16, 0; 2, 32, 0; 4, 8, 3; 16, 2, 7; 8, 8, 1 ] do
             let path = Path.Combine(dir, $"e%d{savedBlock}-%d{restoredBlock}-%d{segmentPositions}.kvs")
             do
-                use saved = engineWith model cpu savedBlock
+                use saved = new SequenceEngineTests.Served(model, cpu, savedBlock, 64 / savedBlock)
+                let engine = saved.Engine
                 if segmentPositions = 0 then
-                    feed saved 0 (n - 1) |> ignore
-                    KvSession.save saved fp tokens.[.. n - 1] path
+                    SequenceEngineTests.feed engine "s" tokens.[.. n - 1] |> ignore
+                    use log = new KvSessionLog(path, fp)
+                    Assert.Equal({ Tokens = n; Written = n }, log.Sync(engine, "s"))
                 else
                     use log = new KvSessionLog(path, fp, 64L + int64 segmentPositions * positionBytes)
-                    feed saved 0 9 |> ignore
-                    Assert.Equal({ Tokens = 10; Written = 10 }, log.Sync(saved, tokens.[.. 9]))
-                    feed saved 10 (n - 1) |> ignore
+                    SequenceEngineTests.feed engine "s" tokens.[.. 9] |> ignore
+                    Assert.Equal({ Tokens = 10; Written = 10 }, log.Sync(engine, "s"))
+                    SequenceEngineTests.feed engine "s" tokens.[.. n - 1] |> ignore
                     // The first save's segments all end by position 10: kept, the second writes the rest.
-                    Assert.Equal({ Tokens = n; Written = n - 10 }, log.Sync(saved, tokens.[.. n - 1]))
+                    Assert.Equal({ Tokens = n; Written = n - 10 }, log.Sync(engine, "s"))
                     let segmentsOf positions = (positions + segmentPositions - 1) / segmentPositions
                     Assert.Equal(segmentsOf 10 + segmentsOf (n - 10), log.Segments)
-            use uninterrupted = engineWith model cpu restoredBlock
-            feed uninterrupted 0 (n - 1) |> ignore
-            use restored = engineWith model cpu restoredBlock
-            let mutable claimed = false
-            match KvSession.restore restored fp path (fun () -> claimed <- true) with
-            | Ok back -> Assert.Equal<int[]>(tokens.[.. n - 1], back)
-            | Error e -> failwith $"%A{e}"
-            Assert.True claimed
+            use uninterrupted = new SequenceEngineTests.Served(model, cpu, restoredBlock, 64 / restoredBlock)
+            SequenceEngineTests.feed uninterrupted.Engine "s" tokens.[.. n - 1] |> ignore
+            use restored = new SequenceEngineTests.Served(model, cpu, restoredBlock, 64 / restoredBlock)
+            do
+                use log = new KvSessionLog(path, fp)
+                match log.Restore(restored.Engine, target) with
+                | Ok back -> Assert.Equal({ Tokens = n; Dropped = 0L }, back)
+                | Error e -> failwith $"%A{e}"
+            Assert.Equal<int[]>(tokens.[.. n - 1], restored.Engine.SessionTokens "s")
             // Bit for bit: data of every position, zeros past n, the summaries the kernel computes.
-            let expected = blocksOf uninterrupted
-            let actual = blocksOf restored
+            let expected = SequenceEngineTests.sessionBlocks uninterrupted.Engine "s"
+            let actual = SequenceEngineTests.sessionBlocks restored.Engine "s"
+            Assert.Equal(expected.Length, actual.Length)
             for p in 0 .. expected.Length - 1 do
                 Assert.True(ReadOnlySpan(expected.[p]).SequenceEqual(ReadOnlySpan actual.[p]), $"saved %d{savedBlock}, restored %d{restoredBlock}")
             // And the continuation computes the same logits.
-            let a = feed uninterrupted n (tokens.Length - 1)
-            let b = feed restored n (tokens.Length - 1)
+            let a = continuation uninterrupted
+            let b = continuation restored
+            Assert.Equal(a.Length, b.Length)
             for p in 0 .. a.Length - 1 do
-                Assert.True(ReadOnlySpan(a.[p]).SequenceEqual(ReadOnlySpan b.[p]), $"position %d{n + p}"))
+                Assert.True(ReadOnlySpan(a.[p]).SequenceEqual(ReadOnlySpan b.[p]), $"step %d{p}"))
 
 [<Fact>]
 let ``a refused or missing session changes nothing, and an empty one round-trips`` () =
@@ -418,7 +419,7 @@ let ``a refused or missing session changes nothing, and an empty one round-trips
             use model = load ()
             reference model
         use model = load ()
-        // A conversation owns the cache; another chat's refused restores do not take it away.
+        // Another chat's refused restores take nothing from a conversation.
         use chat = model.CreateChat()
         chat.Send(turns.[0], greedy 6) |> ignore
         let damaged = Path.Combine(dir, "damaged.kvs")
@@ -449,51 +450,235 @@ let ``a refused or missing session changes nothing, and an empty one round-trips
         | r -> failwith $"%A{r}"
         Assert.Equal(0, again.Position))
 
-/// Tokens that fail when position <paramref name="at"/> is read: a save that breaks while it
-/// writes.
-type private FailingTokens(tokens: int[], at: int) =
-    interface Collections.Generic.IReadOnlyList<int> with
-        member _.Count = tokens.Length
-        member _.Item with get i = if i = at then raise (IOException "the device went away") else tokens.[i]
-        member _.GetEnumerator() : Collections.Generic.IEnumerator<int> = (Seq.ofArray tokens).GetEnumerator()
-        member _.GetEnumerator() : Collections.IEnumerator = tokens.GetEnumerator()
-
-/// A save that fails while it writes (before its first segment, or after some of them) keeps
-/// what earlier saves made durable: the file still restores at least the previous save, and the
-/// next save writes only from the cut the failed one made, not the whole sequence again.
+/// A save that fails while it reads the device (before its first segment, or after some of them)
+/// keeps what earlier saves made durable: the file still restores at least the previous save, and
+/// the next save writes only from the cut the failed one made, not the whole sequence again.
 [<Fact>]
 let ``a save that fails keeps what earlier saves wrote, and the next save starts from its cut`` () =
     inTempDirectory (fun dir ->
         let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
-        use backend = new Llama3.Backend.Cpu.CpuBackend({ Llama3.Backend.Cpu.CpuOptions.Default with Threads = 1; QuantizedActivations = false })
-        let cpu = backend :> IComputeBackend
+        use inner = new Llama3.Backend.Cpu.CpuBackend({ Llama3.Backend.Cpu.CpuOptions.Default with Threads = 1; QuantizedActivations = false })
+        let flaky = new SequenceEngineTests.FlakyBackend(inner)
         let fp = Fingerprint.ofBytes "kv-session-test" (ReadOnlySpan "synthetic 23"B)
         let c = model.Config
         let segmentOf positions = 64L + int64 positions * 4L * (1L + int64 c.NumLayers * 2L * int64 c.NumKvHeads * int64 c.HeadDim)
         let rng = Random 5
         let tokens = Array.init 18 (fun _ -> rng.Next(1, c.VocabSize))
-        use engine = engineWith model cpu 4
-        for p in 0 .. 17 do engine.Forward(tokens.[p], p, true) |> ignore
-        for failAt in [ 10; 14; 17 ] do
-            let path = Path.Combine(dir, $"fail%d{failAt}.kvs")
+        use served = new SequenceEngineTests.Served(model, flaky, 4, 16)
+        let engine = served.Engine
+        let feed n = SequenceEngineTests.feed engine "s" tokens.[.. n - 1] |> ignore
+        /// Syncs with the device failing after <paramref name="reads"/> more block reads.
+        let failing (log: KvSessionLog) (reads: int) =
+            flaky.FailReadsAfter <- flaky.Reads + reads
+            try Assert.Throws<IOException>(fun () -> log.Sync(engine, "s") |> ignore) |> ignore
+            finally flaky.FailReadsAfter <- Int32.MaxValue
+        // Segments of 3 positions after the first 10: [10, 13), [13, 16), [16, 18), one read each.
+        for reads in [ 0; 1; 2 ] do
+            let path = Path.Combine(dir, $"fail%d{reads}.kvs")
             do
                 use log = new KvSessionLog(path, fp, segmentOf 3)
-                Assert.Equal({ Tokens = 10; Written = 10 }, log.Sync(engine, tokens.[.. 9]))
-                Assert.Throws<IOException>(fun () -> log.Sync(engine, FailingTokens(tokens, failAt)) |> ignore) |> ignore
+                feed 10
+                Assert.Equal({ Tokens = 10; Written = 10 }, log.Sync(engine, "s"))
+                feed 18
+                failing log reads
                 Assert.Equal(10, log.Tokens)
                 // The same log restores (its writer closed first): at least the previous save.
-                match log.Restore(engine, ignore) with
-                | Ok r -> Assert.True(r.Tokens >= 10 && Seq.toArray log.HeldTokens = tokens.[.. r.Tokens - 1], $"%d{r.Tokens}")
+                match log.Restore(engine, target) with
+                | Ok r -> Assert.True(r.Tokens >= 10 && Seq.toArray log.HeldTokens = tokens.[.. log.Tokens - 1], $"%d{r.Tokens}")
                 | Error e -> failwith $"%A{e}"
             do
                 // A log that knows only the previous save (the failed one's segments forgotten).
                 use log = new KvSessionLog(path, fp, segmentOf 3)
-                Assert.Equal({ Tokens = 10; Written = 10 }, log.Sync(engine, tokens.[.. 9]))
-                Assert.Throws<IOException>(fun () -> log.Sync(engine, FailingTokens(tokens, failAt)) |> ignore) |> ignore
-                Assert.Equal({ Tokens = 18; Written = 8 }, log.Sync(engine, tokens))
-            match KvSession.restore engine fp path ignore with
-            | Ok back -> Assert.Equal<int[]>(tokens, back)
-            | Error e -> failwith $"%A{e}")
+                feed 10
+                Assert.Equal({ Tokens = 10; Written = 10 }, log.Sync(engine, "s"))
+                feed 18
+                failing log reads
+                Assert.Equal({ Tokens = 18; Written = 8 }, log.Sync(engine, "s"))
+            use log = new KvSessionLog(path, fp)
+            match log.Restore(engine, target) with
+            | Ok r -> Assert.Equal(18, r.Tokens)
+            | Error e -> failwith $"%A{e}"
+            Assert.Equal<int[]>(tokens, engine.SessionTokens "s"))
+
+/// A save of a session that gives its blocks back while it is read (trimmed under pressure) ends
+/// at the last whole segment read; a session holding a prefix of its file never shortens it.
+[<Fact>]
+let ``a save ends where the session gave its blocks back, and never shortens the file`` () =
+    inTempDirectory (fun dir ->
+        let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
+        use backend = new Llama3.Backend.Cpu.CpuBackend({ Llama3.Backend.Cpu.CpuOptions.Default with Threads = 1; QuantizedActivations = false })
+        let fp = Fingerprint.ofBytes "kv-session-test" (ReadOnlySpan "synthetic 23"B)
+        let c = model.Config
+        let segmentOf positions = 64L + int64 positions * 4L * (1L + int64 c.NumLayers * 2L * int64 c.NumKvHeads * int64 c.HeadDim)
+        let rng = Random 6
+        let tokens = Array.init 40 (fun _ -> rng.Next(1, c.VocabSize))
+        use served = new SequenceEngineTests.Served(model, backend, 4, 16, 64, 8)
+        let engine = served.Engine
+        let path = Path.Combine(dir, "trimmed.kvs")
+        use log = new KvSessionLog(path, fp, segmentOf 4)
+        SequenceEngineTests.feed engine "s" tokens |> ignore
+        Assert.Equal({ Tokens = 40; Written = 40 }, log.Sync(engine, "s"))
+        let bytes = File.ReadAllBytes path
+        // Work as urgent takes most of the session's blocks.
+        SequenceEngineTests.finish (engine.Submit(SequenceEngineTests.jobOf (Array.init 40 (fun i -> 1 + i)) ValueNone (SequenceEngineTests.greedyOf 2) Llama3.Backend.Cpu.CpuPriority.Normal)) |> ignore
+        let held = engine.SessionLength "s"
+        Assert.True(held < 40, $"%d{held}")
+        // The session holds a prefix of the file: nothing is written, the file keeps the rest.
+        Assert.Equal({ Tokens = 40; Written = 0 }, log.Sync(engine, "s"))
+        Assert.Equal<byte[]>(bytes, File.ReadAllBytes path)
+        // Restored from the file, the session holds all of it again.
+        match log.Restore(engine, target) with
+        | Ok r -> Assert.Equal(40, r.Tokens)
+        | Error e -> failwith $"%A{e}"
+        Assert.Equal<int[]>(tokens, engine.SessionTokens "s")
+        // A save while the session gives its blocks back mid-read: at its third block read, a
+        // sequence as urgent takes the session's tail on the engine's thread; the save ends after
+        // that read, and the file restores those positions with their own keys and values.
+        let flaky = new SequenceEngineTests.FlakyBackend(backend)
+        use pressed = new SequenceEngineTests.Served(model, flaky, 4, 16, 64, 8)
+        SequenceEngineTests.feed pressed.Engine "s" tokens |> ignore
+        let other = Path.Combine(dir, "midway.kvs")
+        use second = new KvSessionLog(other, fp, segmentOf 4)
+        let start = flaky.Reads
+        flaky.OnRead <- fun reads ->
+            if reads = start + 2 then
+                let m = pressed.Engine.Manager
+                let taker =
+                    m.Open
+                        { Tokens = Array.init 50 (fun i -> 2 + i)
+                          Provenance = Array.create 50 Llama3.Kv.Provenance.Prompt
+                          Salt = 77UL
+                          SaltOffset = 0
+                          ExtraKey = 0UL
+                          Session = ValueNone
+                          Priority = int Llama3.Backend.Cpu.CpuPriority.Normal }
+                Assert.True(m.Reserve(taker.Value, 49))
+                m.Release taker.Value
+        let saved = second.Sync(pressed.Engine, "s")
+        flaky.OnRead <- ignore
+        Assert.Equal({ Tokens = 12; Written = 12 }, saved)
+        use fresh = new SequenceEngineTests.Served(model, backend, 4, 16, 64, 8)
+        SequenceEngineTests.feed fresh.Engine "s" tokens.[.. 11] |> ignore
+        use back = new SequenceEngineTests.Served(model, backend, 4, 16, 64, 8)
+        use reader = new KvSessionLog(other, fp)
+        match reader.Restore(back.Engine, target) with
+        | Ok r -> Assert.Equal(12, r.Tokens)
+        | Error e -> failwith $"%A{e}"
+        Assert.Equal<int[]>(tokens.[.. 11], back.Engine.SessionTokens "s")
+        let expected = SequenceEngineTests.sessionBlocks fresh.Engine "s"
+        let actual = SequenceEngineTests.sessionBlocks back.Engine "s"
+        for p in 0 .. expected.Length - 1 do
+            Assert.True(ReadOnlySpan(expected.[p]).SequenceEqual(ReadOnlySpan actual.[p])))
+
+/// A save while another sequence resumes the session and parks it again with other tokens ends
+/// where the session stopped being the sequence it began reading: the file never pairs the first
+/// tokens with the second sequence's keys and values.
+[<Fact>]
+let ``a save ends where its session was resumed by another sequence`` () =
+    inTempDirectory (fun dir ->
+        let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
+        use inner = new Llama3.Backend.Cpu.CpuBackend({ Llama3.Backend.Cpu.CpuOptions.Default with Threads = 1; QuantizedActivations = false })
+        let flaky = new SequenceEngineTests.FlakyBackend(inner)
+        let fp = Fingerprint.ofBytes "kv-session-test" (ReadOnlySpan "synthetic 23"B)
+        let c = model.Config
+        let segmentOf positions = 64L + int64 positions * 4L * (1L + int64 c.NumLayers * 2L * int64 c.NumKvHeads * int64 c.HeadDim)
+        let rng = Random 13
+        let tokens = Array.init 40 (fun _ -> rng.Next(1, c.VocabSize))
+        let other = Array.append tokens.[.. 33] (Array.init 6 (fun _ -> rng.Next(1, c.VocabSize)))
+        use served = new SequenceEngineTests.Served(model, flaky, 4, 64, 64, 8)
+        let engine = served.Engine
+        SequenceEngineTests.feed engine "s" tokens |> ignore
+        let path = Path.Combine(dir, "resumed.kvs")
+        use log = new KvSessionLog(path, fp, segmentOf 4)
+        // At the second block read, another sequence continues the session with other tokens; it
+        // runs one step and parks the session again before the save's next read.
+        let start = flaky.Reads
+        flaky.OnRead <- fun reads ->
+            if reads = start + 1 then
+                engine.Submit(SequenceEngineTests.jobOf other (ValueSome "s") (SequenceEngineTests.greedyOf 1) Llama3.Backend.Cpu.CpuPriority.Normal) |> ignore
+        let saved = log.Sync(engine, "s")
+        flaky.OnRead <- ignore
+        // The resumed sequence parks again within a read or two (one step), long before the save
+        // reaches the changed positions (34 on): the save stopped there, at whole segments.
+        Assert.True(saved.Tokens >= 8 && saved.Tokens <= 32 && saved.Tokens % 4 = 0, $"%A{saved}")
+        Assert.Equal<int[]>(other, engine.SessionTokens "s")
+        // The file restores its tokens with their own keys and values.
+        let n = saved.Tokens
+        use fresh = new SequenceEngineTests.Served(model, inner, 4, 64, 64, 8)
+        SequenceEngineTests.feed fresh.Engine "s" tokens.[.. n - 1] |> ignore
+        use back = new SequenceEngineTests.Served(model, inner, 4, 64, 64, 8)
+        use reader = new KvSessionLog(path, fp)
+        match reader.Restore(back.Engine, target) with
+        | Ok r -> Assert.Equal(n, r.Tokens)
+        | Error e -> failwith $"%A{e}"
+        let expected = SequenceEngineTests.sessionBlocks fresh.Engine "s"
+        let actual = SequenceEngineTests.sessionBlocks back.Engine "s"
+        for p in 0 .. expected.Length - 1 do
+            Assert.True(ReadOnlySpan(expected.[p]).SequenceEqual(ReadOnlySpan actual.[p])))
+
+/// A restore the pool cannot hold whole puts back the whole blocks it makes room for (and the file
+/// keeps the rest); one whose device writes fail gives back every block it took; a file restored
+/// with a shared prefix is continued under the same namespaces, and only under them.
+[<Fact>]
+let ``restores the pool cannot hold, that fail while they write, and that share a prefix`` () =
+    inTempDirectory (fun dir ->
+        let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
+        use inner = new Llama3.Backend.Cpu.CpuBackend({ Llama3.Backend.Cpu.CpuOptions.Default with Threads = 1; QuantizedActivations = false })
+        let fp = Fingerprint.ofBytes "kv-session-test" (ReadOnlySpan "synthetic 23"B)
+        let rng = Random 19
+        let tokens = Array.init 60 (fun _ -> rng.Next(1, model.Config.VocabSize))
+        let path = Path.Combine(dir, "whole.kvs")
+        do
+            use saved = new SequenceEngineTests.Served(model, inner, 4, 16, 64, 8)
+            SequenceEngineTests.feed saved.Engine "s" tokens |> ignore
+            use log = new KvSessionLog(path, fp)
+            Assert.Equal({ Tokens = 60; Written = 60 }, log.Sync(saved.Engine, "s"))
+        // A pool of 16 blocks where a more urgent session holds 8: half of the file fits.
+        let flaky = new SequenceEngineTests.FlakyBackend(inner)
+        use small = new SequenceEngineTests.Served(model, flaky, 4, 16, 64, 8)
+        let engine = small.Engine
+        SequenceEngineTests.finish (engine.Submit(SequenceEngineTests.jobOf (Array.init 32 (fun i -> 3 + i)) (ValueSome "x") (SequenceEngineTests.greedyOf 1) Llama3.Backend.Cpu.CpuPriority.Interactive)) |> ignore
+        Assert.Equal(32, engine.SessionLength "x")
+        use log = new KvSessionLog(path, fp)
+        match log.Restore(engine, target) with
+        | Ok r -> Assert.Equal({ Tokens = 32; Dropped = 0L }, r)
+        | Error e -> failwith $"%A{e}"
+        Assert.Equal<int[]>(tokens.[.. 31], engine.SessionTokens "s")
+        Assert.Equal(32, engine.SessionLength "x")
+        use fresh = new SequenceEngineTests.Served(model, inner, 4, 16, 64, 8)
+        SequenceEngineTests.feed fresh.Engine "s" tokens.[.. 31] |> ignore
+        let expected = SequenceEngineTests.sessionBlocks fresh.Engine "s"
+        let actual = SequenceEngineTests.sessionBlocks engine "s"
+        for p in 0 .. expected.Length - 1 do
+            Assert.True(ReadOnlySpan(expected.[p]).SequenceEqual(ReadOnlySpan actual.[p]))
+        // The file keeps what the pool could not hold.
+        Assert.Equal({ Tokens = 60; Written = 0 }, log.Sync(engine, "s"))
+        // Device writes that fail (with room for the rest of the file): the restore raises and
+        // takes nothing with it.
+        engine.ReleaseSession "x"
+        flaky.FailWritesAfter <- 0
+        Assert.Throws<IOException>(fun () -> log.Restore(engine, target) |> ignore) |> ignore
+        flaky.FailWritesAfter <- Int32.MaxValue
+        Assert.Equal(0, engine.SessionLength "s")
+        Assert.Equal(16, engine.Stats.FreeBlocks)
+        // Its hold on the engine ended with it.
+        Assert.Equal(0, engine.Invoke(fun () -> engine.Restoring))
+        // And the engine goes on: a restore that writes puts the whole file back.
+        match log.Restore(engine, target) with
+        | Ok r -> Assert.Equal(60, r.Tokens)
+        | Error e -> failwith $"%A{e}"
+        // A shared prefix of 8 tokens: a sequence of the same salt and shared tokens continues the
+        // restored session; one that shares fewer keeps only the blocks of the namespace it shares.
+        use roomy = new SequenceEngineTests.Served(model, inner, 4, 64, 64, 8)
+        let shared = { target with SharedOf = fun _ -> 8 }
+        match log.Restore(roomy.Engine, shared) with
+        | Ok r -> Assert.Equal(60, r.Tokens)
+        | Error e -> failwith $"%A{e}"
+        let continueWith (sharedTokens: int) =
+            let job = { SequenceEngineTests.jobOf (Array.append tokens [| 7 |]) (ValueSome "s") (SequenceEngineTests.greedyOf 1) Llama3.Backend.Cpu.CpuPriority.Normal with SharedTokens = sharedTokens }
+            fst (SequenceEngineTests.finish (roomy.Engine.Submit job))
+        Assert.Equal(60, (continueWith 8).Cached)
+        Assert.Equal(4, (continueWith 4).Cached))
 
 /// A crash can leave a later save's segment followed by an earlier save's stale ones (the cut not
 /// on the device): positions follow and every hash holds, but the chain does not, and the restore
@@ -503,7 +688,6 @@ let ``a stale segment after a rewritten one is never restored`` () =
     inTempDirectory (fun dir ->
         let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
         use backend = new Llama3.Backend.Cpu.CpuBackend({ Llama3.Backend.Cpu.CpuOptions.Default with Threads = 1; QuantizedActivations = false })
-        let cpu = backend :> IComputeBackend
         let fp = Fingerprint.ofBytes "kv-session-test" (ReadOnlySpan "synthetic 23"B)
         let c = model.Config
         let positionBytes = 4 * (1 + c.NumLayers * 2 * c.NumKvHeads * c.HeadDim)
@@ -512,23 +696,26 @@ let ``a stale segment after a rewritten one is never restored`` () =
         let later = Array.copy earlier
         later.[7] <- (earlier.[7] % (c.VocabSize - 1)) + 1
         let path = Path.Combine(dir, "spliced.kvs")
-        use engine = engineWith model cpu 4
+        use served = new SequenceEngineTests.Served(model, backend, 4, 16)
+        let engine = served.Engine
         let before, after =
             use log = new KvSessionLog(path, fp, 64L + 3L * int64 positionBytes)
-            for p in 0 .. 17 do engine.Forward(earlier.[p], p, true) |> ignore
-            log.Sync(engine, earlier) |> ignore
+            SequenceEngineTests.feed engine "s" earlier |> ignore
+            log.Sync(engine, "s") |> ignore
             let before = File.ReadAllBytes path
-            for p in 7 .. 17 do engine.Forward(later.[p], p, true) |> ignore
+            SequenceEngineTests.feed engine "s" later |> ignore
             // The change at 7 falls in the segment [6, 9): kept [0, 6), rewritten from 6.
-            Assert.Equal({ Tokens = 18; Written = 12 }, log.Sync(engine, later))
+            Assert.Equal({ Tokens = 18; Written = 12 }, log.Sync(engine, "s"))
             before, File.ReadAllBytes path
         let segment = 64 + 3 * positionBytes
         // The later save's segment [6, 9), then the earlier save's [9, 12) onward.
         let spliced = Array.append after.[.. 64 + 3 * segment - 1] before.[64 + 3 * segment ..]
         File.WriteAllBytes(path, spliced)
-        match KvSession.restore engine fp path ignore with
-        | Ok back -> Assert.Equal<int[]>(later.[.. 8], back)
-        | Error e -> failwith $"%A{e}")
+        use log = new KvSessionLog(path, fp)
+        match log.Restore(engine, target) with
+        | Ok r -> Assert.Equal(9, r.Tokens)
+        | Error e -> failwith $"%A{e}"
+        Assert.Equal<int[]>(later.[.. 8], engine.SessionTokens "s"))
 
 /// Keys and values computed by other engine numerics (here int8 CPU activations instead of float)
 /// are never restored, the refusal changes nothing, and saving under the new numerics writes the
@@ -590,23 +777,24 @@ let ``one log synced by engines of other numerics keeps nothing of the first`` (
         let fp = Fingerprint.ofBytes "kv-session-test" (ReadOnlySpan "synthetic 23"B)
         let rng = Random 5
         let tokens = Array.init 20 (fun _ -> rng.Next(1, model.Config.VocabSize))
-        let feed (engine: ExecutionEngine) n = for p in 0 .. n - 1 do engine.Forward(tokens.[p], p, true) |> ignore
-        use floatEngine = engineWith model floatBackend 8
-        use int8Engine = engineWith model int8Backend 8
-        Assert.NotEqual(floatEngine.Numerics, int8Engine.Numerics)
+        use floatServed = new SequenceEngineTests.Served(model, floatBackend, 8, 8)
+        use int8Served = new SequenceEngineTests.Served(model, int8Backend, 8, 8)
+        Assert.NotEqual(floatServed.Engine.Numerics, int8Served.Engine.Numerics)
         let path = Path.Combine(dir, "mixed.kvs")
         do
             use log = new KvSessionLog(path, fp)
-            feed floatEngine 12
-            Assert.Equal({ Tokens = 12; Written = 12 }, log.Sync(floatEngine, tokens.[.. 11]))
-            feed int8Engine 16
+            SequenceEngineTests.feed floatServed.Engine "s" tokens.[.. 11] |> ignore
+            Assert.Equal({ Tokens = 12; Written = 12 }, log.Sync(floatServed.Engine, "s"))
+            SequenceEngineTests.feed int8Served.Engine "s" tokens.[.. 15] |> ignore
             // The first 12 tokens are the same, but their values are not: all 16 written again.
-            Assert.Equal({ Tokens = 16; Written = 16 }, log.Sync(int8Engine, tokens.[.. 15]))
-        let restore (engine: ExecutionEngine) file = KvSession.restore engine fp file ignore
-        match restore int8Engine path with
+            Assert.Equal({ Tokens = 16; Written = 16 }, log.Sync(int8Served.Engine, "s"))
+        let restore (served: SequenceEngineTests.Served) file =
+            use log = new KvSessionLog(file, fp)
+            log.Restore(served.Engine, target) |> Result.map (fun _ -> served.Engine.SessionTokens "s")
+        match restore int8Served path with
         | Ok held -> Assert.Equal<int[]>(tokens.[.. 15], held)
         | r -> failwith $"%A{r}"
-        match restore floatEngine path with
+        match restore floatServed path with
         | Error(Foreign _) -> ()
         | r -> failwith $"%A{r}"
         // Another format version, its header otherwise sound.
@@ -615,11 +803,11 @@ let ``one log synced by engines of other numerics keeps nothing of the first`` (
         Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(bytes, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(bytes, 0, 60)))
         let old = Path.Combine(dir, "old.kvs")
         File.WriteAllBytes(old, bytes)
-        match restore int8Engine old with
+        match restore int8Served old with
         | Error(Foreign reason) -> Assert.Contains("version", reason)
         | r -> failwith $"%A{r}"
         // F32 weights take no int8 activations: one numerics under both modes.
         let exact = ReferenceModel.synthetic 23 GgmlType.F32 false
-        use a = engineWith exact floatBackend 8
-        use b = engineWith exact int8Backend 8
-        Assert.Equal(a.Numerics, b.Numerics))
+        use a = new SequenceEngineTests.Served(exact, floatBackend, 8, 8)
+        use b = new SequenceEngineTests.Served(exact, int8Backend, 8, 8)
+        Assert.Equal(a.Engine.Numerics, b.Engine.Numerics))

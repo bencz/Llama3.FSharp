@@ -3,7 +3,7 @@ namespace Llama3.Runtime
 open System
 open Llama3.Core
 
-/// Byte requirements of every placeable component of a model at a given KV capacity.
+/// Byte requirements of every placeable component of a model for a KV pool of a given size.
 type MemoryEstimate =
     { /// Attention weights of each decoder block (device layout).
       AttentionWeights: int64[]
@@ -11,12 +11,14 @@ type MemoryEstimate =
       FfnWeights: int64[]
       /// Sparse model: FFN parts dominate and are placed independently of attention.
       IsMoe: bool
-      /// Keys + values of one layer at full capacity (float32, whole blocks).
+      /// Keys + values of one layer for every token of the pool (float32, whole blocks).
       KvPerLayer: int64
+      /// Keys + values of one layer for one token (float32).
+      KvPerToken: int64
       /// Final norm + classifier.
       Output: int64
       /// Activation buffers and step indices of one device workspace for a step of the maximum
-      /// size (incl. the classifier output of one sampled row).
+      /// size (the classifier output of its sampled rows included).
       Workspace: int64
       /// Token embedding table (always host-resident).
       Embedding: int64 }
@@ -42,13 +44,15 @@ module MemoryManager =
     let private padded (bytes: int64) = Numerics.alignUp bytes allocationGranularity
 
     /// <paramref name="deviceBytes"/> gives the size of a tensor in the accelerator's storage
-    /// layout; <paramref name="stepRows"/> is the most tokens a step carries.
-    let estimate (deviceBytes: HostTensor -> int64) (model: HostModel) (capacity: int) (blockSize: int) (stepRows: int) : MemoryEstimate =
+    /// layout; <paramref name="poolTokens"/> is what the KV pool holds and <paramref name="limits"/>
+    /// bound a step (its rows, sampled rows and block-table entries).
+    let estimate (deviceBytes: HostTensor -> int64) (model: HostModel) (poolTokens: int) (blockSize: int) (limits: StepLimits) : MemoryEstimate =
         let c = model.Config
-        let r = int64 stepRows
+        let r = int64 limits.MaxRows
+        let samples = int64 limits.MaxSamples
         let floats (n: int64) = padded (n * 4L)
         let size (tensors: HostTensor list) = tensors |> List.sumBy (fun t -> padded (deviceBytes t))
-        let blocks = int64 (Numerics.divUp capacity blockSize)
+        let blocks = int64 (Numerics.divUp poolTokens blockSize)
         let moeScratch =
             match c.Moe with
             | Some m ->
@@ -60,15 +64,16 @@ module MemoryManager =
           FfnWeights = model.Layers |> Array.map (fun l -> size l.Ffn.Tensors)
           IsMoe = c.Moe.IsSome
           KvPerLayer = 2L * padded (blocks * int64 blockSize * int64 c.KvDim * 4L)
+          KvPerToken = 2L * int64 c.KvDim * 4L
           Output = padded (deviceBytes model.OutputNorm) + padded (deviceBytes model.Output)
           Workspace =
             3L * floats (r * int64 c.Dim)
             + 2L * floats (r * int64 c.QDim)
             + 2L * floats (r * int64 c.KvDim)
             + (if c.Moe.IsSome then 2L * floats 1L else 2L * floats (r * int64 c.HiddenDim))
-            + 5L * floats r + floats blocks
+            + 5L * floats r + floats (int64 limits.MaxTableEntries)
             + moeScratch
-            + floats (int64 c.VocabSize) + floats (int64 c.Dim) + floats 1L
+            + floats (samples * int64 c.VocabSize) + floats (samples * int64 c.Dim) + floats samples
             + (model.RopeFreqFactors |> Option.map (fun t -> padded t.SizeInBytes) |> Option.defaultValue 0L)
           Embedding = model.TokenEmbedding.SizeInBytes }
 

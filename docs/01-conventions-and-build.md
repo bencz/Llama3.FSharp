@@ -65,11 +65,12 @@ documented, tested and its gains measured. The specific rules:
   `Formats`, `Tokenization`, `Loading`, `Inference` in Core; `Isa`, `Lanes`, `Contracts`,
   `Portable`, `X86`, `Arm`, `Dispatch` in Simd; `Platform`, `Kernels` in the CPU backend;
   `Kernels`, `Memory` in CUDA;
-  `Configuration`, `Devices`, `Planning`, `Execution`, `Generation` in Runtime).
+  `Configuration`, `Devices`, `Planning`, `Execution`, `Serving`, `Sessions`, `Generation`,
+  `Embedding` in Runtime).
 - F# compile order follows dependencies; a new file is placed in the folder of its domain and in
   the matching position of the `.fsproj`.
-- Internal APIs shared with tests use `InternalsVisibleTo` (Llama3.Kv) rather than widening
-  visibility.
+- Internal APIs shared with tests use `InternalsVisibleTo` (Llama3.Kv, Llama3.Storage,
+  Llama3.Runtime, Llama3.Mind) rather than widening visibility.
 
 ## 4. Test tiers
 

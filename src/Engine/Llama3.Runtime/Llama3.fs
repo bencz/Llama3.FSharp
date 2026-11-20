@@ -2,27 +2,49 @@ namespace Llama3
 
 open System
 open System.Collections.Generic
+open System.IO
 open System.Threading
+open Llama3.Backend.Cpu
 open Llama3.Core
 open Llama3.Runtime
 
-/// A loaded model ready for inference. Not thread-safe: one generation at a time.
+/// A loaded model ready for inference. Its sequences run on its SequenceEngine, which batches
+/// them: generations, chats and embeddings may run from any number of threads at once, each at the
+/// CPU priority of the thread that starts it (CpuPriorityScope).
 [<Sealed>]
 type Llama3Model internal
-    (info: ModelInfo, engine: ExecutionEngine, devices: DeviceManager, backends: IComputeBackend list, resources: IDisposable list) =
-    /// Identifies who last wrote the KV cache, so chat sessions know when to replay their history.
-    let mutable cacheOwner = 0L
-    /// Serializes embeddings (they share the cache); a caller that waits lends its CPU priority to
-    /// the one embedding.
-    let embedGate = Llama3.Backend.Cpu.PriorityLock()
+    (info: ModelInfo, execution: ExecutionEngine, engine: SequenceEngine, devices: DeviceManager, backends: IComputeBackend list, resources: IDisposable list) =
     let mutable disposed = false
-    static let mutable nextOwner = 0L
+
+    /// The tokens of the leading system messages of <paramref name="messages"/> followed by an
+    /// empty user message, as the protocol renders them: the part of a rendering every
+    /// conversation with these system messages shares (the prefix-cache blocks within it are
+    /// shared by all of them). None without system messages, or when the template cannot render
+    /// them alone.
+    static member internal SharedPart(protocol: ModelProtocol, messages: IReadOnlyList<ChatMessage>, enableThinking: bool, now: DateTime) =
+        let mutable count = 0
+        while count < messages.Count && messages.[count].Role = System do count <- count + 1
+        if count = 0 then ValueNone
+        else
+            let part = Seq.append (Seq.take count messages) [ ChatMessage.Create(User, "") ]
+            try ValueSome(protocol.Encode(part, { RenderOptions.Default with AddGenerationPrompt = false; EnableThinking = Some enableThinking; Now = now }))
+            with :? Jinja.TemplateException -> ValueNone
+
+    /// The length of the common prefix of <paramref name="part"/> and <paramref name="tokens"/>.
+    static member internal Shared(part: int[] voption, tokens: int[]) =
+        match part with
+        | ValueSome p ->
+            let n = min p.Length tokens.Length
+            let mutable i = 0
+            while i < n && p.[i] = tokens.[i] do i <- i + 1
+            i
+        | ValueNone -> 0
 
     member _.Info = info
     member _.Name = info.Name
     member _.Config = info.Config
     member _.Tokenizer = info.Tokenizer
-    member _.Plan = engine.Plan
+    member _.Plan = execution.Plan
     member _.Backends = backends |> List.map (fun b -> b.Name)
 
     /// Sensible defaults for this model (llama3.cu behaviour for llama2.c checkpoints, the
@@ -32,25 +54,27 @@ type Llama3Model internal
         | Llama2C -> GenerationSettings.Legacy
         | _ -> { GenerationSettings.Default with Sampling = info.Sampling }
 
-    /// Per-phase timing of forward passes (None = disabled). Enabling it synchronises devices at
-    /// every phase boundary.
+    /// Per-phase timing of the engine's steps (None = disabled). Enabling it synchronises devices
+    /// at every phase boundary; with several sequences in a step, a token's time is the step's
+    /// over its rows.
     member _.Profile
-        with get () = engine.Transformer.Profile
-        and set (value: ForwardProfile option) = engine.Transformer.Profile <- value
+        with get () = engine.Invoke(fun () -> execution.Transformer.Profile)
+        and set (value: ForwardProfile option) = engine.Invoke(fun () -> execution.Transformer.Profile <- value)
 
-    /// Adds an introspection observer (hidden states / routing / logits).
-    member _.AddObserver(observer: IForwardObserver) = engine.Transformer.AddObserver observer
-    member _.RemoveObserver(observer: IForwardObserver) = engine.Transformer.RemoveObserver observer
+    /// Adds an introspection observer (hidden states / routing / logits) of every row of every
+    /// step, whichever sequence it belongs to.
+    member _.AddObserver(observer: IForwardObserver) = engine.Invoke(fun () -> execution.Transformer.AddObserver observer)
+    member _.RemoveObserver(observer: IForwardObserver) = engine.Invoke(fun () -> execution.Transformer.RemoveObserver observer)
 
-    member internal _.Engine = engine
+    /// The engine every sequence of this model runs on.
+    member _.Engine = engine
     /// The identity of the values this model's engine computes beyond the model's content
     /// (ExecutionEngine.Numerics): its session files and stored embeddings are keyed by it.
-    member _.Numerics = engine.Numerics
-    member internal _.NewOwner() = Interlocked.Increment(&nextOwner)
-    member internal _.CacheOwner with get () = cacheOwner and set v = cacheOwner <- v
+    member _.Numerics = execution.Numerics
 
-    /// Prompt tokens for a single-shot generation.
-    member _.BuildPrompt(prompt: string, settings: GenerationSettings) : int[] =
+    /// Prompt tokens for a single-shot generation, and how many of them are shared with other
+    /// sequences (the system prompt's part).
+    member private _.Prompt(prompt: string, settings: GenerationSettings) : struct (int[] * int) =
         match settings.UseChatTemplate, info.Protocol with
         | (None | Some true), Some protocol ->
             let messages =
@@ -58,7 +82,9 @@ type Llama3Model internal
                   | Some s -> ChatMessage.Create(System, s)
                   | None -> ()
                   ChatMessage.Create(User, prompt) ]
-            protocol.Encode(messages, { RenderOptions.Default with EnableThinking = Some settings.EnableThinking; Now = DateTime.Now })
+            let now = DateTime.Now
+            let tokens = protocol.Encode(messages, { RenderOptions.Default with EnableThinking = Some settings.EnableThinking; Now = now })
+            struct (tokens, Llama3Model.Shared(Llama3Model.SharedPart(protocol, messages, settings.EnableThinking, now), tokens))
         | _ ->
             let body = info.Tokenizer.Encode prompt
             let tokens =
@@ -67,15 +93,27 @@ type Llama3Model internal
                 | _ -> body
             if settings.LegacyPromptPatch && info.Config.Architecture = Llama2C && tokens.Length > 1 && tokens.[1] = 306 then
                 tokens.[1] <- 76
-            if tokens.Length = 0 then [| defaultArg info.Tokenizer.BosId 0 |] else tokens
+            struct ((if tokens.Length = 0 then [| defaultArg info.Tokenizer.BosId 0 |] else tokens), 0)
 
-    /// Streams a completion of <paramref name="prompt"/>; the KV cache starts empty.
+    /// Prompt tokens for a single-shot generation.
+    member this.BuildPrompt(prompt: string, settings: GenerationSettings) : int[] =
+        let struct (tokens, _) = this.Prompt(prompt, settings)
+        tokens
+
+    /// Streams a completion of <paramref name="prompt"/>, as a sequence of its own (blocks of a
+    /// system prompt other sequences hold are shared).
     member this.GenerateStream(prompt: string, settings: GenerationSettings, onToken: GeneratedToken -> unit, ?cancellation: CancellationToken) =
-        let tokens = this.BuildPrompt(prompt, settings)
-        cacheOwner <- this.NewOwner()
-        let outcome =
-            Decoding.run engine info 0 tokens settings onToken (defaultArg cancellation CancellationToken.None) (List<int>())
-        outcome.Result
+        let struct (tokens, shared) = this.Prompt(prompt, settings)
+        let job =
+            { Tokens = tokens
+              SharedTokens = shared
+              Salt = SequenceEngine.NewSalt()
+              Session = ValueNone
+              Settings = settings
+              Priority = CpuPriorityScope.Current
+              Hook = ValueNone
+              Cancellation = defaultArg cancellation CancellationToken.None }
+        (Decoding.run engine info job onToken).Result
 
     /// Generates a completion and returns the answer text.
     member this.Generate(prompt: string, ?settings: GenerationSettings) : string =
@@ -93,21 +131,16 @@ type Llama3Model internal
            | true, Some eos -> yield eos
            | _ -> () |]
 
-    /// Tokens an embedding of <paramref name="text"/> can take: a text longer than the cache keeps
-    /// its first tokens and, when the model adds one, its EOS (BOS stays first).
-    member this.EmbeddingCapacity = min engine.Plan.Capacity engine.Transformer.CacheCapacity
+    /// Tokens an embedding of <paramref name="text"/> can take: a sequence's capacity.
+    member _.EmbeddingCapacity = engine.Capacity
 
     /// The embedding of <paramref name="text"/> by an embedding model (Pooling other than
-    /// NoPooling): unit length, Config.Dim components. Uses the model's cache from position 0, so a
-    /// conversation on the same model feeds its dialogue again at its next turn. Calls are
-    /// serialized on the model (embeddings from several threads take turns); generation is not
-    /// thread-safe and must not run beside them. Raises InvalidOperationException for a model that
-    /// is not an embedding model, and, unless <paramref name="truncate"/> is set,
-    /// ContextOverflowException when the text does not fit the cache; with it, a longer text keeps
-    /// its first EmbeddingCapacity - 1 tokens and then its last one (the EOS the model adds, when it
-    /// adds one).
+    /// NoPooling): unit length, Config.Dim components, computed as a sequence of its own (batched
+    /// with other embeddings). Raises InvalidOperationException for a model that is not an
+    /// embedding model, and, unless <paramref name="truncate"/> is set, ContextOverflowException
+    /// when the text does not fit a sequence; with it, a longer text keeps its first
+    /// EmbeddingCapacity - 1 tokens and then its last one (the EOS the model adds, when it adds one).
     member this.Embed(text: string, ?truncate: bool) : float32[] =
-      embedGate.Run(fun () ->
         if info.Pooling = NoPooling then invalidOp $"Model '%s{info.Name}' is not an embedding model"
         let tokens = this.EmbeddingTokens text
         let capacity = this.EmbeddingCapacity
@@ -120,17 +153,14 @@ type Llama3Model internal
                 keep.[capacity - 1] <- tokens.[tokens.Length - 1]
                 keep
             else raise (ContextOverflowException $"%d{tokens.Length} tokens do not fit in a context of %d{capacity} tokens")
-        cacheOwner <- this.NewOwner()
-        engine.Transformer.Embed(tokens, info.Pooling))
+        engine.Embed(tokens, info.Pooling, CpuPriorityScope.Current)
 
-    /// Raw forward pass (tests, introspection). Returns a copy of the logits.
-    member _.Forward(token: int, position: int) : float32[] =
-        cacheOwner <- -1L
-        match engine.Forward(token, position, true) with
-        | ValueSome logits -> Array.copy logits
-        | ValueNone -> Array.empty
+    /// The raw logits of every token of <paramref name="tokens"/> fed from position 0 as a sequence
+    /// of its own (tests, introspection), in position order.
+    member _.Logits(tokens: int[]) : float32[][] = engine.Logits(tokens, CpuPriorityScope.Current)
 
-    /// Starts a multi-turn conversation that keeps its KV cache between turns.
+    /// Starts a multi-turn conversation that keeps its keys and values between turns, as a session
+    /// of the engine.
     member this.CreateChat(?systemPrompt: string, ?enableThinking: bool) =
         match info.Protocol with
         | None ->
@@ -151,31 +181,42 @@ type Llama3Model internal
         member _.Dispose() =
             if not disposed then
                 disposed <- true
-                // Device resources first, then the backends, the driver and finally the mappings
-                // the host weights live in.
+                // The engine's thread first, then device resources, the backends, the driver and
+                // finally the mappings the host weights live in.
                 try
-                    try (engine :> IDisposable).Dispose()
+                    try
+                        (engine :> IDisposable).Dispose()
+                        (execution :> IDisposable).Dispose()
                     finally
                         for b in backends do b.Dispose()
                         (devices :> IDisposable).Dispose()
                 finally
                     for r in resources do r.Dispose()
 
-/// A conversation. Every turn renders the whole conversation with the model's chat template and
-/// feeds only the tokens after the longest prefix already in the KV cache, so the cache always
-/// holds exactly what the template produces (a template that rewrites earlier turns, such as one
-/// that drops old reasoning, costs a re-feed from the first changed token, never a wrong cache).
-/// If another generation used the model in between, the whole conversation is fed again. The
-/// template's clock (strftime_now) reads the time the session started, or the clock Load gives.
+/// A conversation, kept as a session of the model's engine (its parked sequence holds the keys and
+/// values of the conversation's tokens between turns). Every turn renders the whole conversation
+/// with the model's chat template and continues the session: the engine keeps the keys and values
+/// of the longest prefix the session holds and feeds the rest, so the cache always holds exactly
+/// what the template produces (a template that rewrites earlier turns, such as one that drops old
+/// reasoning, costs a re-feed from the first changed token, never a wrong cache). Under pressure
+/// the session may give blocks back to more urgent work; a later turn feeds again what it lost,
+/// or, when the conversation has a session file that holds more, restores it from the file first.
+/// The template's clock (strftime_now) reads the time the session started, or the clock Load gives.
 and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol, systemPrompt: string option, enableThinking: bool) =
-    let owner = model.NewOwner()
-    /// Tokens whose KV is in the cache, in position order.
+    let engine = model.Engine
+    /// The engine session (unique in the process) and the namespace of its own blocks.
+    let name = $"chat %d{SequenceEngine.NewSalt()}"
+    let salt = SequenceEngine.NewSalt()
+    /// The tokens the session held when the last turn ended (or the session file was restored).
     let history = List<int>()
     let messages = List<ChatMessage>()
     let mutable started = DateTime.Now
     /// The session file this conversation restored from or saved to, kept open so each save
     /// appends only what changed.
     let mutable session: KvSessionLog voption = ValueNone
+    /// What the session held after the last restore from the file, and what the file held then: a
+    /// session the pool could not give more is not restored again until either changes.
+    let mutable restoredTo = struct (-1, -1)
     /// The last rendering Check made: the messages it rendered (by reference), the new message, the
     /// clock and the tokens. Send reuses it when nothing changed since.
     let mutable rendered: struct (ChatMessage[] * string * DateTime * int[]) voption = ValueNone
@@ -195,6 +236,16 @@ and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol
                 { RenderOptions.Default with EnableThinking = Some enableThinking; Now = started }
             )
 
+    /// How many of <paramref name="tokens"/> are shared with other conversations of the same
+    /// system messages.
+    let sharedOf (tokens: int[]) = Llama3Model.Shared(Llama3Model.SharedPart(protocol, messages, enableThinking, started), tokens)
+
+    let target () =
+        { Session = name
+          Salt = salt
+          SharedOf = sharedOf
+          Priority = CpuPriorityScope.Current }
+
     /// The log of <paramref name="path"/> for <paramref name="fingerprint"/>: the one held when it
     /// is that file of that model, else a new one (the previous one closed); a segment size given
     /// applies to its next writes.
@@ -210,6 +261,23 @@ and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol
         segmentBytes |> ValueOption.iter (fun b -> log.SegmentBytes <- b)
         log
 
+    let restore (log: KvSessionLog) =
+        match log.Restore(engine, target ()) with
+        | Ok restored ->
+            history.Clear()
+            for i in 0 .. restored.Tokens - 1 do history.Add log.HeldTokens.[i]
+            restoredTo <- struct (restored.Tokens, log.Tokens)
+            Ok restored
+        | Error e -> Error e
+
+    /// The tokens the session holds, as the engine says (after a run that failed).
+    let resync () =
+        history.Clear()
+        try history.AddRange(engine.SessionTokens name)
+        with
+        | :? ObjectDisposedException
+        | :? InvalidOperationException -> ()
+
     let start () =
         messages.Clear()
         started <- DateTime.Now
@@ -217,25 +285,29 @@ and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol
 
     do start ()
 
+    /// The tokens the session held when the last turn ended (or its session file was restored);
+    /// the engine may have taken blocks back since.
     member _.History = history :> IReadOnlyList<int>
     member _.Position = history.Count
     /// The conversation so far (the system prompt, then user and assistant turns).
     member _.Messages = messages :> IReadOnlyList<ChatMessage>
 
+    /// Starts again: the session's keys and values are dropped, and its file is forgotten (closed,
+    /// left as it is).
     member _.Reset() =
+        engine.ReleaseSession name
+        session |> ValueOption.iter (fun log -> (log :> IDisposable).Dispose())
+        session <- ValueNone
+        restoredTo <- struct (-1, -1)
         history.Clear()
         start ()
 
     /// The local time the conversation started: what the template's clock reports.
     member _.Started = started
 
-    /// Whether the model's cache holds this conversation's tokens (no other generation used the
-    /// model since its last turn; an empty conversation always does): SaveSession can save it.
-    member _.HoldsCache = history.Count = 0 || model.CacheOwner = owner
-
     /// Replaces the conversation by <paramref name="conversation"/> (the system prompt included,
-    /// when there is one) started at <paramref name="startedAt"/>, keeping the cache: the next Send
-    /// renders it and feeds only what differs from the tokens the cache holds.
+    /// when there is one) started at <paramref name="startedAt"/>, keeping the session: the next
+    /// Send renders it and feeds only what differs from the tokens the session holds.
     member _.Load(conversation: ChatMessage seq, startedAt: DateTime) =
         let loaded = List<ChatMessage>(conversation)
         messages.Clear()
@@ -243,70 +315,83 @@ and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol
         started <- startedAt
 
     /// Brings the session file <paramref name="path"/> of the model whose content fingerprint is
-    /// <paramref name="fingerprint"/> up to the cache this conversation holds (its tokens and their
-    /// keys and values; KvSessionLog.Sync): what the file already holds of it is kept, the rest is
-    /// appended and forced to the device. Returns the tokens the file holds and the positions
-    /// written; raises InvalidOperationException when another generation used the model since this
-    /// conversation's last turn (its cache is gone). <paramref name="segmentBytes"/> bounds a
-    /// segment of the file (KvSessionLog).
+    /// <paramref name="fingerprint"/> up to the keys and values the session holds
+    /// (KvSessionLog.Sync): what the file already holds of them is kept, the rest is appended and
+    /// forced to the device. Returns the tokens the file holds and the positions written.
+    /// <paramref name="segmentBytes"/> bounds a segment of the file (KvSessionLog).
     member _.SaveSession(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) : KvSaved =
-        if history.Count > 0 && model.CacheOwner <> owner then invalidOp "Another generation used the model since this conversation's last turn"
-        (logFor path fingerprint (ValueOption.ofOption segmentBytes)).Sync(model.Engine, history)
+        (logFor path fingerprint (ValueOption.ofOption segmentBytes)).Sync(engine, name)
 
-    /// Restores a session file into the model's cache for this conversation: its intact segments
-    /// (KvSessionLog.Restore); returns what it put back, or why it could not. A refusal changes
-    /// nothing (neither this conversation's tokens nor the cache another conversation may hold).
+    /// Restores a session file into this conversation's session: its intact segments, as far as
+    /// the KV pool makes room for them (KvSessionLog.Restore); returns what it put back, or why it
+    /// could not. A refusal changes nothing.
     member _.RestoreSession(path: string, fingerprint: Fingerprint) : Result<KvRestored, KvSessionError> =
-        let claim () =
-            history.Clear()
-            model.CacheOwner <- owner
-        let log = logFor path fingerprint ValueNone
-        match log.Restore(model.Engine, claim) with
-        | Ok restored ->
-            history.AddRange log.HeldTokens
-            Ok restored
-        | Error e -> Error e
+        restore (logFor path fingerprint ValueNone)
 
     /// Raises what Send would raise before feeding anything for <paramref name="message"/> under
     /// <paramref name="settings"/> (ContextOverflowException when the rendered conversation with it
-    /// does not fit the context, ArgumentOutOfRangeException for settings out of range), and
+    /// does not fit a sequence, ArgumentOutOfRangeException for settings out of range), and
     /// changes nothing.
     /// The rendering is kept: a Send of the same message over the same messages and clock reuses it.
     member _.Check(message: string, ?settings: GenerationSettings) =
         let settings = defaultArg settings GenerationSettings.Default
         let tokens = render message
         rendered <- ValueSome(struct (messages.ToArray(), message, started, tokens))
-        // What fits depends only on the whole rendering's length (the cached part counts too).
-        Decoding.validate model.Engine 0 tokens.Length settings
+        Decoding.validate engine.Capacity tokens.Length settings
 
     /// Feeds the new turn and generates the reply. The turn is transactional: if it stops before
     /// the whole prompt reached the model (cancellation, token limit) or throws, the conversation
-    /// is left as before the call, so the message can simply be sent again.
+    /// is left as before the call, so the message can simply be sent again; the session keeps the
+    /// keys and values it computed (none after a step that failed; a sequence the pool could not
+    /// grow keeps what it holds).
     member _.Send(message: string, ?settings: GenerationSettings, ?onToken: GeneratedToken -> unit, ?cancellation: CancellationToken) =
         let settings = defaultArg settings GenerationSettings.Default
         let user = ChatMessage.Create(User, message)
         let tokens = render message
         rendered <- ValueNone
-        if model.CacheOwner <> owner then history.Clear()
-        // Keep the longest prefix the cache already holds; at least one token is fed so the last
-        // one yields logits.
-        let mutable common = 0
-        let limit = min history.Count (tokens.Length - 1)
-        while common < limit && history.[common] = tokens.[common] do
-            common <- common + 1
-        let removed = history.GetRange(common, history.Count - common).ToArray()
-        let feed = tokens.[common..]
         // A rejected call (settings, context overflow) changes nothing.
-        Decoding.validate model.Engine common feed.Length settings
-        history.RemoveRange(common, removed.Length)
-        model.CacheOwner <- owner
-        // The history follows every token whose KV was written, so it stays exact when the run
-        // stops midway; a run that wrote nothing leaves the old tail valid. After an exception the
-        // KV past the history is unknown, and the history claims none of it.
+        Decoding.validate engine.Capacity tokens.Length settings
+        // Blocks the session gave back under pressure come back from its file when it holds more.
+        match session with
+        | ValueSome log when log.Tokens > engine.SessionLength name ->
+            // Only a file that extends what the session holds (the session gave blocks back).
+            let held = engine.SessionTokens name
+            let file = log.HeldTokens
+            let mutable extends = restoredTo <> struct (held.Length, log.Tokens)
+            let mutable i = 0
+            while extends && i < held.Length do
+                if held.[i] <> file.[i] then extends <- false
+                i <- i + 1
+            if extends then
+                // A file that cannot be read is skipped; one that fails while it is written leaves
+                // the session as the restore left it (nothing: the turn feeds it again).
+                try restore log |> ignore
+                with
+                | :? IOException
+                | :? UnauthorizedAccessException -> resync ()
+        | _ -> ()
+        let job =
+            { Tokens = tokens
+              SharedTokens = sharedOf tokens
+              Salt = salt
+              Session = ValueSome name
+              Settings = settings
+              Priority = CpuPriorityScope.Current
+              Hook = ValueNone
+              Cancellation = defaultArg cancellation CancellationToken.None }
         let outcome =
-            Decoding.run model.Engine model.Info common feed settings (defaultArg onToken ignore) (defaultArg cancellation CancellationToken.None) history
-        if outcome.Fed = 0 then history.AddRange removed
-        if outcome.PromptComplete feed then
+            try Decoding.run engine model.Info job (defaultArg onToken ignore)
+            with _ ->
+                // The session holds what the engine kept of it (nothing when a step failed).
+                resync ()
+                reraise ()
+        // A run stopped before it opened the session's sequence left the session as it was.
+        if outcome.Opened then
+            history.Clear()
+            let held = min outcome.Computed tokens.Length
+            history.AddRange(ArraySegment(tokens, 0, held))
+            for i in 0 .. outcome.Computed - held - 1 do history.Add outcome.Published.[i]
+        if outcome.PromptComplete then
             messages.Add user
             let reply = outcome.Result
             messages.Add(
@@ -315,13 +400,17 @@ and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol
                     ContentMarkup = reply.TextMarkup
                     ReasoningMarkup = reply.ThinkingMarkup }
             )
-        // The turn's prompt is the whole rendered conversation; the run was given its uncached part.
-        { outcome.Result with PromptTokens = tokens.Length }
+        outcome.Result
 
     interface IDisposable with
+        /// Drops the session's keys and values and closes its file.
         member _.Dispose() =
             session |> ValueOption.iter (fun log -> (log :> IDisposable).Dispose())
             session <- ValueNone
+            (try engine.ReleaseSession name
+             with
+             | :? ObjectDisposedException
+             | :? InvalidOperationException -> ())
             history.Clear()
             messages.Clear()
 
@@ -374,7 +463,12 @@ module Llama3 =
                         None)
             let capacity = Scheduler.capacityFor options model.Config.ContextLength
             let estimate =
-                MemoryManager.estimate Llama3.Backend.Cuda.GpuLayout.deviceBytes model capacity options.KvBlockSize options.StepTokens
+                MemoryManager.estimate
+                    Llama3.Backend.Cuda.GpuLayout.deviceBytes
+                    model
+                    (Scheduler.plannedPoolTokens options capacity)
+                    options.KvBlockSize
+                    (Scheduler.stepLimits options capacity)
             let gpuFree =
                 opened |> List.map (fun (d, b) -> d, b.MemoryInfo |> Option.map (fun m -> m.Free) |> Option.defaultValue 0L)
             let stagingBytes (layers: int[]) =
@@ -413,10 +507,8 @@ module Llama3 =
                 |> Array.ofList
             let cpu = devices.OpenCpu options :> IComputeBackend
             owned <- cpu :: owned
-            let blocks = Numerics.divUp plan.Capacity options.KvBlockSize
-            let kv = { Blocks = blocks; BlockSize = options.KvBlockSize; KeySummaries = false }
-            let limits = { MaxRows = options.StepTokens; MaxTableEntries = blocks; MaxSamples = 1 }
-            let engine = ExecutionEngine.Create(model, plan, cpu, gpus, kv, limits)
+            let kv = { Blocks = plan.PoolTokens / options.KvBlockSize; BlockSize = options.KvBlockSize; KeySummaries = false }
+            let execution = ExecutionEngine.Create(model, plan, cpu, gpus, kv, Scheduler.stepLimits options plan.Capacity)
             // Upload staging is only needed while loading.
             for g in gpus do
                 match g with
@@ -447,7 +539,12 @@ module Llama3 =
                   Sampling = loaded.Sampling
                   ThinkOpen = loaded.Protocol |> Option.bind (fun p -> p.Thinking) |> Option.map (fun d -> d.Open)
                   ThinkClose = loaded.Protocol |> Option.bind (fun p -> p.Thinking) |> Option.map (fun d -> d.Close) }
-            new Llama3Model(info, engine, devices, cpu :: (gpus |> Array.choose id |> List.ofArray), loaded.Resources)
+            let engine =
+                try new SequenceEngine(execution, info.StopMask)
+                with _ ->
+                    (execution :> IDisposable).Dispose()
+                    reraise ()
+            new Llama3Model(info, execution, engine, devices, cpu :: (gpus |> Array.choose id |> List.ofArray), loaded.Resources)
         with _ ->
             for b in owned do b.Dispose()
             (devices :> IDisposable).Dispose()

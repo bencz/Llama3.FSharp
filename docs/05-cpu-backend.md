@@ -197,8 +197,9 @@ run a job on this one (not detected; the process has one pool). A waiter that le
 exception (an interrupted thread) gives back what was handed to it and lets the next waiter go.
 `Waiting priority` reports the callers queued at a priority.
 
-Each thread's priority is a `PriorityCell`, set for a scope by `CpuPriorityScope.Enter` (a cell is
-entered by one thread at a time, and a scope must not span an await); a thread without a scope has
+Each thread's priority is a `PriorityCell`, set for a scope by `CpuPriorityScope.Enter` (a struct
+whose disposal restores the previous cell: entering a cell allocates nothing; a cell is entered by
+one thread at a time, and a scope must not span an await); a thread without a scope has
 its own `Normal` cell. Others can lend a cell a higher priority (`Lend`, returned by the lender with
 `Return`): loans are counted per level, so returning one never takes back another's, and the
 effective priority is the highest of the base and the outstanding loans. A loan that raises a cell

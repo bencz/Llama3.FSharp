@@ -64,7 +64,7 @@ model
   -z, --tokenizer <path>    tokenizer.bin for llama2.c checkpoints
       --no-mmap             read the file into memory instead of mapping it
       --load-concurrency <n> tensor reads in flight with --no-mmap          [logical CPUs]
-      --ctx <n>             KV-cache capacity in tokens                    [min(model, 4096)]
+      --ctx <n>             positions one sequence may reach               [min(model, 4096)]
 
 execution
       --mode cpu|gpu|hybrid execution mode                                 [hybrid]

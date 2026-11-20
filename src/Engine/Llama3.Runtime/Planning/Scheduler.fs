@@ -28,7 +28,10 @@ type ExecutionPlan =
     { Mode: ExecutionMode
       /// GPUs available to the plan (OnGpu i indexes this list).
       Gpus: GpuDevice list
+      /// Positions one sequence may reach.
       Capacity: int
+      /// Tokens the KV pool holds for every sequence together (whole blocks, at least Capacity).
+      PoolTokens: int
       Layers: LayerPlan[]
       Output: Placement
       /// Usable bytes per GPU.
@@ -59,7 +62,7 @@ type ExecutionPlan =
         let line (s: string) = sb.AppendLine s |> ignore
         let fmt = MemoryManager.formatBytes
         let name = function OnCpu -> "CPU" | OnGpu g -> $"GPU%d{g}"
-        line $"Execution plan: %A{p.Mode}, context %d{p.Capacity} tokens"
+        line $"Execution plan: %A{p.Mode}, context %d{p.Capacity} tokens, KV pool %d{p.PoolTokens} tokens"
         if p.Gpus.IsEmpty then line "  GPU: none"
         p.Gpus
         |> List.iteri (fun i g ->
@@ -141,9 +144,64 @@ module Scheduler =
             | None -> fillBackward items remaining
         else fillBackward items remaining
 
-    /// Plans the execution. <paramref name="gpus"/> pairs each usable GPU with its free memory;
+    /// Ensures a requested capacity is sane for the model.
+    let capacityFor (options: ModelOptions) (modelContext: int) =
+        match options.ContextLength with
+        | Some c when c > 0 -> min c modelContext
+        | Some c -> raise (ArgumentOutOfRangeException("ContextLength", c, "must be positive"))
+        | None -> min modelContext 4096
+
+    /// The tokens the KV pool is planned for: KvPoolTokens in whole blocks when given (at least
+    /// <paramref name="capacity"/>), else one context in whole blocks (the plan then grows it,
+    /// <see cref="withPool"/>).
+    let plannedPoolTokens (options: ModelOptions) (capacity: int) =
+        let bs = options.KvBlockSize
+        let blocks (tokens: int64) = (tokens + int64 bs - 1L) / int64 bs
+        match options.KvPoolTokens with
+        | Some t when t >= capacity ->
+            if blocks (int64 t) * int64 bs > int64 Int32.MaxValue then
+                raise (ArgumentOutOfRangeException("KvPoolTokens", t, "must fit 32-bit positions in whole blocks"))
+            int (blocks (int64 t)) * bs
+        | Some t -> raise (ArgumentOutOfRangeException("KvPoolTokens", t, $"must hold at least one context (%d{capacity} tokens)"))
+        | None -> int (blocks (int64 capacity)) * bs
+
+    /// The plan with its KV pool: KvPoolTokens when given (the estimate was made for it); else one
+    /// context plus the whole blocks every GPU that holds keys and values can still take for its
+    /// layers within its budget (the fewest over those GPUs: every pool has the same blocks), when
+    /// no layer keeps its keys and values in host memory (the host has no budget in the plan).
+    let withPool (options: ModelOptions) (estimate: MemoryEstimate) (plan: ExecutionPlan) =
+        let bs = options.KvBlockSize
+        let planned = plannedPoolTokens options plan.Capacity
+        match options.KvPoolTokens with
+        | Some _ -> { plan with PoolTokens = planned }
+        | None when plan.Layers.Length = 0 || plan.Layers |> Array.exists (fun l -> l.KvCache = OnCpu) -> { plan with PoolTokens = planned }
+        | None ->
+            let extra =
+                plan.Layers
+                |> Array.countBy (fun l -> l.KvCache)
+                |> Array.map (fun (placement, layers) ->
+                    match placement with
+                    | OnGpu g ->
+                        // Each layer's pool grows by whole blocks, allocation granularity included.
+                        let left = plan.GpuBudgets.[g] - plan.GpuBytes.[g] - int64 layers * 512L
+                        max 0L (left / (int64 layers * estimate.KvPerToken * int64 bs))
+                    | OnCpu -> 0L)
+                |> Array.min
+            let most = (int64 Int32.MaxValue - int64 planned) / int64 bs
+            { plan with PoolTokens = planned + int (min extra most) * bs }
+
+    /// What bounds a step: StepTokens rows, every one of them may be sampled (one row per sequence
+    /// decoding), and the block tables of as many sequences of a whole context.
+    let stepLimits (options: ModelOptions) (capacity: int) : Llama3.Core.StepLimits =
+        let contextBlocks = (int64 capacity + int64 options.KvBlockSize - 1L) / int64 options.KvBlockSize
+        let entries = int64 options.StepTokens * contextBlocks
+        if entries > int64 Array.MaxLength then
+            raise (ArgumentOutOfRangeException("StepTokens", options.StepTokens, "block tables of a step this large do not fit an array"))
+        { MaxRows = options.StepTokens; MaxTableEntries = int entries; MaxSamples = options.StepTokens }
+
+    /// Places every component. <paramref name="gpus"/> pairs each usable GPU with its free memory;
     /// <paramref name="stagingBytes"/> returns the device memory needed to stream the given layers.
-    let plan
+    let private place
         (options: ModelOptions)
         (estimate: MemoryEstimate)
         (capacity: int)
@@ -169,6 +227,7 @@ module Scheduler =
             { Mode = options.ExecutionMode
               Gpus = devices
               Capacity = capacity
+              PoolTokens = capacity
               Layers = Array.empty
               Output = OnCpu
               GpuBudgets = budgets
@@ -352,9 +411,14 @@ module Scheduler =
                 | None -> Ok(splitPlan None)
             | _, forced -> Ok(splitPlan forced)
 
-    /// Ensures a requested capacity is sane for the model.
-    let capacityFor (options: ModelOptions) (modelContext: int) =
-        match options.ContextLength with
-        | Some c when c > 0 -> min c modelContext
-        | Some c -> raise (ArgumentOutOfRangeException("ContextLength", c, "must be positive"))
-        | None -> min modelContext 4096
+    /// Plans the execution: places every component (<paramref name="gpus"/> pairs each usable GPU
+    /// with its free memory; <paramref name="stagingBytes"/> returns the device memory needed to
+    /// stream the given layers), then sizes the KV pool (<see cref="withPool"/>).
+    let plan
+        (options: ModelOptions)
+        (estimate: MemoryEstimate)
+        (capacity: int)
+        (gpus: (GpuDevice * int64) list)
+        (stagingBytes: int[] -> int64)
+        : Result<ExecutionPlan, string> =
+        place options estimate capacity gpus stagingBytes |> Result.map (withPool options estimate)

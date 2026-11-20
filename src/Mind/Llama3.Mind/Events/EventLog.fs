@@ -20,11 +20,12 @@ type EventKind =
     | CaughtUp = 4us
     /// A turn began: the user's episode was recorded. A: its LSN.
     | TurnBegan = 16us
-    /// The dialogue shown to the model was loaded. A: episodes shown; B: tokens the model's cache
-    /// held for the conversation before the turn.
+    /// The dialogue shown to the model was loaded. A: episodes shown; B: ChatSession.Position
+    /// before the turn (what the session held after its last turn or restore).
     | Shown = 17us
-    /// The model's cache was restored from the conversation's session. A: tokens restored; B: 0 when
-    /// restored, else why not (1 damaged, 2 foreign, 3 too long, 4 none).
+    /// The conversation's session was restored from its file before the first turn after opening
+    /// (a later restore inside a turn is not recorded). A: tokens restored; B: 0 when restored,
+    /// else why not (1 damaged, 2 foreign, 3 too long, 4 none).
     | Restored = 18us
     /// The first token of the reply came. A: its position.
     | FirstToken = 19us
@@ -40,7 +41,8 @@ type EventKind =
     /// text cannot be read or holds nothing to embed), 0 when the catch-up stopped (a file error).
     | EmbeddingFailed = 25us
     /// The reply's generation stopped. A: why (1 end of turn, 2 token limit, 3 context full,
-    /// 4 cancelled); B: the prompt's tokens; C: the tokens the cache holds after it.
+    /// 4 cancelled, 5 halted by the hook between two tokens); B: the prompt's tokens; C: the tokens
+    /// the conversation's session holds after it.
     | Stopped = 23us
 
 /// One event: what happened, when, in which turn, how long it took and its numbers.

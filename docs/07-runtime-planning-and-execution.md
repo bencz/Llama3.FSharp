@@ -20,9 +20,10 @@
 | `GpuLayers` (None) | Hybrid: force this many layers onto the GPUs |
 | `Offload` (CpuCompute) | Hybrid: what happens to layers that do not fit: `CpuCompute` or `StreamWeights` |
 | `KvCache` (WithCompute) | `WithCompute`, or `HostMemory` (attention of GPU layers runs on the CPU next to the cache) |
-| `ContextLength` (None) | KV capacity in tokens; None means min(model context, 4096) |
+| `ContextLength` (None) | positions one sequence may reach; None means min(model context, 4096) |
+| `KvPoolTokens` (None) | tokens the KV pool holds for every sequence together, at least one context; None derives it from memory (section 4) |
 | `KvBlockSize` (16) | tokens per KV block (a power of two) |
-| `StepTokens` (128) | tokens per forward step: prompts are fed in steps of up to this many tokens |
+| `StepTokens` (128) | rows of a forward step: decoding sequences and chunks of prompts share them, and each may be sampled |
 | `QuantizedCpuActivations` (true) | integer dot products on the CPU |
 | `CpuOutliers` (`OutlierPolicy.Default`) | activation outliers kept in float on the integer path (see [05](05-cpu-backend.md)) |
 | `CpuIsa` (None) | force CPU kernels; None means autotuned |
@@ -38,21 +39,22 @@ backends.
 
 ## 3. Memory estimate (`Planning/MemoryManager.fs`)
 
-`MemoryManager.estimate deviceBytes model capacity blockSize stepRows` returns, in the
+`MemoryManager.estimate deviceBytes model poolTokens blockSize limits` returns, in the
 accelerator's storage layout (allocation granularity included): attention weights and FFN weights
 per layer (separately, so MoE parts can be placed independently), KV bytes per layer for the whole
-blocks that hold the capacity (float32 keys and values), the output stage (final norm and
-classifier), one device workspace for a step of `stepRows` rows (activations, step indices, MoE
-scratch, one sampled row's classifier output, RoPE factors) and the embedding (always on the
-host).
+blocks that hold the pool and per token (float32 keys and values), the output stage (final norm and
+classifier), one device workspace for a step within `limits` (activations, step indices and block
+tables, MoE scratch, the classifier output of its sampled rows, RoPE factors) and the embedding
+(always on the host).
 `gpuBudget free total reserve limit` is free memory minus the reserve, capped by the limit.
 
 ## 4. Placement plans (`Planning/Scheduler.fs`)
 
 An `ExecutionPlan` holds, for every layer, where attention computes, where the FFN computes, whether
-its weights are `Resident` or `Streamed`, and where its KV cache lives; plus the classifier's
-placement, the GPUs, their budgets and planned bytes, the streaming slot bytes and notes for the
-user. `Describe` prints it, grouping consecutive identical layers.
+its weights are `Resident` or `Streamed`, and where its KV cache lives; plus the context
+(`Capacity`), the KV pool (`PoolTokens`), the classifier's placement, the GPUs, their budgets and
+planned bytes, the streaming slot bytes and notes for the user. `Describe` prints it, grouping
+consecutive identical layers.
 
 Policies:
 
@@ -79,6 +81,15 @@ Splits proportional to each GPU's room are used where every layer goes to the GP
 StreamWeights plans, MoE attention); hybrid splits of dense models always fill backwards, so with
 several GPUs a model that fits on the last one leaves the others unused.
 
+Components are placed with the KV of the pool the plan is made for (`plannedPoolTokens`:
+`KvPoolTokens` in whole blocks, at least the context, or one context when it is not given), then
+the pool is sized (`withPool`, `PoolTokens` of the plan): `KvPoolTokens` when given; else one
+context plus the whole blocks every GPU that holds keys and values can still take for its layers
+within its budget (the fewest over those GPUs: every pool has the same blocks), as long as no layer
+keeps its keys and values in host memory (the host has no budget in the plan, so the pool is one
+context there). `stepLimits` bounds a step: `StepTokens` rows, every one of them may be sampled,
+and the block tables of as many sequences of a whole context.
+
 ## 5. Execution engine (`Execution/ExecutionEngine.fs`)
 
 `ExecutionEngine.Create(model, plan, cpu, gpus, kv, limits)` materializes a plan:
@@ -86,34 +97,36 @@ several GPUs a model that fits on the last one leaves the others unused.
 1. one `ResidentLayerSource` per device holding exactly the layer parts placed there;
 2. one streamed source per GPU for its `Streamed` layers (both parts on that GPU);
 3. one paged KV pool per device that holds the KV of some layers, with those layers (the pool
-   layout and the step limits are parameters; without them, blocks for `plan.Capacity` tokens of
-   one sequence and the block and step sizes of `ModelOptions.Default`);
+   layout and the step limits are parameters; without them, blocks for `plan.PoolTokens` tokens and
+   the block size and step limits of `ModelOptions.Default`);
 4. the classifier and final norm on their device, then the `Transformer`;
 5. a warm-up token at position 0 (compiles every GPU kernel the plan uses and waits for all
-   uploads; the KV slot it writes is overwritten by the first real token).
+   uploads; the KV slot it writes, in block 0, is written again by the first sequence that holds
+   that slot, before anything attends to it).
 
 Anything allocated is released in reverse order if a step fails, and on `Dispose`. The engine
 exposes the transformer's `Step` (any batch within its limits), and `Forward` and `Prefill` (one
-sequence over the identity block table). `Numerics` is the identity of the values the engine
-computes beyond the model's content (`EngineNumerics.key` in `Configuration/Options.fs`):
-`EngineNumerics.Version`, raised by every change that alters a value the engine computes for the
-same model, input, ISA family and device (a kernel, RoPE, attention, a quantization, an
-accumulation order), and, when the plan computes on the CPU a layer part with a weight that takes
-int8 activations (Q8_0, Q4_K, Q6_K), the CPU's activation mode (int8 activations and their outlier
-policy; the policy counts only with them). The output stage never counts (no cached value depends
-on the classifier). It keys approximation choices; rounding-order differences between ISA families
-and between devices are not keyed, so caches stay portable across machines and plans (close there,
-not bit-identical), and the thread count and the step size give the same bits. Caches of computed
-values are keyed by it: session files (block 08) and stored embeddings (block 13).
-`Llama3Model.Numerics` is its engine's.
+sequence over the identity block table, for an engine no sequence engine owns). `Numerics` is the
+identity of the values the engine computes beyond the model's content (`EngineNumerics.key` in
+`Configuration/Options.fs`): `EngineNumerics.Version`, raised by every change that alters a value
+the engine computes for the same model, input, ISA family and device (a kernel, RoPE, attention, a
+quantization, an accumulation order), and, when the plan computes on the CPU a layer part with a
+weight that takes int8 activations (Q8_0, Q4_K, Q6_K), the CPU's activation mode (int8 activations
+and their outlier policy; the policy counts only with them). The output stage never counts (no
+cached value depends on the classifier). It keys approximation choices; rounding-order differences
+between ISA families and between devices are not keyed, so caches stay portable across machines and
+plans (close there, not bit-identical), and the thread count and the step size give the same bits.
+Caches of computed values are keyed by it: session files (block 08) and stored embeddings (block
+13). `Llama3Model.Numerics` is its engine's.
 
 ## 6. Public entry points (`Llama3.fs`)
 
 - `Llama3.load options path`: load (memory-mapped and populated by default), open the requested
-  GPUs, plan with their free memory, release GPUs the plan does not use, build the engine (pools of
-  `KvBlockSize`-token blocks for the plan's capacity, steps of up to `StepTokens` rows, one sampled
-  row), release upload staging, and return a `Llama3Model`. Warnings (a missing GPU with fallback, a
-  GPU that would not open) become plan notes. Failure releases backends, devices and mappings.
+  GPUs, plan with their free memory, release GPUs the plan does not use, build the execution engine
+  (pools of `KvBlockSize`-token blocks for the plan's pool, steps bounded by `stepLimits`) and the
+  sequence engine over it (block 08), release upload staging, and return a `Llama3Model`. Warnings
+  (a missing GPU with fallback, a GPU that would not open) become plan notes. Failure releases
+  backends, devices and mappings.
 - `Llama3.fromLoaded options loadedModel`: the same from an already loaded model (custom loaders,
   synthetic models); it takes ownership of the model's mappings.
 - `Llama3.plan options path`: the plan only. The file is mapped without populating, so even a very
@@ -121,6 +134,8 @@ values are keyed by it: session files (block 08) and stored embeddings (block 13
 - `Llama3.devices ()`: the visible GPUs.
 
 `Llama3Model` exposes `Info`, `Config`, `Tokenizer`, `Plan`, `Backends`, `DefaultSettings`, the
-profiler and observers, `GenerateStream`, `Generate`, `Forward` (raw logits), `BuildPrompt` and
-`CreateChat` (see [08](08-generation-sessions-and-sampling.md)). Dispose is idempotent and frees the
-engine, the backends, the driver context and the mappings, in that order.
+profiler and observers (of every row of every step, set on the engine's thread), `Engine` (its
+sequence engine), `GenerateStream`, `Generate`, `Logits` (raw logits of every position),
+`BuildPrompt`, `Embed` and `CreateChat` (see [08](08-generation-sessions-and-sampling.md)). Dispose
+is idempotent and frees the sequence engine's thread, the execution engine, the backends, the
+driver context and the mappings, in that order.
