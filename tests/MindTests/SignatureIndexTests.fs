@@ -91,3 +91,73 @@ let ``wrong sizes are refused and an empty index finds nothing`` () =
     Assert.Throws<ArgumentOutOfRangeException>(fun () -> SignatureIndex(0, SimdKernels.Best()) |> ignore) |> ignore
     index.Clear 7
     Assert.Equal(0, index.Held)
+
+/// A set of rows in chunks: the chunk boundary, rows chunks apart (the list of chunks growing by
+/// doubling past gaps), Set and Clear saying whether they changed anything, negative and far rows.
+[<Fact>]
+let ``row bits hold the rows set across chunks`` () =
+    let bits = RowBits()
+    Assert.False(bits.Get 0)
+    for row in [ 0; 63; 64; 16383; 16384; 16385; 100000; 3 * 16384 + 7 ] do
+        Assert.True(bits.Set row, $"%d{row}")
+        Assert.False(bits.Set row)
+        Assert.True(bits.Get row)
+    for row in [ 1; 16382; 16386; 99999; 200000; -1 ] do Assert.False(bits.Get row, $"%d{row}")
+    Assert.True(bits.Clear 16384)
+    Assert.False(bits.Clear 16384)
+    Assert.False(bits.Get 16384)
+    Assert.False(bits.Clear 500000)
+    Assert.False(bits.Clear -3)
+    Assert.Throws<ArgumentOutOfRangeException>(fun () -> bits.Set -1 |> ignore) |> ignore
+    // Chunks not touched by any row stay unallocated.
+    Assert.True(bits.Chunks |> Array.filter (fun c -> not (isNull c)) |> Array.length <= 5)
+
+/// One writer setting rows across several chunks while readers on other threads query: a row a
+/// reader sees set (RowBits) or found (SignatureIndex) has the words the writer gave it, and the
+/// distances reported are those words' distances; at the end every row is there.
+[<Fact>]
+let ``readers beside one writer see whole rows across chunks`` () =
+    Llama3.Backend.Cpu.CpuWorkerPool.Host.Reserve 4
+    let words = 4
+    let rows = 3 * 16384 + 500
+    let signatureOf (row: int) = Array.init words (fun w -> uint64 row * 0x9E3779B97F4A7C15UL + uint64 w * 0xBF58476D1CE4E5B9UL)
+    let index = SignatureIndex(words, SimdKernels.Best())
+    let bits = RowBits()
+    let failures = Collections.Concurrent.ConcurrentQueue<string>()
+    let mutable done' = 0
+    let writer =
+        Threading.Tasks.Task.Run(fun () ->
+            for row in 0 .. rows - 1 do
+                index.Set(row, ReadOnlySpan(signatureOf row))
+                bits.Set row |> ignore
+            Threading.Volatile.Write(&done', 1))
+    let reader (seed: int) () =
+        let rng = Random seed
+        let mutable seen = 0
+        while Threading.Volatile.Read(&done') = 0 || seen < 50 do
+            seen <- seen + 1
+            let row = rng.Next rows
+            if bits.Get row && not (index.Holds row) then failures.Enqueue $"row %d{row} set but not held"
+            let query = signatureOf (rng.Next rows)
+            for m in index.Nearest(ReadOnlySpan query, 5, fun _ -> true) do
+                let expected = Array.fold2 (fun acc (a: uint64) b -> acc + BitOperations.PopCount(a ^^^ b)) 0 (signatureOf m.Row) query
+                if m.Distance <> expected then failures.Enqueue $"row %d{m.Row}: distance %d{m.Distance}, words give %d{expected}"
+    let readers = [| for i in 1 .. 3 -> Threading.Tasks.Task.Run(reader i) |]
+    writer.Wait()
+    Threading.Tasks.Task.WaitAll readers
+    Assert.Empty(failures)
+    Assert.Equal(rows, index.Held)
+    for row in [ 0; 16383; 16384; rows - 1 ] do Assert.True(bits.Get row && index.Holds row)
+
+/// Rows set far apart leave the chunks between them unallocated: clearing a row there, or a row not
+/// held in an allocated chunk, changes nothing and the far rows are still found.
+[<Fact>]
+let ``clearing rows of chunks never allocated changes nothing`` () =
+    let index = SignatureIndex(2, SimdKernels.Best())
+    index.Set(50000, ReadOnlySpan [| 7UL; 7UL |])
+    index.Set(3, ReadOnlySpan [| 1UL; 1UL |])
+    for row in [ 20000; 40000; 16384; 4; 49999 ] do index.Clear row
+    Assert.Equal(2, index.Held)
+    Assert.Equal<int[]>([| 50000; 3 |], index.Nearest(ReadOnlySpan [| 7UL; 7UL |], 5, fun _ -> true) |> Array.map _.Row)
+    index.Clear 50000
+    Assert.Equal<int[]>([| 3 |], index.Nearest(ReadOnlySpan [| 7UL; 7UL |], 5, fun _ -> true) |> Array.map _.Row)

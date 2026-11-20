@@ -409,17 +409,26 @@ allocate the same.
   prefix included, no reply pair across the gap), zero vectors are left out, and the reply sample
   is drawn from all pairs, not the first ones.
 - **Signature index:** on every ISA and with the chunks on several of the pool's threads, the rows
-  nearest a query are the brute force's (ties to the newer row) over three chunks of rows set out of
-  order with gaps, set twice and cleared, for counts from 0 past the rows held (and the largest
+  nearest a query are the brute force's (ties to the newer row) over three chunks of rows set out
+  of order with gaps, set twice and cleared, for counts from 0 past the rows held (and the largest
   count, bounded by the rows held) and filters that take all, some or none, the same on a second
-  run; equal signatures come out
-  newest first, a nearer old row first, and the filter is asked only about rows that enter; wrong
-  sizes are refused. A view's `Nearest` with every row a candidate is exactly the ranking by stored
-  vectors (newer row on ties) for counts up to all rows, with suppressed episodes excluded and a time
-  window applied, in both formats; with the default candidates it keeps that ranking's order; rows
-  stored as zero vectors never come out, vectors with no positive component (a signature of zero
-  words) do, newest first among equal ones, rows embedded ahead of the prefix do, and a reopened
-  mind (the index rebuilt from the file) gives the same rows.
+  run; equal signatures come out newest first, a nearer old row first, and the filter is asked only
+  about rows that enter; wrong sizes are refused. A view's `Nearest` with every row a candidate is
+  exactly the ranking by stored vectors (newer row on ties) for counts up to all rows, with
+  suppressed episodes excluded and a time window applied, in both formats; with the default
+  candidates it keeps that ranking's order; rows stored as zero vectors never come out, vectors
+  with no positive component (a signature of zero words) do, newest first among equal ones, rows
+  embedded ahead of the prefix do, and a reopened mind (the index rebuilt from the file) gives the
+  same rows. Three readers on other threads (`Covers`, `Vector`, `Nearest`, `Similarity`) beside a
+  catch-up with a slow embedder, a turn embedding later episodes ahead of it and a calibration see
+  only whole rows (each covered row's vector the one a view embedded alone holds, no record of a
+  covered row ever read damaged), every neighbor covered with its stored similarity, nothing
+  thrown, and they do overlap the writers; after the writers they see what a reader alone sees;
+  closing the mind under running readers makes them fail only with `ObjectDisposedException`. A set
+  of row bits holds rows across the chunk boundary and chunks apart, Set and Clear say whether they
+  changed anything; readers beside one writer setting rows across four chunks see every row set
+  also held by the index and every distance the words' own; clearing rows in chunks never
+  allocated, or rows not held, changes nothing.
 - **Recall measurement:** the metrics on hand-built similarities (pessimistic ranks with ties, a
   fact without a vector, all10, the reciprocal rank, calibrated threshold counts, none without a
   calibration); on a synthetic encoder and the 300-turn script every question is ranked, a second
@@ -556,23 +565,26 @@ group, the blocks after the last group, the infinity mask and the subnormal sele
 and 128-bit half decoders, the rows of each tile of the exact path and its chunk size, the flush of
 the 512-bit Hamming byte sums and the rows of the portable one, for the signature index the tie
 rule, the skip at the threshold and the merge order, for the view's nearest episodes the zero
-vectors at opening and when written and the time window, for KV session logs the segments kept by a
-save, the cut of the file, the hash check, the chain of positions, the chain of tokens and its
-seed, the state a failed save leaves, the segment holding a row and the hash over the tokens, the
-save after every turn and the catch of a failed one, the fourth row and the fused tail of `Gemm`,
-the normalization of the vector softmax, the head of the transposed keys in dense attention and the
-pairing of each family's weight and vector kernels; for the host pool one job at a time, the order
-of the queues, the move of a raised waiter, the exit of an interrupted one, the timed wait of a
-held-back head, the reservation, the participants limit, the counting of loans, their passing along
-a lock, the lending per tenure and the returning of `PriorityLock`, the stealing and the node
-preference of chunk claims, the allowed CPUs of the NUMA nodes and the bit of the affinity mask;
-for the encoder the step's rows in dense attention (also as the encoder passes them, and on the
-calling thread), the attention scale, the last row of a row chunk, the token-type row, the head of
-a cut text, the shape checks and the files of a split encoder; for the unigram tokenizer the merge
-of unknown tokens, the zero score of user-defined pieces, the longest character-map key, the
-unknown penalty, the split at user-defined pieces and its longest-first order, the prefix rule of
-the normalizer and the last of two equal pieces; the pinned definition covers the chat-template
-rule and the file framing of fingerprints. A test added for an invariant names it.
+vectors at opening (both formats) and when written and the time window, for the view's readers the
+coverage check, the row set covered before its record (with the window widened) and the similarity
+of a row not covered, for the signature index the clearing of a row in a chunk never allocated, for
+KV session logs the segments kept by a save, the cut of the file, the hash check, the chain of
+positions, the chain of tokens and its seed, the state a failed save leaves, the segment holding a
+row and the hash over the tokens, the save after every turn and the catch of a failed one, the
+fourth row and the fused tail of `Gemm`, the normalization of the vector softmax, the head of the
+transposed keys in dense attention and the pairing of each family's weight and vector kernels; for
+the host pool one job at a time, the order of the queues, the move of a raised waiter, the exit of
+an interrupted one, the timed wait of a held-back head, the reservation, the participants limit,
+the counting of loans, their passing along a lock, the lending per tenure and the returning of
+`PriorityLock`, the stealing and the node preference of chunk claims, the allowed CPUs of the NUMA
+nodes and the bit of the affinity mask; for the encoder the step's rows in dense attention (also as
+the encoder passes them, and on the calling thread), the attention scale, the last row of a row
+chunk, the token-type row, the head of a cut text, the shape checks and the files of a split
+encoder; for the unigram tokenizer the merge of unknown tokens, the zero score of user-defined
+pieces, the longest character-map key, the unknown penalty, the split at user-defined pieces and
+its longest-first order, the prefix rule of the normalizer and the last of two equal pieces; the
+pinned definition covers the chat-template rule and the file framing of fingerprints. A test added
+for an invariant names it.
 
 ## 6. ARM64
 

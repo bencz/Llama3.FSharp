@@ -632,3 +632,96 @@ let ``the nearest episodes follow the stored vectors and the query's filters`` (
         Assert.Throws<ArgumentException>(fun () -> view.Nearest(Array.zeroCreate 3, RecallQuery.Any) |> ignore) |> ignore
     finally
         Directory.Delete(root, true)
+
+/// An embedder that takes a while per text, so a writer is still writing while readers read.
+type private Slow(inner: IEmbedder) =
+    interface IEmbedder with
+        member _.Name = inner.Name
+        member _.Pooling = inner.Pooling
+        member _.Dimensions = inner.Dimensions
+        member _.EmbeddingCapacity = inner.EmbeddingCapacity
+        member _.EmbeddingTokens(text) = inner.EmbeddingTokens text
+        member _.Embed(text, truncate) =
+            Threading.Thread.Sleep 2
+            inner.Embed(text, truncate)
+
+/// Readers on several threads at once beside the writers: while a catch-up embeds in order and a
+/// turn embeds later episodes ahead of it, and a calibration reads, a row a reader sees covered
+/// reads back whole (its vector the one a view embedded alone holds, its record never found
+/// damaged), every neighbor found is covered with its stored similarity, and nothing
+/// throws; the readers do overlap the writers (they see rows not covered yet). When the writers are
+/// done, the readers see what a reader alone sees; closing the mind under running readers only
+/// makes them fail with ObjectDisposedException.
+[<Fact>]
+let ``readers run beside the writers without a lock and see only whole rows`` () =
+    Llama3.Backend.Cpu.CpuWorkerPool.Host.Reserve 4
+    let root = Directory.CreateTempSubdirectory("llama3-readers-").FullName
+    try
+        let path, encoder = calibrationEncoder root
+        use encoder = encoder
+        let fingerprint = Fingerprint.ofFiles [| path |] 1
+        let count = 300
+        // The final vectors, from a view embedded alone.
+        let expected =
+            use mind = calibrationMind root "alone" count (randomText 31)
+            let view = EmbeddingView.Open(mind, encoder, fingerprint, EmbeddingFormat.Float16)
+            view.CatchUp() |> ignore
+            Array.init count (fun r -> (view.Vector r).Value)
+        let mind = calibrationMind root "shared" count (randomText 31)
+        let view = EmbeddingView.Open(mind, Slow encoder, fingerprint, EmbeddingFormat.Float16)
+        let failures = Collections.Concurrent.ConcurrentQueue<string>()
+        let mutable writing = 1
+        let catchUp = Threading.Tasks.Task.Run(fun () -> view.CatchUp() |> ignore)
+        let ahead =
+            Threading.Tasks.Task.Run(fun () ->
+                for row in count - 1 .. -7 .. count - 70 do view.EmbedEpisode((mind.Table.State row).Lsn) |> ignore)
+        let calibrating = Threading.Tasks.Task.Run(fun () -> try view.Calibrate() |> ignore with e -> failures.Enqueue(e.ToString()))
+        let uncovered = ref 0
+        let reads = ref 0
+        let reader (seed: int) () =
+            let rng = Random seed
+            try
+                while Threading.Volatile.Read(&writing) = 1 do
+                    Threading.Interlocked.Increment reads |> ignore
+                    let row = rng.Next count
+                    if view.Covers row then
+                        match view.Vector row with
+                        | ValueSome v when v = expected.[row] -> ()
+                        | other -> failures.Enqueue $"row %d{row}: %A{other |> ValueOption.map (Array.truncate 3)}"
+                    else Threading.Interlocked.Increment uncovered |> ignore
+                    let query = expected.[rng.Next count]
+                    for n in view.Nearest(query, { RecallQuery.Any with Count = 8 }, 64) do
+                        if not (view.Covers n.Row) then failures.Enqueue $"neighbor %d{n.Row} not covered"
+                        elif n.Similarity <> (view.Similarity(query, n.Row)).Value then failures.Enqueue $"neighbor %d{n.Row}: similarity"
+            with e -> failures.Enqueue(e.ToString())
+        let readers = [| for i in 1 .. 3 -> Threading.Tasks.Task.Run(reader i) |]
+        Threading.Tasks.Task.WaitAll [| catchUp; ahead; calibrating |]
+        Threading.Volatile.Write(&writing, 0)
+        Threading.Tasks.Task.WaitAll readers
+        Assert.Empty(failures)
+        Assert.True(uncovered.Value > 0 && reads.Value > uncovered.Value, $"%d{reads.Value} reads, %d{uncovered.Value} rows not yet covered")
+        Assert.Equal(0, view.DamagedReads)
+        Assert.Equal(count, view.Prefix)
+        for r in 0 .. count - 1 do Assert.Equal<float32[]>(expected.[r], (view.Vector r).Value)
+        let query = expected.[17]
+        Assert.Equal<int[]>(exactNearest view mind query { RecallQuery.Any with Count = 20 }, view.Nearest(query, { RecallQuery.Any with Count = 20 }, 1000) |> Array.map _.Row)
+        // Closing under running readers: they stop with ObjectDisposedException, nothing else.
+        let mutable reading = 1
+        let closing =
+            [| for i in 1 .. 3 ->
+                   Threading.Tasks.Task.Run(fun () ->
+                       let rng = Random i
+                       try
+                           while Threading.Volatile.Read(&reading) = 1 do
+                               view.Vector(rng.Next count) |> ignore
+                               view.Nearest(expected.[rng.Next count], { RecallQuery.Any with Count = 4 }) |> ignore
+                       with
+                       | :? ObjectDisposedException -> ()
+                       | e -> failures.Enqueue(e.ToString())) |]
+        Threading.Thread.Sleep 20
+        (mind :> IDisposable).Dispose()
+        Threading.Volatile.Write(&reading, 0)
+        Threading.Tasks.Task.WaitAll closing
+        Assert.Empty(failures)
+    finally
+        Directory.Delete(root, true)

@@ -405,7 +405,7 @@ stored as a zero vector (it never matches and is not retried), with an `Embeddin
 | Member | Meaning |
 |---|---|
 | `EmbedEpisode(lsn)` | embeds a committed episode now unless it is already (the turn's message), at its row whatever rows before it wait; nothing forced to the device |
-| `CatchUp(cancellation)` | embeds the committed episodes not embedded yet, oldest first, one episode per hold of the lock (a turn's embedding waits for one episode at most), stopping between two when asked or when the mind closes, with a checkpoint every 64 rows and at the end; work for the background |
+| `CatchUp(cancellation)` | embeds the committed episodes not embedded yet, oldest first, one episode per hold of the writer lock (a turn's embedding waits for one episode at most, lending the holder its priority), stopping between two when asked or when the mind closes, with a checkpoint every 64 rows and at the end; work for the background |
 | `Covers(row)`, `Prefix` | whether a row is embedded; rows below the prefix all are |
 | `Vector(row)`, `Similarity(query, row)` | the stored vector (`DecodeInt8` or `DecodeHalves`), its dot product with a unit query computed on the record in double (`DotInt8`, `DotHalves`); ValueNone for a row not embedded |
 | `Signatures(first, count, into)` | the signature words (`SignatureWords` per row) of a range of rows, read straight into `into` (zeros past the file) |
@@ -427,9 +427,9 @@ rows near enough to enter. At an equal distance the later row (the newer episode
 rows are merged in that order, so the result does not depend on the threads. The memory is the
 signature words and a bit per row; a query's own is a heap per chunk of at most the rows held.
 `Nearest` then reads the candidates' stored vectors and ranks them by exact similarity; unlike
-`RecallQuery.Run` it takes episodes never touched. It holds the view's lock for the whole query
-and its search is a job of the host's pool, so it is not called from a chunk of another job on that
-pool (the pool refuses a job inside its own once the index has more than one chunk).
+`RecallQuery.Run` it takes episodes never touched. It takes no lock, and its search is a job of the
+host's pool, so it is not called from a chunk of another job on that pool (the pool refuses a job
+inside its own once the index has more than one chunk).
 
 Records and signatures are written without forcing them to the device; a checkpoint forces both
 files before it writes the header's prefix (every 64 rows of a catch-up and when the view closes;
@@ -459,8 +459,19 @@ message-reply pairs (consecutive rows of the table, a user's then an assistant's
 fixed reservoir sample when there are more). Every episode counts, superseded and suppressed ones
 too (it measures the embedder, not what enters the cortex); rows stored as zero vectors are left
 out. It is background work: its memory is O(samples), one pass over the table finds the reply
-pairs, and the view's lock is taken once per pair, so a turn's embedding waits for one pair at
-most.
+pairs, and it reads without a lock (the writer lock is taken once, to see the rows ahead of the
+prefix).
 
-Every member is serialized on the view's lock, and the embedding model serializes
-embeddings across views (several minds, or both formats of one, share an embedder).
+Writers and readers do not wait for each other. Writing (`EmbedEpisode`, `CatchUp`, checkpoints,
+closing) is serialized by a `PriorityLock` (block 05): a thread that waits for it lends the holder
+its CPU priority, so a turn behind the background catch-up does not wait behind every other caller
+of the host's pool. Reading (`Covers`, `Prefix`, `Vector`, `Similarity`, `Nearest`, `Signatures`,
+`Calibrate`) takes no lock: the rows embedded are a set of bits in chunks that never move (a chunk
+published before any bit in it, a bit set with release semantics once the row's record and
+signature are written, read with acquire; the list of chunks grows by doubling), the signature
+index follows the same rule and gets a row only once it is covered (a scan reads a chunk's row bits
+with acquire before its words, so a row it takes is scored from the words that set it), records
+are read by position into a buffer of the reading thread, and a record that does not read back
+intact is written again under the writer lock (after checking again that no other writer did it).
+A row a reader sees covered therefore reads back whole. The embedding model serializes embeddings across
+views (several minds, or both formats of one, share an embedder).

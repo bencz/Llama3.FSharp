@@ -11,6 +11,7 @@ open Microsoft.Win32.SafeHandles
 open Llama3
 open Llama3.Core
 open Llama3.Simd
+open Llama3.Backend.Cpu
 
 /// A piecewise-linear map from one embedder's cosine to a calibrated score, so one threshold
 /// means the same with every embedder: the mean cosine of random pairs of episodes maps to 0,
@@ -87,28 +88,43 @@ type EmbeddingFormat =
 /// signatures and clears those of the rest; a view whose records name other episodes, or rows the
 /// mind does not have, is built again, and a signature file that is not the view's is rebuilt from
 /// the records. Every vector read checks its record's CRC and LSN, and a damaged record is embedded
-/// again from the text first. Every member is serialized on the view's lock; the embedding model
-/// serializes embeddings across views.
+/// again from the text first. Writers (EmbedEpisode, CatchUp, checkpoints, closing) are serialized
+/// by a PriorityLock that a waiting thread lends its CPU priority; readers (Covers, Prefix, Vector,
+/// Similarity, Nearest, Signatures, Calibrate) take no lock and see a row only once its record and
+/// signature are written. The embedding model serializes embeddings across views.
 [<Sealed>]
 type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, embedder: IEmbedder, format: EmbeddingFormat, dim: int,
                             vectors: SafeFileHandle, signatures: SafeFileHandle, prefix0: int, ahead0: HashSet<int>) =
     static let HeaderSize = 64
     static let VectorMagic = BinaryPrimitives.ReadUInt64LittleEndian("LLEMBVW1"B)
     static let SignatureMagic = BinaryPrimitives.ReadUInt64LittleEndian("LLEMBSG1"B)
-    let gate = obj ()
+    /// Serializes the writers (embedding, checkpoints, closing); a thread that waits for it (a turn
+    /// behind the background catch-up) lends the holder its CPU priority. Readers take no lock.
+    let writer = PriorityLock()
     let recordSize = EmbeddingView.RecordSize(format, dim)
     let signatureWords = ((dim + 63) >>> 6)
     let signatureSize = 8 * signatureWords
+    /// The writer's buffers.
     let record = Array.zeroCreate<byte> recordSize
     let signature = Array.zeroCreate<uint64> signatureWords
     let signatureBytes = Array.zeroCreate<byte> signatureSize
     let components = Array.zeroCreate<float32> dim
-    /// Rows [0, prefix) are filled; ahead holds the filled rows at or past it.
+    /// Rows [0, prefix) are filled (written by the writer with release, read with acquire); ahead
+    /// holds the filled rows at or past it (the writer's only).
     let mutable prefix = prefix0
     let ahead = ahead0
+    /// Every filled row, for readers on any thread.
+    let covered =
+        let bits = RowBits()
+        for row in 0 .. prefix0 - 1 do bits.Set row |> ignore
+        for row in ahead0 do bits.Set row |> ignore
+        bits
     /// The prefix the header says (forced to the device with the rows below it).
     let mutable checkpointed = prefix0
     let mutable closed = false
+    /// Reads of a covered row whose record did not read back intact (damage, or a row seen covered
+    /// before its record was written).
+    let mutable damagedReads = 0
     /// The filled rows' signatures in RAM (the file is their durable copy), without the rows stored
     /// as zero vectors (they never match): a signature of zero words is checked against its record.
     let index =
@@ -176,10 +192,18 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
     /// Words (u64) of one signature.
     member _.SignatureWords = signatureWords
     /// Rows [0, Prefix) are all embedded.
-    member _.Prefix = lock gate (fun () -> prefix)
+    member _.Prefix = Volatile.Read(&prefix)
 
     /// Whether row <paramref name="row"/> of the episode table has its embedding.
-    member _.Covers(row: int) = lock gate (fun () -> row < prefix || ahead.Contains row)
+    member _.Covers(row: int) = covered.Get row
+
+    /// A buffer of at least <paramref name="size"/> bytes for this thread's record reads.
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private readBuffer: byte[]
+
+    static member private ReadBuffer(size: int) =
+        if isNull EmbeddingView.readBuffer || EmbeddingView.readBuffer.Length < size then EmbeddingView.readBuffer <- Array.zeroCreate size
+        EmbeddingView.readBuffer
 
     static member internal Header(format: EmbeddingFormat, dim: int, prefix: int) =
         let h = Array.zeroCreate<byte> HeaderSize
@@ -200,7 +224,7 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
         BinaryPrimitives.WriteUInt32LittleEndian(Span(h, 60, 4), Crc32.HashToUInt32(ReadOnlySpan(h, 0, 60)))
         h
 
-    /// Forces both files to the device, then writes the prefix into the header. Gate held.
+    /// Forces both files to the device, then writes the prefix into the header. Writer held.
     member private _.Checkpoint() =
         if prefix <> checkpointed then
             RandomAccess.FlushToDisk signatures
@@ -260,7 +284,7 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
         for w in 0 .. words.Length - 1 do BinaryPrimitives.WriteUInt64LittleEndian(into.Slice(8 * w, 8), words.[w])
 
     /// Embeds row <paramref name="row"/> (episode <paramref name="lsn"/>) and writes its record and
-    /// signature. Gate held.
+    /// signature. Writer held.
     member private _.Write(row: int, lsn: uint64) =
         let struct (kind, payload) = mind.Record lsn
         // An episode whose text cannot be read (damage found after opening) or that gives no
@@ -275,31 +299,35 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
         EmbeddingView.Encode(format, lsn, XxHash64.HashToUInt64(ReadOnlySpan payload), vector, record, signature, components)
         for w in 0 .. signatureWords - 1 do BinaryPrimitives.WriteUInt64LittleEndian(Span(signatureBytes, 8 * w, 8), signature.[w])
         RandomAccess.Write(signatures, ReadOnlySpan signatureBytes, int64 HeaderSize + int64 row * int64 signatureSize)
-        // Zero as stored (the decoded components Encode left), as opening judges it.
-        if Array.forall (fun (x: float32) -> x = 0.0f) components then index.Clear row else index.Set(row, ReadOnlySpan signature)
         RandomAccess.Write(vectors, ReadOnlySpan record, int64 HeaderSize + int64 row * int64 recordSize)
+        // The record is in place: readers may take the row, then find it by its signature (zero as
+        // stored, the decoded components Encode left, is never found, as opening judges it).
+        covered.Set row |> ignore
+        if Array.forall (fun (x: float32) -> x = 0.0f) components then index.Clear row else index.Set(row, ReadOnlySpan signature)
         if row = prefix then
-            prefix <- prefix + 1
-            while ahead.Remove prefix do prefix <- prefix + 1
+            let mutable next = prefix + 1
+            while ahead.Remove next do next <- next + 1
+            Volatile.Write(&prefix, next)
         elif row > prefix then ahead.Add row |> ignore
 
     /// Embeds the committed episode <paramref name="lsn"/> now, unless it is already: the turn's
     /// message. Returns whether it embedded it. Nothing is forced to the device (the next
     /// checkpoint does it).
     member this.EmbedEpisode(lsn: uint64) : bool =
-        lock gate (fun () ->
+        let row = mind.Table.RowOf lsn
+        if row < 0 then raise (ArgumentException($"LSN %d{lsn} is no episode of the mind", nameof lsn))
+        writer.Run(fun () ->
             if closed then raise (ObjectDisposedException "EmbeddingView")
-            let row = mind.Table.RowOf lsn
-            if row < 0 then raise (ArgumentException($"LSN %d{lsn} is no episode of the mind", nameof lsn))
-            if row < prefix || ahead.Contains row then false
+            if covered.Get row then false
             else
                 let started = Diagnostics.Stopwatch.GetTimestamp()
                 this.Write(row, lsn)
                 mind.Event(EventKind.Embedded, lsn, Diagnostics.Stopwatch.GetElapsedTime started, 1L, int64 prefix, 0L)
                 true)
 
-    /// Embeds the committed episodes not embedded yet, oldest first, taking the lock one episode at
-    /// a time (a turn's EmbedEpisode waits for one episode at most) and stopping between two once
+    /// Embeds the committed episodes not embedded yet, oldest first, taking the writer lock one
+    /// episode at a time (a turn's EmbedEpisode waits for one episode at most, lending the holder its
+    /// priority) and stopping between two once
     /// <paramref name="cancellation"/> is set or the mind closes; checkpoints every 64 rows and at
     /// the end. Returns how many it embedded. Work for the background, not for a turn.
     member this.CatchUp(?cancellation: CancellationToken) : int =
@@ -308,49 +336,69 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
         let mutable embedded = 0
         let durable = mind.DurableLsn
         let table = mind.Table
-        let mutable row = lock gate (fun () -> prefix)
+        let mutable row = Volatile.Read(&prefix)
         let mutable going = true
         while going do
-            lock gate (fun () ->
-                if closed || cancellation.IsCancellationRequested || row >= table.Count then going <- false
+            going <- writer.Run(fun () ->
+                if closed || cancellation.IsCancellationRequested || row >= table.Count then false
                 else
                     let lsn = (table.State row).Lsn
-                    if lsn > durable then going <- false
-                    elif row >= prefix && not (ahead.Contains row) then
+                    if lsn > durable then false
+                    elif not (covered.Get row) then
                         try
                             this.Write(row, lsn)
                             embedded <- embedded + 1
                             if embedded % 64 = 0 then this.Checkpoint()
+                            true
                         with :? IOException ->
                             // A file error stops the catch-up; the next one tries again.
                             mind.Event(EventKind.EmbeddingFailed, lsn, TimeSpan.Zero, int64 row, 0L, 0L)
-                            reraise ())
+                            reraise ()
+                    else true)
             row <- row + 1
-        lock gate (fun () ->
+        writer.Run(fun () ->
             if not closed && embedded > 0 then
                 this.Checkpoint()
                 mind.Event(EventKind.Embedded, 0UL, Diagnostics.Stopwatch.GetElapsedTime started, int64 embedded, int64 prefix, 0L))
         embedded
 
-    /// Reads row <paramref name="row"/>'s record into the record buffer, embedding it again first
-    /// when it does not read back intact for the row's episode. Gate held; the row is covered.
-    member private this.Load(row: int) =
+    /// Reads row <paramref name="row"/>'s record into this thread's buffer and returns it, embedding
+    /// the row again first (under the writer lock) when it does not read back intact for the row's
+    /// episode. The row is covered; no lock is held while it reads.
+    member private this.Read(row: int) : byte[] =
+        let buffer = EmbeddingView.ReadBuffer recordSize
         let lsn = (mind.Table.State row).Lsn
-        let got = RandomAccess.Read(vectors, Span record, int64 HeaderSize + int64 row * int64 recordSize)
-        let struct (intact, stored, _) = if got = recordSize then EmbeddingView.Check(ReadOnlySpan record) else struct (false, 0UL, 0UL)
-        if not intact || stored <> lsn then this.Write(row, lsn)
+        if not (this.ReadsIntact(buffer, row, lsn)) then
+            Interlocked.Increment(&damagedReads) |> ignore
+            writer.Run(fun () ->
+                if closed then raise (ObjectDisposedException "EmbeddingView")
+                // Another thread may have written it meanwhile; else it is written again here.
+                if not (this.ReadsIntact(buffer, row, lsn)) then
+                    this.Write(row, lsn)
+                    if not (this.ReadsIntact(buffer, row, lsn)) then
+                        raise (IOException $"Row %d{row} of the embedding view does not read back after it was written"))
+        buffer
+
+    /// Whether row <paramref name="row"/>'s record reads into <paramref name="buffer"/> intact for
+    /// episode <paramref name="lsn"/>.
+    member private _.ReadsIntact(buffer: byte[], row: int, lsn: uint64) =
+        let got = RandomAccess.Read(vectors, Span(buffer, 0, recordSize), int64 HeaderSize + int64 row * int64 recordSize)
+        got = recordSize && (let struct (ok, stored, _) = EmbeddingView.Check(ReadOnlySpan(buffer, 0, recordSize)) in ok && stored = lsn)
+
+    /// Reads of a covered row that found its record damaged (each then had it written again, or
+    /// found another writer had).
+    member internal _.DamagedReads = Volatile.Read(&damagedReads)
 
     /// The stored vector of row <paramref name="row"/> (dequantized), or ValueNone when the row is
     /// not embedded.
     member this.Vector(row: int) : float32[] voption =
-        lock gate (fun () ->
-            if closed then raise (ObjectDisposedException "EmbeddingView")
-            if not (row < prefix || ahead.Contains row) then ValueNone
-            else
-                this.Load row
-                let vector = Array.zeroCreate<float32> dim
-                EmbeddingView.Decode(format, dim, ReadOnlySpan record, Span vector)
-                ValueSome vector)
+        if closed then raise (ObjectDisposedException "EmbeddingView")
+        if not (covered.Get row) then ValueNone
+        else
+            let stored = this.Read row
+            let vector = Array.zeroCreate<float32> dim
+            EmbeddingView.Decode(format, dim, ReadOnlySpan(stored, 0, recordSize), Span vector)
+            ValueSome vector
 
     /// The calibration of this view's embedder on its own episodes (EmbeddingCalibration): up to
     /// <paramref name="samples"/> random pairs of embedded rows (SplitMix64 from a fixed seed, so
@@ -359,14 +407,14 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
     /// more). Every episode counts, superseded and suppressed ones too (it measures the embedder,
     /// not what enters the cortex); rows stored as zero vectors are left out. ValueNone with fewer
     /// than 16 embedded rows or random pairs, or when the 90th percentile is not above the mean
-    /// (or not below 1). Work for the background: memory is O(samples), and the view's lock is
-    /// taken once per pair, so a turn's embedding waits for one pair at most.
+    /// (or not below 1). Work for the background: memory is O(samples), and it reads without a
+    /// lock (the writer lock is taken once, to see the rows ahead of the prefix).
     member this.Calibrate(?samples: int) : EmbeddingCalibration voption =
         let samples = defaultArg samples 2048
         if samples < 16 then invalidArg (nameof samples) "At least 16 samples"
         // The rows embedded now: [0, prefix) and the sorted rows ahead of it.
         let struct (embedded, aheadRows) =
-            lock gate (fun () ->
+            writer.Run(fun () ->
                 if closed then raise (ObjectDisposedException "EmbeddingView")
                 let rows = Array.ofSeq ahead
                 Array.sortInPlace rows
@@ -383,12 +431,9 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
                 for x in v do s <- s + float x * float x
                 sqrt s
             let cosine (i: int) (j: int) =
-                lock gate (fun () ->
-                    if closed then raise (ObjectDisposedException "EmbeddingView")
-                    this.Load i
-                    EmbeddingView.Decode(format, dim, ReadOnlySpan record, Span a)
-                    this.Load j
-                    EmbeddingView.Decode(format, dim, ReadOnlySpan record, Span b))
+                if closed then raise (ObjectDisposedException "EmbeddingView")
+                EmbeddingView.Decode(format, dim, ReadOnlySpan(this.Read i, 0, recordSize), Span a)
+                EmbeddingView.Decode(format, dim, ReadOnlySpan(this.Read j, 0, recordSize), Span b)
                 let na = norm a
                 let nb = norm b
                 if na = 0.0 || nb = 0.0 then nan
@@ -447,15 +492,13 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
     /// embedded.
     member this.Similarity(query: float32[], row: int) : float voption =
         if query.Length <> dim then raise (ArgumentException($"A query of %d{dim} components", nameof query))
-        lock gate (fun () ->
-            if closed then raise (ObjectDisposedException "EmbeddingView")
-            if not (row < prefix || ahead.Contains row) then ValueNone
-            else
-                this.Load row
-                let bytes = ReadOnlySpan record
-                if format = EmbeddingFormat.Int8 then
-                    ValueSome(EmbeddingView.Kernels.DotInt8(ReadOnlySpan query, MemoryMarshal.Cast<byte, sbyte>(bytes.Slice(24, dim)), BinaryPrimitives.ReadSingleLittleEndian(bytes.Slice 12)))
-                else ValueSome(EmbeddingView.Kernels.DotHalves(ReadOnlySpan query, bytes.Slice(24, 2 * dim))))
+        if closed then raise (ObjectDisposedException "EmbeddingView")
+        if not (covered.Get row) then ValueNone
+        else
+            let bytes = ReadOnlySpan(this.Read row, 0, recordSize)
+            if format = EmbeddingFormat.Int8 then
+                ValueSome(EmbeddingView.Kernels.DotInt8(ReadOnlySpan query, MemoryMarshal.Cast<byte, sbyte>(bytes.Slice(24, dim)), BinaryPrimitives.ReadSingleLittleEndian(bytes.Slice 12)))
+            else ValueSome(EmbeddingView.Kernels.DotHalves(ReadOnlySpan query, bytes.Slice(24, 2 * dim)))
 
     /// The <c>q.Count</c> embedded rows nearest to <paramref name="query"/> (unit length) among
     /// those the query's flags and time admit, by the exact similarity of their stored vectors
@@ -463,42 +506,42 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
     /// <paramref name="candidates"/> rows (4 q.Count by default, at least q.Count) at the least
     /// Hamming distance from the query's signature, ties to the newer row (SignatureIndex), whose
     /// stored vectors then decide. A row stored as a zero vector is never a candidate; episodes
-    /// never touched are (unlike RecallQuery.Run, which ranks by pheromone). The view's lock is held
-    /// for the whole query, and the signatures are searched as a job of the host's CPU pool, so
-    /// Nearest is not called from a chunk of another job on that pool (SignatureIndex.Nearest).
+    /// never touched are (unlike RecallQuery.Run, which ranks by pheromone). It takes no lock: it
+    /// runs beside the writers and other readers. The signatures are searched as a job of the
+    /// host's CPU pool, so Nearest is not called from a chunk of another job on that pool
+    /// (SignatureIndex.Nearest).
     member this.Nearest(query: float32[], q: RecallQuery, ?candidates: int) : Neighbor[] =
         if query.Length <> dim then raise (ArgumentException($"A query of %d{dim} components", nameof query))
         if q.Count < 0 then raise (ArgumentOutOfRangeException(nameof q, q.Count, "A count is not negative"))
         let candidates = max q.Count (defaultArg candidates (if q.Count > Int32.MaxValue / 4 then Int32.MaxValue else 4 * q.Count))
-        lock gate (fun () ->
-            if closed then raise (ObjectDisposedException "EmbeddingView")
-            let bits = Array.zeroCreate<uint64> signatureWords
-            EmbeddingView.Kernels.PositiveBits(ReadOnlySpan query, Span bits)
-            let table = mind.Table
-            let accept (row: int) =
-                row < table.Count
-                && (let s = table.State row
-                    s.Flags &&& q.Exclude = EpisodeFlags.None && s.SaidSeconds >= q.FromSeconds && s.SaidSeconds <= q.UntilSeconds)
-            let found =
-                index.Nearest(ReadOnlySpan bits, candidates, accept)
-                |> Array.choose (fun m ->
-                    match this.Similarity(query, m.Row) with
-                    | ValueSome c when not (Double.IsNaN c) -> Some { Row = m.Row; Lsn = (table.State m.Row).Lsn; Similarity = c; Distance = m.Distance }
-                    | _ -> None)
-            Array.sortInPlaceWith (fun (a: Neighbor) (b: Neighbor) -> if a.Similarity <> b.Similarity then compare b.Similarity a.Similarity else compare b.Row a.Row) found
-            if found.Length > q.Count then Array.sub found 0 q.Count else found)
+        if closed then raise (ObjectDisposedException "EmbeddingView")
+        let bits = Array.zeroCreate<uint64> signatureWords
+        EmbeddingView.Kernels.PositiveBits(ReadOnlySpan query, Span bits)
+        let table = mind.Table
+        let accept (row: int) =
+            row < table.Count
+            && (let s = table.State row
+                s.Flags &&& q.Exclude = EpisodeFlags.None && s.SaidSeconds >= q.FromSeconds && s.SaidSeconds <= q.UntilSeconds)
+        let found =
+            index.Nearest(ReadOnlySpan bits, candidates, accept)
+            |> Array.choose (fun m ->
+                match this.Similarity(query, m.Row) with
+                | ValueSome c when not (Double.IsNaN c) -> Some { Row = m.Row; Lsn = (table.State m.Row).Lsn; Similarity = c; Distance = m.Distance }
+                | _ -> None)
+        Array.sortInPlaceWith (fun (a: Neighbor) (b: Neighbor) -> if a.Similarity <> b.Similarity then compare b.Similarity a.Similarity else compare b.Row a.Row) found
+        if found.Length > q.Count then Array.sub found 0 q.Count else found
 
     /// The signatures of rows [<paramref name="first"/>, first + count) into
     /// <paramref name="into"/> (SignatureWords per row, row after row), read straight into it; rows
     /// past the file read as zeros. Signatures choose candidates; Vector checks them.
     member _.Signatures(first: int, count: int, into: uint64[]) =
         if count * signatureWords > into.Length then raise (ArgumentException("The destination is too short", nameof into))
-        lock gate (fun () ->
-            let bytes = MemoryMarshal.AsBytes(Span(into, 0, count * signatureWords))
-            let got = RandomAccess.Read(signatures, bytes, int64 HeaderSize + int64 first * int64 signatureSize)
-            bytes.Slice(got).Clear()
-            if not BitConverter.IsLittleEndian then
-                for w in 0 .. count * signatureWords - 1 do into.[w] <- BinaryPrimitives.ReverseEndianness into.[w])
+        // A positional read: no lock.
+        let bytes = MemoryMarshal.AsBytes(Span(into, 0, count * signatureWords))
+        let got = RandomAccess.Read(signatures, bytes, int64 HeaderSize + int64 first * int64 signatureSize)
+        bytes.Slice(got).Clear()
+        if not BitConverter.IsLittleEndian then
+            for w in 0 .. count * signatureWords - 1 do into.[w] <- BinaryPrimitives.ReverseEndianness into.[w]
 
     /// The embedding of <paramref name="text"/> by the view's model (a query).
     member _.Embed(text: string) = embedder.Embed(text, true)
@@ -608,7 +651,7 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
 
     /// Checkpoints and closes the files; only the mind that owns the view calls it, when it closes.
     member private this.Close() =
-        lock gate (fun () ->
+        writer.Run(fun () ->
             if not closed then
                 (try this.Checkpoint() with :? IOException -> ())
                 closed <- true

@@ -1,10 +1,78 @@
 namespace Llama3.Mind
 
 open System
-open System.Collections.Generic
+open System.Threading
 open System.Numerics
 open Llama3.Simd
 open Llama3.Backend.Cpu
+
+/// Chunk lists that grow by doubling: the list of a given capacity is copied once, so growing to C
+/// chunks copies O(C) references in all. A chunk is allocated before the list that holds it is
+/// published; slots past the chunks allocated are null.
+module internal Chunks =
+
+    /// <paramref name="chunks"/> with chunk <paramref name="c"/> allocated by
+    /// <paramref name="allocate"/>: the same list when it has room, else a list of twice the capacity
+    /// (at least c + 1). Returns the list to publish and whether it is a new one.
+    let ensure (chunks: 'T[][]) (c: int) (allocate: unit -> 'T[]) : struct ('T[][] * bool) =
+        if c < chunks.Length && not (isNull chunks.[c]) then struct (chunks, false)
+        elif c < chunks.Length then
+            // Room in the list: the chunk is allocated, then its slot written with release.
+            Volatile.Write(&chunks.[c], allocate ())
+            struct (chunks, false)
+        else
+            let grown = Array.zeroCreate<'T[]> (max (c + 1) (2 * chunks.Length))
+            Array.blit chunks 0 grown 0 chunks.Length
+            grown.[c] <- allocate ()
+            struct (grown, true)
+
+/// A set of rows, a bit each, in chunks of 16384 rows that never move once published: one writer,
+/// readers on any thread without a lock. A chunk is published before any bit in it, a bit is
+/// written with release semantics, and Get reads it with acquire, so a reader that sees a row in
+/// the set sees what the writer did before adding it. The list of chunks grows by doubling.
+[<Sealed>]
+type internal RowBits() =
+    static let Shift = 14
+    let mutable chunks: uint64[][] = Array.empty
+
+    /// The chunks as published now (a reader's snapshot); a null chunk holds no row.
+    member _.Chunks = Volatile.Read(&chunks)
+
+    /// Whether <paramref name="row"/> is in the set.
+    member _.Get(row: int) =
+        if row < 0 then false
+        else
+            let cs = Volatile.Read(&chunks)
+            let c = row >>> Shift
+            if c >= cs.Length then false
+            else
+                let chunk = Volatile.Read(&cs.[c])
+                not (isNull chunk) && (Volatile.Read(&chunk.[(row &&& 16383) >>> 6]) >>> (row &&& 63)) &&& 1UL = 1UL
+
+    /// Adds <paramref name="row"/> (the writer only); returns whether it was not in the set.
+    member _.Set(row: int) =
+        if row < 0 then raise (ArgumentOutOfRangeException(nameof row, row, "A row is not negative"))
+        let c = row >>> Shift
+        let struct (list, grown) = Chunks.ensure chunks c (fun () -> Array.zeroCreate 256)
+        if grown then Volatile.Write(&chunks, list)
+        let word = &chunks.[c].[(row &&& 16383) >>> 6]
+        let mask = 1UL <<< (row &&& 63)
+        if word &&& mask = 0UL then
+            Volatile.Write(&word, word ||| mask)
+            true
+        else false
+
+    /// Removes <paramref name="row"/> (the writer only); returns whether it was in the set.
+    member _.Clear(row: int) =
+        let c = row >>> Shift
+        if row < 0 || c >= chunks.Length || isNull chunks.[c] then false
+        else
+            let word = &chunks.[c].[(row &&& 16383) >>> 6]
+            let mask = 1UL <<< (row &&& 63)
+            if word &&& mask <> 0UL then
+                Volatile.Write(&word, word &&& ~~~mask)
+                true
+            else false
 
 /// A row chosen by its signature: its row and its Hamming distance to the query's signature.
 [<Struct>]
@@ -17,21 +85,26 @@ type SignatureMatch = { Row: int; Distance: int }
 /// the nearest, the chunks in parallel on the host's CPU pool; memory is 8 W bytes per row plus a
 /// bit, and a query's own O(chunks x count).
 ///
-/// Not thread-safe: the view that owns it serializes it.
+/// One writer (Set, Clear) and any number of readers on other threads at once, without a lock: a
+/// chunk is published before the bit of any row in it, a row's words are written before its bit is
+/// set (release) and its bit cleared before its words are, and a reader snapshots the rows and the
+/// chunks once (acquire). The scan of a chunk reads its row bits (acquire) before its words, so a
+/// row it takes is scored from the words that set it; only a row written again while the scan runs
+/// may be scored from words of both writes (the distance only chooses candidates, which their
+/// stored vectors then judge). The list of chunks grows by doubling.
 [<Sealed>]
 type SignatureIndex(words: int, kernels: VectorKernels) =
     do if words < 1 then raise (ArgumentOutOfRangeException(nameof words, words, "At least one word"))
     static let ChunkRows = 16384
     static let ChunkShift = 14
-    let chunks = List<uint64[]>()
-    let filled = List<uint64[]>()
+    let mutable chunks: uint64[][] = Array.empty
+    let filled = RowBits()
     let mutable rows = 0
     let mutable held = 0
 
     let ensure (row: int) =
-        while chunks.Count <= (row >>> ChunkShift) do
-            chunks.Add(Array.zeroCreate (ChunkRows * words))
-            filled.Add(Array.zeroCreate (ChunkRows / 64))
+        let struct (list, grown) = Chunks.ensure chunks (row >>> ChunkShift) (fun () -> Array.zeroCreate (ChunkRows * words))
+        if grown then Volatile.Write(&chunks, list)
 
     /// One chunk's distances, per thread (the chunks of a query run on the pool's threads).
     [<ThreadStatic; DefaultValue>]
@@ -41,16 +114,23 @@ type SignatureIndex(words: int, kernels: VectorKernels) =
         if isNull SignatureIndex.distances then SignatureIndex.distances <- Array.zeroCreate ChunkRows
         SignatureIndex.distances
 
+    /// One chunk's row bits as a query read them, per thread.
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private bits: uint64[]
+
+    static member private Bits =
+        if isNull SignatureIndex.bits then SignatureIndex.bits <- Array.zeroCreate (ChunkRows / 64)
+        SignatureIndex.bits
+
     /// Words per signature.
     member _.Words = words
     /// One past the highest row ever set (rows below it may still be empty).
-    member _.Rows = rows
+    member _.Rows = Volatile.Read(&rows)
     /// Rows that hold a signature.
-    member _.Held = held
+    member _.Held = Volatile.Read(&held)
 
     /// Whether <paramref name="row"/> holds a signature.
-    member _.Holds(row: int) =
-        row >= 0 && row < rows && (filled.[row >>> ChunkShift].[(row &&& (ChunkRows - 1)) >>> 6] >>> (row &&& 63)) &&& 1UL = 1UL
+    member _.Holds(row: int) = filled.Get row
 
     /// Sets the signature of <paramref name="row"/> (Words words, the view's little-endian bit
     /// order).
@@ -63,34 +143,35 @@ type SignatureIndex(words: int, kernels: VectorKernels) =
         let block = inChunk >>> 3
         let lane = inChunk &&& 7
         for w in 0 .. words - 1 do chunk.[(block * words + w) * 8 + lane] <- signature.[w]
-        let bits = filled.[row >>> ChunkShift]
-        let mask = 1UL <<< (row &&& 63)
-        if bits.[inChunk >>> 6] &&& mask = 0UL then
-            bits.[inChunk >>> 6] <- bits.[inChunk >>> 6] ||| mask
-            held <- held + 1
-        if row >= rows then rows <- row + 1
+        // The words, then the bit, then the row count: a reader that sees either sees the words.
+        if filled.Set row then Volatile.Write(&held, held + 1)
+        if row >= rows then Volatile.Write(&rows, row + 1)
 
     /// Forgets the signature of <paramref name="row"/> (the row no longer holds one).
     member _.Clear(row: int) =
         if row >= 0 && row < rows then
+            // The bit first: a reader no longer takes the row before its words go.
+            if filled.Clear row then Volatile.Write(&held, held - 1)
+            // A chunk never allocated (rows set only past it) has no words to clear.
             let chunk = chunks.[row >>> ChunkShift]
-            let inChunk = row &&& (ChunkRows - 1)
-            for w in 0 .. words - 1 do chunk.[((inChunk >>> 3) * words + w) * 8 + (inChunk &&& 7)] <- 0UL
-            let bits = filled.[row >>> ChunkShift]
-            let mask = 1UL <<< (row &&& 63)
-            if bits.[inChunk >>> 6] &&& mask <> 0UL then
-                bits.[inChunk >>> 6] <- bits.[inChunk >>> 6] &&& ~~~mask
-                held <- held - 1
+            if not (isNull chunk) then
+                let inChunk = row &&& (ChunkRows - 1)
+                for w in 0 .. words - 1 do chunk.[((inChunk >>> 3) * words + w) * 8 + (inChunk &&& 7)] <- 0UL
 
     /// The nearest <paramref name="count"/> rows of chunk <paramref name="c"/> into
     /// rows/distances[at ..]: a max-heap on (distance, -row) whose root is the worst row kept.
     /// Returns how many it kept.
-    member private _.ChunkNearest(c: int, query: ReadOnlySpan<uint64>, count: int, accept: int -> bool, heapRows: int[], heapDistances: int[], at: int) =
+    member private _.ChunkNearest(c: int, chunk: uint64[], live: uint64[], rows: int, query: ReadOnlySpan<uint64>, count: int, accept: int -> bool, heapRows: int[], heapDistances: int[], at: int) =
         let first = c <<< ChunkShift
         let used = min ChunkRows (rows - first)
         let mutable size = 0
-        if used > 0 then
+        // A chunk not allocated, or without a bit set, holds no row.
+        if used > 0 && not (isNull chunk) && not (isNull live) then
             let distances = SignatureIndex.Distances
+            // The rows held, read with acquire before the words: a row taken was set before its
+            // words were read, so they are the words that set it.
+            let bits = SignatureIndex.Bits
+            for w in 0 .. 255 do bits.[w] <- Volatile.Read(&live.[w])
             let worse (a: int) (b: int) =
                 heapDistances.[at + a] > heapDistances.[at + b] || (heapDistances.[at + a] = heapDistances.[at + b] && heapRows.[at + a] < heapRows.[at + b])
             let swap (a: int) (b: int) =
@@ -116,8 +197,7 @@ type SignatureIndex(words: int, kernels: VectorKernels) =
                     swap i top
                     down top size
             let blocks = (used + 7) >>> 3
-            kernels.HammingBlocks(query, ReadOnlySpan(chunks.[c], 0, blocks * 8 * words), Span(distances, 0, 8 * blocks))
-            let bits = filled.[c]
+            kernels.HammingBlocks(query, ReadOnlySpan(chunk, 0, blocks * 8 * words), Span(distances, 0, 8 * blocks))
             let lanes = Vector<int>.Count
             let mutable i = 0
             while i < used do
@@ -160,10 +240,14 @@ type SignatureIndex(words: int, kernels: VectorKernels) =
     member this.Nearest(query: ReadOnlySpan<uint64>, count: int, accept: int -> bool) : SignatureMatch[] =
         if query.Length <> words then invalidArg (nameof query) $"%d{query.Length} words where %d{words} are needed"
         if count < 0 then raise (ArgumentOutOfRangeException(nameof count, count, "Not negative"))
-        let count = min count held
-        if count = 0 then Array.empty
+        // The snapshot: the row count first, then what it covers (published before it).
+        let rows = Volatile.Read(&rows)
+        let chunks = Volatile.Read(&chunks)
+        let bits = filled.Chunks
+        let count = min count (Volatile.Read(&held))
+        if count = 0 || rows = 0 then Array.empty
         else
-            let n = chunks.Count
+            let n = min chunks.Length ((rows + ChunkRows - 1) >>> ChunkShift)
             // A chunk keeps at most its rows: the stride of its heap.
             let stride = min count ChunkRows
             let heapRows = Array.zeroCreate<int> (n * stride)
@@ -172,7 +256,9 @@ type SignatureIndex(words: int, kernels: VectorKernels) =
             let q = query.ToArray()
             let job =
                 { new IChunkJob with
-                    member _.Execute c = sizes.[c] <- this.ChunkNearest(c, ReadOnlySpan q, stride, accept, heapRows, heapDistances, c * stride) }
+                    member _.Execute c =
+                        let bitsOf = if c < bits.Length then Volatile.Read(&bits.[c]) else null
+                        sizes.[c] <- this.ChunkNearest(c, Volatile.Read(&chunks.[c]), bitsOf, rows, ReadOnlySpan q, stride, accept, heapRows, heapDistances, c * stride) }
             CpuWorkerPool.Host.Run(job, n)
             let found = Array.zeroCreate<SignatureMatch> (Array.sum sizes)
             let mutable k = 0
