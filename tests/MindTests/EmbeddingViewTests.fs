@@ -44,6 +44,19 @@ let private texts = [| "eu moro em Curitiba"; "hello there"; "\u4f60\u597d"; "a 
 
 let private viewPath (v: EmbeddingView) (name: string) = Path.Combine(v.Directory, name)
 
+/// The only passage of episode row <paramref name="row"/> (a short text is one passage).
+let private passageOf (view: EmbeddingView) (row: int) =
+    match view.Passages row with
+    | ValueSome(struct (first, 1)) -> first
+    | other -> failwith $"row %d{row}: %A{other}"
+
+/// Rewrites a view file's header field at 24 (a count or a prefix), keeping its CRC valid.
+let private setHeaderValue (path: string) (value: int64) =
+    let bytes = File.ReadAllBytes path
+    Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(Span(bytes, 24, 8), value)
+    Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(bytes, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(bytes, 0, 60)))
+    File.WriteAllBytes(path, bytes)
+
 [<Theory>]
 [<InlineData(EmbeddingFormat.Int8)>]
 [<InlineData(EmbeddingFormat.Float16)>]
@@ -63,6 +76,7 @@ let ``every committed episode is embedded as the model gives it, with its signat
     let signatures = Array.zeroCreate<uint64> (texts.Length * words)
     view.Signatures(0, texts.Length, signatures)
     for row in 0 .. texts.Length - 1 do
+        Assert.Equal(row, passageOf view row)
         let exact = f.Embedder.Embed texts.[row]
         let stored = (view.Vector row).Value
         let step = (exact |> Array.map abs |> Array.max) / 127.0f
@@ -112,30 +126,30 @@ let ``a lagging header, a damaged record and another mind's view are each handle
         let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
         view.CatchUp() |> ignore
         view.Directory
-    let vectors = Path.Combine(directory, "vectors.bin")
-    // The header's prefix set back to 0 (its CRC kept valid): every row is read again and kept.
-    do
-        let bytes = File.ReadAllBytes vectors
-        Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(Span(bytes, 24, 8), 0L)
-        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(bytes, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(bytes, 0, 60)))
-        File.WriteAllBytes(vectors, bytes)
+    let passages = Path.Combine(directory, "passages.bin")
+    // The headers' passage count and episode prefix set back to 0 (their CRCs kept valid): every
+    // passage and entry is read again and kept.
+    setHeaderValue passages 0L
+    setHeaderValue (Path.Combine(directory, "episodes.bin")) 0L
     do
         use mind = f.Mind "repair"
         let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
         Assert.Equal(texts.Length, view.Prefix)
         Assert.Equal(0, view.CatchUp())
-    // A flipped byte inside a row's vector: read back, the row is embedded again from its text.
+    // A flipped byte inside a passage's vector: read back, the passage is embedded again from its
+    // episode's text, in place.
     do
-        let bytes = File.ReadAllBytes vectors
-        let recordSize = 24 + 2 * f.Embedder.Config.Dim
-        bytes.[64 + 2 * recordSize + 40] <- bytes.[64 + 2 * recordSize + 40] ^^^ 0x10uy
-        File.WriteAllBytes(vectors, bytes)
+        let bytes = File.ReadAllBytes passages
+        let recordSize = 40 + 2 * f.Embedder.Config.Dim
+        bytes.[64 + 2 * recordSize + 50] <- bytes.[64 + 2 * recordSize + 50] ^^^ 0x10uy
+        File.WriteAllBytes(passages, bytes)
     do
         use mind = f.Mind "repair"
         let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
         let exact = f.Embedder.Embed texts.[2]
-        let stored = (view.Vector 2).Value
+        let stored = (view.Vector(passageOf view 2)).Value
         Assert.True(Array.forall2 (fun (a: float32) b -> abs (a - b) <= abs b * 1e-3f + 1e-7f) stored exact)
+        Assert.Equal(1, view.DamagedReads)
     // Another mind's view copied over this one's: built again, empty.
     use other = f.Mind "other"
     say other 0 "something else" |> ignore
@@ -144,7 +158,7 @@ let ``a lagging header, a damaged record and another mind's view are each handle
     otherView.CatchUp() |> ignore
     let otherDirectory = otherView.Directory
     (other :> IDisposable).Dispose()
-    File.Copy(Path.Combine(directory, "vectors.bin"), Path.Combine(otherDirectory, "vectors.bin"), true)
+    for name in EmbeddingView.FileNames do File.Copy(Path.Combine(directory, name), Path.Combine(otherDirectory, name), true)
     use other2 = f.Mind "other"
     let rebuilt = EmbeddingView.Open(other2, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
     Assert.Equal(0, rebuilt.Prefix)
@@ -162,7 +176,26 @@ let ``a catch-up stops when asked, and a long text is embedded from its beginnin
     cancelled.Cancel()
     Assert.Equal(0, view.CatchUp cancelled.Token)
     Assert.Equal(texts.Length + 1, view.CatchUp())
-    Assert.True((view.Vector texts.Length).IsSome)
+    // The long text is reached by all of it: passages covering it, none over the budget.
+    match view.Passages texts.Length with
+    | ValueSome(struct (first, n)) ->
+        Assert.True(n > 1, $"%d{n} passages")
+        let text = String.replicate 200 "word "
+        let spans = [| for p in first .. first + n - 1 -> (view.Passage p).Value |]
+        Assert.Equal(0, spans.[0].Start)
+        Assert.True(String.IsNullOrWhiteSpace(text.Substring spans.[n - 1].End))
+        for k in 0 .. n - 1 do
+            Assert.Equal(k, spans.[k].Part)
+            Assert.Equal(n, spans.[k].Parts)
+            Assert.Equal(texts.Length, spans.[k].Row)
+            Assert.True(f.Embedder.EmbeddingTokens(text.Substring(spans.[k].Start, spans.[k].End - spans.[k].Start)).Length <= view.PassageTokens)
+            if k > 0 then Assert.True(String.IsNullOrWhiteSpace(text.Substring(spans.[k - 1].End, spans.[k].Start - spans.[k - 1].End)))
+            // As full as the budget allows: two passages joined do not fit (the embedder's own tokens
+            // counted once, not per piece; a token of slack for merges at the seam).
+            if k > 0 then
+                let joined = text.Substring(spans.[k - 1].Start, spans.[k].End - spans.[k - 1].Start)
+                Assert.True(f.Embedder.EmbeddingTokens(joined).Length > view.PassageTokens - 2, $"passages %d{k - 1} and %d{k} fit together")
+    | other -> failwith $"%A{other}"
     // The same view for the same key; another format is another view.
     Assert.Same(view, EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Int8))
     Assert.NotEqual<string>(view.Directory, (EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)).Directory)
@@ -208,24 +241,22 @@ let ``records of a mind with the same LSNs but other text are not taken`` () =
     // The twin: as many episodes (the same LSNs), other words.
     let twin = viewOf "twin" (texts |> Array.map (fun t -> t + " (twin)"))
     for lagging in [ false; true ] do
-        let bytes = File.ReadAllBytes(Path.Combine(source, "vectors.bin"))
+        for name in EmbeddingView.FileNames do File.Copy(Path.Combine(source, name), Path.Combine(twin, name), true)
         if lagging then
-            // The header's prefix at 0: every record is read, and each names another payload.
-            Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(Span(bytes, 24, 8), 0L)
-            Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(bytes, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(bytes, 0, 60)))
-        File.WriteAllBytes(Path.Combine(twin, "vectors.bin"), bytes)
+            // The headers at 0: every record and entry is read, and each names another payload.
+            setHeaderValue (Path.Combine(twin, "passages.bin")) 0L
+            setHeaderValue (Path.Combine(twin, "episodes.bin")) 0L
         use mind = f.Mind "twin"
         let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Int8)
         Assert.Equal(0, view.Prefix)
         Assert.Equal(texts.Length, view.CatchUp())
         let exact = f.Embedder.Embed(texts.[0] + " (twin)")
-        Assert.True(((view.Similarity(exact, 0)).Value) > 0.98)
+        Assert.True(((view.Similarity(exact, passageOf view 0)).Value) > 0.98)
 
 [<Fact>]
 let ``views of one embedder embed side by side, and a closing mind stops a catch-up`` () =
     use f = new Fixture()
     let many = Array.init 24 (fun i -> $"message number %d{i} about %s{texts.[i % texts.Length]}")
-    let expected = many |> Array.map (fun t -> f.Embedder.Embed(t, truncate = true))
     use mind = f.Mind "together"
     many |> Array.iteri (fun i t -> say mind i t |> ignore)
     mind.Commit() |> ignore
@@ -236,13 +267,25 @@ let ``views of one embedder embed side by side, and a closing mind stops a catch
         [| Tasks.Task.Run(fun () -> a.CatchUp() |> ignore)
            Tasks.Task.Run(fun () -> b.CatchUp() |> ignore)
            Tasks.Task.Run(fun () -> for row in [ 23; 11; 5 ] do a.EmbedEpisode((mind.Table.State row).Lsn) |> ignore)
-           Tasks.Task.Run(fun () -> for row in 0 .. 23 do b.Vector row |> ignore) |]
+           Tasks.Task.Run(fun () -> for p in 0 .. 23 do b.Vector p |> ignore) |]
     Tasks.Task.WaitAll work
     Assert.Equal(24, a.Prefix)
     Assert.Equal(24, b.Prefix)
-    for row in 0 .. 23 do
-        let v = (a.Vector row).Value
-        Assert.True(Array.forall2 (fun (x: float32) y -> abs (x - y) <= abs y * 1e-3f + 1e-7f) v expected.[row], $"row %d{row}")
+    // No reader ever met a passage before its record and owner were in place.
+    Assert.Equal(0, a.DamagedReads)
+    Assert.Equal(0, b.DamagedReads)
+    // Every passage is the model's embedding of its span, in both views.
+    for view in [ a; b ] do
+        for row in 0 .. 23 do
+            let struct (first, n) = (view.Passages row).Value
+            Assert.True(n >= 1)
+            for p in first .. first + n - 1 do
+                let info = (view.Passage p).Value
+                Assert.Equal(row, info.Row)
+                let exact = f.Embedder.Embed(many.[row].Substring(info.Start, info.End - info.Start), truncate = true)
+                let v = (view.Vector p).Value
+                let tolerance (y: float32) = if view.Format = EmbeddingFormat.Int8 then (exact |> Array.map abs |> Array.max) / 254.0f + 1e-6f else abs y * 1e-3f + 1e-7f
+                Assert.True(Array.forall2 (fun (x: float32) y -> abs (x - y) <= tolerance y) v exact, $"row %d{row} passage %d{p}")
     // A catch-up running when its mind closes stops between two episodes, without an error.
     use other = f.Mind "closing"
     many |> Array.iteri (fun i t -> say other i t |> ignore)
@@ -269,7 +312,8 @@ let ``torn, deleted and damaged files are recovered or rebuilt`` () =
         view.Signatures(0, texts.Length, sigs)
         view.Directory, sigs
     let directory, original = make ()
-    let vectors = Path.Combine(directory, "vectors.bin")
+    let passages = Path.Combine(directory, "passages.bin")
+    let episodes = Path.Combine(directory, "episodes.bin")
     let signatures = Path.Combine(directory, "signatures.bin")
     let reopen (check: EmbeddingView -> unit) =
         use mind = f.Mind "files"
@@ -280,32 +324,47 @@ let ``torn, deleted and damaged files are recovered or rebuilt`` () =
         let sigs = Array.zeroCreate<uint64> (texts.Length * view.SignatureWords)
         view.Signatures(0, texts.Length, sigs)
         Assert.Equal<uint64[]>(original, sigs)
-    // The signature file deleted: rebuilt from the records, no row embedded again.
+    // The signature file deleted, or cut short: rebuilt from the records, no episode embedded again.
     File.Delete signatures
-    reopen (fun v -> Assert.Equal(texts.Length, v.Prefix))
-    // A torn last record (and a prefix that still names it): the rows before it stay, it is redone.
+    reopen (fun v ->
+        Assert.Equal(texts.Length, v.Prefix)
+        Assert.Equal(0, v.CatchUp()))
     do
-        let bytes = File.ReadAllBytes vectors
-        File.WriteAllBytes(vectors, bytes.[.. bytes.Length - 10])
+        let bytes = File.ReadAllBytes signatures
+        File.WriteAllBytes(signatures, bytes.[.. bytes.Length - 20])
+    reopen (fun v -> Assert.Equal(0, v.CatchUp()))
+    // A torn last record the headers still count (the device lost the end): the passages before it
+    // stay, every entry is checked again, and the episode it held is embedded again.
+    do
+        let bytes = File.ReadAllBytes passages
+        File.WriteAllBytes(passages, bytes.[.. bytes.Length - 10])
     reopen (fun v ->
         Assert.Equal(texts.Length - 1, v.Prefix)
         Assert.Equal(1, v.CatchUp()))
-    // A header that is not the view's (magic, CRC, version, a prefix past the mind's rows): begun again.
-    for edit in [ (fun (b: byte[]) -> b.[0] <- b.[0] ^^^ 1uy)
-                  (fun (b: byte[]) -> b.[61] <- b.[61] ^^^ 1uy)
-                  (fun (b: byte[]) ->
-                      Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 8, 4), 2u)
-                      Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, 0, 60))))
-                  (fun (b: byte[]) ->
-                      Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(Span(b, 24, 8), 1000L)
-                      Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, 0, 60)))) ] do
-        let bytes = File.ReadAllBytes vectors
+    // A header that is not the view's (magic, CRC, version of either file, an episode prefix past
+    // the mind's rows): begun again.
+    let versionTwo (b: byte[]) =
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 8, 4), 2u)
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, 0, 60)))
+    let pastRows (b: byte[]) =
+        Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(Span(b, 24, 8), 1000L)
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(b, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(b, 0, 60)))
+    for file, edit in [ passages, (fun (b: byte[]) -> b.[0] <- b.[0] ^^^ 1uy)
+                        passages, (fun (b: byte[]) -> b.[61] <- b.[61] ^^^ 1uy)
+                        passages, versionTwo
+                        episodes, (fun (b: byte[]) -> b.[3] <- b.[3] ^^^ 1uy)
+                        episodes, versionTwo
+                        episodes, pastRows ] do
+        let bytes = File.ReadAllBytes file
         edit bytes
-        File.WriteAllBytes(vectors, bytes)
+        File.WriteAllBytes(file, bytes)
         reopen (fun v -> Assert.Equal(0, v.Prefix))
+    // A passage count past the log (a torn end): what the log holds is kept.
+    setHeaderValue passages 1000L
+    reopen (fun v -> Assert.Equal(texts.Length, v.Prefix))
 
 [<Fact>]
-let ``an episode with nothing to embed is a zero vector, and a conversation's model is not its embedder`` () =
+let ``an episode with nothing to embed has no passage, and a conversation's model is not its embedder`` () =
     use f = new Fixture()
     // An embedding model that adds neither BOS nor EOS: the empty text has no token.
     let bare = writeModelWith f.Root "bare" (ReferenceModel.synthetic 29 GgmlType.Q8_0 false) 1 [ "qwen3.pooling_type", U32 3u ]
@@ -316,10 +375,11 @@ let ``an episode with nothing to embed is a zero vector, and a conversation's mo
     mind.Commit() |> ignore
     let view = EmbeddingView.Open(mind, embedder, Fingerprint.ofFiles [| bare |] 1, EmbeddingFormat.Int8)
     Assert.Equal(2, view.CatchUp())
-    Assert.True(Array.forall ((=) 0.0f) (view.Vector 0).Value)
-    let failed = mind.Events.Recent 32 |> Array.find (fun e -> e.Kind = EventKind.EmbeddingFailed)
-    Assert.Equal(0L, failed.A)
-    Assert.Equal(1L, failed.B)
+    // The empty text: embedded, with no passage; the other has its one.
+    Assert.Equal(ValueSome(struct (0, 0)), view.Passages 0)
+    Assert.Equal(0, passageOf view 1)
+    Assert.Equal(1, view.PassageCount)
+    Assert.DoesNotContain(mind.Events.Recent 32, fun e -> e.Kind = EventKind.EmbeddingFailed)
     // The embedding model as the conversation's own model: the background would run beside turns.
     Assert.Throws<ArgumentException>(fun () ->
         Conversation.Open(mind, embedder, Fingerprint.ofFiles [| bare |] 1, { ConversationOptions.Default with Embeddings = Some view }) |> ignore) |> ignore
@@ -347,17 +407,24 @@ let ``a view of an encoder embeds, scores and reopens like a view of a decoder``
             let view = EmbeddingView.Open(mind, encoder, fingerprint, format)
             Assert.Equal(texts.Length, view.CatchUp())
             let words = view.SignatureWords
-            let signatures = Array.zeroCreate<uint64> (texts.Length * words)
-            view.Signatures(0, texts.Length, signatures)
-            [| for row in 0 .. texts.Length - 1 ->
-                let exact = encoder.Embed(texts.[row], true)
-                let vector = (view.Vector row).Value
+            let signatures = Array.zeroCreate<uint64> (view.PassageCount * words)
+            view.Signatures(0, view.PassageCount, signatures)
+            // Every episode is reached by its passages, which cover its text.
+            for row in 0 .. texts.Length - 1 do
+                let struct (first, n) = (view.Passages row).Value
+                Assert.True(n >= 1)
+                Assert.Equal(0, (view.Passage first).Value.Start)
+            [| for p in 0 .. view.PassageCount - 1 ->
+                let info = (view.Passage p).Value
+                let row = info.Row
+                let exact = encoder.Embed(texts.[row].Substring(info.Start, info.End - info.Start), true)
+                let vector = (view.Vector p).Value
                 let step = (exact |> Array.map abs |> Array.max) / 127.0f
                 for i in 0 .. exact.Length - 1 do
                     let tolerance = if format = EmbeddingFormat.Int8 then step / 2.0f + 1e-6f else abs exact.[i] * 1e-3f + 1e-7f
                     Assert.True(abs (vector.[i] - exact.[i]) <= tolerance, $"row %d{row} [%d{i}]: %g{vector.[i]} vs %g{exact.[i]}")
-                    Assert.Equal(vector.[i] > 0.0f, (signatures.[row * words + (i >>> 6)] >>> (i &&& 63)) &&& 1UL = 1UL)
-                let score = (view.Similarity(exact, row)).Value
+                    Assert.Equal(vector.[i] > 0.0f, (signatures.[p * words + (i >>> 6)] >>> (i &&& 63)) &&& 1UL = 1UL)
+                let score = (view.Similarity(exact, p)).Value
                 let direct = Array.fold2 (fun acc (q: float32) (c: float32) -> acc + float q * float c) 0.0 exact vector
                 Assert.True(abs (score - direct) <= 1e-12, $"%g{score} vs %g{direct}")
                 Assert.True(abs (score - 1.0) < (if format = EmbeddingFormat.Int8 then 0.02 else 1e-3), $"%g{score}")
@@ -366,8 +433,8 @@ let ``a view of an encoder embeds, scores and reopens like a view of a decoder``
         let view = EmbeddingView.Open(mind, encoder, fingerprint, format)
         Assert.Equal(texts.Length, view.Prefix)
         Assert.Equal(0, view.CatchUp())
-        for row in 0 .. texts.Length - 1 do
-            Assert.True(((view.Vector row).Value = stored.[row]), $"row %d{row} after reopening")
+        for p in 0 .. stored.Length - 1 do
+            Assert.True(((view.Vector p).Value = stored.[p]), $"passage %d{p} after reopening")
     finally
         Directory.Delete(root, true)
 
@@ -455,7 +522,7 @@ let ``a view calibrates its embedder on its own episodes`` () =
             Assert.Equal(0.5, c.Apply c.RandomP90, 12)
             // About 90% of all pairs lie at or below the sampled 90th percentile, and the sampled
             // mean is within four standard errors of the mean of all pairs.
-            let vectors = Array.init 60 (fun r -> (view.Vector r).Value)
+            let vectors = Array.init 60 (fun r -> (view.Vector(passageOf view r)).Value)
             let cos (a: float32[]) (b: float32[]) =
                 let dot = Array.fold2 (fun acc (x: float32) y -> acc + float x * float y) 0.0 a b
                 dot / (sqrt (Array.sumBy (fun x -> float x * float x) a) * sqrt (Array.sumBy (fun x -> float x * float x) b))
@@ -482,9 +549,10 @@ let ``a view calibrates its embedder on its own episodes`` () =
         Directory.Delete(root, true)
 
 /// Only rows the view holds take part: the prefix and the rows embedded ahead of it (the reply
-/// pairs among them counted, none across the gap), and rows stored as zero vectors are left out.
+/// pairs among them counted, none across the gap), episodes with no passage are left out, and the
+/// reply sample is drawn from all pairs, not the first ones.
 [<Fact>]
-let ``calibration takes the rows ahead and leaves zero vectors out`` () =
+let ``calibration takes the rows ahead and leaves episodes without passages out`` () =
     let root = Directory.CreateTempSubdirectory("llama3-calibration-ahead-").FullName
     try
         let path, encoder = calibrationEncoder root
@@ -501,42 +569,56 @@ let ``calibration takes the rows ahead and leaves zero vectors out`` () =
         match view.Calibrate 512 with
         | ValueSome c -> Assert.Equal(10 + 5, c.Replies)
         | ValueNone -> failwith "no calibration over 30 rows"
-        // Every message silent: no message-reply pair has two vectors.
+        // Every message silent (no token, so no passage): no message-reply pair.
         let words = randomText 7
         use silentMind = calibrationMind root "silent" 60 (fun i -> if i % 2 = 0 then "a b" else words i)
         let silent = EmbeddingView.Open(silentMind, Silent(encoder, "a b"), fingerprint, EmbeddingFormat.Float16)
         silent.CatchUp() |> ignore
-        Assert.True((silent.Vector 0).IsNone || (silent.Vector 0).Value |> Array.forall ((=) 0.0f))
+        Assert.Equal(ValueSome(struct (0, 0)), silent.Passages 0)
+        Assert.Equal(30, silent.PassageCount)
         match silent.Calibrate 64 with
         | ValueSome c ->
             Assert.Equal(0, c.Replies)
             Assert.Equal(ValueNone, c.Reply)
             Assert.True(c.Pairs >= 16 && c.Pairs <= 64, $"%d{c.Pairs} pairs")
         | ValueNone -> failwith "no calibration over 30 assistant rows"
-        // The first ten messages silent: a sample of 16 of the 30 reply pairs is drawn from all of
-        // them, not the first 16 (which hold only six pairs with two vectors).
+        // A sample of 16 of 30 reply pairs is drawn from all of them, not the first 16: its mean is
+        // not the first 16 pairs' mean.
         let later = randomText 9
-        use partlySilent = calibrationMind root "partly" 60 (fun i -> if i % 2 = 0 && i < 20 then "a b" else later i)
-        let partly = EmbeddingView.Open(partlySilent, Silent(encoder, "a b"), fingerprint, EmbeddingFormat.Float16)
-        partly.CatchUp() |> ignore
-        match partly.Calibrate 16 with
-        | ValueSome c -> Assert.True(c.Replies > 6, $"%d{c.Replies} reply pairs with vectors")
-        | ValueNone -> failwith "no calibration over 50 rows"
+        use every = calibrationMind root "every" 60 later
+        let all = EmbeddingView.Open(every, encoder, fingerprint, EmbeddingFormat.Float16)
+        all.CatchUp() |> ignore
+        let pairCosine (u: int) =
+            let a = (all.Vector(passageOf all u)).Value
+            let b = (all.Vector(passageOf all (u + 1))).Value
+            let dot = Array.fold2 (fun acc (x: float32) y -> acc + float x * float y) 0.0 a b
+            dot / (sqrt (Array.sumBy (fun x -> float x * float x) a) * sqrt (Array.sumBy (fun x -> float x * float x) b))
+        let firstSixteen = Array.average [| for u in 0 .. 2 .. 30 -> pairCosine u |]
+        match all.Calibrate 16 with
+        | ValueSome c ->
+            Assert.Equal(16, c.Replies)
+            let sampled = [| for u in 0 .. 2 .. 58 -> pairCosine u |]
+            match c.Reply with
+            | ValueSome r ->
+                Assert.NotEqual(firstSixteen, r)
+                Assert.True(r >= Array.min sampled && r <= Array.max sampled)
+            | ValueNone -> ()
+        | ValueNone -> failwith "no calibration over 60 rows"
     finally
         Directory.Delete(root, true)
 
-/// Every embedded row the query admits, by its stored vector's similarity (highest first, the newer
-/// row on ties): what Nearest gives when every row is a candidate.
+/// Every current passage whose episode the query admits, by its stored vector's similarity
+/// (highest first, the later passage on ties): what Nearest gives when every passage is a
+/// candidate.
 let private exactNearest (view: EmbeddingView) (mind: Mind) (query: float32[]) (q: RecallQuery) =
-    [| for row in 0 .. mind.Table.Count - 1 do
-           let s = mind.Table.State row
-           if s.Flags &&& q.Exclude = EpisodeFlags.None && s.SaidSeconds >= q.FromSeconds && s.SaidSeconds <= q.UntilSeconds then
-               match view.Similarity(query, row), view.Vector row with
-               | ValueSome c, ValueSome v when v |> Array.exists ((<>) 0.0f) -> yield struct (row, c)
-               | _ -> () |]
-    |> Array.sortWith (fun (struct (ra, a)) (struct (rb, b)) -> if a <> b then compare b a else compare rb ra)
+    [| for p in 0 .. view.PassageCount - 1 do
+           if view.Current p then
+               let s = mind.Table.State (view.Passage p).Value.Row
+               if s.Flags &&& q.Exclude = EpisodeFlags.None && s.SaidSeconds >= q.FromSeconds && s.SaidSeconds <= q.UntilSeconds then
+                   yield struct (p, (view.Similarity(query, p)).Value) |]
+    |> Array.sortWith (fun (struct (pa, a)) (struct (pb, b)) -> if a <> b then compare b a else compare pb pa)
     |> Array.truncate q.Count
-    |> Array.map (fun (struct (r, _)) -> r)
+    |> Array.map (fun (struct (p, _)) -> p)
 
 /// An embedder whose vector for one text has no positive component (its signature is all zeros,
 /// yet it is no zero vector), passing everything else to the inner one.
@@ -550,11 +632,11 @@ type private Negative(inner: IEmbedder, negative: string) =
         member _.Embed(text, truncate) =
             if text = negative then Array.create inner.Dimensions (-1.0f / sqrt (float32 inner.Dimensions)) else inner.Embed(text, truncate)
 
-/// The nearest episodes, in both formats: with every row a candidate, exactly the ranking by stored
-/// vectors; with the default candidates, rows of that ranking's order and similarities; suppressed
-/// episodes and those outside the time window never; rows stored as zero vectors never, a vector
-/// with no positive component (a signature of zero words) yes; rows embedded ahead of the prefix
-/// too; the same after the mind is reopened (the index rebuilt from the file).
+/// The nearest passages, in both formats: with every passage a candidate, exactly the ranking by
+/// stored vectors; with the default candidates, passages of that ranking's order; episodes
+/// suppressed or outside the time window never; episodes with no passage never, a vector with no
+/// positive component (a signature of zero words) yes; episodes embedded ahead of the prefix too;
+/// the same after the mind is reopened (the index rebuilt from the file).
 [<Theory; InlineData(EmbeddingFormat.Float16); InlineData(EmbeddingFormat.Int8)>]
 let ``the nearest episodes follow the stored vectors and the query's filters`` (format: EmbeddingFormat) =
     Llama3.Backend.Cpu.CpuWorkerPool.Host.Reserve 4
@@ -580,7 +662,7 @@ let ``the nearest episodes follow the stored vectors and the query's filters`` (
             let suppressed = [| for row in 0 .. 239 do if row % 9 = 0 then yield (mind.Table.State row).Lsn |]
             for lsn in suppressed do mind.Decide(Decision.Suppress lsn, t0 + Duration.FromHours 10.0) |> ignore
             mind.Commit() |> ignore
-            let queries = [| for row in [ 3; 50; 128; 255 ] -> (view.Vector row).Value |]
+            let queries = [| for row in [ 3; 50; 128; 255 ] -> (view.Vector(passageOf view row)).Value |]
             let window = { RecallQuery.Any with Count = 12; FromSeconds = (t0 + Duration.FromMinutes 30.0).ToUnixTimeSeconds(); UntilSeconds = (t0 + Duration.FromMinutes 200.0).ToUnixTimeSeconds() }
             let variants =
                 [ { RecallQuery.Any with Count = 10 }
@@ -592,23 +674,24 @@ let ``the nearest episodes follow the stored vectors and the query's filters`` (
                       for q in variants do
                           let exact = exactNearest view mind query q
                           let all = view.Nearest(query, q, 1000)
-                          Assert.Equal<int[]>(exact, all |> Array.map _.Row)
+                          Assert.Equal<int[]>(exact, all |> Array.map _.Passage)
                           for n in all do
-                              Assert.Equal((view.Similarity(query, n.Row)).Value, n.Similarity)
+                              Assert.Equal((view.Similarity(query, n.Passage)).Value, n.Similarity)
                               Assert.Equal((mind.Table.State n.Row).Lsn, n.Lsn)
-                              Assert.True(n.Row % 5 <> 4 || n.Row >= 240, $"a zero vector at row %d{n.Row}")
+                              Assert.Equal(n.Row, (view.Passage n.Passage).Value.Row)
+                              Assert.True(n.Row % 5 <> 4 || n.Row >= 240, $"an episode with no token at row %d{n.Row}")
                           // The default candidates: in the exact order, never more than asked.
                           let some = view.Nearest(query, q)
                           Assert.True(some.Length <= q.Count)
                           let ranking = exactNearest view mind query { q with Count = Int32.MaxValue }
-                          let order = some |> Array.map (fun n -> Array.IndexOf(ranking, n.Row))
+                          let order = some |> Array.map (fun n -> Array.IndexOf(ranking, n.Passage))
                           Assert.True(order |> Array.forall (fun i -> i >= 0), $"%A{order}")
                           for i in 1 .. order.Length - 1 do Assert.True(order.[i - 1] < order.[i], $"%A{order}")
                           for i in 1 .. some.Length - 1 do Assert.True(some.[i - 1].Similarity >= some.[i].Similarity)
-                          yield all |> Array.map _.Row ]
+                          yield all |> Array.map _.Passage ]
             // Vectors with no positive component are found: the episodes that share one rank first
             // for it, newest first.
-            let negative = (view.Vector 6).Value
+            let negative = (view.Vector(passageOf view 6)).Value
             Assert.True(negative |> Array.forall (fun x -> x <= 0.0f) && negative |> Array.exists ((<>) 0.0f))
             Assert.Equal<int[]>(negatives, view.Nearest(negative, { RecallQuery.Any with Count = negatives.Length }, 1000) |> Array.map _.Row)
             // The rows embedded ahead are found; those not embedded are not.
@@ -621,14 +704,14 @@ let ``the nearest episodes follow the stored vectors and the query's filters`` (
         // Reopened: the index is rebuilt from the signature file and finds the same rows.
         use mind = calibrationMind root "nearest" 0 text
         let view = EmbeddingView.Open(mind, embedder, fingerprint, format)
-        let queries = [| for row in [ 3; 50; 128; 255 ] -> (view.Vector row).Value |]
+        let queries = [| for row in [ 3; 50; 128; 255 ] -> (view.Vector(passageOf view row)).Value |]
         let window = { RecallQuery.Any with Count = 12; FromSeconds = (t0 + Duration.FromMinutes 30.0).ToUnixTimeSeconds(); UntilSeconds = (t0 + Duration.FromMinutes 200.0).ToUnixTimeSeconds() }
         let again =
             [ for query in queries do
                   for q in [ { RecallQuery.Any with Count = 10 }; { RecallQuery.Any with Count = 10; Exclude = EpisodeFlags.Suppressed }; window; { RecallQuery.Any with Count = 400 } ] ->
-                      view.Nearest(query, q, 1000) |> Array.map _.Row ]
+                      view.Nearest(query, q, 1000) |> Array.map _.Passage ]
         Assert.Equal<int[] list>(results, again)
-        Assert.Equal<int[]>(negatives, view.Nearest((view.Vector 6).Value, { RecallQuery.Any with Count = negatives.Length }, 1000) |> Array.map _.Row)
+        Assert.Equal<int[]>(negatives, view.Nearest((view.Vector(passageOf view 6)).Value, { RecallQuery.Any with Count = negatives.Length }, 1000) |> Array.map _.Row)
         Assert.Throws<ArgumentException>(fun () -> view.Nearest(Array.zeroCreate 3, RecallQuery.Any) |> ignore) |> ignore
     finally
         Directory.Delete(root, true)
@@ -666,7 +749,7 @@ let ``readers run beside the writers without a lock and see only whole rows`` ()
             use mind = calibrationMind root "alone" count (randomText 31)
             let view = EmbeddingView.Open(mind, encoder, fingerprint, EmbeddingFormat.Float16)
             view.CatchUp() |> ignore
-            Array.init count (fun r -> (view.Vector r).Value)
+            Array.init count (fun r -> (view.Vector(passageOf view r)).Value)
         let mind = calibrationMind root "shared" count (randomText 31)
         let view = EmbeddingView.Open(mind, Slow encoder, fingerprint, EmbeddingFormat.Float16)
         let failures = Collections.Concurrent.ConcurrentQueue<string>()
@@ -685,14 +768,22 @@ let ``readers run beside the writers without a lock and see only whole rows`` ()
                     Threading.Interlocked.Increment reads |> ignore
                     let row = rng.Next count
                     if view.Covers row then
-                        match view.Vector row with
+                        match view.Vector(passageOf view row) with
                         | ValueSome v when v = expected.[row] -> ()
                         | other -> failures.Enqueue $"row %d{row}: %A{other |> ValueOption.map (Array.truncate 3)}"
                     else Threading.Interlocked.Increment uncovered |> ignore
+                    // A passage the count already shows reads back whole, as its episode's.
+                    let written = view.PassageCount
+                    if written > 0 then
+                        let p = written - 1 - rng.Next(min written 4)
+                        match view.Passage p, view.Vector p with
+                        | ValueSome info, ValueSome v when v = expected.[info.Row] -> ()
+                        | info, v -> failures.Enqueue $"passage %d{p}: %A{info} %A{v |> ValueOption.map (Array.truncate 3)}"
                     let query = expected.[rng.Next count]
                     for n in view.Nearest(query, { RecallQuery.Any with Count = 8 }, 64) do
                         if not (view.Covers n.Row) then failures.Enqueue $"neighbor %d{n.Row} not covered"
-                        elif n.Similarity <> (view.Similarity(query, n.Row)).Value then failures.Enqueue $"neighbor %d{n.Row}: similarity"
+                        elif n.Similarity <> (view.Similarity(query, n.Passage)).Value then failures.Enqueue $"neighbor %d{n.Passage}: similarity"
+                        elif expected.[n.Row] <> (view.Vector n.Passage).Value then failures.Enqueue $"neighbor %d{n.Passage}: another episode's vector"
             with e -> failures.Enqueue(e.ToString())
         let readers = [| for i in 1 .. 3 -> Threading.Tasks.Task.Run(reader i) |]
         Threading.Tasks.Task.WaitAll [| catchUp; ahead; calibrating |]
@@ -702,9 +793,9 @@ let ``readers run beside the writers without a lock and see only whole rows`` ()
         Assert.True(uncovered.Value > 0 && reads.Value > uncovered.Value, $"%d{reads.Value} reads, %d{uncovered.Value} rows not yet covered")
         Assert.Equal(0, view.DamagedReads)
         Assert.Equal(count, view.Prefix)
-        for r in 0 .. count - 1 do Assert.Equal<float32[]>(expected.[r], (view.Vector r).Value)
+        for r in 0 .. count - 1 do Assert.Equal<float32[]>(expected.[r], (view.Vector(passageOf view r)).Value)
         let query = expected.[17]
-        Assert.Equal<int[]>(exactNearest view mind query { RecallQuery.Any with Count = 20 }, view.Nearest(query, { RecallQuery.Any with Count = 20 }, 1000) |> Array.map _.Row)
+        Assert.Equal<int[]>(exactNearest view mind query { RecallQuery.Any with Count = 20 }, view.Nearest(query, { RecallQuery.Any with Count = 20 }, 1000) |> Array.map _.Passage)
         // Closing under running readers: they stop with ObjectDisposedException, nothing else.
         let mutable reading = 1
         let closing =
@@ -713,7 +804,7 @@ let ``readers run beside the writers without a lock and see only whole rows`` ()
                        let rng = Random i
                        try
                            while Threading.Volatile.Read(&reading) = 1 do
-                               view.Vector(rng.Next count) |> ignore
+                               view.Vector(rng.Next view.PassageCount) |> ignore
                                view.Nearest(expected.[rng.Next count], { RecallQuery.Any with Count = 4 }) |> ignore
                        with
                        | :? ObjectDisposedException -> ()
@@ -725,3 +816,179 @@ let ``readers run beside the writers without a lock and see only whole rows`` ()
         Assert.Empty(failures)
     finally
         Directory.Delete(root, true)
+
+/// A long episode's passages torn inside their run (the device lost the end of the log): the log is
+/// cut where the run began, the episode is not covered, and a catch-up embeds it again into the
+/// same passages.
+[<Fact>]
+let ``a run of passages torn in its middle is cut where it began`` () =
+    use f = new Fixture()
+    let long = String.Join(" ", Array.init 120 (fun i -> $"sentence %d{i} about the tide."))
+    let directory, first, total =
+        use mind = f.Mind "torn-run"
+        texts |> Array.iteri (fun i t -> say mind i t |> ignore)
+        say mind texts.Length long |> ignore
+        mind.Commit() |> ignore
+        let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Int8)
+        view.CatchUp() |> ignore
+        let struct (first, n) = (view.Passages texts.Length).Value
+        Assert.True(n > 2, $"%d{n} passages")
+        view.Directory, first, view.PassageCount
+    let passages = Path.Combine(directory, "passages.bin")
+    let recordSize = 40 + f.Embedder.Config.Dim
+    // The last record and part of the one before it lost.
+    let bytes = File.ReadAllBytes passages
+    File.WriteAllBytes(passages, bytes.[.. bytes.Length - recordSize - 10])
+    use mind = f.Mind "torn-run"
+    let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Int8)
+    Assert.Equal(first, view.PassageCount)
+    Assert.False(view.Covers texts.Length)
+    Assert.Equal(texts.Length, view.Prefix)
+    Assert.Equal(1, view.CatchUp())
+    Assert.Equal(total, view.PassageCount)
+    Assert.Equal(ValueSome(struct (first, total - first)), view.Passages texts.Length)
+
+/// An episode embedded again (its entry found damaged) leaves its old passages in the log: they are
+/// not its current passages, and Nearest never gives them, only the new ones.
+[<Fact>]
+let ``passages an episode embedded again left behind are never found`` () =
+    use f = new Fixture()
+    let directory =
+        use mind = f.Mind "orphans"
+        texts |> Array.iteri (fun i t -> say mind i t |> ignore)
+        mind.Commit() |> ignore
+        let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+        view.CatchUp() |> ignore
+        view.Directory
+    // The episode prefix set back to 0 and row 2's entry damaged: row 2 is embedded again.
+    let episodes = Path.Combine(directory, "episodes.bin")
+    setHeaderValue episodes 0L
+    do
+        let bytes = File.ReadAllBytes episodes
+        bytes.[64 + 2 * 24 + 9] <- bytes.[64 + 2 * 24 + 9] ^^^ 1uy
+        File.WriteAllBytes(episodes, bytes)
+    use mind = f.Mind "orphans"
+    let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+    Assert.False(view.Covers 2)
+    let before = view.PassageCount
+    Assert.Equal(1, view.CatchUp())
+    let current = passageOf view 2
+    Assert.Equal(before, current)
+    Assert.False(view.Current 2)
+    Assert.True(view.Current current)
+    let query = (view.Vector current).Value
+    let found = view.Nearest(query, { RecallQuery.Any with Count = 100 }, 100)
+    Assert.Equal(current, found.[0].Passage)
+    Assert.DoesNotContain(2, found |> Array.map _.Passage)
+    Assert.Equal(texts.Length, found.Length)
+    // The passage left behind damaged: read, it is not repaired and adds no passage.
+    (mind :> IDisposable).Dispose()
+    do
+        let passages = Path.Combine(directory, "passages.bin")
+        let bytes = File.ReadAllBytes passages
+        let recordSize = 40 + 2 * f.Embedder.Config.Dim
+        bytes.[64 + 2 * recordSize + 50] <- bytes.[64 + 2 * recordSize + 50] ^^^ 0x10uy
+        File.WriteAllBytes(passages, bytes)
+    use again = f.Mind "orphans"
+    let reopened = EmbeddingView.Open(again, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+    let total = reopened.PassageCount
+    Assert.Equal(ValueNone, reopened.Vector 2)
+    Assert.Equal(ValueNone, reopened.Vector 2)
+    Assert.Equal(total, reopened.PassageCount)
+
+let private headerValue (path: string) =
+    Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(ReadOnlySpan(File.ReadAllBytes path, 24, 8))
+
+/// Damage the headers cannot see: a passage record of another episode's run damaged and the
+/// signature file lost (rebuilt, that passage of no episode): the search still works, the episode
+/// is no longer covered and a catch-up embeds it again; a log cut short leaves headers that say
+/// what is left; one damaged record among those the headers vouch for keeps the view (it is
+/// embedded again when read); a passage whose episode no longer splits as its run says makes the
+/// episode embedded again as new passages.
+[<Fact>]
+let ``damage past what the headers say is repaired without losing the view`` () =
+    use f = new Fixture()
+    let long = String.Join(" ", Array.init 60 (fun i -> $"sentence %d{i} about the tide."))
+    let make (chat: string) =
+        use mind = f.Mind chat
+        texts |> Array.iteri (fun i t -> say mind i t |> ignore)
+        say mind texts.Length long |> ignore
+        mind.Commit() |> ignore
+        let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+        view.CatchUp() |> ignore
+        view.Directory, view.PassageCount
+    let recordSize = 40 + 2 * f.Embedder.Config.Dim
+    let flip (path: string) (at: int) =
+        let bytes = File.ReadAllBytes path
+        bytes.[at] <- bytes.[at] ^^^ 0x20uy
+        File.WriteAllBytes(path, bytes)
+    // A record of row 1 damaged, and the signatures lost.
+    do
+        let directory, _ = make "owner"
+        flip (Path.Combine(directory, "passages.bin")) (64 + 1 * recordSize + 50)
+        File.Delete(Path.Combine(directory, "signatures.bin"))
+        use mind = f.Mind "owner"
+        let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+        Assert.False(view.Covers 1)
+        Assert.False(view.Current 1)
+        let query = (view.Vector(passageOf view 0)).Value
+        Assert.NotEmpty(view.Nearest(query, { RecallQuery.Any with Count = 5 }))
+        Assert.Equal(1, view.CatchUp())
+        Assert.True(view.Covers 1)
+        Assert.True(((view.Similarity(f.Embedder.Embed texts.[1], passageOf view 1)).Value) > 0.99)
+    // A record in the middle of the long episode's run damaged, and the signatures lost: that
+    // passage belongs to no episode, so the episode's entry goes and a catch-up embeds it again.
+    do
+        let directory, total = make "middle"
+        let struct (first, n) =
+            use mind = f.Mind "middle"
+            let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+            (view.Passages texts.Length).Value
+        flip (Path.Combine(directory, "passages.bin")) (64 + (first + n / 2) * recordSize + 50)
+        File.Delete(Path.Combine(directory, "signatures.bin"))
+        use mind = f.Mind "middle"
+        let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+        Assert.False(view.Covers texts.Length)
+        Assert.Equal(1, view.CatchUp())
+        Assert.Equal(ValueSome(struct (total, n)), view.Passages texts.Length)
+    // A log cut short: the headers then say what is left.
+    do
+        let directory, _ = make "short"
+        let passages = Path.Combine(directory, "passages.bin")
+        let bytes = File.ReadAllBytes passages
+        File.WriteAllBytes(passages, bytes.[.. bytes.Length - 3 * recordSize - 5])
+        use mind = f.Mind "short"
+        let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+        Assert.Equal(int64 view.PassageCount, headerValue passages)
+        Assert.Equal(int64 view.Prefix, headerValue (Path.Combine(directory, "episodes.bin")))
+        Assert.Equal(texts.Length, view.Prefix)
+    // The last record the headers vouch for damaged: the view stays, the passage is redone on read.
+    do
+        let directory, total = make "last"
+        flip (Path.Combine(directory, "passages.bin")) (64 + (total - 1) * recordSize + 60)
+        use mind = f.Mind "last"
+        let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+        Assert.Equal(texts.Length + 1, view.Prefix)
+        Assert.True((view.Vector(total - 1)).IsSome)
+        Assert.Equal(1, view.DamagedReads)
+    // A passage of the long episode damaged and its signature saying another number of parts: the
+    // episode is embedded again as new passages, and the old one is no longer current.
+    do
+        let directory, total = make "parts"
+        let struct (first, n) =
+            use mind = f.Mind "parts"
+            let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+            (view.Passages texts.Length).Value
+        flip (Path.Combine(directory, "passages.bin")) (64 + (first + 1) * recordSize + 60)
+        do
+            let signatures = Path.Combine(directory, "signatures.bin")
+            let bytes = File.ReadAllBytes signatures
+            let size = 8 * ((f.Embedder.Config.Dim + 63) / 64) + 16
+            Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 64 + (first + 1) * size + size - 8, 4), n + 3)
+            File.WriteAllBytes(signatures, bytes)
+        use mind = f.Mind "parts"
+        let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+        Assert.Equal(ValueNone, view.Vector(first + 1))
+        Assert.False(view.Current(first + 1))
+        Assert.Equal(ValueSome(struct (total, n)), view.Passages texts.Length)
+        Assert.Equal(total + n, view.PassageCount)

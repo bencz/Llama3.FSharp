@@ -380,62 +380,81 @@ replacement closing a loop) while Verify reports the first of them, and is relea
 even if its last record went bad. Recall queries written as clauses (in any order, repeated,
 intersecting intervals) select what direct calls select over 50000 rows under random filters, and
 allocate the same.
-- **Embedding view:** in both formats every committed episode is embedded once as the model gives
-  it (int8 within half a scale step, float16 within half precision), its signature the sign of
-  what is stored and its similarity to its own text near 1, while a pending episode is never
-  embedded; the turn's message is embedded at its row while older rows wait, and after reopening
-  that row is found again and a catch-up fills the rest around it; a header whose prefix lags (set
-  back to 0) loses nothing, a flipped byte in a record is embedded again when read, and another
-  mind's records copied over a view make it begin again, also from a mind with the same LSNs and
-  other words, with the header intact or its prefix at 0; a catch-up asked to stop does nothing, a
-  text longer than the model's context is embedded from its beginning, one key gives one instance
-  and another format another view; a conversation embeds each turn's message on the turn's path
-  (an event per turn), its background catch-up embeds the replies, and a view of another mind is
-  refused; two views of one embedder catching up at once beside turn-path embeddings and reads
-  give the embeddings a lone model gives, and a catch-up running when its mind closes stops
-  quietly; a deleted signature file is rebuilt from the records, a torn last record leaves the rows
-  before it and is redone, and a header with another magic, CRC, version or a prefix past the
-  mind's rows begins the view again; an episode with no token to embed (a model adding neither BOS
-  nor EOS) is a zero vector with its event, and a conversation whose own model is the view's
-  embedder is refused; a view of a synthetic encoder embeds every row as the encoder does, scores
-  each as the double sum over its stored components, and gives the same bytes after reopening; the
-  calibration maps its anchors to 0, 0.5, 0.75 and 1, rises everywhere, goes on below the mean down
-  to -1, runs without a reply anchor, refuses anchors that do not rise and leaves out a reply
-  outside (90th percentile, 1); a view calibrates on its own episodes (none with fewer than 16
-  rows, the replies counted from consecutive user and assistant rows, the reply anchor the mean of
-  those pairs, the same result twice, a fixed sample when samples are fewer than pairs), its sampled
-  90th percentile has 84% to 96% of all pairs at or below it and its mean is within four standard
-  errors of the mean of all pairs; only rows the view holds take part (rows embedded ahead of the
-  prefix included, no reply pair across the gap), zero vectors are left out, and the reply sample
-  is drawn from all pairs, not the first ones.
-- **Signature index:** on every ISA and with the chunks on several of the pool's threads, the rows
-  nearest a query are the brute force's (ties to the newer row) over three chunks of rows set out
-  of order with gaps, set twice and cleared, for counts from 0 past the rows held (and the largest
-  count, bounded by the rows held) and filters that take all, some or none, the same on a second
-  run; equal signatures come out newest first, a nearer old row first, and the filter is asked only
-  about rows that enter; wrong sizes are refused. A view's `Nearest` with every row a candidate is
-  exactly the ranking by stored vectors (newer row on ties) for counts up to all rows, with
-  suppressed episodes excluded and a time window applied, in both formats; with the default
-  candidates it keeps that ranking's order; rows stored as zero vectors never come out, vectors
-  with no positive component (a signature of zero words) do, newest first among equal ones, rows
-  embedded ahead of the prefix do, and a reopened mind (the index rebuilt from the file) gives the
-  same rows. Three readers on other threads (`Covers`, `Vector`, `Nearest`, `Similarity`) beside a
-  catch-up with a slow embedder, a turn embedding later episodes ahead of it and a calibration see
-  only whole rows (each covered row's vector the one a view embedded alone holds, no record of a
-  covered row ever read damaged), every neighbor covered with its stored similarity, nothing
-  thrown, and they do overlap the writers; after the writers they see what a reader alone sees;
-  closing the mind under running readers makes them fail only with `ObjectDisposedException`. A set
-  of row bits holds rows across the chunk boundary and chunks apart, Set and Clear say whether they
-  changed anything; readers beside one writer setting rows across four chunks see every row set
-  also held by the index and every distance the words' own; clearing rows in chunks never
-  allocated, or rows not held, changes nothing.
-- **Recall measurement:** the metrics on hand-built similarities (pessimistic ranks with ties, a
-  fact without a vector, all10, the reciprocal rank, calibrated threshold counts, none without a
-  calibration); on a synthetic encoder and the 300-turn script every question is ranked, a second
-  run finds the mind whole, a ruler's replies follow their messages at the rows `messageRow`
-  gives, a run stopped while saying is completed, and another script, other replies, a ruler of
-  another script or with other messages, a missing ruler (not created) and a repeated embedder are
-  refused; the command line of `bench recall` and its refusals.
+- **Embedding view:** every committed episode is embedded (each short text one passage, its index
+  its order) with a signature that is the signs of what is stored and its similarity to its own
+  text near 1, while a pending episode is never embedded; the turn's message is embedded while
+  older episodes wait, and after reopening it is found again and a catch-up fills the rest around
+  it; headers whose passage count and episode prefix lag (set back to 0) lose nothing, a flipped
+  byte in a passage's record is embedded again in place when read (one damaged read), and another
+  mind's files copied over a view make it begin again, also from a mind with the same LSNs and
+  other words, with the headers intact or at 0; a catch-up asked to stop does nothing, a text
+  longer than a passage is embedded as passages that cover it in order, each within the budget,
+  with its parts and its row, one key gives one instance and another format another view; a
+  conversation embeds each turn's message on the turn's path (an event per turn), its background
+  catch-up embeds the replies, and a view of another mind is refused; two views of one embedder
+  catching up at once beside turn-path embeddings and reads give, for every passage, the embedding
+  a lone model gives of its span, and a catch-up running when its mind closes stops quietly; a
+  deleted or shortened signature file is rebuilt from the records with nothing embedded again, a
+  torn last record the headers still count leaves the passages before it and its episode is
+  embedded again, a long episode's run of passages torn in its middle is cut where it began and
+  embedded again into the same passages, headers with another magic, CRC or version (either file)
+  or an episode prefix past the mind's rows begin the view again, and a passage count past the log
+  keeps what the log holds; an episode with no token to embed (a model adding neither BOS nor EOS)
+  has no passage and no failure event, and a conversation whose own model is the view's embedder is
+  refused; passages an episode embedded again left behind are not current and never found, and such
+  a passage damaged is not repaired and adds no passage; a record in the middle of a long episode's
+  run damaged with the signature file lost takes the episode's entry away and a catch-up embeds it
+  again; a damaged record of one episode with the signature file lost leaves that passage of no
+  episode, the search working and the episode embedded again; a log cut short leaves headers that
+  say what is left; the last record the headers vouch for damaged keeps the view and is embedded
+  again when read; a damaged passage whose run no longer matches the episode's split makes the
+  episode embedded again as new passages; a long text's passages are as full as the budget allows
+  (two joined do not fit, the embedder's own tokens counted once); readers beside the writers also
+  read the newest passages by index, each whole and its episode's; no reader of views embedding
+  side by side ever meets a damaged record; a view of a synthetic encoder embeds every passage as
+  the encoder does its span, scores each as the double sum over its stored components, and gives
+  the same bytes after reopening; the calibration maps its anchors to 0, 0.5, 0.75 and 1, rises
+  everywhere, goes on below the mean down to -1, runs without a reply anchor, refuses anchors that
+  do not rise and leaves out a reply outside (90th percentile, 1); a view calibrates on its own
+  passages (none with fewer than 16, the replies counted from consecutive user and assistant rows,
+  the reply anchor the mean of those pairs, the same result twice, a fixed sample when samples are
+  fewer than pairs), its sampled 90th percentile has 84% to 96% of all pairs at or below it and its
+  mean is within four standard errors of the mean of all pairs; episodes embedded ahead of the
+  prefix take part (no reply pair across the gap), episodes without passages are left out, and the
+  reply sample is drawn from all pairs, not the first ones. Passages: in order without overlap,
+  covering everything but white space, each within the budget, as many whole sentences per passage
+  as fit, a sentence over the budget cut at its words, a stretch with no boundary halved, empty and
+  blank texts without passage, over Chinese, Arabic, Cyrillic, emoji sequences and astral
+  characters with surrogate pairs kept whole, and with counters that do not add up.- **Signature
+  index:** on every ISA and with the chunks on several of the pool's threads, the rows nearest a
+  query are the brute force's (ties to the newer row) over three chunks of rows set out of order
+  with gaps, set twice and cleared, for counts from 0 past the rows held (and the largest count,
+  bounded by the rows held) and filters that take all, some or none, the same on a second run;
+  equal signatures come out newest first, a nearer old row first, and the filter is asked only
+  about rows that enter; wrong sizes are refused. A view's `Nearest` with every passage a candidate
+  is exactly the ranking by stored vectors (the later passage on ties) for counts up to all
+  passages, with suppressed episodes excluded and a time window applied, in both formats; with the
+  default candidates it keeps that ranking's order; episodes with no passage never come out,
+  vectors with no positive component (a signature of zero words) do, newest first among equal ones,
+  episodes embedded ahead of the prefix do, and a reopened mind (the index rebuilt from the file)
+  gives the same passages. Three readers on other threads (`Covers`, `Vector`, `Nearest`,
+  `Similarity`) beside a catch-up with a slow embedder, a turn embedding later episodes ahead of it
+  and a calibration see only whole rows (each covered row's vector the one a view embedded alone
+  holds, no record of a covered row ever read damaged), every neighbor covered with its stored
+  similarity, nothing thrown, and they do overlap the writers; after the writers they see what a
+  reader alone sees; closing the mind under running readers makes them fail only with
+  `ObjectDisposedException`. An int per row holds its values across chunks (rows never set read 0,
+  negative rows refused). A set of row bits holds rows across the chunk boundary and chunks apart,
+  Set and Clear say whether they changed anything; readers beside one writer setting rows across
+  four chunks see every row set also held by the index and every distance the words' own; clearing
+  rows in chunks never allocated, or rows not held, changes nothing.- **Recall measurement:** the
+  metrics on hand-built similarities (pessimistic ranks with ties, a fact without a vector, all10,
+  the reciprocal rank, calibrated threshold counts, none without a calibration); on a synthetic
+  encoder and the 300-turn script every question is ranked, a second run finds the mind whole, a
+  ruler's replies follow their messages at the rows `messageRow` gives, a run stopped while saying
+  is completed, and another script, other replies, a ruler of another script or with other
+  messages, a missing ruler (not created) and a repeated embedder are refused; the command line of
+  `bench recall` and its refusals.
 - **Events:** events round-trip through the file and the RAM ring (reopened with another ring
   size); a torn tail is cut at the last intact record whether it was cut inside a record, grown with
   garbage, zeroed at the end or flipped in its last record, and appends continue right after it; a
@@ -550,41 +569,46 @@ the session opened by the move, the start boundary of whole words and the all-gr
 codes of the stop event and the rule that a suppressed message is not pending; for the embedding
 view the read repair of damaged records, the tie of records to their episodes' payloads, the
 committed-only catch-up, the signature from the stored value, the rebuild of a lost signature file,
-the background catch-up of conversations, the serialization of embeddings on the model, the rows
-kept from a file cut short, the zero vector of an empty text and the refusal of a conversation's
-own model as its embedder, the scale in its int8 scores, and the anchors of its calibration (the
-reply's value, the 90th percentile, the direction of message-reply pairs, the fixed seed, the
-reservoir, the rows ahead); for the recall measurement the tie rule of ranks, all10, the message
-rows and the check of a reused mind; for the instruction-set layer the infinity and NaN mask of
-half decoding (portable and AVX-512), the scale of int8 dots, the strict sign comparison (AVX2),
-the shift and the floor of AVX-512's sign bits and GELU, the mean of its LayerNorm, the second half
-of its half decoding, the divisor of the portable LayerNorm variance, the bias correction of the
-VNNI Q8_0 dot (also in its groups of 16 blocks, with the lanes each block pair takes), the lane
-each block takes in the AVX2 and NEON Q8_0 groups (NEON on ARM64), the scales of each row in a
-group, the blocks after the last group, the infinity mask and the subnormal selection of the 256-
-and 128-bit half decoders, the rows of each tile of the exact path and its chunk size, the flush of
-the 512-bit Hamming byte sums and the rows of the portable one, for the signature index the tie
-rule, the skip at the threshold and the merge order, for the view's nearest episodes the zero
-vectors at opening (both formats) and when written and the time window, for the view's readers the
-coverage check, the row set covered before its record (with the window widened) and the similarity
-of a row not covered, for the signature index the clearing of a row in a chunk never allocated, for
-KV session logs the segments kept by a save, the cut of the file, the hash check, the chain of
-positions, the chain of tokens and its seed, the state a failed save leaves, the segment holding a
-row and the hash over the tokens, the save after every turn and the catch of a failed one, the
-fourth row and the fused tail of `Gemm`, the normalization of the vector softmax, the head of the
-transposed keys in dense attention and the pairing of each family's weight and vector kernels; for
-the host pool one job at a time, the order of the queues, the move of a raised waiter, the exit of
-an interrupted one, the timed wait of a held-back head, the reservation, the participants limit,
-the counting of loans, their passing along a lock, the lending per tenure and the returning of
-`PriorityLock`, the stealing and the node preference of chunk claims, the allowed CPUs of the NUMA
-nodes and the bit of the affinity mask; for the encoder the step's rows in dense attention (also as
-the encoder passes them, and on the calling thread), the attention scale, the last row of a row
-chunk, the token-type row, the head of a cut text, the shape checks and the files of a split
-encoder; for the unigram tokenizer the merge of unknown tokens, the zero score of user-defined
-pieces, the longest character-map key, the unknown penalty, the split at user-defined pieces and
-its longest-first order, the prefix rule of the normalizer and the last of two equal pieces; the
-pinned definition covers the chat-template rule and the file framing of fingerprints. A test added
-for an invariant names it.
+the background catch-up of conversations, the serialization of embeddings on the model, the
+passages kept from a log cut short (to the start of its last run), the token-less passages left
+out, the check that the last passages and entries the headers vouch for are the mind's, the range
+and owner of an entry's passages, the headers written again at opening, an intact record of another
+mind (not damage) beginning the view again, the whole episode embedded again when its split
+changed, the embedder's own tokens counted once per passage, owners and signatures in place before
+the passage count, the repair of passages left behind, the owners of a whole run, the passages left
+behind never found, the joining of sentences, a surrogate pair kept whole, and the refusal of a
+conversation's own model as its embedder, the scale in its int8 scores, and the anchors of its
+calibration (the reply's value, the 90th percentile, the direction of message-reply pairs, the
+fixed seed, the reservoir, the rows ahead); for the recall measurement the tie rule of ranks,
+all10, the message rows and the check of a reused mind; for the instruction-set layer the infinity
+and NaN mask of half decoding (portable and AVX-512), the scale of int8 dots, the strict sign
+comparison (AVX2), the shift and the floor of AVX-512's sign bits and GELU, the mean of its
+LayerNorm, the second half of its half decoding, the divisor of the portable LayerNorm variance,
+the bias correction of the VNNI Q8_0 dot (also in its groups of 16 blocks, with the lanes each
+block pair takes), the lane each block takes in the AVX2 and NEON Q8_0 groups (NEON on ARM64), the
+scales of each row in a group, the blocks after the last group, the infinity mask and the subnormal
+selection of the 256- and 128-bit half decoders, the rows of each tile of the exact path and its
+chunk size, the flush of the 512-bit Hamming byte sums and the rows of the portable one, for the
+signature index the tie rule, the skip at the threshold and the merge order, for the view's nearest
+passages the time window, for the view's readers the coverage check, the row set covered before its
+record (with the window widened) and the similarity of a row not covered, for the signature index
+the clearing of a row in a chunk never allocated, for KV session logs the segments kept by a save,
+the cut of the file, the hash check, the chain of positions, the chain of tokens and its seed, the
+state a failed save leaves, the segment holding a row and the hash over the tokens, the save after
+every turn and the catch of a failed one, the fourth row and the fused tail of `Gemm`, the
+normalization of the vector softmax, the head of the transposed keys in dense attention and the
+pairing of each family's weight and vector kernels; for the host pool one job at a time, the order
+of the queues, the move of a raised waiter, the exit of an interrupted one, the timed wait of a
+held-back head, the reservation, the participants limit, the counting of loans, their passing along
+a lock, the lending per tenure and the returning of `PriorityLock`, the stealing and the node
+preference of chunk claims, the allowed CPUs of the NUMA nodes and the bit of the affinity mask;
+for the encoder the step's rows in dense attention (also as the encoder passes them, and on the
+calling thread), the attention scale, the last row of a row chunk, the token-type row, the head of
+a cut text, the shape checks and the files of a split encoder; for the unigram tokenizer the merge
+of unknown tokens, the zero score of user-defined pieces, the longest character-map key, the
+unknown penalty, the split at user-defined pieces and its longest-first order, the prefix rule of
+the normalizer and the last of two equal pieces; the pinned definition covers the chat-template
+rule and the file framing of fingerprints. A test added for an invariant names it.
 
 ## 6. ARM64
 

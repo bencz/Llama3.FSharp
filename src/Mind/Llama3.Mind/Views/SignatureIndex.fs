@@ -74,6 +74,59 @@ type internal RowBits() =
                 true
             else false
 
+/// An int per row, in chunks of 16384 rows that never move once published: one writer, readers on
+/// any thread without a lock (a value is written with release semantics and read with acquire; a
+/// row never set reads as 0). The list of chunks grows by doubling.
+[<Sealed>]
+type internal RowValues() =
+    static let Shift = 14
+    let mutable chunks: int[][] = Array.empty
+
+    /// The value of <paramref name="row"/>, 0 when never set.
+    member _.Get(row: int) =
+        if row < 0 then 0
+        else
+            let cs = Volatile.Read(&chunks)
+            let c = row >>> Shift
+            if c >= cs.Length then 0
+            else
+                let chunk = Volatile.Read(&cs.[c])
+                if isNull chunk then 0 else Volatile.Read(&chunk.[row &&& 16383])
+
+    /// Sets the value of <paramref name="row"/> (the writer only).
+    member _.Set(row: int, value: int) =
+        if row < 0 then raise (ArgumentOutOfRangeException(nameof row, row, "A row is not negative"))
+        let struct (list, grown) = Chunks.ensure chunks (row >>> Shift) (fun () -> Array.zeroCreate 16384)
+        if grown then Volatile.Write(&chunks, list)
+        Volatile.Write(&chunks.[row >>> Shift].[row &&& 16383], value)
+
+/// An int64 per row, in chunks of 16384 rows that never move once published: one writer, readers
+/// on any thread without a lock (a value is written with release semantics and read with acquire,
+/// whole: two fields packed in one value are never seen torn; a row never set reads as 0). The list
+/// of chunks grows by doubling.
+[<Sealed>]
+type internal RowLongs() =
+    static let Shift = 14
+    let mutable chunks: int64[][] = Array.empty
+
+    /// The value of <paramref name="row"/>, 0 when never set.
+    member _.Get(row: int) =
+        if row < 0 then 0L
+        else
+            let cs = Volatile.Read(&chunks)
+            let c = row >>> Shift
+            if c >= cs.Length then 0L
+            else
+                let chunk = Volatile.Read(&cs.[c])
+                if isNull chunk then 0L else Volatile.Read(&chunk.[row &&& 16383])
+
+    /// Sets the value of <paramref name="row"/> (the writer only).
+    member _.Set(row: int, value: int64) =
+        if row < 0 then raise (ArgumentOutOfRangeException(nameof row, row, "A row is not negative"))
+        let struct (list, grown) = Chunks.ensure chunks (row >>> Shift) (fun () -> Array.zeroCreate 16384)
+        if grown then Volatile.Write(&chunks, list)
+        Volatile.Write(&chunks.[row >>> Shift].[row &&& 16383], value)
+
 /// A row chosen by its signature: its row and its Hamming distance to the query's signature.
 [<Struct>]
 type SignatureMatch = { Row: int; Distance: int }

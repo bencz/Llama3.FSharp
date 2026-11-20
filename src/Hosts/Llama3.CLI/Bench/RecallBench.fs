@@ -170,30 +170,47 @@ let private loadEmbedder (options: ModelOptions) (path: string) : IEmbedder * ID
         m :> IEmbedder, m :> IDisposable
 
 /// Every question ranked against the episodes said before it, by the view's stored vectors.
+/// The query of a message: the stored vector of its first passage.
+let private queryOf (view: EmbeddingView) (row: int) =
+    match view.Passages row with
+    | ValueSome(struct (first, n)) when n > 0 -> view.Vector first
+    | _ -> ValueNone
+
+/// An episode's similarity to a query: the best of its passages' (NaN with none).
+let private episodeSimilarity (view: EmbeddingView) (query: float32[]) (row: int) =
+    match view.Passages row with
+    | ValueSome(struct (first, n)) when n > 0 ->
+        let mutable best = Double.NegativeInfinity
+        for p in first .. first + n - 1 do
+            match view.Similarity(query, p) with
+            | ValueSome c when c > best -> best <- c
+            | _ -> ()
+        best
+    | _ -> nan
+
 let private rank (view: EmbeddingView) (script: ScriptTurn[]) (replies: int) =
     [| for q in script do
            if not q.About.IsEmpty then
                let row = messageRow replies q.Index
                let similarities =
-                   match view.Vector row with
-                   | ValueSome query ->
-                       Array.init row (fun r -> match view.Similarity(query, r) with ValueSome c -> c | ValueNone -> nan)
+                   match queryOf view row with
+                   | ValueSome query -> Array.init row (episodeSimilarity view query)
                    | ValueNone -> Array.create row nan
                yield { Similarities = similarities; Facts = [| for i in q.About -> messageRow replies i |] } |]
 
-/// How much the signatures lose: for every question, the share of the 10 episodes said before it
+/// How much the signatures lose: for every question, the share of the 10 passages said before it
 /// that Nearest finds with its default candidates (40, by Hamming distance) among the 10 it finds
-/// with every episode a candidate (the exact ranking), averaged over the questions.
-let private candidateOverlap (view: EmbeddingView) (mind: Mind) (script: ScriptTurn[]) (replies: int) =
+/// with every passage a candidate (the exact ranking), averaged over the questions.
+let private candidateOverlap (view: EmbeddingView) (script: ScriptTurn[]) (replies: int) =
     let shares =
         [| for q in script do
                if not q.About.IsEmpty then
-                   match view.Vector(messageRow replies q.Index) with
+                   match queryOf view (messageRow replies q.Index) with
                    | ValueSome query ->
                        let before = { RecallQuery.Any with Count = 10; UntilSeconds = q.Said.ToInstant().ToUnixTimeSeconds() - 1L }
-                       let exact = view.Nearest(query, before, mind.Table.Count) |> Array.map _.Row |> set
+                       let exact = view.Nearest(query, before, max 10 view.PassageCount) |> Array.map _.Passage |> set
                        if not exact.IsEmpty then
-                           let found = view.Nearest(query, before) |> Array.filter (fun n -> exact.Contains n.Row)
+                           let found = view.Nearest(query, before) |> Array.filter (fun n -> exact.Contains n.Passage)
                            yield float found.Length / float exact.Count
                    | ValueNone -> () |]
     if shares.Length = 0 then nan else Array.average shares
@@ -244,7 +261,7 @@ let run (options: RecallOptions) =
                 let name = Path.GetFileNameWithoutExtension path
                 eprintfn $"%s{name}: %d{embedded} episodes embedded in %.1f{sw.Elapsed.TotalSeconds} s"
                 let calibration = view.Calibrate()
-                name, calibration, score calibration (rank view script replies.Length), candidateOverlap view mind script replies.Length ]
+                name, calibration, score calibration (rank view script replies.Length), candidateOverlap view script replies.Length ]
         let lines = report results
         File.WriteAllLines(Path.Combine(options.Out, "recall.tsv"), lines)
         for l in lines do printfn "%s" l

@@ -19,6 +19,7 @@
     <Compile Include="EpisodeTableTests.fs" />
     <Compile Include="ModelFingerprintTests.fs" />
     <Compile Include="TokenViewTests.fs" />
+    <Compile Include="PassagesTests.fs" />
     <Compile Include="SignatureIndexTests.fs" />
     <Compile Include="EmbeddingViewTests.fs" />
     <Compile Include="EventLogTests.fs" />

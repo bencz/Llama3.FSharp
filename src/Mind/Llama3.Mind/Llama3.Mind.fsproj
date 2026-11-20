@@ -17,6 +17,7 @@
     <Compile Include="Events/EventLog.fs" />
     <Compile Include="Mind.fs" />
     <Compile Include="Views/TokenView.fs" />
+    <Compile Include="Views/Passages.fs" />
     <Compile Include="Views/SignatureIndex.fs" />
     <Compile Include="Views/EmbeddingView.fs" />
     <Compile Include="Dialogue/Conversation.fs" />

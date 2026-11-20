@@ -161,3 +161,17 @@ let ``clearing rows of chunks never allocated changes nothing`` () =
     Assert.Equal<int[]>([| 50000; 3 |], index.Nearest(ReadOnlySpan [| 7UL; 7UL |], 5, fun _ -> true) |> Array.map _.Row)
     index.Clear 50000
     Assert.Equal<int[]>([| 3 |], index.Nearest(ReadOnlySpan [| 7UL; 7UL |], 5, fun _ -> true) |> Array.map _.Row)
+
+/// An int per row across chunks: rows never set read 0, values are kept across the chunk boundary
+/// and chunks apart, and negative rows are refused when set and read as 0.
+[<Fact>]
+let ``row values hold their values across chunks`` () =
+    let values = RowValues()
+    Assert.Equal(0, values.Get 5)
+    for row, v in [ 0, 7; 16383, -1; 16384, 42; 100000, Int32.MaxValue; 3 * 16384 + 1, Int32.MinValue ] do
+        values.Set(row, v)
+        Assert.Equal(v, values.Get row)
+    for row in [ 1; 16385; 99999; 500000; -2 ] do Assert.Equal(0, values.Get row)
+    values.Set(16384, 9)
+    Assert.Equal(9, values.Get 16384)
+    Assert.Throws<ArgumentOutOfRangeException>(fun () -> values.Set(-1, 3)) |> ignore

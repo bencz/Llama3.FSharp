@@ -349,7 +349,7 @@ turns), the duration and three numbers whose meaning depends on the kind:
 | `Restored` | tokens restored, 0 when restored else why not (1 damaged header, 2 foreign, 3 too long, 4 none), bytes of the file left out (a torn or damaged tail) |
 | `FirstToken` | the first token's position |
 | `Embedded` | episodes embedded (EmbeddingView), the view's prefix after; on the turn's path its turn is the message |
-| `EmbeddingFailed` | an episode's row, and 1 when it was stored as a zero vector (its text cannot be read or gives no token), 0 when a file error stopped the catch-up |
+| `EmbeddingFailed` | an episode's row, and 1 when its text could not be read (it has no passage), 0 when a file error stopped the catch-up |
 | `Stopped` | why generation stopped (1 end of turn, 2 token limit, 3 context full, 4 cancelled), the prompt's tokens, the tokens the cache holds after the turn |
 | `Ended` | reply tokens, prompt tokens fed, the reply's LSN |
 | `SessionSaved` | tokens the file holds, positions written, 1 when the save failed (under the turn that saved, 0 on closing) |
@@ -377,101 +377,133 @@ in RAM only (`Persistent` false).
 | `ReadAll()` | every intact event of the file, in order (more than an array holds raises: read ranges) |
 | `Count`, `Persistent`, `Path` | events in the log, whether it reaches the file, its path |
 
-## 10. Embeddings (`Views/EmbeddingView.fs`, `Views/SignatureIndex.fs`)
+## 10. Embeddings (`Views/EmbeddingView.fs`, `Views/Passages.fs`, `Views/SignatureIndex.fs`)
 
-`EmbeddingView.Open(mind, embedder, fingerprint, format)` gives the embeddings of a mind's
-episodes under one embedder (an `IEmbedder`, block 08: an embedding model of the host or an
-encoder such as bge-m3 on the CPU), a view in `views/embeddings-<key>/`; the key
-combines the model's content fingerprint, the format, the dimensions and
+`EmbeddingView.Open(mind, embedder, fingerprint, format, passageTokens)` gives the embeddings of a
+mind's episodes under one embedder (an `IEmbedder`, block 08: an embedding model of the host or an
+encoder such as bge-m3 on the CPU), a view in `views/embeddings-<key>/`; the key combines the
+model's content fingerprint, the format, the dimensions, the passage budget and
 `EmbeddingView.ImplementationVersion`. Like every view it is a cache built from the text, one
 instance per key for as long as the mind is open, closed with it.
 
-| Format | Record per episode |
+An episode is embedded as its passages, so a long text (a message pasted by the user, a long reply)
+is reached by every part of it, not by its first tokens. `Passages.split` cuts a text at its
+sentences (UAX #29, block 03): consecutive sentences are joined while their token counts add up
+to at most the budget (`passageTokens`, `DefaultPassageTokens` = 256 tokens, never more than the
+embedder takes; each sentence is counted once, by its body tokens: the embedder's own tokens around
+every text, BOS/EOS or CLS/SEP, are counted once per passage, not per piece); a sentence over the
+budget is cut at its word boundaries the same way, and a stretch with no boundary inside the budget
+is cut by halving it (a code point is never cut, a surrogate pair stays whole). The spans (UTF-16
+offsets) cover the text in order; a span of white space only, or whose pieces give no token, is left
+out, so a text with nothing to embed has no passage. The work is O(n log n) in the text's length.
+
+| Format | Vector of a passage |
 |---|---|
 | `Int8` | one signed byte per component and the scale (the largest magnitude / 127) |
 | `Float16` | one IEEE half per component |
 
-`vectors.bin` is a 64-byte header (magic `LLEMBVW1`, version, format, dimensions, record size, the
-prefix, CRC-32 of bytes 0..59) and one fixed-size record per row of the episode table at the row's
-place: the episode's LSN, a CRC-32 of the record, the int8 scale, the tie (the XxHash64 of the
-episode's payload in the journal), the components. `signatures.bin`
-(header `LLEMBSG1`) holds per row a bit per component, set when the stored component is positive
-(the record is decoded and its signs packed by the `VectorKernels` of the CPU's widest family,
-`SimdKernels.Best()`, block 05, when it is written and when a signature is rebuilt).
-The text embedded is the episode's text, its first tokens when it is longer than the model's
-context; an episode whose text cannot be read (damage found after opening) or gives no token is
-stored as a zero vector (it never matches and is not retried), with an `EmbeddingFailed` event.
+Each file has a 64-byte header (magic, version, format, dimensions, passage budget, a count, CRC-32
+of bytes 0..59):
+
+| File | Content |
+|---|---|
+| `passages.bin` (`LLEMBPS1`) | the passages written and forced to the device; an append-only log of records: the episode's LSN, a CRC-32, the int8 scale, the tie (the XxHash64 of the episode's payload in the journal), the span, the part and the parts, the components |
+| `signatures.bin` (`LLEMBSG2`) | per passage, at its place: a bit per component (set when the stored component is positive, packed by `PositiveBits` of `SimdKernels.Best()`, block 05), the episode's row, the part and the parts (32 bits each) |
+| `episodes.bin` (`LLEMBEP1`) | the episode prefix forced to the device; per episode row, at its place: the LSN, the first passage and the count, CRC-32 of the 16 bytes before |
+
+Embedding an episode appends its passages one after another (records and signatures, each with its
+owner and its signature in RAM before the passage count shows it), then writes its entry (also kept
+in RAM, its first passage and count in one value so a reader never sees one without the other), so
+the turn's message is embedded at once while older episodes are still being caught up (their
+passages go after it in the log). An episode whose text cannot be read (damage found after opening)
+has no passage and records an `EmbeddingFailed` event.
 
 | Member | Meaning |
 |---|---|
-| `EmbedEpisode(lsn)` | embeds a committed episode now unless it is already (the turn's message), at its row whatever rows before it wait; nothing forced to the device |
-| `CatchUp(cancellation)` | embeds the committed episodes not embedded yet, oldest first, one episode per hold of the writer lock (a turn's embedding waits for one episode at most, lending the holder its priority), stopping between two when asked or when the mind closes, with a checkpoint every 64 rows and at the end; work for the background |
-| `Covers(row)`, `Prefix` | whether a row is embedded; rows below the prefix all are |
-| `Vector(row)`, `Similarity(query, row)` | the stored vector (`DecodeInt8` or `DecodeHalves`), its dot product with a unit query computed on the record in double (`DotInt8`, `DotHalves`); ValueNone for a row not embedded |
-| `Signatures(first, count, into)` | the signature words (`SignatureWords` per row) of a range of rows, read straight into `into` (zeros past the file) |
-| `Nearest(query, q, candidates)` | the `q.Count` embedded episodes nearest a unit query among those the query's flags and time window admit (a `RecallQuery`, section 7), by their stored vectors' similarity (highest first, the newer row on ties), as `Neighbor`s (row, LSN, similarity, Hamming distance); the candidates are the `candidates` rows (4 `q.Count` by default) nearest by signature |
+| `EmbedEpisode(lsn)` | embeds a committed episode now unless it is already (the turn's message), whatever episodes before it wait; nothing forced to the device |
+| `CatchUp(cancellation)` | embeds the committed episodes not embedded yet, oldest first, one episode per hold of the writer lock (a turn's embedding waits for one episode at most, lending the holder its priority), stopping between two when asked or when the mind closes, with a checkpoint every 64 episodes and at the end; work for the background |
+| `Covers(row)`, `Prefix` | whether an episode is embedded; rows below the prefix all are |
+| `Passages(row)` | an embedded episode's first passage and count |
+| `PassageCount`, `Passage(p)`, `Current(p)` | the passages written; a passage's episode row and LSN, span, part and parts; whether it is one of its episode's current passages (not one an episode embedded again left behind, nor a record of no episode) |
+| `Vector(p)`, `Similarity(query, p)` | a passage's stored vector (`DecodeInt8` or `DecodeHalves`), its dot product with a unit query computed on the record in double (`DotInt8`, `DotHalves`); ValueNone for a passage not written or of no episode |
+| `Signatures(first, count, into)` | the signature words (`SignatureWords` per passage) of a range of passages, read by position (zeros past the file) |
+| `Nearest(query, q, candidates)` | the `q.Count` current passages nearest a unit query among those whose episodes the query's flags and time window admit (a `RecallQuery`, section 7), by their stored vectors' similarity (highest first, the later passage on ties), as `Neighbor`s (passage, episode row and LSN, span, similarity, Hamming distance); the candidates are the `candidates` passages (4 `q.Count` by default) nearest by signature |
 | `Embed(text)` | a query's embedding by the view's model |
-| `Calibrate(samples)` | the embedder's calibration on this view's episodes (below), or ValueNone with fewer than 16 embedded rows or a degenerate sample |
+| `Calibrate(samples)` | the embedder's calibration on this view's episodes (below), or ValueNone with fewer than 16 episodes with passages or a degenerate sample |
 
-The signatures of the embedded rows are also kept in RAM (`SignatureIndex`), loaded from
-`signatures.bin` when the view opens and set as rows are written; rows stored as zero vectors are
-left out (a signature of zero words read at opening is checked against its record). The index
-lays them out for `HammingBlocks` (block 05): chunks of 16384 rows that never move, each of 2048
-blocks of eight rows with their words transposed, and a bit per row saying whether it holds a
+The passages' signatures are also kept in RAM (`SignatureIndex`), with each passage's episode row,
+loaded from `signatures.bin` when the view opens and set as passages are written. The index lays
+them out for `HammingBlocks` (block 05): chunks of 16384 passages that never move, each of 2048
+blocks of eight with their words transposed, and a bit per passage saying whether it holds a
 signature. A query takes the sign bits of the query vector (`PositiveBits`), and the chunks run as
-one job on the host's CPU pool, admitted by the caller's priority: each chunk computes the
-distance of all its rows with one kernel call and keeps its nearest rows in a heap; once the heap
-is full, a vector of distances all farther than its worst is skipped by one comparison, and the
-query's filter (flags and time, read from the episode table from any thread) is asked only about
-rows near enough to enter. At an equal distance the later row (the newer episode) wins; the chunks'
-rows are merged in that order, so the result does not depend on the threads. The memory is the
-signature words and a bit per row; a query's own is a heap per chunk of at most the rows held.
-`Nearest` then reads the candidates' stored vectors and ranks them by exact similarity; unlike
-`RecallQuery.Run` it takes episodes never touched. It takes no lock, and its search is a job of the
-host's pool, so it is not called from a chunk of another job on that pool (the pool refuses a job
-inside its own once the index has more than one chunk).
+one job on the host's CPU pool, admitted by the caller's priority: each chunk computes the distance
+of all its passages with one kernel call and keeps its nearest in a heap; once the heap is full, a
+vector of distances all farther than its worst is skipped by one comparison, and the query's filter
+(the episode's flags and time, read from the episode table from any thread, and that the passage is
+current) is asked only about passages near enough to enter. At an equal distance the later passage
+wins; the chunks' passages are merged in that order, so the result does not depend on the threads.
+The memory is the signature words and a bit per passage; a query's own is a heap per chunk of at
+most the passages held. `Nearest` then reads the candidates' stored vectors and ranks them by exact
+similarity; unlike `RecallQuery.Run` it takes episodes never touched. It takes no lock, and its
+search is a job of the host's pool, so it is not called from a chunk of another job on that pool
+(the pool refuses a job inside its own once the index has more than one chunk).
 
-Records and signatures are written without forcing them to the device; a checkpoint forces both
-files before it writes the header's prefix (every 64 rows of a catch-up and when the view closes;
-a turn's embedding writes no header), so the prefix vouches for the rows below it. Opening reads
-only the records past it (the work since the last checkpoint) and keeps the intact ones that name
-the mind's rows (the row's LSN, committed, and its payload's tie: two minds numbered alike never
-share records), rewrites their signatures from them, clears the signatures of the rest and cuts the
-signature file to the records. The prefix's last row is checked the same way; a file cut short
-keeps the rows it still holds. A view whose checked records name other episodes than the mind's
-rows, whose prefix is past the mind's rows, or whose header is not the view's (magic, version,
-format, dimensions, CRC), is begun again, empty. A signature file that is not the view's or is
-shorter than the prefix is rebuilt from the records (no embedding again), its header written once
-its rows are on the device. Every vector read checks its record's CRC and LSN, and a record that
-does not read back intact (a power cut, damage) is embedded again from the text first.
+Records, signatures and entries are written without forcing them to the device; a checkpoint forces
+the three files, then writes the passage count, forces it, then writes the episode prefix (every 64
+episodes of a catch-up and when the view closes; a turn's embedding writes no header), so the
+headers vouch for what they count and the prefix never for entries whose passages the count does
+not. Opening first checks that what the headers vouch for is this mind's: among the last 16
+passages and entries they vouch for, the last intact record must name a committed episode of the
+mind (its LSN, its payload's tie) and the last intact entry its row's LSN; an intact record or
+entry of another mind (a view of another mind with the same LSNs) begins the view again, damage
+alone does not. A signature file that is not the view's or is shorter than what the passage header
+vouches for is rebuilt from the records (no embedding again; a record that is not intact gets no
+episode): its header is made invalid and forced to the device first (a crash on the way rebuilds it
+again), and written once its rows are on the device. Opening then reads only what came after:
+passage records that are intact, name a committed episode of the mind and complete their episode's
+run of parts are kept (their signatures written again from them, the two files' tails being
+unordered), and the log is cut after the last complete run; each episode's tie is computed once. A
+log shorter than its header says (the device lost its end) keeps what is left up to the start of
+the last run that still has a record of the mind. The entries are read into RAM in batches: those
+the prefix vouches for (unless the log was cut short) must be intact, of their row's episode and
+point at kept passages all owned by that row; past the prefix they must also point at the start of
+the episode's run, with as many parts as the entry counts. Other entries are cleared, so their
+episodes are embedded again. When what is kept differs from what the headers said, the headers are
+written again before the view is used. A view whose headers are not the view's (magic, version,
+format, dimensions, budget, CRC) or whose episode prefix is past the mind's rows is begun again,
+empty. Every vector read checks its record's CRC and LSN; a record that does not read back intact
+(a power cut, damage) is embedded again in place from its episode's text when it is one of its
+episode's current passages (a passage left behind is not repaired), or, when the text no longer
+splits into the parts its run says, the episode is embedded again as new passages and the old one
+is no longer current.
 
 A cosine means different things to different embedders (unrelated messages sit at different
-levels), so similarities are compared to thresholds only after
-`EmbeddingCalibration` maps them: the mean cosine of random pairs of the view's episodes to 0,
-their 90th percentile to 0.5, the mean cosine of a user message and the reply that follows it to
-0.75 (when that lies between the 90th percentile and 1; otherwise the anchor is left out), and 1
-to 1, linearly between anchors, the first segment going on below the mean down to -1. The
-calibrated values of the anchors are part of the definition; `EmbeddingCalibration.Create` refuses
-anchors that do not rise (-1 <= mean < 90th percentile < 1), so the map rises everywhere.
-`Calibrate` samples up to 2048 random pairs of the rows the view holds (the prefix and the rows
-ahead of it; SplitMix64 from a fixed seed, so the same rows give the same anchors) and as many
-message-reply pairs (consecutive rows of the table, a user's then an assistant's, both held; a
-fixed reservoir sample when there are more). Every episode counts, superseded and suppressed ones
-too (it measures the embedder, not what enters the cortex); rows stored as zero vectors are left
-out. It is background work: its memory is O(samples), one pass over the table finds the reply
-pairs, and it reads without a lock (the writer lock is taken once, to see the rows ahead of the
-prefix).
+levels), so similarities are compared to thresholds only after `EmbeddingCalibration` maps them:
+the mean cosine of random pairs of the view's episodes (a passage of each) to 0, their 90th
+percentile to 0.5, the mean cosine of a user message and the reply that follows it (their first
+passages) to 0.75 (when that lies between the 90th percentile and 1; otherwise the anchor is left
+out), and 1 to 1, linearly between anchors, the first segment going on below the mean down to -1.
+The calibrated values of the anchors are part of the definition; `EmbeddingCalibration.Create`
+refuses anchors that do not rise (-1 <= mean < 90th percentile < 1), so the map rises everywhere.
+`Calibrate` samples up to 2048 random pairs, each of two episodes with passages and a random
+passage of each (SplitMix64 from a fixed seed, so the same episodes give the same anchors; drawing
+the episode first keeps a long text from weighing as all its passages), and as many message-reply
+pairs (consecutive rows of the table, a user's then an assistant's, both with passages, their first
+passages; a fixed reservoir sample when there are more). Every episode counts, superseded and
+suppressed ones too (it measures the embedder, not what enters the cortex). It is background work:
+its memory is O(samples), one pass over the table finds the reply pairs, and it reads without a
+lock.
 
 Writers and readers do not wait for each other. Writing (`EmbedEpisode`, `CatchUp`, checkpoints,
 closing) is serialized by a `PriorityLock` (block 05): a thread that waits for it lends the holder
 its CPU priority, so a turn behind the background catch-up does not wait behind every other caller
-of the host's pool. Reading (`Covers`, `Prefix`, `Vector`, `Similarity`, `Nearest`, `Signatures`,
-`Calibrate`) takes no lock: the rows embedded are a set of bits in chunks that never move (a chunk
-published before any bit in it, a bit set with release semantics once the row's record and
-signature are written, read with acquire; the list of chunks grows by doubling), the signature
-index follows the same rule and gets a row only once it is covered (a scan reads a chunk's row bits
-with acquire before its words, so a row it takes is scored from the words that set it), records
-are read by position into a buffer of the reading thread, and a record that does not read back
-intact is written again under the writer lock (after checking again that no other writer did it).
-A row a reader sees covered therefore reads back whole. The embedding model serializes embeddings across
-views (several minds, or both formats of one, share an embedder).
+of the host's pool. Reading (`Covers`, `Prefix`, `Passages`, `Passage`, `Current`, `Vector`,
+`Similarity`, `Nearest`, `Signatures`, `Calibrate`) takes no lock: the passages written are a
+count published with release once their records are written and read with acquire, the episodes
+embedded are a set of bits in chunks that never move (a chunk published before any bit in it, a bit
+set with release once the episode's entry is written; the list of chunks grows by doubling), the
+signature index follows the same rule (a scan reads a chunk's bits with acquire before its words,
+so a passage it takes is scored from the words that set it), records are read by position into a
+buffer of the reading thread, and a record that does not read back intact is written again under the
+writer lock (after checking again that no other writer did it). The embedding model serializes
+embeddings across views (several minds, or both formats of one, share an embedder).
