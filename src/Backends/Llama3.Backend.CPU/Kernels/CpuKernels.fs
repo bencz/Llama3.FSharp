@@ -32,6 +32,26 @@ module CpuKernels =
             e <- e + n
         acc
 
+    /// A whole weight row decoded into <paramref name="destination"/> (its first Columns
+    /// elements): each block decodes to the values dotDecoded decodes it to.
+    let decodeRow (dtype: GgmlType) (row: ReadOnlySpan<byte>) (columns: int) (destination: Span<float32>) =
+        let bs = GgmlTypes.blockSize dtype
+        let ts = GgmlTypes.typeSize dtype
+        Dequantize.decode dtype (row.Slice(0, (columns / bs) * ts)) (destination.Slice(0, columns))
+
+    /// dotDecoded over a row decoded once (decodeRow): the same chunks of 256 elements (or one
+    /// block), the same float dots added in the same order, so the same bits for every activation
+    /// row the decoded row meets.
+    let dotPredecoded (k: IWeightKernels) (dtype: GgmlType) (decoded: ReadOnlySpan<float32>) (x: ReadOnlySpan<float32>) =
+        let chunk = max (GgmlTypes.blockSize dtype) 256
+        let mutable acc = 0.0f
+        let mutable e = 0
+        while e < x.Length do
+            let n = min chunk (x.Length - e)
+            acc <- acc + k.Vector.DotF32(decoded.Slice(e, n), x.Slice(e, n))
+            e <- e + n
+        acc
+
     /// The outliers of <paramref name="xq"/> times their weights in row <paramref name="row"/>
     /// (each weight decoded alone), to be added to the integer dot, which counts them as zero. 0
     /// when the row has no outlier.

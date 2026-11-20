@@ -55,6 +55,29 @@ let ``every half decodes exactly, in the vector body and in the tail`` (isa: str
             elif BitConverter.SingleToUInt32Bits expected <> bits then
                 Assert.Fail($"%04x{h}: %g{decoded.[h]} vs %g{expected}")
 
+/// Every lane width of the half decoder (Vector, 128, 256 and 512 bits) gives the scalar
+/// decoder's bits for every half, zeros, subnormals, infinities and NaNs included; the widths the
+/// hardware lacks run in software, with the same result.
+[<Fact>]
+let ``every lane width decodes every half as the scalar decoder`` () =
+    let halves = Array.init 65536 uint32
+    let expected = halves |> Array.map (fun h -> BitConverter.SingleToUInt32Bits(HalfLanes.scalar (uint16 h)))
+    let check (width: int) (decode: int -> float32[]) =
+        for start in 0 .. width .. 65535 do
+            let got = decode start
+            for i in 0 .. width - 1 do
+                if BitConverter.SingleToUInt32Bits got.[i] <> expected.[start + i] then
+                    Assert.Fail($"%d{width}-lane decoder at %04x{start + i}: %08x{BitConverter.SingleToUInt32Bits got.[i]}, expected %08x{expected.[start + i]}")
+    let into (count: int) (store: float32[] -> unit) =
+        let a = Array.zeroCreate<float32> count
+        store a
+        a
+    check 4 (fun s -> into 4 (fun a -> Runtime.Intrinsics.Vector128.CopyTo(HalfLanes.v128 (Runtime.Intrinsics.Vector128.Create<uint32>(ReadOnlySpan(halves, s, 4))), Span a)))
+    check 8 (fun s -> into 8 (fun a -> Runtime.Intrinsics.Vector256.CopyTo(HalfLanes.v256 (Runtime.Intrinsics.Vector256.Create<uint32>(ReadOnlySpan(halves, s, 8))), Span a)))
+    check 16 (fun s -> into 16 (fun a -> Runtime.Intrinsics.Vector512.CopyTo(HalfLanes.v512 (Runtime.Intrinsics.Vector512.Create<uint32>(ReadOnlySpan(halves, s, 16))), Span a)))
+    let w = Numerics.Vector<uint32>.Count
+    check w (fun s -> into w (fun a -> (HalfLanes.vector (Numerics.Vector<uint32>(ReadOnlySpan(halves, s, w)))).CopyTo(Span a)))
+
 [<Theory; MemberData(nameof isas)>]
 let ``int8 components are the single-precision product with the scale`` (isa: string) =
     let k = kernelsFor isa

@@ -7,6 +7,108 @@ open System.Runtime.InteropServices
 open System.Runtime.Intrinsics
 open System.Runtime.Intrinsics.X86
 
+/// The Q8_0 core of the AVX2 kernels: a row's block scales are decoded eight at a time and
+/// multiplied by the activation rows' scales as vectors, and each block's product is spread over
+/// the lanes by one VPERMPS, instead of a scalar half conversion, multiply and broadcast per block
+/// and row. Each block term is the same float product as one block at a time, added in the same
+/// order, so the result is the same bits. Its loads skip bounds checks: the entry points validated
+/// every length first (KernelGuards).
+module internal Avx2Q8Groups =
+
+    /// VPERMPS indices broadcasting lane p.
+    let lanes = Array.init 8 (fun p -> Vector256.Create p)
+
+    /// Sixteen int16 ones (VPMADDWD to int32 sums).
+    let ones16 = Vector256.Create(1s)
+
+    /// Per-thread scratch of a row's block scales: the raw halves and the singles.
+    [<AbstractClass; Sealed>]
+    type Scratch private () =
+        [<ThreadStatic; DefaultValue>]
+        static val mutable private raw: uint32[]
+        [<ThreadStatic; DefaultValue>]
+        static val mutable private scales: float32[]
+
+        /// The scales of the first <paramref name="full"/> blocks (a multiple of 8) of a Q8_0 row.
+        static member Decode(row: ReadOnlySpan<byte>, full: int) : float32[] =
+            if isNull Scratch.raw || Scratch.raw.Length < full then
+                Scratch.raw <- Array.zeroCreate (max full 128)
+                Scratch.scales <- Array.zeroCreate (max full 128)
+            let raw = Scratch.raw
+            let scales = Scratch.scales
+            for b in 0 .. full - 1 do raw.[b] <- uint32 row.[b * 34] ||| (uint32 row.[b * 34 + 1] <<< 8)
+            let mutable g = 0
+            while g < full do
+                (HalfLanes.v256 (Vector256.LoadUnsafe(&MemoryMarshal.GetArrayDataReference raw, unativeint g)))
+                    .StoreUnsafe(&MemoryMarshal.GetArrayDataReference scales, unativeint g)
+                g <- g + 8
+            scales
+
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    let private quants (q: sbyte[]) (offset: int) = Vector256.LoadUnsafe(&MemoryMarshal.GetArrayDataReference q, unativeint offset)
+
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    let private floats (a: float32[]) (offset: int) = Vector256.LoadUnsafe(&MemoryMarshal.GetArrayDataReference a, unativeint offset)
+
+    /// sum(|w| * (x * sign(w))) of one block, as eight int32 sums converted to singles.
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    let private block (aw: Vector256<byte>) (wq: Vector256<sbyte>) (x: Vector256<sbyte>) =
+        Avx.ConvertToVector256Single(Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(aw, Avx2.Sign(x, wq)), ones16))
+
+    /// Rows x0..x(count-1) against the <paramref name="blocks"/> blocks of a Q8_0 row: with two
+    /// rows or more, groups of eight blocks with vector scales, then the remaining blocks one at a
+    /// time, into the same accumulator; one row takes every block one at a time.
+    let inline private run (row: ReadOnlySpan<byte>) (blocks: int) (x0: QuantizedActivations) (x1: QuantizedActivations) (x2: QuantizedActivations) (x3: QuantizedActivations) (count: int) =
+        // One row does not repay decoding the scales first: it takes every block one at a time.
+        let full = if count = 1 then 0 else blocks &&& ~~~7
+        let scales = if full = 0 then Array.Empty<float32>() else Scratch.Decode(row, full)
+        let mutable a0 = Vector256<float32>.Zero
+        let mutable a1 = Vector256<float32>.Zero
+        let mutable a2 = Vector256<float32>.Zero
+        let mutable a3 = Vector256<float32>.Zero
+        let q0 = x0.Quants
+        let q1 = x1.Quants
+        let q2 = x2.Quants
+        let q3 = x3.Quants
+        let s0 = x0.Scales
+        let s1 = x1.Scales
+        let s2 = x2.Scales
+        let s3 = x3.Scales
+        let spreads = lanes
+        let mutable g = 0
+        while g < full do
+            let ws = floats scales g
+            let p0 = ws * floats s0 g
+            let p1 = if count > 1 then ws * floats s1 g else Vector256<float32>.Zero
+            let p2 = if count > 2 then ws * floats s2 g else Vector256<float32>.Zero
+            let p3 = if count > 3 then ws * floats s3 g else Vector256<float32>.Zero
+            for p in 0 .. 7 do
+                let b = g + p
+                let wq = (Vector256.LoadUnsafe(&MemoryMarshal.GetReference row, unativeint (b * 34 + 2))).AsSByte()
+                let aw = Avx2.Abs wq
+                let spread = Unsafe.Add(&MemoryMarshal.GetArrayDataReference spreads, p)
+                a0 <- Fma.MultiplyAdd(block aw wq (quants q0 (b * 32)), Avx2.PermuteVar8x32(p0, spread), a0)
+                if count > 1 then a1 <- Fma.MultiplyAdd(block aw wq (quants q1 (b * 32)), Avx2.PermuteVar8x32(p1, spread), a1)
+                if count > 2 then a2 <- Fma.MultiplyAdd(block aw wq (quants q2 (b * 32)), Avx2.PermuteVar8x32(p2, spread), a2)
+                if count > 3 then a3 <- Fma.MultiplyAdd(block aw wq (quants q3 (b * 32)), Avx2.PermuteVar8x32(p3, spread), a3)
+            g <- g + 8
+        for b in full .. blocks - 1 do
+            let o = b * 34
+            let wq = (Vector256.LoadUnsafe(&MemoryMarshal.GetReference row, unativeint (o + 2))).AsSByte()
+            let aw = Avx2.Abs wq
+            let dw = HalfLanes.scalar (uint16 row.[o] ||| (uint16 row.[o + 1] <<< 8))
+            a0 <- Fma.MultiplyAdd(block aw wq (quants q0 (b * 32)), Vector256.Create(dw * s0.[b]), a0)
+            if count > 1 then a1 <- Fma.MultiplyAdd(block aw wq (quants q1 (b * 32)), Vector256.Create(dw * s1.[b]), a1)
+            if count > 2 then a2 <- Fma.MultiplyAdd(block aw wq (quants q2 (b * 32)), Vector256.Create(dw * s2.[b]), a2)
+            if count > 3 then a3 <- Fma.MultiplyAdd(block aw wq (quants q3 (b * 32)), Vector256.Create(dw * s3.[b]), a3)
+        struct (Vector256.Sum a0, Vector256.Sum a1, Vector256.Sum a2, Vector256.Sum a3)
+
+    // One method per row count, each small, with a constant count.
+    let groups1 (row: ReadOnlySpan<byte>) blocks x0 = run row blocks x0 x0 x0 x0 1
+    let groups2 (row: ReadOnlySpan<byte>) blocks x0 x1 = run row blocks x0 x1 x1 x1 2
+    let groups3 (row: ReadOnlySpan<byte>) blocks x0 x1 x2 = run row blocks x0 x1 x2 x2 3
+    let groups4 (row: ReadOnlySpan<byte>) blocks x0 x1 x2 x3 = run row blocks x0 x1 x2 x3 4
+
 /// x86-64 AVX2 + FMA kernels. Integer dot products follow llama.cpp's scheme:
 ///   VPMADDUBSW (u8 x s8 -> s16 pairs) -> VPMADDWD (* 1 or * scale -> s32) -> CVTDQ2PS -> VFMADD.
 /// Per-block corrections (Q4_K mins, Q6_K -32 offset) are vector dot products of unpacked scales
@@ -14,7 +116,7 @@ open System.Runtime.Intrinsics.X86
 /// Only instantiate when <c>CpuFeatures.isSupported X86Avx2</c>.
 [<Sealed>]
 type Avx2WeightKernels(vector: VectorKernels) =
-    static let ones16 = Vector256.Create(1s)
+    static let ones16 = Avx2Q8Groups.ones16
     static let mask0F = Vector256.Create(0x0Fuy)
     static let mask30 = Vector256.Create(0x30uy)
 
@@ -36,38 +138,6 @@ type Avx2WeightKernels(vector: VectorKernels) =
         let scaleVec = Vector256.Create(Vector128.Create sa, Vector128.Create sb)
         let p32 = Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(q, xv), scaleVec)
         Fma.MultiplyAdd(Avx.ConvertToVector256Single p32, Vector256.Create factor, acc)
-
-    /// Q8_0 against up to four activation rows: each block's weights are loaded (and |w| taken)
-    /// once, then every row runs exactly the operations a single row runs.
-    static member inline private Q8Core
-        (row: ReadOnlySpan<byte>, blocks: int, x0: QuantizedActivations, x1: QuantizedActivations,
-         x2: QuantizedActivations, x3: QuantizedActivations, count: int) =
-        let xq0 = x0.Quants
-        let xq1 = x1.Quants
-        let xq2 = x2.Quants
-        let xq3 = x3.Quants
-        let xd0 = x0.Scales
-        let xd1 = x1.Scales
-        let xd2 = x2.Scales
-        let xd3 = x3.Scales
-        let mutable a0 = Vector256<float32>.Zero
-        let mutable a1 = Vector256<float32>.Zero
-        let mutable a2 = Vector256<float32>.Zero
-        let mutable a3 = Vector256<float32>.Zero
-        for b in 0 .. blocks - 1 do
-            let o = b * 34
-            let wq = (load row (o + 2)).AsSByte()
-            let aw = Avx2.Abs wq
-            let dw = half row o
-            // Signed * signed via |w| (unsigned) * (x * sign(w)).
-            a0 <- Fma.MultiplyAdd(Avx.ConvertToVector256Single(Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(aw, Avx2.Sign(loadS xq0 (b * 32), wq)), ones16)), Vector256.Create(dw * xd0.[b]), a0)
-            if count > 1 then
-                a1 <- Fma.MultiplyAdd(Avx.ConvertToVector256Single(Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(aw, Avx2.Sign(loadS xq1 (b * 32), wq)), ones16)), Vector256.Create(dw * xd1.[b]), a1)
-            if count > 2 then
-                a2 <- Fma.MultiplyAdd(Avx.ConvertToVector256Single(Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(aw, Avx2.Sign(loadS xq2 (b * 32), wq)), ones16)), Vector256.Create(dw * xd2.[b]), a2)
-            if count > 3 then
-                a3 <- Fma.MultiplyAdd(Avx.ConvertToVector256Single(Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(aw, Avx2.Sign(loadS xq3 (b * 32), wq)), ones16)), Vector256.Create(dw * xd3.[b]), a3)
-        struct (Vector256.Sum a0, Vector256.Sum a1, Vector256.Sum a2, Vector256.Sum a3)
 
     /// Q4_K against up to four rows. Per 32-element sub-block j:
     /// d*sc_j*dx_j*sum(q4*qx) - dmin*m_j*(dx_j*sum(qx)); scales, mins and nibbles are unpacked once.
@@ -210,7 +280,7 @@ type Avx2WeightKernels(vector: VectorKernels) =
 
     static member Q8_0(row: ReadOnlySpan<byte>, blocks: int, xq: QuantizedActivations) =
         KernelGuards.check row blocks 34 32 xq
-        let struct (r, _, _, _) = Avx2WeightKernels.Q8Core(row, blocks, xq, xq, xq, xq, 1)
+        let struct (r, _, _, _) = Avx2Q8Groups.groups1 row blocks xq
         r
 
     static member Q4_K(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations) =
@@ -229,10 +299,10 @@ type Avx2WeightKernels(vector: VectorKernels) =
         // per-row branch remains in the hot loop.
         let struct (r0, r1, r2, r3) =
             match count with
-            | 4 -> Avx2WeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 4)
-            | 3 -> Avx2WeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 3)
-            | 2 -> Avx2WeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 2)
-            | _ -> Avx2WeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 1)
+            | 4 -> Avx2Q8Groups.groups4 row blocks x0 x1 x2 x3
+            | 3 -> Avx2Q8Groups.groups3 row blocks x0 x1 x2
+            | 2 -> Avx2Q8Groups.groups2 row blocks x0 x1
+            | _ -> Avx2Q8Groups.groups1 row blocks x0
         KernelGuards.store results count r0 r1 r2 r3
 
     static member Q4_KRows(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =

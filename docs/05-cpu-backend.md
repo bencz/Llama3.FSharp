@@ -85,14 +85,22 @@ A multi-row dot takes one weight row against up to `KernelGuards.RowsPerDot` (4)
 activation rows: the weights are loaded and unpacked (nibbles, 6-bit planes, scales, mins) once,
 and each row keeps its own accumulators. Each format of each ISA has one `inline` core
 parameterized by the row count; the single-row dot is that core with the constant 1 and the
-multi-row dot dispatches to the instances with 2, 3 and 4, so a row computes the same bits alone
-or in a group, by construction. The autotuned kernels route a format's single-row and multi-row
-dots to the same implementation. The AVX-512 VNNI Q8_0 core runs whole groups of 16 blocks with
-vector scales (in a small module of its own, so the JIT keeps its accumulators in registers and
-its loads skip bounds checks the entry already made): the row's block scales decoded 32 at a
-time, the products with each activation row's scales one multiply per group spread over each
-block pair's lanes by `vpermps`, and the 128 x sum(x) correction of the XOR bias one FMA per
-group; the blocks after the last whole group take their scales one pair at a time.
+multi-row dot dispatches to the instances with 2, 3 and 4, so a row computes the same bits alone or
+in a group. Where the Q8_0 cores take another route for one row than for several (below), each
+block term is the same float product added in the same order on both routes. The autotuned kernels
+route a format's single-row and multi-row dots to the same implementation. The AVX-512 VNNI Q8_0
+core runs whole groups of 16 blocks with vector scales (in a small module of its own, so the JIT
+keeps its accumulators in registers and its loads skip bounds checks the entry already made): the
+row's block scales decoded 32 at a time, the products with each activation row's scales one
+multiply per group spread over each block pair's lanes by `vpermps`, and the 128 x sum(x)
+correction of the XOR bias one FMA per group; the blocks after the last whole group take their
+scales one pair at a time. The AVX2 and NEON Q8_0 cores (modules `Avx2Q8Groups` and `NeonQ8Groups`)
+group blocks the same way for two rows or more, in groups of 8 blocks (AVX2) or 4 (NEON): the
+scales decoded a vector at a time, the products with each row's scales one multiply per group,
+spread over each block's lanes by `vpermps` (AVX2) or `TBL` (NEON); the blocks after the last whole
+group take their scales one at a time. Each block term is the same float product as when blocks are
+taken one at a time and is added in the same order, so the grouping changes no bit; a single row
+takes every block one at a time, where decoding the scales first would not pay.
 
 ## 3. Quantized activations
 
@@ -119,8 +127,11 @@ by `Dequantize.element` (one specialized decoder per format). The single-row and
 the correction in the same order, so a row gives the same bits alone or batched. The outlier arrays
 start small and grow only when a row needs more. The integer path then stays within a few percent of
 exact float; `OutlierPolicy.Off` disables it. `QuantizedActivations = false` (`--exact-cpu`) selects
-the exact path, which decodes 256 elements at a time and uses `Vector.DotF32`. BF16 rows are widened with a
-16-bit shift and use a vector float dot.
+the exact path, which decodes 256 elements at a time and uses `Vector.DotF32`. A chunk of several
+activation rows decodes each weight row once per tile of activation rows (`CpuKernels.decodeRow`)
+and runs the same chunked dots on it for every row of the tile (`CpuKernels.dotPredecoded`), so
+every output is the single-row value; a chunk of one activation row takes the single-row dot.
+BF16 rows are widened with a 16-bit shift and use a vector float dot.
 
 ## 4. Kernel selection (`Kernels/Autotune.fs`)
 
@@ -239,9 +250,10 @@ its speed on several nodes is not measured on this machine (one node).
 - Matrix products over T rows: a chunk of weight rows is applied to its activation rows in cache
   tiles (activation rows filling half the L1 data cache, weight rows filling half the L2, both
   from `CpuTopology.dataCaches`), and within a tile the integer path runs groups of up to four
-  activation rows per weight row through the multi-row dots. A weight row is therefore read from
-  memory once per step and unpacked once per group, and every output is the same dot product a
-  single row computes. Each distinct input (by reference and row count) is quantized once per
+  activation rows per weight row through the multi-row dots; the exact path of a decoded format
+  takes tiles of float activation rows filling half the L2 and decodes each weight row once per
+  tile. A weight row is therefore read from memory once per step and unpacked once per group, and
+  every output is the same dot product a single row computes. Each distinct input (by reference and row count) is quantized once per
   row. Jobs below a size threshold
   proportional to the thread count run on the calling thread; larger ones are split into about four
   chunks per thread, balanced across all products of a batch: over weight rows (never under 8 per

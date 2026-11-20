@@ -738,14 +738,16 @@ let ``matrix products split over activation rows equal the single-row dots`` (qu
     Assert.True((expected wide = wideOut), "wide product in a batch")
 
 /// Every ISA, format and row count: a multi-row integer dot equals the single-row dot of each of
-/// its rows bit for bit (both are the same code), over rows with several blocks and super-blocks.
+/// its rows bit for bit, over rows with several blocks and super-blocks.
 [<Fact>]
 let ``multi-row integer dots equal the single-row dots on every ISA`` () =
     let rng = Random 77
     for k in SimdKernels.availableWeights () do
         // Q8_0 with 33 blocks (two groups of 16 and the odd block), 35 (groups, one pair, the odd
-        // block) and 11 (pairs only): every path of the AVX-512 core.
-        for dtype, cols in [ GgmlType.Q8_0, 1056; GgmlType.Q8_0, 1120; GgmlType.Q8_0, 352; GgmlType.Q4_K, 1024; GgmlType.Q6_K, 1024 ] do
+        // block), 11 (pairs only), 3 (no group of eight or four) and 32 (whole groups only):
+        // every path of the AVX-512 core, and groups with and without remaining blocks in the
+        // AVX2 and NEON cores.
+        for dtype, cols in [ GgmlType.Q8_0, 1056; GgmlType.Q8_0, 1120; GgmlType.Q8_0, 352; GgmlType.Q8_0, 96; GgmlType.Q8_0, 1024; GgmlType.Q4_K, 1024; GgmlType.Q6_K, 1024 ] do
             let xs =
                 Array.init KernelGuards.RowsPerDot (fun _ ->
                     let q = QuantizedActivations(cols)
@@ -769,6 +771,34 @@ let ``multi-row integer dots equal the single-row dots on every ISA`` () =
                         | GgmlType.Q4_K -> k.DotQ4_KRows(row, cols / 256, xs, first, count, Span results)
                         | _ -> k.DotQ6_KRows(row, cols / 256, xs, first, count, Span results)
                         Assert.True((results = expected.[first .. first + count - 1]), $"%A{k.Isa} %A{dtype} row %d{r}: %d{count} rows from %d{first}")
+
+/// The exact path of every decoded format, over more activation rows than one tile holds (one
+/// thread: a chunk of every row, so several tiles; four threads: rows split over chunks): each
+/// weight row is decoded once per tile, and every output equals the single-row float dot bit for
+/// bit.
+[<Theory; InlineData(1); InlineData(4)>]
+let ``the exact path gives the single-row dots for every decoded format`` (threads: int) =
+    let rng = Random 43
+    use backend = new CpuBackend({ CpuOptions.Default with Threads = threads; QuantizedActivations = false })
+    let b = backend :> IComputeBackend
+    let cols = 16384
+    // Tiles hold half the L2 of float rows: more rows than that, and a partial last tile.
+    let rows = int (CpuTopology.dataCaches.Value.L2 / 2L / (4L * int64 cols)) * 2 + 3
+    let x = randomVector rng (rows * cols)
+    use xb = b.Allocate(rows, cols)
+    b.Upload(x, xb, rows)
+    let scratch = Array.zeroCreate<float32> 512
+    for dtype in [ GgmlType.Q8_0; GgmlType.Q4_K; GgmlType.Q6_K; GgmlType.F16 ] do
+        let w = randomTensor rng dtype 24 cols
+        use weight = b.LoadWeight w
+        use out = b.Allocate(rows, 24)
+        b.MatMul(out, xb, rows, weight)
+        let got = Array.zeroCreate<float32> (rows * 24)
+        b.Download(out, got, rows)
+        for t in 0 .. rows - 1 do
+            for r in 0 .. 23 do
+                let expected = CpuKernels.dotRow backend.Kernels w r (ReadOnlySpan<float32>(x, t * cols, cols)) ValueNone (Span scratch)
+                Assert.True((expected = got.[t * 24 + r]), $"%A{dtype} row %d{t}, output %d{r}: %g{got.[t * 24 + r]} vs %g{expected}")
 
 [<Fact>]
 let ``CPU lists and cache sizes from sysfs parse, and the machine reports usable sizes`` () =

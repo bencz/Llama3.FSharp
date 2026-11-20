@@ -111,8 +111,12 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   decoded alone equal the full decoder; dominant outliers leave their block (two comparable
   outliers in one block both leave) and the corrected integer dot follows the float dot on every ISA
   and format; multi-row integer dots equal to the single-row dots bit for bit for every ISA, format,
-  row count and offset; matrix products split over activation rows, with outliers planted in some
-  rows, equal to the single-row dots; BF16 rows, the
+  row count and offset (Q8_0 rows with and without whole groups and with remaining blocks);
+  matrix products split over activation rows, with outliers planted in some rows, equal to the
+  single-row dots; the exact path of Q8_0, Q4_K, Q6_K and F16 over more activation rows than a
+  tile holds, on one thread (several tiles per chunk) and on four, equal to the single-row float
+  dots bit for bit; every lane width of the half decoder (Vector, 128, 256 and 512 bits) equal to
+  the scalar decoder for all 65536 halves; BF16 rows, the
   worker pool (thousands of back-to-back jobs, failure propagation), MoE routing with NaN logits.
 - **Host pool and admission:** callers of three priorities queued lowest first are admitted
   highest first; callers of one priority in arrival order, a caller that returns at once going
@@ -513,8 +517,11 @@ the message rows and the check of a reused mind; for the
 instruction-set layer the infinity and NaN mask of half decoding (portable and AVX-512), the scale
 of int8 dots, the strict sign comparison (AVX2), the shift and the floor of AVX-512's sign bits and
 GELU, the mean of its LayerNorm, the second half of its half decoding, the divisor of the portable
-LayerNorm variance, the bias correction of the VNNI Q8_0 dot (also in its groups of 16 blocks, with the
-lanes each block pair takes), the fourth row and the fused tail of `Gemm`, the normalization of
+LayerNorm variance, the bias correction of the VNNI Q8_0 dot (also in its groups of 16 blocks,
+with the lanes each block pair takes), the lane each block takes in the AVX2 and NEON Q8_0 groups
+(NEON on ARM64), the scales of each row in a group, the blocks after the last group, the infinity
+mask and the subnormal selection of the 256- and 128-bit half decoders, the rows of each tile of
+the exact path and its chunk size, the fourth row and the fused tail of `Gemm`, the normalization of
 the vector softmax, the head of the transposed keys in dense attention and the pairing of each
 family's weight and vector kernels; for the host pool one job at a time, the order of the queues, the move of a
 raised waiter, the exit of an interrupted one, the timed wait of a held-back head, the reservation,

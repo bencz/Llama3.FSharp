@@ -104,6 +104,15 @@ type internal Scratch private () =
     static val mutable private scores: float32[]
 
     [<ThreadStatic; DefaultValue>]
+    static val mutable private decoded: float32[]
+
+    /// One weight row decoded to floats (the exact path), grown to the widest row seen.
+    static member Decoded(length: int) =
+        if isNull Scratch.decoded || Scratch.decoded.Length < length then
+            Scratch.decoded <- Array.zeroCreate (max 1024 (int (System.Numerics.BitOperations.RoundUpToPowerOf2(uint length))))
+        Scratch.decoded
+
+    [<ThreadStatic; DefaultValue>]
     static val mutable private results: float32[]
 
     /// Results of one multi-row dot.
@@ -239,6 +248,10 @@ type CpuBackend(options: CpuOptions) =
         let rows = int (CpuTopology.dataCaches.Value.L1 / 2L / rowBytes)
         max KernelGuards.RowsPerDot (rows / KernelGuards.RowsPerDot * KernelGuards.RowsPerDot)
 
+    /// Float activation rows per tile of the exact path: half the L2.
+    let floatTile (width: int) =
+        max 1 (int (CpuTopology.dataCaches.Value.L2 / 2L / (4L * int64 width)))
+
     /// Weight rows per tile: half the L2.
     let weightTileRows (tensor: HostTensor) =
         max 1 (int (CpuTopology.dataCaches.Value.L2 / 2L / int64 tensor.RowBytes))
@@ -285,10 +298,34 @@ type CpuBackend(options: CpuOptions) =
                     t0 <- t1
                 r0 <- r1
         else
-            for r in c.Start .. c.End - 1 do
-                let row = w.FirstRow + r
-                for t in c.First .. c.Last - 1 do
-                    od.[t * oCols + r] <- CpuKernels.dotRow kernels w.Tensor row (ReadOnlySpan<float32>(xd, t * xCols, xCols)) ValueNone scratch
+            // F32 and BF16 rows are dotted as stored; a decoded format with one activation row does
+            // not repay decoding its whole row first (the chunked single-row dot, same bits).
+            let direct =
+                match w.Tensor.Type with
+                | GgmlType.F32 | GgmlType.BF16 -> true
+                | _ -> c.Last - c.First = 1
+            match w.Tensor.Type with
+            | _ when direct ->
+                for r in c.Start .. c.End - 1 do
+                    let row = w.FirstRow + r
+                    for t in c.First .. c.Last - 1 do
+                        od.[t * oCols + r] <- CpuKernels.dotRow kernels w.Tensor row (ReadOnlySpan<float32>(xd, t * xCols, xCols)) ValueNone scratch
+            | dtype ->
+                // Exact path of a quantized format, tiled: each weight row is decoded once per tile
+                // of activation rows (sized for half the L2), and every activation row of the tile
+                // takes the same float dot the single-row path takes.
+                let cols = w.Tensor.Columns
+                let decoded = Span<float32>(Scratch.Decoded cols, 0, cols)
+                let rowTile = floatTile xCols
+                let mutable t0 = c.First
+                while t0 < c.Last do
+                    let t1 = min c.Last (t0 + rowTile)
+                    for r in c.Start .. c.End - 1 do
+                        CpuKernels.decodeRow dtype (w.Tensor.RowSpan(w.FirstRow + r)) cols decoded
+                        let ro = Span<float32>.op_Implicit decoded
+                        for t in t0 .. t1 - 1 do
+                            od.[t * oCols + r] <- CpuKernels.dotPredecoded kernels dtype ro (ReadOnlySpan<float32>(xd, t * xCols, cols))
+                    t0 <- t1
 
     let matMulJob = { new IChunkJob with member _.Execute i = runChunk chunks.[i] }
 
