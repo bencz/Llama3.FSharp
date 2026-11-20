@@ -170,21 +170,25 @@ let private loadEmbedder (options: ModelOptions) (path: string) : IEmbedder * ID
         m :> IEmbedder, m :> IDisposable
 
 /// Every question ranked against the episodes said before it, by the view's stored vectors.
-/// The query of a message: the stored vector of its first passage.
+/// The query of a message: the stored vectors of all its passages.
 let private queryOf (view: EmbeddingView) (row: int) =
     match view.Passages row with
-    | ValueSome(struct (first, n)) when n > 0 -> view.Vector first
+    | ValueSome(struct (first, n)) when n > 0 ->
+        let vectors = Array.init n (fun i -> view.Vector(first + i))
+        if vectors |> Array.forall _.IsSome then ValueSome(vectors |> Array.map _.Value) else ValueNone
     | _ -> ValueNone
 
-/// An episode's similarity to a query: the best of its passages' (NaN with none).
-let private episodeSimilarity (view: EmbeddingView) (query: float32[]) (row: int) =
+/// An episode's similarity to a query: the best of its passages' to any of the query's (NaN with
+/// none).
+let private episodeSimilarity (view: EmbeddingView) (query: float32[][]) (row: int) =
     match view.Passages row with
     | ValueSome(struct (first, n)) when n > 0 ->
         let mutable best = Double.NegativeInfinity
         for p in first .. first + n - 1 do
-            match view.Similarity(query, p) with
-            | ValueSome c when c > best -> best <- c
-            | _ -> ()
+            for part in query do
+                match view.Similarity(part, p) with
+                | ValueSome c when c > best -> best <- c
+                | _ -> ()
         best
     | _ -> nan
 

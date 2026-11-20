@@ -80,19 +80,39 @@ let ``every script, emoji and surrogate pairs keep their passages whole`` () =
     for budget in [ 1; 3; 8; 64 ] do check text budget (Passages.split text count budget)
 
 /// Counters that do not add up (a piece's count is not the sum of its parts' counts): the spans
-/// keep their order, cover the text and stay within the budget by the counter's own measure of each
-/// piece joined.
+/// keep their order, cover the text and stay within the budget by the counter's own count of each
+/// whole span (a single code point excepted), also when joining costs more than the pieces (a
+/// tokenizer that merges across the joint the other way).
 [<Fact>]
 let ``counters that do not add up still give spans in order within the budget`` () =
     let text = String.Join(" ", Array.init 300 (fun i -> $"w%d{i % 17}.")) + " " + String('z', 900)
-    // Less than additive (shared tokens merge) and more than additive (a toll per piece).
-    for counter in [ (fun (t: string) -> (t.Length + 7) / 8); (fun (t: string) -> 5 + t.Length / 3) ] do
+    // Less than additive (shared tokens merge), a toll per piece, and more than additive (a joined
+    // text costs more than its parts).
+    let counters =
+        [ (fun (t: string) -> (t.Length + 7) / 8)
+          (fun (t: string) -> 5 + t.Length / 3)
+          (fun (t: string) -> 1 + t.Length * t.Length / 64) ]
+    for counter in counters do
         for budget in [ 6; 20; 90 ] do
             let spans = Passages.split text counter budget
             let mutable last = 0
             for struct (a, b) in spans do
                 Assert.True(a >= last && b > a)
                 Assert.True(String.IsNullOrWhiteSpace(text.Substring(last, a - last)))
+                Assert.True(b - a = 1 || counter (text.Substring(a, b - a)) <= budget, $"[%d{a}, %d{b}) over %d{budget}")
                 last <- b
             Assert.True(String.IsNullOrWhiteSpace(text.Substring last))
 
+
+/// A piece with no token that splitting a span isolates (a control character a normalizer strips)
+/// is left out instead of becoming a passage with nothing to embed.
+[<Fact>]
+let ``a piece of no token isolated by a split is left out`` () =
+    // Sentences: "Aaaa. ", "\u0001. ", "Bbbb. ", "Cccc.".
+    let text = "Aaaa. \u0001. Bbbb. Cccc."
+    // Letters are tokens, and a span of more than one sentence costs three times its letters.
+    let counter (t: string) =
+        let letters = t |> Seq.filter Char.IsLetter |> Seq.length
+        if (t |> Seq.filter ((=) '.') |> Seq.length) > 1 then 3 * letters else letters
+    let spans = Passages.split text counter 8
+    Assert.Equal<string[]>([| "Aaaa. "; "Bbbb. "; "Cccc." |], spans |> Array.map (fun (struct (a, b)) -> text.Substring(a, b - a)))

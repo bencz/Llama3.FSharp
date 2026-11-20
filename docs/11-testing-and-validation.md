@@ -383,11 +383,12 @@ allocate the same.
 - **Embedding view:** every committed episode is embedded (each short text one passage, its index
   its order) with a signature that is the signs of what is stored and its similarity to its own
   text near 1, while a pending episode is never embedded; the turn's message is embedded while
-  older episodes wait, and after reopening it is found again and a catch-up fills the rest around
-  it; headers whose passage count and episode prefix lag (set back to 0) lose nothing, a flipped
-  byte in a passage's record is embedded again in place when read (one damaged read), and another
-  mind's files copied over a view make it begin again, also from a mind with the same LSNs and
-  other words, with the headers intact or at 0; a catch-up asked to stop does nothing, a text
+  older episodes wait (a message over one passage's budget is left to the background catch-up,
+  which embeds it whole), and after reopening it is found again and a catch-up fills the rest
+  around it; headers whose passage count and episode prefix lag (set back to 0) lose nothing, a
+  flipped byte in a passage's record is embedded again in place when read (one damaged read), and
+  another mind's files copied over a view make it begin again, also from a mind with the same LSNs
+  and other words, with the headers intact or at 0; a catch-up asked to stop does nothing, a text
   longer than a passage is embedded as passages that cover it in order, each within the budget,
   with its parts and its row, one key gives one instance and another format another view; a
   conversation embeds each turn's message on the turn's path (an event per turn), its background
@@ -416,45 +417,51 @@ allocate the same.
   the same bytes after reopening; the calibration maps its anchors to 0, 0.5, 0.75 and 1, rises
   everywhere, goes on below the mean down to -1, runs without a reply anchor, refuses anchors that
   do not rise and leaves out a reply outside (90th percentile, 1); a view calibrates on its own
-  passages (none with fewer than 16, the replies counted from consecutive user and assistant rows,
-  the reply anchor the mean of those pairs, the same result twice, a fixed sample when samples are
-  fewer than pairs), its sampled 90th percentile has 84% to 96% of all pairs at or below it and its
-  mean is within four standard errors of the mean of all pairs; episodes embedded ahead of the
-  prefix take part (no reply pair across the gap), episodes without passages are left out, and the
-  reply sample is drawn from all pairs, not the first ones. Passages: in order without overlap,
-  covering everything but white space, each within the budget, as many whole sentences per passage
-  as fit, a sentence over the budget cut at its words, a stretch with no boundary halved, empty and
-  blank texts without passage, over Chinese, Arabic, Cyrillic, emoji sequences and astral
-  characters with surrogate pairs kept whole, and with counters that do not add up.- **Signature
-  index:** on every ISA and with the chunks on several of the pool's threads, the rows nearest a
-  query are the brute force's (ties to the newer row) over three chunks of rows set out of order
-  with gaps, set twice and cleared, for counts from 0 past the rows held (and the largest count,
-  bounded by the rows held) and filters that take all, some or none, the same on a second run;
-  equal signatures come out newest first, a nearer old row first, and the filter is asked only
-  about rows that enter; wrong sizes are refused. A view's `Nearest` with every passage a candidate
-  is exactly the ranking by stored vectors (the later passage on ties) for counts up to all
-  passages, with suppressed episodes excluded and a time window applied, in both formats; with the
-  default candidates it keeps that ranking's order; episodes with no passage never come out,
-  vectors with no positive component (a signature of zero words) do, newest first among equal ones,
-  episodes embedded ahead of the prefix do, and a reopened mind (the index rebuilt from the file)
-  gives the same passages. Three readers on other threads (`Covers`, `Vector`, `Nearest`,
-  `Similarity`) beside a catch-up with a slow embedder, a turn embedding later episodes ahead of it
-  and a calibration see only whole rows (each covered row's vector the one a view embedded alone
-  holds, no record of a covered row ever read damaged), every neighbor covered with its stored
-  similarity, nothing thrown, and they do overlap the writers; after the writers they see what a
-  reader alone sees; closing the mind under running readers makes them fail only with
-  `ObjectDisposedException`. An int per row holds its values across chunks (rows never set read 0,
-  negative rows refused). A set of row bits holds rows across the chunk boundary and chunks apart,
-  Set and Clear say whether they changed anything; readers beside one writer setting rows across
-  four chunks see every row set also held by the index and every distance the words' own; clearing
-  rows in chunks never allocated, or rows not held, changes nothing.- **Recall measurement:** the
-  metrics on hand-built similarities (pessimistic ranks with ties, a fact without a vector, all10,
-  the reciprocal rank, calibrated threshold counts, none without a calibration); on a synthetic
-  encoder and the 300-turn script every question is ranked, a second run finds the mind whole, a
-  ruler's replies follow their messages at the rows `messageRow` gives, a run stopped while saying
-  is completed, and another script, other replies, a ruler of another script or with other
-  messages, a missing ruler (not created) and a repeated embedder are refused; the command line of
-  `bench recall` and its refusals.
+  episodes (a random passage of each; none with fewer than 16 episodes with passages, the replies
+  counted from consecutive user and assistant rows, the reply anchor the mean of those pairs, the
+  same result twice, a fixed sample when samples are fewer than pairs), its sampled 90th percentile
+  has 84% to 96% of all pairs at or below it and its mean is within four standard errors of the
+  mean of all pairs; episodes embedded ahead of the prefix take part (no reply pair across the
+  gap), episodes without passages are left out, and the reply sample is drawn from all pairs, not
+  the first ones. Passages: in order without overlap, covering everything but white space, each
+  within the budget, as many whole sentences per passage as fit, a sentence over the budget cut at
+  its words, a stretch with no boundary halved, empty and blank texts without passage, over
+  Chinese, Arabic, Cyrillic, emoji sequences and astral characters with surrogate pairs kept whole,
+  and with counters that do not add up, every passage within the budget by its own count also when
+  joining costs more than the pieces, and a piece of no token a split isolates left out; a budget
+  with no room for a code point is refused.
+- **Signature index:** on every ISA and with the chunks on several of the pool's threads, the rows
+  nearest a query are the brute force's (ties to the newer row) over three chunks of rows set out
+  of order with gaps, set twice and cleared, for counts from 0 past the rows held (and the largest
+  count, bounded by the rows held) and filters that take all, some or none, the same on a second
+  run; equal signatures come out newest first, a nearer old row first, and the filter is asked only
+  about rows that enter; wrong sizes are refused. A long query is embedded by all its passages (a
+  fact said at its end found first, each passage found once with its best similarity over the
+  query's passages, with every passage a candidate the exact ranking by the best similarity over
+  the query's passages). A view's `Nearest` with every passage a candidate is exactly the ranking
+  by stored vectors (the later passage on ties) for counts up to all passages, with suppressed
+  episodes excluded and a time window applied, in both formats; with the default candidates it
+  keeps that ranking's order; episodes with no passage never come out, vectors with no positive
+  component (a signature of zero words) do, newest first among equal ones, episodes embedded ahead
+  of the prefix do, and a reopened mind (the index rebuilt from the file) gives the same passages.
+  Three readers on other threads (`Covers`, `Vector`, `Nearest`, `Similarity`) beside a catch-up
+  with a slow embedder, a turn embedding later episodes ahead of it and a calibration see only
+  whole rows (each covered row's vector the one a view embedded alone holds, no record of a covered
+  row ever read damaged), every neighbor covered with its stored similarity, nothing thrown, and
+  they do overlap the writers; after the writers they see what a reader alone sees; closing the
+  mind under running readers makes them fail only with `ObjectDisposedException`. An int per row
+  holds its values across chunks (rows never set read 0, negative rows refused). A set of row bits
+  holds rows across the chunk boundary and chunks apart, Set and Clear say whether they changed
+  anything; readers beside one writer setting rows across four chunks see every row set also held
+  by the index and every distance the words' own; clearing rows in chunks never allocated, or rows
+  not held, changes nothing.- **Recall measurement:** the metrics on hand-built similarities
+  (pessimistic ranks with ties, a fact without a vector, all10, the reciprocal rank, calibrated
+  threshold counts, none without a calibration); on a synthetic encoder and the 300-turn script
+  every question is ranked, a second run finds the mind whole, a ruler's replies follow their
+  messages at the rows `messageRow` gives, a run stopped while saying is completed, and another
+  script, other replies, a ruler of another script or with other messages, a missing ruler (not
+  created) and a repeated embedder are refused; the command line of `bench recall` and its
+  refusals.
 - **Events:** events round-trip through the file and the RAM ring (reopened with another ring
   size); a torn tail is cut at the last intact record whether it was cut inside a record, grown with
   garbage, zeroed at the end or flipped in its last record, and appends continue right after it; a

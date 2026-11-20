@@ -341,7 +341,8 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
     /// <paramref name="row"/>, span [start, end) of its text) and writes its record and signature;
     /// the signature stays in the writer's buffer. Writer held.
     member private _.WritePassage(p: int, row: int, lsn: uint64, tie: uint64, text: string, part: int, parts: int, start: int, finish: int) =
-        let vector = embedder.Embed(text.Substring(start, finish - start), true)
+        // Never truncated: Split made every passage fit the embedder.
+        let vector = embedder.Embed(text.Substring(start, finish - start), false)
         EmbeddingView.Encode(format, { Row = row; Lsn = lsn; Start = start; End = finish; Part = part; Parts = parts }, tie, vector, record, signature, components)
         Array.Clear signatureBytes
         for w in 0 .. signatureWords - 1 do BinaryPrimitives.WriteUInt64LittleEndian(Span(signatureBytes, 8 * w, 8), signature.[w])
@@ -355,10 +356,13 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
     /// appended to the log (each with its owner and signature in place before the count shows it),
     /// then writes its entry. An episode whose text cannot be read or gives no passage has none.
     /// Writer held.
-    member private this.Write(row: int, lsn: uint64) =
+    member private this.Write(row: int, lsn: uint64) = this.Write(row, lsn, this.SpansOf lsn)
+
+    /// Write with the episode's text and spans already split.
+    member private this.Write(row: int, lsn: uint64, split: struct (string * struct (int * int)[]) voption) =
         let first = count
         let n =
-            match this.SpansOf lsn with
+            match split with
             | ValueSome(struct (text, spans)) ->
                 let tie = EmbeddingView.TieOf(mind, lsn)
                 for k in 0 .. spans.Length - 1 do
@@ -384,8 +388,9 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
         elif row > prefix then ahead.Add row |> ignore
 
     /// Embeds the committed episode <paramref name="lsn"/> now, unless it is already: the turn's
-    /// message. Returns whether it embedded it. Nothing is forced to the device (the next
-    /// checkpoint does it).
+    /// message. A message of more than one passage (a long text) is left to the background catch-up,
+    /// so a turn never waits for a long text to be embedded. Returns whether it embedded it. Nothing
+    /// is forced to the device (the next checkpoint does it).
     member this.EmbedEpisode(lsn: uint64) : bool =
         let row = mind.Table.RowOf lsn
         if row < 0 then raise (ArgumentException($"LSN %d{lsn} is no episode of the mind", nameof lsn))
@@ -394,9 +399,16 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
             if covered.Get row then false
             else
                 let started = Diagnostics.Stopwatch.GetTimestamp()
-                this.Write(row, lsn)
-                mind.Event(EventKind.Embedded, lsn, Diagnostics.Stopwatch.GetElapsedTime started, 1L, int64 prefix, 0L)
-                true)
+                // One count of the whole text decides (O(n)): over one passage's budget, it waits.
+                let struct (kind, payload) = mind.Record lsn
+                let text = try ValueSome((mind.DecodeEpisode(lsn, kind, ReadOnlySpan payload)).Text) with :? InvalidDataException -> ValueNone
+                let specials = embedder.EmbeddingTokens(String.Empty).Length
+                match text with
+                | ValueSome t when (embedder.EmbeddingTokens t).Length - specials > max 1 (budget - specials) -> false
+                | _ ->
+                    this.Write(row, lsn, (match text with ValueSome t -> ValueSome(struct (t, this.Split t)) | ValueNone -> ValueNone))
+                    mind.Event(EventKind.Embedded, lsn, Diagnostics.Stopwatch.GetElapsedTime started, 1L, int64 prefix, 0L)
+                    true)
 
     /// Embeds the committed episodes not embedded yet, oldest first, taking the writer lock one
     /// episode at a time (a turn's embedding waits for one episode at most, lending the holder its
@@ -641,27 +653,43 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
     /// candidates' records; the signatures are searched as a job of the host's CPU pool, so Nearest
     /// is not called from a chunk of another job on that pool (SignatureIndex.Nearest).
     member this.Nearest(query: float32[], q: RecallQuery, ?candidates: int) : Neighbor[] =
-        if query.Length <> dim then raise (ArgumentException($"A query of %d{dim} components", nameof query))
+        match candidates with
+        | Some c -> this.Nearest([| query |], q, c)
+        | None -> this.Nearest([| query |], q)
+
+    /// Nearest for a query of several passages (EmbedQuery of a long text): each passage's
+    /// candidates are taken, and a passage found is ranked by its best similarity to any of them
+    /// (its Distance the least to any of them), so every part of the query reaches the memories
+    /// it is about. Its cost is one search per query passage.
+    member this.Nearest(queries: float32[][], q: RecallQuery, ?candidates: int) : Neighbor[] =
+        for query in queries do
+            if isNull query || query.Length <> dim then raise (ArgumentException($"A query of %d{dim} components", nameof queries))
         if q.Count < 0 then raise (ArgumentOutOfRangeException(nameof q, q.Count, "A count is not negative"))
         if closed then raise (ObjectDisposedException "EmbeddingView")
         let candidates = max q.Count (defaultArg candidates (if q.Count > Int32.MaxValue / 4 then Int32.MaxValue else 4 * q.Count))
         let bits = Array.zeroCreate<uint64> signatureWords
-        EmbeddingView.Kernels.PositiveBits(ReadOnlySpan query, Span bits)
         let table = mind.Table
         let accept (p: int) =
             this.Current p
             && (let s = table.State(owners.Get p)
                 s.Flags &&& q.Exclude = EpisodeFlags.None && s.SaidSeconds >= q.FromSeconds && s.SaidSeconds <= q.UntilSeconds)
-        let found =
-            index.Nearest(ReadOnlySpan bits, candidates, accept)
-            |> Array.choose (fun m ->
+        // A passage's best similarity over the queries, and its least distance.
+        let best = Dictionary<int, Neighbor>()
+        for query in queries do
+            EmbeddingView.Kernels.PositiveBits(ReadOnlySpan query, Span bits)
+            for m in index.Nearest(ReadOnlySpan bits, candidates, accept) do
                 match this.Passage m.Row with
                 | ValueSome info ->
                     match this.Similarity(query, m.Row) with
                     | ValueSome c when not (Double.IsNaN c) && this.Current m.Row ->
-                        Some { Passage = m.Row; Row = info.Row; Lsn = info.Lsn; Start = info.Start; End = info.End; Similarity = c; Distance = m.Distance }
-                    | _ -> None
-                | ValueNone -> None)
+                        match best.TryGetValue m.Row with
+                        | true, seen ->
+                            best.[m.Row] <- { seen with Similarity = max seen.Similarity c; Distance = min seen.Distance m.Distance }
+                        | _ ->
+                            best.[m.Row] <- { Passage = m.Row; Row = info.Row; Lsn = info.Lsn; Start = info.Start; End = info.End; Similarity = c; Distance = m.Distance }
+                    | _ -> ()
+                | ValueNone -> ()
+        let found = Array.ofSeq best.Values
         Array.sortInPlaceWith (fun (a: Neighbor) (b: Neighbor) -> if a.Similarity <> b.Similarity then compare b.Similarity a.Similarity else compare b.Passage a.Passage) found
         if found.Length > q.Count then Array.sub found 0 q.Count else found
 
@@ -676,8 +704,12 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
             if got < signatureSize then Array.Clear bytes
             for w in 0 .. signatureWords - 1 do into.[i * signatureWords + w] <- BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(bytes, 8 * w, 8))
 
-    /// The embedding of <paramref name="text"/> by the view's model (a query).
-    member _.Embed(text: string) = embedder.Embed(text, true)
+    /// The embeddings of <paramref name="text"/> by the view's model as a query: one per passage
+    /// (split as episodes are), so a long text is a query by every part of it, never cut; a text
+    /// with no passage gives none. Its cost is one embedding per passage.
+    member this.EmbedQuery(text: string) : float32[][] =
+        if isNull text then nullArg (nameof text)
+        [| for struct (a, b) in this.Split text -> embedder.Embed(text.Substring(a, b - a), false) |]
 
     /// Opens the view of <paramref name="embedder"/> (content fingerprint
     /// <paramref name="fingerprint"/>) over <paramref name="mind"/> in <paramref name="format"/>
@@ -687,7 +719,10 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
     static member Open(mind: Mind, embedder: IEmbedder, fingerprint: Fingerprint, format: EmbeddingFormat, ?passageTokens: int) : EmbeddingView =
         if embedder.Pooling = NoPooling || embedder.Pooling = RankPooling then invalidArg (nameof embedder) "Not an embedding model"
         let budget = min embedder.EmbeddingCapacity (defaultArg passageTokens EmbeddingView.DefaultPassageTokens)
-        if budget < 1 then invalidArg (nameof passageTokens) "A passage of at least one token"
+        // Room for any code point (four bytes, a token each by byte fallback) besides the
+        // embedder's own tokens, so a passage never overflows the embedder.
+        if budget < embedder.EmbeddingTokens(String.Empty).Length + 4 then
+            invalidArg (nameof passageTokens) "A passage has room for the embedder's own tokens and four more"
         let dim = embedder.Dimensions
         let key = EmbeddingView.KeyOf(fingerprint, format, dim, budget)
         let directory = Path.Combine(mind.Path, TokenView.ViewsDirectory, $"embeddings-%O{key}")

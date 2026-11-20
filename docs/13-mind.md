@@ -271,8 +271,9 @@ the conversation's model: the background would embed on it while a turn generate
 generation settings, an optional token callback and a cancellation token):
 
 1. the user's episode is recorded and committed: it is durable before the model runs, whatever
-   happens after; with an embedding view, it is embedded now (its row, whatever rows before it
-   still wait; a file the view cannot write does not fail the turn);
+   happens after; with an embedding view, it is embedded now when it fits one passage (whatever
+   episodes before it still wait; a longer text is left to the background catch-up; a file the
+   view cannot write does not fail the turn);
 2. the shown dialogue is brought up to date: committed episodes said since the last turn by other
    parts of the system (also while the last turn generated: they go before its reply) join it at
    their place in journal order unless suppressed, and shown episodes suppressed since leave it.
@@ -388,14 +389,19 @@ instance per key for as long as the mind is open, closed with it.
 
 An episode is embedded as its passages, so a long text (a message pasted by the user, a long reply)
 is reached by every part of it, not by its first tokens. `Passages.split` cuts a text at its
-sentences (UAX #29, block 03): consecutive sentences are joined while their token counts add up
-to at most the budget (`passageTokens`, `DefaultPassageTokens` = 256 tokens, never more than the
+sentences (UAX #29, block 03): consecutive sentences are joined while their token counts add up to
+at most the budget (`passageTokens`, `DefaultPassageTokens` = 256 tokens, never more than the
 embedder takes; each sentence is counted once, by its body tokens: the embedder's own tokens around
 every text, BOS/EOS or CLS/SEP, are counted once per passage, not per piece); a sentence over the
 budget is cut at its word boundaries the same way, and a stretch with no boundary inside the budget
 is cut by halving it (a code point is never cut, a surrogate pair stays whole). The spans (UTF-16
-offsets) cover the text in order; a span of white space only, or whose pieces give no token, is left
-out, so a text with nothing to embed has no passage. The work is O(n log n) in the text's length.
+offsets) cover the text in order; a span of white space only, or whose pieces give no token, is
+left out, so a text with nothing to embed has no passage. A text's tokens are not always the sum of
+its pieces' (a tokenizer can merge across the joint), so a span of more than one piece is counted
+again whole and, when over the budget, cut at its middle piece until each part fits (a part of no
+token left out): every passage fits the embedder by its own count and is embedded without
+truncation. A budget without room for the embedder's own tokens and four more (any code point by
+byte fallback) is refused. The work is O(n log n) in the text's length.
 
 | Format | Vector of a passage |
 |---|---|
@@ -420,15 +426,16 @@ has no passage and records an `EmbeddingFailed` event.
 
 | Member | Meaning |
 |---|---|
-| `EmbedEpisode(lsn)` | embeds a committed episode now unless it is already (the turn's message), whatever episodes before it wait; nothing forced to the device |
+| `EmbedEpisode(lsn)` | embeds a committed episode now unless it is already (the turn's message), whatever episodes before it wait; a message over one passage's budget (a long text, decided by one count of the whole text) is left to the background catch-up, so a turn never waits for a long text; nothing forced to the device |
 | `CatchUp(cancellation)` | embeds the committed episodes not embedded yet, oldest first, one episode per hold of the writer lock (a turn's embedding waits for one episode at most, lending the holder its priority), stopping between two when asked or when the mind closes, with a checkpoint every 64 episodes and at the end; work for the background |
 | `Covers(row)`, `Prefix` | whether an episode is embedded; rows below the prefix all are |
 | `Passages(row)` | an embedded episode's first passage and count |
 | `PassageCount`, `Passage(p)`, `Current(p)` | the passages written; a passage's episode row and LSN, span, part and parts; whether it is one of its episode's current passages (not one an episode embedded again left behind, nor a record of no episode) |
 | `Vector(p)`, `Similarity(query, p)` | a passage's stored vector (`DecodeInt8` or `DecodeHalves`), its dot product with a unit query computed on the record in double (`DotInt8`, `DotHalves`); ValueNone for a passage not written or of no episode |
 | `Signatures(first, count, into)` | the signature words (`SignatureWords` per passage) of a range of passages, read by position (zeros past the file) |
-| `Nearest(query, q, candidates)` | the `q.Count` current passages nearest a unit query among those whose episodes the query's flags and time window admit (a `RecallQuery`, section 7), by their stored vectors' similarity (highest first, the later passage on ties), as `Neighbor`s (passage, episode row and LSN, span, similarity, Hamming distance); the candidates are the `candidates` passages (4 `q.Count` by default) nearest by signature |
-| `Embed(text)` | a query's embedding by the view's model |
+| `Nearest(query, q, candidates)` | the `q.Count` current passages nearest a unit query among those whose episodes the query's flags and time window admit (a `RecallQuery`, section 6), by their stored vectors' similarity (highest first, the later passage on ties), as `Neighbor`s (passage, episode row and LSN, span, similarity, Hamming distance); the candidates are the `candidates` passages (4 `q.Count` by default) nearest by signature |
+| `Nearest(queries, q, candidates)` | Nearest for a query of several passages: each one's candidates are taken, and a passage found is ranked by its best similarity to any of them (its least Hamming distance), once; one search per query passage |
+| `EmbedQuery(text)` | a query's embeddings by the view's model, one per passage of the text (split as episodes are, never truncated; one embedding per passage); none for a text with no passage |
 | `Calibrate(samples)` | the embedder's calibration on this view's episodes (below), or ValueNone with fewer than 16 episodes with passages or a degenerate sample |
 
 The passages' signatures are also kept in RAM (`SignatureIndex`), with each passage's episode row,

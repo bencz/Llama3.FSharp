@@ -237,14 +237,13 @@ their cores (`NodeSpread`: each worker goes to the node with the fewest workers 
 ties to the lowest node) and restricts each to its node's CPUs: the kernel balances it within the
 node, and several processes are not stacked on the same cores. A job's chunks are split by
 `ChunkClaims` into one contiguous range per node, in proportion to the node's workers (the same
-bounds from job to job while the pool does not grow); a thread claims from its
-node's range first (the caller from the node of the processor it runs on), then steals from the
-other nodes in order, and each chunk runs once. When every worker takes part, a weight's rows are
-split the same way every token, so each node reads the same rows from its own caches; a job with
-fewer participants than workers is balanced by stealing instead. On one node nothing is restricted
-(the process shares the machine) and the split is a single range. Weight pages land on the node
-that first reads them (the loader's prefetch); nothing moves them. None of this changes a result;
-its speed on several nodes is not measured on this machine (one node).
+bounds from job to job while the pool does not grow); a thread claims from its node's range first
+(the caller from the node of the processor it runs on), then steals from the other nodes in order,
+and each chunk runs once. When every worker takes part, a weight's rows are split the same way
+every token, so each node reads the same rows from its own caches; a job with fewer participants
+than workers is balanced by stealing instead. On one node nothing is restricted (the process shares
+the machine) and the split is a single range. Weight pages land on the node that first reads them
+(the loader's prefetch); nothing moves them. None of this changes a result.
 
 ## 7. The backend (`CpuOperations.fs`)
 

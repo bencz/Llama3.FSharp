@@ -712,7 +712,7 @@ let ``the nearest episodes follow the stored vectors and the query's filters`` (
                       view.Nearest(query, q, 1000) |> Array.map _.Passage ]
         Assert.Equal<int[] list>(results, again)
         Assert.Equal<int[]>(negatives, view.Nearest((view.Vector(passageOf view 6)).Value, { RecallQuery.Any with Count = negatives.Length }, 1000) |> Array.map _.Row)
-        Assert.Throws<ArgumentException>(fun () -> view.Nearest(Array.zeroCreate 3, RecallQuery.Any) |> ignore) |> ignore
+        Assert.Throws<ArgumentException>(fun () -> view.Nearest(Array.zeroCreate<float32> 3, RecallQuery.Any) |> ignore) |> ignore
     finally
         Directory.Delete(root, true)
 
@@ -992,3 +992,66 @@ let ``damage past what the headers say is repaired without losing the view`` () 
         Assert.False(view.Current(first + 1))
         Assert.Equal(ValueSome(struct (total, n)), view.Passages texts.Length)
         Assert.Equal(total + n, view.PassageCount)
+
+/// The turn's path embeds a message of one passage at once and leaves a long one (more than one
+/// passage) to the background catch-up, which embeds it whole.
+[<Fact>]
+let ``a long message is left to the background, a short one is embedded on the turn's path`` () =
+    use f = new Fixture()
+    use mind = f.Mind "long-turn"
+    let long = String.Join(" ", Array.init 80 (fun i -> $"line %d{i} of a long paste."))
+    say mind 0 texts.[0] |> ignore
+    say mind 1 long |> ignore
+    mind.Commit() |> ignore
+    let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+    Assert.True(view.EmbedEpisode((mind.Table.State 0).Lsn))
+    Assert.False(view.EmbedEpisode((mind.Table.State 1).Lsn))
+    Assert.False(view.Covers 1)
+    Assert.Equal(1, view.PassageCount)
+    Assert.Equal(1, view.CatchUp())
+    match view.Passages 1 with
+    | ValueSome(struct (first, n)) ->
+        Assert.Equal(1, first)
+        Assert.True(n > 1, $"%d{n} passages")
+    | other -> failwith $"%A{other}"
+
+/// A query is embedded by every passage of its text, never cut: a long question about a fact said
+/// at its end finds that fact, and a passage found by several of the query's passages appears once,
+/// with its best similarity.
+[<Fact>]
+let ``a long query reaches the memories of every part of it`` () =
+    use f = new Fixture()
+    use mind = f.Mind "long-query"
+    for i, t in Array.indexed texts do say mind i t |> ignore
+    mind.Commit() |> ignore
+    let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+    view.CatchUp() |> ignore
+    let filler = String.Join(" ", Array.init 120 (fun i -> $"unrelated line %d{i} about nothing."))
+    let query = view.EmbedQuery(filler + " " + texts.[3])
+    Assert.True(query.Length > 1, $"%d{query.Length} passages")
+    Assert.Empty(view.EmbedQuery "   ")
+    let found = view.Nearest(query, { RecallQuery.Any with Count = texts.Length }, view.PassageCount)
+    Assert.Equal(passageOf view 3, found.[0].Passage)
+    Assert.Equal(found.Length, (found |> Array.distinctBy _.Passage).Length)
+    // Each passage's similarity is its best over the query's passages.
+    for n in found do
+        let best = query |> Array.map (fun q -> (view.Similarity(q, n.Passage)).Value) |> Array.max
+        Assert.Equal(best, n.Similarity, 12)
+    // With every passage a candidate it is the exact ranking by the best similarity over the
+    // query's passages (the later passage on ties).
+    let exact =
+        [| for p in 0 .. view.PassageCount - 1 do
+               if view.Current p then yield struct (p, query |> Array.map (fun q -> (view.Similarity(q, p)).Value) |> Array.max) |]
+        |> Array.sortWith (fun (struct (pa, ca)) (struct (pb, cb)) -> if ca <> cb then compare cb ca else compare pb pa)
+        |> Array.map (fun (struct (p, _)) -> p)
+    Assert.Equal<int[]>(exact, found |> Array.map _.Passage)
+
+/// A passage budget without room for the embedder's own tokens and any code point is refused.
+[<Fact>]
+let ``a budget with no room for a code point is refused`` () =
+    use f = new Fixture()
+    use mind = f.Mind "budget"
+    let specials = f.Embedder.EmbeddingTokens(String.Empty).Length
+    Assert.Throws<ArgumentException>(fun () -> EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16, specials + 3) |> ignore) |> ignore
+    let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16, specials + 4)
+    Assert.Equal(0, view.PassageCount)

@@ -143,13 +143,14 @@ given twice (exit code 2). Each embedder embeds every episode in a float16 view 
 (kept, so a later run embeds nothing again) and calibrates it (`Calibrate`, block 13).
 
 Every question (a turn with `About`) is then ranked against every episode said before it: the query
-is the stored vector of the question's first passage, and an episode's similarity is the best of
-its passages'. A fact's rank is the count of the other episodes at or above its similarity (a tie
-counts against it); a fact without a vector is not found. The metrics: recall at 1, 5 and 10 (the
-first fact among the first k), the share of questions with all their facts in the first 10, the
-mean reciprocal rank of the first fact, the share of the exact top 10 passages that `Nearest` finds
-with its default candidates (the top 10 with every passage said before the question a candidate,
-against the top 10 from the 40 nearest by signature; `hamming10`), and for the calibrated
-thresholds 0.5 to 0.9 the share of facts at or above the threshold and the mean count per question
-of other episodes at or above it (`-` when the embedder could not be calibrated). `recall.tsv`
-holds one row per embedder (its file name, calibration anchors and metrics), also printed.
+is the stored vectors of all the question's passages, and an episode's similarity is the best of
+its passages' to any of them. A fact's rank is the count of the other episodes at or above its
+similarity (a tie counts against it); a fact without a vector is not found. The metrics: recall at
+1, 5 and 10 (the first fact among the first k), the share of questions with all their facts in the
+first 10, the mean reciprocal rank of the first fact, the share of the exact top 10 passages that
+`Nearest` finds with its default candidates (the top 10 with every passage said before the question
+a candidate, against the top 10 from the 40 nearest by signature; `hamming10`), and for the
+calibrated thresholds 0.5 to 0.9 the share of facts at or above the threshold and the mean count
+per question of other episodes at or above it (`-` when the embedder could not be calibrated).
+`recall.tsv` holds one row per embedder (its file name, calibration anchors and metrics), also
+printed.
