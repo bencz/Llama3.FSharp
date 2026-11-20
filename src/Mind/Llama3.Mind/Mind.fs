@@ -199,8 +199,8 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     /// Records <paramref name="decision"/>, made at <paramref name="at"/>, and applies it to the
     /// episode table; returns its LSN. Not durable until a Commit covers it. Raises
     /// ArgumentException, appending nothing, when it names no episode of the mind, when an episode
-    /// would replace itself or close a loop of replacements, or when a Touch amount is not finite
-    /// and positive.
+    /// would replace itself, be replaced a second time (its current value is what a new value
+    /// replaces) or close a loop of replacements, or when a Touch amount is not finite and positive.
     member _.Decide(decision: Decision, at: Instant) : uint64 =
         match DecisionCodec.problem decision with
         | ValueSome reason -> raise (ArgumentException(reason, nameof decision))
@@ -214,6 +214,8 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
             match decision with
             | Decision.Supersede(target, by) ->
                 if table.RowOf by < 0 then raise (ArgumentException($"LSN %d{by} is no episode of the mind", nameof decision))
+                if table.IsReplaced target then
+                    raise (ArgumentException($"Episode %d{target} is already replaced: replace its current value, %d{table.Current target}", nameof decision))
                 if table.WouldLoop(target, by) then
                     raise (ArgumentException($"Replacing %d{target} by %d{by} would close a loop of replacements", nameof decision))
             | _ -> ()
@@ -431,17 +433,23 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
         // Valid episodes are rows of the table; replacements are followed in a map of their own,
         // built in journal order, to find the loops the table refused.
         let isEpisode = Mind.SpeakerIn table
+        // The replacement chains, as union-find links with path halving: a loop check is nearly
+        // O(1), so the pass stays O(records) whatever the chains.
         let parents = Generic.Dictionary<uint64, uint64>()
-        let loops (target: uint64) (by: uint64) =
-            let mutable at = by
-            let mutable found = false
-            let mutable steps = 0
-            while not found && at <> 0UL && steps <= parents.Count do
-                if at = target then found <- true
-                else
-                    at <- (match parents.TryGetValue at with | true, p -> p | _ -> 0UL)
-                    steps <- steps + 1
-            found
+        let chainEnd (e: uint64) =
+            let mutable r = e
+            let mutable going = true
+            while going do
+                match parents.TryGetValue r with
+                | true, p ->
+                    match parents.TryGetValue p with
+                    | true, g ->
+                        parents.[r] <- g
+                        r <- g
+                    | _ -> r <- p
+                | _ -> going <- false
+            r
+        let loops (target: uint64) (by: uint64) = chainEnd by = target
         let check =
             { new RecordVisitor() with
                 member _.Visit(lsn, kind, payload) =
@@ -451,8 +459,9 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                         if kind = MindRecord.Supersede then
                             match DecisionCodec.decode kind payload with
                             | Ok(struct (Decision.Supersede(target, by), _)) ->
-                                if loops target by then failure <- Some(InvalidRecord(lsn, $"replacing %d{target} by %d{by} closes a loop"))
-                                else parents.[target] <- by
+                                if parents.ContainsKey target then failure <- Some(InvalidRecord(lsn, $"%d{target} is already replaced"))
+                                elif loops target by then failure <- Some(InvalidRecord(lsn, $"replacing %d{target} by %d{by} closes a loop"))
+                                else parents.[target] <- chainEnd by
                             | _ -> ()
                     failure.IsNone && not cancellation.IsCancellationRequested }
         let result =
@@ -519,7 +528,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                              let named (e: uint64) = e < lsn && table.RowOf e >= 0
                                              match DecisionCodec.decode kind payload with
                                              | Ok(struct (Decision.Supersede(target, by), at)) ->
-                                                 if named target && named by && not (table.WouldLoop(target, by)) then
+                                                 if named target && named by && not (table.IsReplaced target) && not (table.WouldLoop(target, by)) then
                                                      table.Apply(Decision.Supersede(target, by), at)
                                                  else skipped.Add lsn
                                              | Ok(struct (decision, at)) ->

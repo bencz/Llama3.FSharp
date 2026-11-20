@@ -49,7 +49,7 @@ created at version 4; a mind of another version is refused at opening.
 |---|---|
 | `Mind.Open(root, user, chat, options)` | claims and opens the mind, creating it when missing; `Error` with `InvalidName`, `Busy` (another owner has it), `Unavailable`, `Corrupt` (its files are damaged on disk), `NewerFormat` or `OlderFormat`. `MindOptions`: the journal's options and the pheromone's half-life (14 days by default) |
 | `Say(origin, text, said, ?reasoning, ?textMarkup, ?reasoningMarkup)` | buffers an episode said by `origin` (a person through a client, or the cortex; with the reasoning that preceded it and the character ranges written as control tokens, when there are), adds it to the episode table and returns its LSN; nothing is durable yet |
-| `Decide(decision, at)` | buffers a decision made at `at` (section 6), applies it to the table and returns its LSN; `ArgumentException`, appending nothing, when it names no episode, an episode would replace itself or close a loop of replacements, or a Touch amount is not finite and positive |
+| `Decide(decision, at)` | buffers a decision made at `at` (section 6), applies it to the table and returns its LSN; `ArgumentException`, appending nothing, when it names no episode, an episode would replace itself, be replaced a second time (its current value is what a new value replaces) or close a loop of replacements, or a Touch amount is not finite and positive |
 | `Commit()` | makes everything said so far durable at once: one group commit per turn |
 | `Episode(lsn)`, `Episodes(fromLsn, visitor)` | committed episodes, one or in order |
 | `Verify(cancellation)` | reads and verifies every committed record in one pass (checksums and lengths, and that each is a valid record of the format); the first problem as `Corrupt` or `InvalidRecord`, recorded as a `Verified` event; `OperationCanceledException`, recording nothing, when the token stops it between two records. Its cost grows with the journal: a maintenance tool |
@@ -68,14 +68,15 @@ the mind is not opened, nothing is changed and the claim is released. Records ar
 they are read: a damaged episode, or a record of no kind of the format, raises
 `InvalidDataException` from `Episode` and `Episodes` and is never returned. A record after the
 snapshot that the table cannot apply at opening (not a valid record of the format, a decision
-naming no earlier episode, a replacement closing a loop, a Shown record whose turn, reply or
-episodes are not earlier episodes of the right speakers) is left out of it and listed in `Skipped`.
-`Verify` reads everything, also checking that each decision and Shown record names earlier episodes
-and that no replacement closes a loop, and is run by a host as background work. A turn is durable
-whole or not at all: the episodes of a turn whose commit did not return are cut on the next open
-(block 12). Closing writes the table's snapshot when nothing is pending, and never commits. `Say`
-and `Decide` append and apply under one lock, so the table's rows follow the journal; every member
-may be called from any thread.
+naming no earlier episode, a second replacement of an episode, a replacement closing a loop, a
+Shown record whose turn, reply or episodes are not earlier episodes of the right speakers) is left
+out of it and listed in `Skipped`. `Verify` reads everything, also checking that each decision and
+Shown record names earlier episodes that no episode is replaced twice and that no replacement
+closes a loop; it is a maintenance tool (conversations run `VerifyTail`, section 2). A turn is
+durable whole or not at all: the episodes of a turn whose commit did not return are cut on the next
+open (block 12). Closing writes the table's snapshot when nothing is pending, and never commits.
+`Say` and `Decide` append and apply under one lock, so the table's rows follow the journal; every
+member may be called from any thread.
 
 ## 3. Episodes (`Episodes/Episode.fs`)
 
@@ -184,7 +185,7 @@ rewritten. Each is a journal record, dated when it was made:
 |---|---|
 | `Touch(target, amount)` | the cortex attended to the episode (what its attention read of it, not that the episode was shown or reached a turn): deposits `amount` of pheromone |
 | `Suppress target` | the episode must not enter the cortex's state any more |
-| `Supersede(target, by)` | the episode is replaced by `by`: it becomes history, with `by` as its parent |
+| `Supersede(target, by)` | the episode is replaced by `by`: it becomes history, with `by` as its parent. An episode is replaced once: a later value replaces its current value, so a chain only grows at its end |
 
 Record format (40 bytes, little endian; the record kind says which decision): version (1), 7 zero
 bytes, target LSN at 8, Unix seconds of the instant at 16, nanoseconds at 24, the Touch amount (a
@@ -196,13 +197,18 @@ The `EpisodeTable` is the state the journal implies, one row per episode in LSN 
 said (Unix seconds), flags (`Assistant`, `Suppressed`, `Superseded`, `Shown`), pheromone, parent.
 Readers on any thread need no lock: the chunk table and the row count are published with release
 writes, and each column value is one aligned 8-byte word. Costs: adding a row O(1), finding an
-episode's row O(log n) (binary search on the LSN column), applying a decision O(1), following a
-replacement chain O(chain) (a chain that loops, only possible in forged state, raises instead of
-spinning). Shown records set the `Shown` flags (section 7): the episodes added are flagged and
-those removed cleared, a rebase clearing every row first (O(rows); a rebase is rare); the table
-keeps the LSN of the last Shown record applied (`LastShown`) and whether one since the last rebase
-could not be applied (`ShownBroken`, cleared by a rebase), so what the last turn showed is known
-without reading the journal.
+episode's row O(log n) (binary search on the LSN column), applying a decision O(1), checking a
+replacement for a loop and finding an episode's current value O(log n) amortized (the episodes'
+rows by binary search, then the chain's end through a union-find link per row, `Jump`, a
+replacement linking to the end of its chain, shortened by path halving by every walk, readers
+included (an int32 link only ever moved further along its chain, so racing walks stay correct), and
+rebuilt from the parent column when a snapshot loads; valid since an episode is replaced once, so
+its chain never changes; a loop, only possible in forged state, raises instead of spinning). Shown
+records set the `Shown` flags (section 7): the episodes added are flagged and those removed
+cleared, a rebase clearing every row first (O(rows); a rebase is rare); the table keeps the LSN of
+the last Shown record applied (`LastShown`) and whether one since the last rebase could not be
+applied (`ShownBroken`, cleared by a rebase), so what the last turn showed is known without reading
+the journal.
 
 The pheromone is a sum of deposits that halve every half-life H. The table keeps `L = log2(sum(a_i *
 2^((t_i - origin) / H)))` (origin 2000-01-01), so the strength at t is `2^(L - (t - origin) / H)`:

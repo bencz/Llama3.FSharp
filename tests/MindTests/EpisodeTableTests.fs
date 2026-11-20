@@ -76,10 +76,48 @@ let ``decisions change state in place and replacement chains end at the current 
     Assert.Equal(15UL, table.Current 15UL)
     Assert.Equal(9UL, (table.State 0).Parent)
     Assert.True(table.WouldLoop(15UL, 1UL))
-    Assert.True(table.WouldLoop(9UL, 9UL))
+    Assert.True(table.WouldLoop(17UL, 17UL))
+    // The target of a check is an episode not replaced yet.
+    Assert.Throws<ArgumentException>(fun () -> table.WouldLoop(9UL, 1UL) |> ignore) |> ignore
     Assert.False(table.WouldLoop(17UL, 1UL))
     Assert.Throws<InvalidDataException>(fun () -> table.Apply(Decision.Touch(4UL, 1.0f), t0)) |> ignore
     Assert.Throws<InvalidDataException>(fun () -> table.Apply(Decision.Supersede(3UL, 4UL), t0)) |> ignore
+    // An episode is replaced once: replacing it again is refused, its current value is replaced.
+    Assert.True(table.IsReplaced 1UL)
+    Assert.False(table.IsReplaced 15UL)
+    Assert.Throws<InvalidDataException>(fun () -> table.Apply(Decision.Supersede(1UL, 17UL), t0)) |> ignore
+    Assert.Equal(9UL, (table.State 0).Parent)
+    table.Apply(Decision.Supersede(15UL, 17UL), t0)
+    Assert.Equal(17UL, table.Current 1UL)
+
+/// Replacement chains stay nearly O(1) per check and per current value however they were built:
+/// a chain of 100000 episodes built backwards (each new replacement in front of the chain, the
+/// worst case for walking it) gives the end of the chain to every episode, refuses the loop back
+/// to the start, and the same over a table loaded from its snapshot.
+[<Fact>]
+let ``a long chain built backwards is checked and followed in nearly constant time`` () =
+    let n = 100000
+    let table = EpisodeTable halfLife
+    for i in 1 .. n do table.Add(uint64 i, t0, Speaker.User) |> ignore
+    // n-1 -> n, then n-2 -> n-1, ...: every Supersede puts a new episode in front of the chain.
+    let watch = Diagnostics.Stopwatch.StartNew()
+    for i in n - 1 .. -1 .. 1 do
+        Assert.False(table.WouldLoop(uint64 i, uint64 (i + 1)))
+        table.Apply(Decision.Supersede(uint64 i, uint64 (i + 1)), t0)
+    for i in 1 .. n do Assert.Equal(uint64 n, table.Current(uint64 i))
+    Assert.True(table.WouldLoop(uint64 n, 1UL))
+    // A quadratic walk would take minutes here; nearly O(1) per step takes well under one.
+    Assert.True(watch.Elapsed < TimeSpan.FromSeconds 20.0, $"%A{watch.Elapsed}")
+    let bytes =
+        use stream = new MemoryStream()
+        (use image = table.Capture() in image.Write(stream, uint64 n, 0UL, 0UL))
+        stream.ToArray()
+    match EpisodeTable.TryLoad(new MemoryStream(bytes), halfLife) with
+    | ValueSome(struct (loaded, _, _, _)) ->
+        Assert.Equal(uint64 n, loaded.Current 1UL)
+        Assert.Equal(uint64 n, loaded.Current(uint64 (n / 2)))
+        Assert.True(loaded.WouldLoop(uint64 n, 1UL))
+    | ValueNone -> failwith "refused"
 
 /// The reference top-k: every row, filtered and sorted.
 let private reference (table: EpisodeTable) (k: int) (exclude: EpisodeFlags) (from: int64) (until: int64) =
@@ -291,6 +329,8 @@ let ``a mind decides about its episodes, refuses what is not valid and keeps it 
             // Not valid: nothing is appended.
             for bad in [ Decision.Touch(999UL, 1.0f); Decision.Touch(lsns.[0], Single.NaN); Decision.Touch(lsns.[0], 0.0f); Decision.Touch(lsns.[0], -1.0f)
                          Decision.Supersede(lsns.[3], lsns.[3]); Decision.Supersede(lsns.[7], lsns.[1]); Decision.Suppress 0UL
+                         // Replaced already: its current value (7) is what a new value replaces.
+                         Decision.Supersede(lsns.[1], lsns.[9])
                          Decision.Touch(lsns.[0] + 10UL, 1.0f) ] do
                 Assert.Throws<ArgumentException>(fun () -> m.Decide(bad, t0) |> ignore) |> ignore
             Assert.Equal(before, m.LastLsn)
@@ -537,10 +577,15 @@ let ``forged loops, rows without records and huge k are handled`` () =
             Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(Span(b, 64 + 4 * 16 + 8, 8), 1UL)
             Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(Span(b, 64 + 2 * 16 + 8, 8), uint64 EpisodeFlags.Superseded))
     Assert.True((EpisodeTable.TryLoad(new MemoryStream(looped), halfLife)).IsNone)
-    // A table whose chain loops (only reachable by forging) makes Current raise, never spin.
+    // A table whose chain loops (only reachable by forging: Apply does not check loops) makes
+    // Current raise, never spin.
     let table, _ = filled 3 2
     table.Apply(Decision.Supersede(1UL, 3UL), t0)
     Assert.Equal(3UL, table.Current 1UL)
+    let looped, _ = filled 3 2
+    looped.Apply(Decision.Supersede(1UL, 3UL), t0)
+    looped.Apply(Decision.Supersede(3UL, 1UL), t0)
+    Assert.Throws<InvalidDataException>(fun () -> looped.Current 1UL |> ignore) |> ignore
     // k far beyond the rows.
     table.Apply(Decision.Touch(5UL, 1.0f), t0)
     Assert.Equal<int[]>([| 2 |], table.Strongest(Int32.MaxValue, EpisodeFlags.None, Int64.MinValue, Int64.MaxValue))
@@ -758,3 +803,79 @@ let ``the tail of the journal is verified once, incrementally`` () =
             close m
     finally
         Directory.Delete(root, true)
+
+/// A second replacement of an episode, forged into the journal: replay leaves it out (Skipped) and
+/// the episode keeps its first replacement, the full verification reports it, and so does the
+/// verification of the tail.
+[<Fact>]
+let ``a second replacement forged into the journal is skipped and reported`` () =
+    let root = tempRoot ()
+    try
+        let path =
+            let m = openMind root
+            for i in 0 .. 3 do say m i |> ignore
+            m.Decide(Decision.Supersede(1UL, 2UL), t0) |> ignore
+            m.Commit() |> ignore
+            let p = m.Path
+            close m
+            p
+        let forged =
+            match Llama3.Storage.Journal.Open(Path.Combine(path, Mind.JournalDirectory)) with
+            | Ok j ->
+                let b = Array.zeroCreate<byte> DecisionCodec.Size
+                DecisionCodec.encode (Span b) (Decision.Supersede(1UL, 3UL)) t0
+                let lsn = j.Append(MindRecord.Supersede, ReadOnlySpan b)
+                j.Commit() |> ignore
+                (j :> IDisposable).Dispose()
+                lsn
+            | Error e -> failwith $"%A{e}"
+        File.Delete(Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap"))
+        let m = openMind root
+        try
+            Assert.Equal<uint64[]>([| forged |], m.Skipped)
+            Assert.Equal(2UL, m.Table.Current 1UL)
+            match m.Verify() with
+            | Error(InvalidRecord(lsn, _)) -> Assert.Equal(forged, lsn)
+            | other -> failwith $"%A{other}"
+            match m.VerifyTail() with
+            | Error(InvalidRecord(lsn, _)) -> Assert.Equal(forged, lsn)
+            | other -> failwith $"%A{other}"
+        finally
+            close m
+    finally
+        Directory.Delete(root, true)
+
+/// Readers following replacement chains beside the writer that builds them (and the walks
+/// shortening the links on every thread): every current value a reader gets is on the episode's
+/// chain at or after it (by the Parent column), and once the writer is done every reader gets the
+/// chain's end.
+[<Fact>]
+let ``readers follow replacement chains beside the writer that builds them`` () =
+    let n = 40000
+    let table = EpisodeTable halfLife
+    for i in 1 .. n do table.Add(uint64 i, t0, Speaker.User) |> ignore
+    let onChain (from: uint64) (target: uint64) =
+        let mutable at = from
+        let mutable found = at = target
+        while not found && at <> 0UL do
+            at <- (table.State(table.RowOf at)).Parent
+            found <- at = target
+        found
+    let mutable writing = true
+    let failures = Collections.Concurrent.ConcurrentBag<string>()
+    let readers =
+        [| for seed in 1 .. 3 ->
+               Threading.Tasks.Task.Run(fun () ->
+                   let rng = Random seed
+                   while Threading.Volatile.Read &writing do
+                       let lsn = uint64 (rng.Next(1, n + 1))
+                       let current = table.Current lsn
+                       if not (onChain lsn current) then failures.Add $"%d{lsn} -> %d{current}") |]
+    // Two chains growing at once, one forwards and one backwards.
+    for i in 1 .. n / 2 - 1 do table.Apply(Decision.Supersede(uint64 i, uint64 (i + 1)), t0)
+    for i in n - 1 .. -1 .. n / 2 + 1 do table.Apply(Decision.Supersede(uint64 i, uint64 (i + 1)), t0)
+    Threading.Volatile.Write(&writing, false)
+    Threading.Tasks.Task.WaitAll readers
+    Assert.Empty failures
+    for i in 1 .. n / 2 do Assert.Equal(uint64 (n / 2), table.Current(uint64 i))
+    for i in n / 2 + 1 .. n do Assert.Equal(uint64 n, table.Current(uint64 i))

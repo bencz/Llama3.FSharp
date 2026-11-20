@@ -377,20 +377,25 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   file that shrinks while it is fingerprinted raises `IOException`, never a wrapper.
 - **Episode table:** pheromone deposits commute (random orders), match the direct sum of decayed
   deposits, halve every half-life and stay finite at both ends of the calendar within the stated
-  error; decisions change state in place, replacement chains end at the current value, loops and
-  decisions about non-episodes are refused; the SIMD top-k scan equals a brute-force reference over
-  70000 rows with many ties, suppressed and superseded rows, for k from 0 to past the row count,
-  four exclusions and three time ranges; readers beside a writer always see consistent rows; Shown
-  records set the Shown flags (added flagged, removed cleared, a rebase clearing every row first,
-  the other flags untouched), the last record applied is kept, a broken chain stays broken until a
-  rebase, and a record naming no episode is refused before anything changes (a rebase's clearing
-  included); a snapshot made at any point of a chain of Shown records (rebases, additions,
-  removals) and the records after it replayed give the whole journal's state, and so does replaying
-  without a snapshot; a snapshot whose last Shown record or verified LSN is after its last record
-  applied is refused; the journal's tail is verified once, incrementally (a cancelled call raises
-  and records nothing, as a cancelled snapshot leaves the last one, a second call finds nothing and
-  records nothing, later records are verified by the next call, a forged record is reported once
-  and passed, the verified LSN survives closing in the snapshot, also written again for the
+  error; decisions change state in place, replacement chains end at the current value, loops, a
+  second replacement of an episode and decisions about non-episodes are refused (a check whose
+  target is already replaced too); a forged loop makes Current raise; readers following chains
+  beside the writer that builds them (forwards and backwards) always get a value on the episode's
+  chain, and the chain's end once it is built; a chain of 100000 episodes built backwards (the
+  worst case for walking it) is checked and followed in nearly constant time, also loaded from its
+  snapshot; the SIMD top-k scan equals a brute-force reference over 70000 rows with many ties,
+  suppressed and superseded rows, for k from 0 to past the row count, four exclusions and three
+  time ranges; readers beside a writer always see consistent rows; Shown records set the Shown
+  flags (added flagged, removed cleared, a rebase clearing every row first, the other flags
+  untouched), the last record applied is kept, a broken chain stays broken until a rebase, and a
+  record naming no episode is refused before anything changes (a rebase's clearing included); a
+  snapshot made at any point of a chain of Shown records (rebases, additions, removals) and the
+  records after it replayed give the whole journal's state, and so does replaying without a
+  snapshot; a snapshot whose last Shown record or verified LSN is after its last record applied is
+  refused; the journal's tail is verified once, incrementally (a cancelled call raises and records
+  nothing, as a cancelled snapshot leaves the last one, a second call finds nothing and records
+  nothing, later records are verified by the next call, a forged record is reported once and
+  passed, the verified LSN survives closing in the snapshot, also written again for the
   verification alone); snapshots round-trip (the Shown state and the verified LSN included; a
   captured table is not changed by what the table does after the capture), and another half-life, a
   cut, a grown file, a flipped byte anywhere, a forged parent and a forged loop of replacements
@@ -401,10 +406,10 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   a snapshot only over the journal it was made from (another text, or a journal behind it), refuses
   a mind of an older format (1, 2 or 3) at opening without changing its marker, never commits when
   it closes, skips at opening the records the table cannot apply (a decision about no episode, a
-  replacement closing a loop) while Verify reports the first of them, and is released when it
-  closes even if its last record went bad. Recall queries written as clauses (in any order,
-  repeated, intersecting intervals) select what direct calls select over 50000 rows under random
-  filters, and allocate the same.
+  replacement closing a loop, a second replacement of an episode) while Verify and the verification
+  of the tail report them, and is released when it closes even if its last record went bad. Recall
+  queries written as clauses (in any order, repeated, intersecting intervals) select what direct
+  calls select over 50000 rows under random filters, and allocate the same.
 - **Embedding view:** every committed episode is embedded (each short text one passage, its index
   its order) with a signature that is the signs of what is stored and its similarity to its own
   text near 1, while a pending episode is never embedded; the turn's message is embedded while
@@ -602,14 +607,15 @@ rule of plain names, the view's tie to the mind and its not-ahead rule, the prob
 the modification time in the fingerprint cache, the drop of a failed catch-up's pending records,
 the cache-miss rule of damaged view records, the closed state of views, the unknown-kind rule of
 catch-ups and the versions in the view key; the SIMD filters of the top-k scan, the log-sum-exp of
-deposits, the loop check of replacements, the snapshot's tie to its journal, the rule that a
-snapshot's rows name a record, the loop check of loaded snapshots and of Verify, the no-commit rule
-of closing, the origin rules of the episode codec (a client of 1 to 255 printable bytes, a model of
-16), the refusal of older minds, the speaker of an episode's header, the disjointness check of
-Shown records, the cut of a torn event tail, and in the conversation the restore before the first
-turn, the reply in the reopened dialogue, the turn and reply in the next Shown change, the removal
-of suppressed episodes (also pending ones), the scan of episodes said during a turn, the rebase of
-a broken chain, the unbuffered writes of the event log and the end of Pending at a reply; for the
+deposits, the loop check of replacements, the replace-once rule (in replay and in verification),
+the path halving of chain links, the snapshot's tie to its journal, the rule that a snapshot's rows
+name a record, the loop check of loaded snapshots and of Verify, the no-commit rule of closing, the
+origin rules of the episode codec (a client of 1 to 255 printable bytes, a model of 16), the
+refusal of older minds, the speaker of an episode's header, the disjointness check of Shown
+records, the cut of a torn event tail, and in the conversation the restore before the first turn,
+the reply in the reopened dialogue, the turn and reply in the next Shown change, the removal of
+suppressed episodes (also pending ones), the scan of episodes said during a turn, the rebase of a
+broken chain, the unbuffered writes of the event log and the end of Pending at a reply; for the
 cost ruler the answer of a pending turn on resume, the rebuild of missing rows and of missing
 transcript lines, the cut of a torn line, the stop between turns, the resolution of relative dates,
 the session opened by the move, the start boundary of whole words and the all-groups rule; the stop

@@ -73,6 +73,9 @@ type internal EpisodeChunk() =
     member val Flags = Array.zeroCreate<uint64> EpisodeChunk.Rows
     member val Pheromone = Array.create<float> EpisodeChunk.Rows Double.NegativeInfinity
     member val Parent = Array.zeroCreate<uint64> EpisodeChunk.Rows
+    /// A row the episode's replacement chain reaches (-1: it is not replaced): a union-find link,
+    /// shortened by every walk, never part of the snapshot.
+    member val Jump = Array.create<int> EpisodeChunk.Rows -1
 
     /// Rows per chunk (a power of two: row -> chunk is a shift).
     static member Bits = 14
@@ -192,10 +195,13 @@ type EpisodeTableImage internal (rows: int, columns: struct (byte[] * int)[][], 
 /// The state of every episode of a mind, in episode (LSN) order: when each was said, its flags,
 /// its pheromone and what replaced it. Rows live in chunks of 16384 that never move; readers on any
 /// thread need no lock (the chunk table and the row count are published with release writes, and
-/// every column field is one aligned 8-byte word, never torn). Writers are serialized by the mind.
+/// every column field is one aligned 8-byte word, never torn). Writers are serialized by the mind;
+/// readers also write one thing, the union-find links of replacement chains (aligned int32 words,
+/// only ever moved further along their chain, so racing walks stay correct).
 ///
-/// Costs: adding a row O(1); finding an episode's row O(log n); applying a decision O(1); a top-k
-/// scan reads three 8-byte columns of every row once, with SIMD, and keeps a k-heap: O(n log k).
+/// Costs: adding a row O(1); finding an episode's row O(log n); applying a decision O(log n)
+/// amortized (a replacement links to the end of its chain); a top-k scan reads three 8-byte
+/// columns of every row once, with SIMD, and keeps a k-heap: O(n log k).
 [<Sealed>]
 type EpisodeTable(halfLife: Duration) =
     let mutable chunks: EpisodeChunk[] = Array.Empty<EpisodeChunk>()
@@ -235,6 +241,7 @@ type EpisodeTable(halfLife: Duration) =
         chunk.Flags.[i] <- (match speaker with Speaker.Assistant -> uint64 EpisodeFlags.Assistant | Speaker.User -> 0UL)
         chunk.Pheromone.[i] <- Double.NegativeInfinity
         chunk.Parent.[i] <- 0UL
+        chunk.Jump.[i] <- -1
         Volatile.Write(&count, row + 1)
         row
 
@@ -282,8 +289,15 @@ type EpisodeTable(halfLife: Duration) =
         | Decision.Suppress _ ->
             Volatile.Write(&chunk.Flags.[i], chunk.Flags.[i] ||| uint64 EpisodeFlags.Suppressed)
         | Decision.Supersede(_, by) ->
-            rowOf by |> ignore
+            let byRow = rowOf by
+            // An episode is replaced once (its replacement is replaced in turn): its chain then never
+            // changes, which keeps the union-find links valid.
+            if chunk.Flags.[i] &&& uint64 EpisodeFlags.Superseded <> 0UL then
+                raise (InvalidDataException $"Episode %d{decision.Target} is already replaced")
             Volatile.Write(&chunk.Parent.[i], by)
+            // Linked to the end of by's chain: every union joins two chain ends (union-find's
+            // amortized bound).
+            Volatile.Write(&chunk.Jump.[i], this.End byRow)
             Volatile.Write(&chunk.Flags.[i], chunk.Flags.[i] ||| uint64 EpisodeFlags.Superseded)
 
     /// The LSN of the last Shown record applied (0: none).
@@ -322,35 +336,49 @@ type EpisodeTable(halfLife: Duration) =
     /// flags are not to be trusted. LastShown stays the last record applied.
     member _.BreakShown() = Volatile.Write(&shownBroken, true)
 
-    /// Whether superseding <paramref name="target"/> by <paramref name="by"/> would close a loop
-    /// (by is target, or target already replaces by, directly or through others). O(chain length).
+    /// Whether superseding <paramref name="target"/>, an episode not replaced yet (ArgumentException
+    /// otherwise), by <paramref name="by"/> would close a loop: by is target, or the end of by's
+    /// chain is target.
+    /// O(log n): the rows by binary search, then nearly O(1) through the union-find links.
     member this.WouldLoop(target: uint64, by: uint64) =
-        let mutable current = by
-        let mutable loops = false
+        let t = this.RowOf target
+        let b = this.RowOf by
+        if t >= 0 && (this.State t).Flags.HasFlag EpisodeFlags.Superseded then
+            invalidArg (nameof target) $"Episode %d{target} is already replaced"
+        t >= 0 && b >= 0 && (b = t || this.End b = t)
+
+    /// Whether <paramref name="lsn"/> is an episode already replaced (an episode is replaced once).
+    member this.IsReplaced(lsn: uint64) =
+        let row = this.RowOf lsn
+        row >= 0 && (this.State row).Flags.HasFlag EpisodeFlags.Superseded
+
+    /// The row at the end of <paramref name="row"/>'s replacement chain, by the union-find links
+    /// with path halving (any thread: a link is only ever moved to a row further along the same
+    /// chain, so racing walks stay correct). Amortized O(log n) at worst, nearly O(1) in practice;
+    /// a loop (only in forged state) raises.
+    member private _.End(row: int) =
+        let jump (r: int) = Volatile.Read &(chunkOf r).Jump.[r &&& (EpisodeChunk.Rows - 1)]
+        let mutable r = row
+        let mutable p = jump r
         let mutable steps = 0
-        let limit = this.Count
-        while not loops && current <> 0UL && steps <= limit do
-            if current = target then loops <- true
-            else
-                let row = this.RowOf current
-                current <- if row < 0 then 0UL else (this.State row).Parent
-                steps <- steps + 1
-        loops
+        let limit = Volatile.Read &count
+        while p >= 0 && steps <= limit do
+            let g = jump p
+            if g >= 0 then
+                Volatile.Write(&(chunkOf r).Jump.[r &&& (EpisodeChunk.Rows - 1)], g)
+                r <- g
+            else r <- p
+            p <- jump r
+            steps <- steps + 1
+        if p >= 0 then raise (InvalidDataException "The replacements form a loop")
+        r
 
     /// The episode that holds the current value of <paramref name="lsn"/>: itself, or the end of the
-    /// chain of episodes that replaced it. O(chain length).
+    /// chain of episodes that replaced it. O(log n): the row by binary search, then nearly O(1)
+    /// through the union-find links (path halving).
     member this.Current(lsn: uint64) =
-        let mutable current = lsn
-        let mutable next = lsn
-        let mutable steps = 0
-        let limit = this.Count
-        while next <> 0UL && steps <= limit do
-            current <- next
-            let row = this.RowOf current
-            next <- if row < 0 then 0UL else (this.State row).Parent
-            steps <- steps + 1
-        if next <> 0UL then raise (InvalidDataException $"The replacements of %d{lsn} form a loop")
-        current
+        let row = this.RowOf lsn
+        if row < 0 then lsn else (this.State(this.End row)).Lsn
 
     /// The <paramref name="k"/> strongest episodes (touched at least once) whose flags have none of
     /// <paramref name="exclude"/> and that were said between <paramref name="fromSeconds"/> and
@@ -444,8 +472,16 @@ type EpisodeTable(halfLife: Duration) =
                 if not complete || crc.GetCurrentHashAsUInt32() <> BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 48, 4)) then ValueNone
                 else
                     table.Adopt(loaded, n, u64 52, header.[10] = 1uy)
-                    if table.WellFormed() then ValueSome(struct (table, u64 24, u64 32, u64 16))
+                    if table.WellFormed() then
+                        table.LinkChains()
+                        ValueSome(struct (table, u64 24, u64 32, u64 16))
                     else ValueNone
+
+    /// Sets every row's union-find link to its parent's row (a loaded table: O(n log n)).
+    member private this.LinkChains() =
+        for row in 0 .. count - 1 do
+            let parent = (this.State row).Parent
+            (chunkOf row).Jump.[row &&& (EpisodeChunk.Rows - 1)] <- (if parent = 0UL then -1 else this.RowOf parent)
 
     /// Takes over loaded chunks (a fresh table only).
     member private _.Adopt(loaded: EpisodeChunk[], n: int, shownAt: uint64, broken: bool) =
