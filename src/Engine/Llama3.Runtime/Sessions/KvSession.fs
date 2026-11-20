@@ -15,7 +15,8 @@ open Llama3.Core
 type KvSessionError =
     /// Not a session file, or a damaged file header.
     | Damaged of reason: string
-    /// A session of another model (content fingerprint) or another geometry.
+    /// A session of another model (content fingerprint), of other engine numerics, of another
+    /// geometry or of another version of the file format.
     | Foreign of reason: string
     /// More tokens than the engine's cache holds.
     | TooLong of tokens: int * capacity: int
@@ -40,17 +41,17 @@ type internal KvSegment = { First: int; Count: int; Offset: int64; Chain: uint64
 /// file as a log of segments, restored into an engine bit for bit, and brought up to date by
 /// appending only what changed, so saving after every turn costs the turn, not the conversation.
 ///
-/// File: a 64-byte header (magic "LLKVLOG1", version 1, layers at 16, KV heads at 20, head dim at
-/// 24, the model's content fingerprint at 32, CRC-32 of bytes 0..59 at 60), then segments. A segment
-/// is a 64-byte header (magic "LLKVSEG1", its first position at 8, its position count at 12,
-/// XxHash64 of its body at 16, its chain at 24, CRC-32 of bytes 0..59 at 60) and a body: its tokens
-/// (i32), then for
-/// each run (a layer, K or V, a KV head, in that order) the run's float32 rows of its positions,
-/// [position][head dim]. Each segment starts where the previous one ends; a segment holds at most
-/// <c>segmentBytes</c> (16 MiB by default, at least one position), which bounds what a save
-/// rewrites when the tokens change inside the last segment kept. The layout does not depend on the
-/// block size or on the device each layer's cache is on, so a session restores into any plan of
-/// the same model.
+/// File: a 64-byte header (magic "LLKVLOG1", version 2, layers at 16, KV heads at 20, head dim at
+/// 24, the model's content fingerprint at 32, the engine's numerics at 48
+/// (ExecutionEngine.Numerics: keys and values computed another way are never restored), CRC-32 of
+/// bytes 0..59 at 60), then segments. A segment is a 64-byte header (magic "LLKVSEG1", its first
+/// position at 8, its position count at 12, XxHash64 of its body at 16, its chain at 24, CRC-32 of
+/// bytes 0..59 at 60) and a body: its tokens (i32), then for each run (a layer, K or V, a KV head,
+/// in that order) the run's float32 rows of its positions, [position][head dim]. Each segment
+/// starts where the previous one ends; a segment holds at most <c>segmentBytes</c> (16 MiB by
+/// default, at least one position), which bounds what a save rewrites when the tokens change inside
+/// the last segment kept. The layout does not depend on the block size or on the device each
+/// layer's cache is on, so a session restores into any plan of the same model and numerics.
 ///
 /// A segment's chain is XxHash64 of its tokens seeded with the previous segment's chain (0 for the
 /// first): it stands for every token from position 0, which is what a row's keys and values depend
@@ -74,6 +75,8 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
     /// The bytes of the file that hold its header and the intact segments; 0 when nothing of the
     /// file is known to be usable (the next save writes it again from the header).
     let mutable intactEnd = 0L
+    /// The engine numerics (ExecutionEngine.Numerics) of the segments this log knows.
+    let mutable knownNumerics = 0UL
     let mutable handle: SafeFileHandle = null
     let mutable disposed = false
 
@@ -120,10 +123,11 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
     static let rowOffset (count: int) (headDim: int) (run: int) (index: int) =
         4L * int64 count + 4L * (int64 run * int64 count + int64 index) * int64 headDim
 
-    static let writeHeader (span: Span<byte>) (layers: int) (kvHeads: int) (headDim: int) (fingerprint: Fingerprint) =
+    static let writeHeader (span: Span<byte>) (layers: int) (kvHeads: int) (headDim: int) (fingerprint: Fingerprint) (numerics: uint64) =
         span.Slice(0, HeaderSize).Clear()
         BinaryPrimitives.WriteUInt64LittleEndian(span, fileMagic)
-        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice 8, 1u)
+        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice 8, 2u)
+        BinaryPrimitives.WriteUInt64LittleEndian(span.Slice 48, numerics)
         BinaryPrimitives.WriteInt32LittleEndian(span.Slice 16, layers)
         BinaryPrimitives.WriteInt32LittleEndian(span.Slice 20, kvHeads)
         BinaryPrimitives.WriteInt32LittleEndian(span.Slice 24, headDim)
@@ -199,10 +203,10 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
     member _.Segments = segments.Count
 
     /// Restores the file into <paramref name="engine"/>: returns what it put back, or why it cannot.
-    /// The header, the model, the geometry, every segment kept and the capacity are verified (the
-    /// hashes in parallel) before <paramref name="claim"/> is called and the cache is written; a
-    /// refusal changes nothing in the engine. The log then knows the file's intact segments (even
-    /// when the engine is too small for them), so the next Sync keeps what still matches.
+    /// The header, the model, the numerics, the geometry, every segment kept and the capacity are
+    /// verified (the hashes in parallel) before <paramref name="claim"/> is called and the cache is
+    /// written; a refusal changes nothing in the engine. The log then knows the file's intact segments
+    /// (even when the engine is too small for them), so the next Sync keeps what still matches.
     member _.Restore(engine: ExecutionEngine, claim: unit -> unit) : Result<KvRestored, KvSessionError> =
         if disposed then raise (ObjectDisposedException "KvSessionLog")
         let struct (layers, kvHeads, headDim, blockSize) = geometry engine
@@ -219,10 +223,13 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
             use file = new MappedFile(path)
             let header = file.Slice(0L, HeaderSize)
             if BinaryPrimitives.ReadUInt64LittleEndian header <> fileMagic
-               || BinaryPrimitives.ReadUInt32LittleEndian(header.Slice 8) <> 1u
                || BinaryPrimitives.ReadUInt32LittleEndian(header.Slice 60) <> Crc32.HashToUInt32(header.Slice(0, 60)) then
                 Error(Damaged "not a session file, or a damaged header")
+            elif BinaryPrimitives.ReadUInt32LittleEndian(header.Slice 8) <> 2u then
+                Error(Foreign $"format version %d{BinaryPrimitives.ReadUInt32LittleEndian(header.Slice 8)}, this build reads 2")
             elif Fingerprint.Read(header.Slice(32, 16)) <> fingerprint then Error(Foreign "another model")
+            elif BinaryPrimitives.ReadUInt64LittleEndian(header.Slice 48) <> engine.Numerics then
+                Error(Foreign "keys and values computed by other engine numerics")
             else
                 let fileLayers = BinaryPrimitives.ReadInt32LittleEndian(header.Slice 16)
                 let fileHeads = BinaryPrimitives.ReadInt32LittleEndian(header.Slice 20)
@@ -242,6 +249,7 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                         segments.Add s
                         let body = file.Slice(s.Offset + int64 HeaderSize, 4 * s.Count)
                         for p in 0 .. s.Count - 1 do tokens.Add(BinaryPrimitives.ReadInt32LittleEndian(body.Slice(4 * p)))
+                    knownNumerics <- engine.Numerics
                     intactEnd <-
                         if kept = 0 then int64 HeaderSize
                         else
@@ -314,11 +322,15 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
     /// rest are appended, and the file is forced to the device. Returns the tokens the file holds
     /// and the positions written. Nothing is written when the file already holds exactly these
     /// tokens. A failed save leaves a file whose intact segments restore a prefix, and this log
-    /// knowing the segments before the cut it made, so the next save starts from that cut.
+    /// knowing the segments before the cut it made, so the next save starts from that cut. Segments
+    /// this log knows of other numerics than the engine's are not kept: the file starts again from
+    /// its header.
     member _.Sync(engine: ExecutionEngine, current: IReadOnlyList<int>) : KvSaved =
         ensureOpen ()
         let struct (layers, kvHeads, headDim, blockSize) = geometry engine
         let runs = layers * 2 * kvHeads
+        // Segments of other numerics are not kept: the file starts again.
+        if intactEnd > 0L && knownNumerics <> engine.Numerics then forget ()
         let n = current.Count
         let mutable common = 0
         let limit = min n tokens.Count
@@ -339,7 +351,8 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                     forget ()
                     RandomAccess.SetLength(handle, 0L)
                     let header = Array.zeroCreate<byte> HeaderSize
-                    writeHeader (Span header) layers kvHeads headDim fingerprint
+                    writeHeader (Span header) layers kvHeads headDim fingerprint engine.Numerics
+                    knownNumerics <- engine.Numerics
                     RandomAccess.Write(handle, ReadOnlySpan header, 0L)
                     // The header is not on the device yet: a failure from here on starts the next
                     // save from it again (cutEnd stays 0).

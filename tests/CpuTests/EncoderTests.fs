@@ -638,3 +638,17 @@ let ``the encoder matches the float64 reference on every instruction-set family`
             let expected = referenceEmbedding spec tensors (encoder.EmbeddingTokens t)
             let worst = Array.fold2 (fun acc (a: float32) r -> max acc (abs (float a - r))) 0.0 (encoder.Embed t) expected
             Assert.True(worst <= 3e-6, $"%s{family} '%s{t}': %g{worst}"))
+
+/// An encoder's numerics: its activation mode counts when its weights take int8 activations (Q8_0:
+/// int8 and float differ, the same options agree) and not otherwise (F32: both modes agree).
+[<Fact>]
+let ``an encoder's numerics follow its activation mode only where it applies`` () =
+    inTemp (fun dir ->
+        let numerics path quantized =
+            use e = load path quantized 1
+            (e :> IEmbedder).Numerics
+        let q8, _ = writeEncoder dir "q8" { EncoderSpec.Default with DType = GgmlType.Q8_0 }
+        Assert.NotEqual(numerics q8 false, numerics q8 true)
+        Assert.Equal(numerics q8 true, numerics q8 true)
+        let f32, _ = writeEncoder dir "f32" { EncoderSpec.Default with DType = GgmlType.F32 }
+        Assert.Equal(numerics f32 false, numerics f32 true))

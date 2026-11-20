@@ -94,7 +94,18 @@ several GPUs a model that fits on the last one leaves the others unused.
 
 Anything allocated is released in reverse order if a step fails, and on `Dispose`. The engine
 exposes the transformer's `Step` (any batch within its limits), and `Forward` and `Prefill` (one
-sequence over the identity block table).
+sequence over the identity block table). `Numerics` is the identity of the values the engine
+computes beyond the model's content (`EngineNumerics.key` in `Configuration/Options.fs`):
+`EngineNumerics.Version`, raised by every change that alters a value the engine computes for the
+same model, input, ISA family and device (a kernel, RoPE, attention, a quantization, an
+accumulation order), and, when the plan computes on the CPU a layer part with a weight that takes
+int8 activations (Q8_0, Q4_K, Q6_K), the CPU's activation mode (int8 activations and their outlier
+policy; the policy counts only with them). The output stage never counts (no cached value depends
+on the classifier). It keys approximation choices; rounding-order differences between ISA families
+and between devices are not keyed, so caches stay portable across machines and plans (close there,
+not bit-identical), and the thread count and the step size give the same bits. Caches of computed
+values are keyed by it: session files (block 08) and stored embeddings (block 13).
+`Llama3Model.Numerics` is its engine's.
 
 ## 6. Public entry points (`Llama3.fs`)
 

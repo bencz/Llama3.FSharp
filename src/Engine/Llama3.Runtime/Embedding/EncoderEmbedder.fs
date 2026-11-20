@@ -184,10 +184,21 @@ type EncoderEmbedder private (loaded: LoadedEncoder, backend: CpuBackend, capaci
             for r in loaded.Resources do r.Dispose()
             reraise ()
 
+    /// The identity of the values it computes (EngineNumerics.key): its activation mode counts when
+    /// a layer's weight takes int8 activations (CpuKernels.usesQuantizedActivations).
+    member _.Numerics =
+        let int8 =
+            loaded.Model.Layers
+            |> Array.exists (fun l ->
+                [ l.Wq; l.Wk; l.Wv; l.Wo; l.Up; l.Down ] |> List.exists (fun t -> CpuKernels.usesQuantizedActivations t.Type))
+        if int8 then EngineNumerics.key backend.Options.QuantizedActivations backend.Options.Outliers
+        else EngineNumerics.key false OutlierPolicy.Off
+
     interface IEmbedder with
         member _.Name = loaded.Name
         member _.Pooling = config.Pooling
         member _.Dimensions = config.Dim
+        member this.Numerics = this.Numerics
         member _.EmbeddingCapacity = capacity
         member this.EmbeddingTokens text = this.EmbeddingTokens text
         member this.Embed(text, truncate) = this.Embed(text, truncate)

@@ -83,25 +83,26 @@ pooling, or with a pooling a causal model cannot embed with (CLS, rank), raises
 an empty text of a model that adds neither BOS nor EOS raises `ArgumentException`.
 
 `IEmbedder` (`Embedding/Embedder.fs`) is what reads text into vectors for the rest of the system:
-`Name`, `Pooling`, `Dimensions`, `EmbeddingCapacity`, `EmbeddingTokens` and `Embed(text,
-truncate)`, with the contract above. `Llama3Model` implements it, and so does `EncoderEmbedder`
-(`Embedding/EncoderEmbedder.fs`), a bidirectional encoder (block 02) served on a CPU backend of its
-own (`EncoderOptions`: `CpuThreads`, `QuantizedActivations`, `Outliers`, `CpuIsa`, and
-`ContextLength`, at least 1 and at most the position table; a load that fails releases the
-backend and the mappings). Its tokens are CLS and SEP around the encoded text as the vocabulary's
-flags say (`add_bos_token`, default false, and `add_eos_token`, default true, as llama.cpp reads
-them); each token's row is its token, position and first token-type
-embeddings summed (token plus type, then position, the BERT definition's order), then a
-LayerNorm; each layer runs the biased Q, K and V projections, dense
+`Name`, `Pooling`, `Dimensions`, `Numerics` (the identity of the values it computes, block 07: a
+model's is its engine's, an encoder's is its CPU activation mode's when its weights take int8
+activations), `EmbeddingCapacity`, `EmbeddingTokens` and `Embed(text, truncate)`, with the contract
+above. `Llama3Model` implements it, and so does `EncoderEmbedder` (`Embedding/EncoderEmbedder.fs`),
+a bidirectional encoder (block 02) served on a CPU backend of its own (`EncoderOptions`:
+`CpuThreads`, `QuantizedActivations`, `Outliers`, `CpuIsa`, and `ContextLength`, at least 1 and at
+most the position table; a load that fails releases the backend and the mappings). Its tokens are
+CLS and SEP around the encoded text as the vocabulary's flags say (`add_bos_token`, default false,
+and `add_eos_token`, default true, as llama.cpp reads them); each token's row is its token,
+position and first token-type embeddings summed (token plus type, then position, the BERT
+definition's order), then a LayerNorm; each layer runs the biased Q, K and V projections, dense
 attention of every token over every token, the biased output projection, LayerNorm over that plus
 the layer's input, the biased up projection, GELU, the biased down projection and LayerNorm over
 that plus its input (block 05); the result is pooled as the model says, in double precision, and
 scaled to unit length. `EmbedTokens` embeds given tokens (each in the vocabulary, at most the
 capacity). Working buffers grow to the longest text (doubling, at most the capacity) and are
-reused; only a step's rows are read,
-so an embedding does not depend on earlier texts or on the thread count. Calls are serialized by a
-`PriorityLock` (block 05: a caller that waits lends its CPU priority to the running embedding),
-as `Llama3Model.Embed` is; a disposed encoder raises `ObjectDisposedException`.
+reused; only a step's rows are read, so an embedding does not depend on earlier texts or on the
+thread count. Calls are serialized by a `PriorityLock` (block 05: a caller that waits lends its CPU
+priority to the running embedding), as `Llama3Model.Embed` is; a disposed encoder raises
+`ObjectDisposedException`.
 
 ## 4. Chat sessions (`ChatSession`)
 
@@ -142,24 +143,27 @@ since the conversation's last turn), else saving raises. `RestoreSession(path, f
 the file's intact segments back into the model's cache for this conversation and returns the tokens
 restored and the bytes of the file it left out (`KvRestored`), or why it could not
 (`KvSessionError`: `Missing`, `Damaged` for a file that is not a session or a damaged file header,
-`Foreign` for another model or geometry, `TooLong` for more tokens than the engine's capacity).
-Everything is verified before the conversation takes the cache, so a refusal changes nothing:
-neither this conversation's tokens nor the cache another conversation holds. A conversation loaded
-with its messages and clock and restored continues exactly as if it had never stopped, feeding only
-what the restore did not put back. The chat keeps the file's log open between saves.
+`Foreign` for another model, other engine numerics (block 07), another geometry or another version
+of the file format, `TooLong` for more tokens than the engine's capacity). Everything is verified
+before the conversation takes the cache, so a refusal changes nothing: neither this conversation's
+tokens nor the cache another conversation holds. A conversation loaded with its messages and clock
+and restored continues exactly as if it had never stopped on the same ISA family and devices
+(elsewhere within the rounding differences block 07 leaves unkeyed), feeding only what the restore
+did not put back. The chat keeps the file's log open between saves.
 
 The file is a log of segments: a 64-byte header (magic `LLKVLOG1`, version, layers, KV heads, head
-dim, the model's content fingerprint, CRC-32 of the header), then segments, each a 64-byte header
-(magic `LLKVSEG1`, its first position, its position count, XxHash64 of its body, its chain, CRC-32
-of the header) and a body: its tokens, then for each run (a layer, K or V, a KV head) the run's
-float32 rows of its positions. Each segment starts where the previous one ends and holds at most 16
-MiB (at least one position; `SaveSession` takes another bound). The layout does not depend on the
-block size or on the device each layer's cache is on, so a session restores into any plan of the
-same model (a plan splitting the cache between devices and a CPU-only one exchange the same bytes).
-A segment's chain is XxHash64 of its tokens seeded with the previous segment's chain (0 for the
-first): it stands for every token from position 0, which is what a row's keys and values depend on,
-so a segment from an earlier save never follows a segment a later save rewrote, whatever a crash
-left on the device.
+dim, the model's content fingerprint, the engine's numerics, CRC-32 of the header), then segments,
+each a 64-byte header (magic `LLKVSEG1`, its first position, its position count, XxHash64 of its
+body, its chain, CRC-32 of the header) and a body: its tokens, then for each run (a layer, K or V,
+a KV head) the run's float32 rows of its positions. Each segment starts where the previous one ends
+and holds at most 16 MiB (at least one position; `SaveSession` takes another bound). The layout
+does not depend on the block size or on the device each layer's cache is on, so a session restores
+into any plan of the same model and numerics (a plan splitting the cache between devices and a
+CPU-only one exchange the same bytes); a save under other numerics writes the file again from its
+header. A segment's chain is XxHash64 of its tokens seeded with the previous segment's chain (0 for
+the first): it stands for every token from position 0, which is what a row's keys and values depend
+on, so a segment from an earlier save never follows a segment a later save rewrote, whatever a
+crash left on the device.
 
 A save compares the tokens to save with the tokens the file holds, keeps the segments inside their
 common prefix, cuts the file after them and appends segments for the rest (blocks read from the

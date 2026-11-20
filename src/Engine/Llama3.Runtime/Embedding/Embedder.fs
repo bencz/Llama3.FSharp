@@ -10,6 +10,9 @@ type IEmbedder =
     abstract Pooling: Pooling
     /// Components of an embedding.
     abstract Dimensions: int
+    /// The identity of the values it computes beyond the model's content (EngineNumerics.key):
+    /// stored embeddings are keyed by it with the model's fingerprint.
+    abstract Numerics: uint64
     /// Tokens an embedding can take.
     abstract EmbeddingCapacity: int
     /// The tokens a text is embedded from (with the BOS and EOS the model adds).

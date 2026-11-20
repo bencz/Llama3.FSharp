@@ -43,6 +43,9 @@ type Llama3Model internal
     member _.RemoveObserver(observer: IForwardObserver) = engine.Transformer.RemoveObserver observer
 
     member internal _.Engine = engine
+    /// The identity of the values this model's engine computes beyond the model's content
+    /// (ExecutionEngine.Numerics): its session files and stored embeddings are keyed by it.
+    member _.Numerics = engine.Numerics
     member internal _.NewOwner() = Interlocked.Increment(&nextOwner)
     member internal _.CacheOwner with get () = cacheOwner and set v = cacheOwner <- v
 
@@ -139,6 +142,7 @@ type Llama3Model internal
         member _.Name = info.Name
         member _.Pooling = info.Pooling
         member _.Dimensions = info.Config.Dim
+        member this.Numerics = this.Numerics
         member this.EmbeddingCapacity = this.EmbeddingCapacity
         member this.EmbeddingTokens text = this.EmbeddingTokens text
         member this.Embed(text, truncate) = this.Embed(text, truncate)

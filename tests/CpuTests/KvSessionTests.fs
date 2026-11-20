@@ -147,7 +147,7 @@ let ``damaged sessions restore their intact prefix or are refused, and the conve
         let damaged = function Error(Damaged _) -> true | _ -> false
         let restores tokens dropped = function Ok(r: KvRestored) -> r.Tokens = tokens && r.Dropped = int64 dropped | _ -> false
         // The file header: refused.
-        for at in [ 0; 9; 17; 22; 26; 40; 61 ] do
+        for at in [ 0; 9; 17; 22; 26; 40; 50; 61 ] do
             continuesExactly model (variant $"header%d{at}.kvs" (flip at)) damaged
         // Any part of segment k (its magic, first, count, hash, CRC, tokens, rows, last byte): the
         // segments before it restored, the file from it on left out.
@@ -529,3 +529,97 @@ let ``a stale segment after a rewritten one is never restored`` () =
         match KvSession.restore engine fp path ignore with
         | Ok back -> Assert.Equal<int[]>(later.[.. 8], back)
         | Error e -> failwith $"%A{e}")
+
+/// Keys and values computed by other engine numerics (here int8 CPU activations instead of float)
+/// are never restored, the refusal changes nothing, and saving under the new numerics writes the
+/// file again from its header (nothing of the old values kept). The numerics key changes with the
+/// activation mode and the outlier policy, and ignores the policy without quantized activations.
+[<Fact>]
+let ``keys and values of other engine numerics are refused and written again`` () =
+    let off = Llama3.Simd.OutlierPolicy.Off
+    let byDefault = Llama3.Simd.OutlierPolicy.Default
+    Assert.Equal(EngineNumerics.key false off, EngineNumerics.key false byDefault)
+    Assert.NotEqual(EngineNumerics.key false off, EngineNumerics.key true off)
+    Assert.NotEqual(EngineNumerics.key true off, EngineNumerics.key true byDefault)
+    Assert.NotEqual(EngineNumerics.key true byDefault, EngineNumerics.key true { byDefault with Ratio = 8.0f })
+    inTempDirectory (fun dir ->
+        let modelPath = writeModel dir "chat" (ReferenceModel.synthetic 41 GgmlType.Q8_0 false) 1
+        let fp = fingerprintOf modelPath
+        let load quantized =
+            Llama3.fromLoaded { options 16 256 with QuantizedCpuActivations = quantized } (ModelLoader.load modelPath None LoadOptions.Default)
+        let session = Path.Combine(dir, "s.kvs")
+        let floatNumerics, saved, started =
+            use model = load false
+            use chat = model.CreateChat()
+            chat.Send(turns.[0], greedy 6) |> ignore
+            chat.SaveSession(session, fp) |> ignore
+            model.Numerics, Seq.toArray chat.Messages, chat.Started
+        let bytes = File.ReadAllBytes session
+        use model = load true
+        Assert.NotEqual(floatNumerics, model.Numerics)
+        Assert.Equal(model.Numerics, (model :> IEmbedder).Numerics)
+        use chat = model.CreateChat()
+        chat.Load(saved, started)
+        match chat.RestoreSession(session, fp) with
+        | Error(Foreign _) -> ()
+        | r -> failwith $"%A{r}"
+        Assert.Equal(0, chat.Position)
+        Assert.Equal<byte[]>(bytes, File.ReadAllBytes session)
+        // The turn recomputes everything under the new numerics, and the save replaces the file.
+        chat.Send(turns.[1], greedy 6) |> ignore
+        let again = chat.SaveSession(session, fp)
+        Assert.Equal(chat.Position, again.Written)
+        use model2 = load true
+        use chat2 = model2.CreateChat()
+        match chat2.RestoreSession(session, fp) with
+        | Ok r -> Assert.Equal(chat.Position, r.Tokens)
+        | r -> failwith $"%A{r}")
+
+/// One log synced by engines of other numerics: the second sync writes the file again from its
+/// header (nothing of the first engine's values kept under the second's), the file then restores
+/// into an engine of the second's numerics and is refused by one of the first's; a file of another
+/// format version with a sound header is Foreign, not Damaged; a plan whose CPU computes no weight
+/// that takes int8 activations (F32 weights) has the same numerics under both activation modes.
+[<Fact>]
+let ``one log synced by engines of other numerics keeps nothing of the first`` () =
+    inTempDirectory (fun dir ->
+        let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
+        let backendOf quantized = new Llama3.Backend.Cpu.CpuBackend({ Llama3.Backend.Cpu.CpuOptions.Default with Threads = 1; QuantizedActivations = quantized })
+        use floatBackend = backendOf false
+        use int8Backend = backendOf true
+        let fp = Fingerprint.ofBytes "kv-session-test" (ReadOnlySpan "synthetic 23"B)
+        let rng = Random 5
+        let tokens = Array.init 20 (fun _ -> rng.Next(1, model.Config.VocabSize))
+        let feed (engine: ExecutionEngine) n = for p in 0 .. n - 1 do engine.Forward(tokens.[p], p, true) |> ignore
+        use floatEngine = engineWith model floatBackend 8
+        use int8Engine = engineWith model int8Backend 8
+        Assert.NotEqual(floatEngine.Numerics, int8Engine.Numerics)
+        let path = Path.Combine(dir, "mixed.kvs")
+        do
+            use log = new KvSessionLog(path, fp)
+            feed floatEngine 12
+            Assert.Equal({ Tokens = 12; Written = 12 }, log.Sync(floatEngine, tokens.[.. 11]))
+            feed int8Engine 16
+            // The first 12 tokens are the same, but their values are not: all 16 written again.
+            Assert.Equal({ Tokens = 16; Written = 16 }, log.Sync(int8Engine, tokens.[.. 15]))
+        let restore (engine: ExecutionEngine) file = KvSession.restore engine fp file ignore
+        match restore int8Engine path with
+        | Ok held -> Assert.Equal<int[]>(tokens.[.. 15], held)
+        | r -> failwith $"%A{r}"
+        match restore floatEngine path with
+        | Error(Foreign _) -> ()
+        | r -> failwith $"%A{r}"
+        // Another format version, its header otherwise sound.
+        let bytes = File.ReadAllBytes path
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(bytes, 8, 4), 1u)
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(bytes, 60, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(bytes, 0, 60)))
+        let old = Path.Combine(dir, "old.kvs")
+        File.WriteAllBytes(old, bytes)
+        match restore int8Engine old with
+        | Error(Foreign reason) -> Assert.Contains("version", reason)
+        | r -> failwith $"%A{r}"
+        // F32 weights take no int8 activations: one numerics under both modes.
+        let exact = ReferenceModel.synthetic 23 GgmlType.F32 false
+        use a = engineWith exact floatBackend 8
+        use b = engineWith exact int8Backend 8
+        Assert.Equal(a.Numerics, b.Numerics))

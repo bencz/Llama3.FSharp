@@ -278,12 +278,11 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   infinity giving 0; every member refuses short spans before it writes anything; the detected family
   is the widest, others are refused, and each family's weight kernels carry its own vector kernels.
   Lengths cover empty, one value, every vector width and its neighbors and long rows.
-- **Encoder:** the backend's LayerNorm and GELU on the pool equal the row kernels for 1 to 300
-  rows on one and four threads and leave later rows alone; dense attention matches float64 within
-  the rounding of its scores (also with scores near 2000), is equal on one and three threads
-  (also for 97 rows, where both run on the pool), reuses its key buffer across longer and
-  shorter steps, and neither reads rows past the step (filled with NaN and 1e30) nor writes
-  columns past the heads;
+- **Encoder:** the backend's LayerNorm and GELU on the pool equal the row kernels for 1 to 300 rows
+  on one and four threads and leave later rows alone; dense attention matches float64 within the
+  rounding of its scores (also with scores near 2000), is equal on one and three threads (also for
+  97 rows, where both run on the pool), reuses its key buffer across longer and shorter steps, and
+  neither reads rows past the step (filled with NaN and 1e30) nor writes columns past the heads;
   shapes are checked. The unigram tokenizer gives llama.cpp's ids for the 300 recorded texts,
   follows its space rules in the four combinations of prefix and merging and its defaults when the
   flags are missing, gives the segmentation an exhaustive search finds (after splitting at the
@@ -295,18 +294,21 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   here, deletes, folds widths and feeds the space rules, turns an orphan byte into U+FFFD, accepts
   a last replacement without its NUL, refuses damaged maps (a size not in whole units or past the
   data, a root outside the units, a value past the strings) and vocabularies it cannot read, and
-  decodes normal pieces with spaces and user-defined ones as they are. The synthetic encoder matches the float64 reference within 3e-6 for
-  F32 and Q8_0 weights, CLS, mean and last pooling, with two token types, one stored as a vector
-  and none, and within 2e-2 with int8 activations; an encoder split in three files gives the bits
-  of the whole one, `isEncoder` tells encoders from decoders, llama2.c checkpoints and a file cut
-  short, tensors whose shapes disagree with the metadata (feed-forward width, embedding width,
-  layer count) are refused, and the exact path matches the reference on every family; an embedding is the same bits after longer and shorter texts, on one or
-  four threads and from 32 concurrent callers; a text past the positions is refused, or cut to its
-  first tokens and its SEP (also under a smaller `ContextLength`); tokens outside the vocabulary,
-  an empty token list and a context of 0 are refused; a disposed encoder refuses; CLS and SEP follow
-  the vocabulary's flags and llama.cpp's defaults without them; a causal model, another architecture, no or rank pooling, heads that do
-  not divide the width, no heads, a missing tensor, width, pooling or epsilon and a vocabulary of
-  another size are refused.
+  decodes normal pieces with spaces and user-defined ones as they are. The synthetic encoder
+  matches the float64 reference within 3e-6 for F32 and Q8_0 weights, CLS, mean and last pooling,
+  with two token types, one stored as a vector and none, and within 2e-2 with int8 activations; an
+  encoder split in three files gives the bits of the whole one, `isEncoder` tells encoders from
+  decoders, llama2.c checkpoints and a file cut short, tensors whose shapes disagree with the
+  metadata (feed-forward width, embedding width, layer count) are refused, and the exact path
+  matches the reference on every family; an embedding is the same bits after longer and shorter
+  texts, on one or four threads and from 32 concurrent callers; a text past the positions is
+  refused, or cut to its first tokens and its SEP (also under a smaller `ContextLength`); tokens
+  outside the vocabulary, an empty token list and a context of 0 are refused; a disposed encoder
+  refuses; CLS and SEP follow the vocabulary's flags and llama.cpp's defaults without them; a
+  causal model, another architecture, no or rank pooling, heads that do not divide the width, no
+  heads, a missing tensor, width, pooling or epsilon and a vocabulary of another size are refused;
+  an encoder's numerics follow its activation mode only with Q8_0 weights (int8 and float differ,
+  F32 agrees).
 - **Embeddings:** a synthetic model written with an embedding model's metadata embeds four texts
   (English, accents and ideographs, one letter, a long one) as the float64 reference does, by the
   last token and by the mean, at unit length, its tokens the encoded text and the tokenizer's EOS;
@@ -329,23 +331,29 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   by the next save; the same chat restores the file its log keeps open. A save that fails while it
   writes (before its first segment or after some) keeps what earlier saves wrote, and the next save
   writes only from its cut; a later save's segment followed by an earlier save's stale segments
-  (positions and hashes sound, the chain not) restores only up to the later segment. A flipped
-  byte in the file header, an empty and a short file are `Damaged`;
-  a flipped byte in any part of any segment, a cut at every kind of place inside it, a segment taken
-  out or repeated restore the segments before it, report the bytes left out, and the conversation
-  continues exactly; another model's fingerprint and another geometry are `Foreign`, a context too
-  short is `TooLong` (and a save after it keeps the segments the conversation shares with the
-  file), a missing file is `Missing`, another model's file is replaced by a save; a refusal that passes the header (another model)
-  leaves the cache another conversation holds in place; a conversation that never spoke saves and
-  restores an empty session. An engine with key summaries restored from a session saved under
-  another block size (in one segment, or in segments of 1, 3 or 7 positions over two saves, crossing
-  blocks) holds the uninterrupted engine's pools bit for bit (data, zeros past the last token,
-  summaries) and computes the same logits after; on the
-  GPU, a plan splitting the cache between GPU and CPU (pool layers that are not the model's layers)
-  and a CPU-only plan of another block size save the same bytes, and the split plan restored holds
-  the uninterrupted one's rows and summaries and continues with its logits. Blocks written and read
-  back through the host keep data and key summaries bit for bit on the CPU, and on the GPU in any
-  order and in the CPU's layout.
+  (positions and hashes sound, the chain not) restores only up to the later segment. A flipped byte
+  in the file header, an empty and a short file are `Damaged`; a flipped byte in any part of any
+  segment, a cut at every kind of place inside it, a segment taken out or repeated restore the
+  segments before it, report the bytes left out, and the conversation continues exactly; another
+  model's fingerprint and another geometry are `Foreign`, and so are keys and values of other
+  engine numerics (int8 CPU activations instead of float: refused without touching the file, the
+  next save writing it again from its header, the numerics key changing with the activation mode
+  and the outlier policy and ignoring the policy without int8 activations, one log synced by an
+  engine of other numerics writing the file again from its header and then refused by the first
+  engine's numerics, F32 weights giving one numerics under both modes), a sound header of another
+  format version is `Foreign`, a flip in the numerics field is `Damaged`, a context too short is
+  `TooLong` (and a save after it keeps the segments the conversation shares with the file), a
+  missing file is `Missing`, another model's file is replaced by a save; a refusal that passes the
+  header (another model) leaves the cache another conversation holds in place; a conversation that
+  never spoke saves and restores an empty session. An engine with key summaries restored from a
+  session saved under another block size (in one segment, or in segments of 1, 3 or 7 positions
+  over two saves, crossing blocks) holds the uninterrupted engine's pools bit for bit (data, zeros
+  past the last token, summaries) and computes the same logits after; on the GPU, a plan splitting
+  the cache between GPU and CPU (pool layers that are not the model's layers) and a CPU-only plan
+  of another block size save the same bytes, and the split plan restored holds the uninterrupted
+  one's rows and summaries and continues with its logits. Blocks written and read back through the
+  host keep data and key summaries bit for bit on the CPU, and on the GPU in any order and in the
+  CPU's layout.
 - **Fingerprints:** the definition is pinned (fixed inputs give fixed values). File fingerprints
   depend on contents and order only: equal under other names, equal at every parallelism, different
   for another order, a concatenation, an empty file added, every single flipped byte of a file of
@@ -435,11 +443,12 @@ allocate the same.
   of order with gaps, set twice and cleared, for counts from 0 past the rows held (and the largest
   count, bounded by the rows held) and filters that take all, some or none, the same on a second
   run; equal signatures come out newest first, a nearer old row first, and the filter is asked only
-  about rows that enter; wrong sizes are refused. A long query is embedded by all its passages (a
-  fact said at its end found first, each passage found once with its best similarity over the
-  query's passages, with every passage a candidate the exact ranking by the best similarity over
-  the query's passages). A view's `Nearest` with every passage a candidate is exactly the ranking
-  by stored vectors (the later passage on ties) for counts up to all passages, with suppressed
+  about rows that enter; wrong sizes are refused. A view of the same model under other numerics is
+  another view, empty, in its own directory. A long query is embedded by all its passages (a fact
+  said at its end found first, each passage found once with its best similarity over the query's
+  passages, with every passage a candidate the exact ranking by the best similarity over the
+  query's passages). A view's `Nearest` with every passage a candidate is exactly the ranking by
+  stored vectors (the later passage on ties) for counts up to all passages, with suppressed
   episodes excluded and a time window applied, in both formats; with the default candidates it
   keeps that ranking's order; episodes with no passage never come out, vectors with no positive
   component (a signature of zero words) do, newest first among equal ones, episodes embedded ahead

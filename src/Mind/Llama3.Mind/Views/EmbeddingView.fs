@@ -198,14 +198,15 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
         let struct (_, payload) = mind.Record lsn
         XxHash64.HashToUInt64(ReadOnlySpan payload)
 
-    /// The view key: the embedding model's content fingerprint, the format, the dimensions, the
-    /// passage budget and the implementation.
-    static member KeyOf(fingerprint: Fingerprint, format: EmbeddingFormat, dim: int, budget: int) =
-        let bytes = Array.zeroCreate<byte> 16
+    /// The view key: the embedding model's content fingerprint and numerics (IEmbedder.Numerics),
+    /// the format, the dimensions, the passage budget and the implementation.
+    static member KeyOf(fingerprint: Fingerprint, numerics: uint64, format: EmbeddingFormat, dim: int, budget: int) =
+        let bytes = Array.zeroCreate<byte> 24
         BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 0, 4), int format)
         BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 4, 4), dim)
         BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 8, 4), EmbeddingView.ImplementationVersion)
         BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 12, 4), budget)
+        BinaryPrimitives.WriteUInt64LittleEndian(Span(bytes, 16, 8), numerics)
         Fingerprint.combine "llama3.view.embeddings.v2" [ fingerprint; Fingerprint.ofBytes "llama3.view.embeddings.format.v2" (ReadOnlySpan bytes) ]
 
     member _.Directory = directory
@@ -724,7 +725,7 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
         if budget < embedder.EmbeddingTokens(String.Empty).Length + 4 then
             invalidArg (nameof passageTokens) "A passage has room for the embedder's own tokens and four more"
         let dim = embedder.Dimensions
-        let key = EmbeddingView.KeyOf(fingerprint, format, dim, budget)
+        let key = EmbeddingView.KeyOf(fingerprint, embedder.Numerics, format, dim, budget)
         let directory = Path.Combine(mind.Path, TokenView.ViewsDirectory, $"embeddings-%O{key}")
         mind.View(directory, fun () ->
             Directory.CreateDirectory directory |> ignore

@@ -470,6 +470,7 @@ type private Silent(inner: IEmbedder, silence: string) =
         member _.Name = inner.Name
         member _.Pooling = inner.Pooling
         member _.Dimensions = inner.Dimensions
+        member _.Numerics = inner.Numerics
         member _.EmbeddingCapacity = inner.EmbeddingCapacity
         member _.EmbeddingTokens(text) = if text = silence then Array.empty else inner.EmbeddingTokens text
         member _.Embed(text, truncate) = inner.Embed(text, truncate)
@@ -627,6 +628,7 @@ type private Negative(inner: IEmbedder, negative: string) =
         member _.Name = inner.Name
         member _.Pooling = inner.Pooling
         member _.Dimensions = inner.Dimensions
+        member _.Numerics = inner.Numerics
         member _.EmbeddingCapacity = inner.EmbeddingCapacity
         member _.EmbeddingTokens(text) = inner.EmbeddingTokens text
         member _.Embed(text, truncate) =
@@ -722,6 +724,7 @@ type private Slow(inner: IEmbedder) =
         member _.Name = inner.Name
         member _.Pooling = inner.Pooling
         member _.Dimensions = inner.Dimensions
+        member _.Numerics = inner.Numerics
         member _.EmbeddingCapacity = inner.EmbeddingCapacity
         member _.EmbeddingTokens(text) = inner.EmbeddingTokens text
         member _.Embed(text, truncate) =
@@ -1055,3 +1058,31 @@ let ``a budget with no room for a code point is refused`` () =
     Assert.Throws<ArgumentException>(fun () -> EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16, specials + 3) |> ignore) |> ignore
     let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16, specials + 4)
     Assert.Equal(0, view.PassageCount)
+
+/// The same embedder computing by other numerics (EngineNumerics.key).
+type private OtherNumerics(inner: IEmbedder) =
+    interface IEmbedder with
+        member _.Name = inner.Name
+        member _.Pooling = inner.Pooling
+        member _.Dimensions = inner.Dimensions
+        member _.Numerics = inner.Numerics ^^^ 1UL
+        member _.EmbeddingCapacity = inner.EmbeddingCapacity
+        member _.EmbeddingTokens(text) = inner.EmbeddingTokens text
+        member _.Embed(text, truncate) = inner.Embed(text, truncate)
+
+/// Embeddings computed by other numerics are another view: the same model's fingerprint under
+/// other numerics opens its own directory, empty, and never takes the first view's vectors.
+[<Fact>]
+let ``embeddings of other numerics are another view`` () =
+    use f = new Fixture()
+    use mind = f.Mind "numerics"
+    for i, t in Array.indexed texts do say mind i t |> ignore
+    mind.Commit() |> ignore
+    let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+    view.CatchUp() |> ignore
+    let other = EmbeddingView.Open(mind, OtherNumerics f.Embedder, f.Fingerprint, EmbeddingFormat.Float16)
+    Assert.NotEqual(view.Key, other.Key)
+    Assert.NotEqual<string>(view.Directory, other.Directory)
+    Assert.Equal(0, other.PassageCount)
+    Assert.False(other.Covers 0)
+    Assert.True(view.Covers 0)

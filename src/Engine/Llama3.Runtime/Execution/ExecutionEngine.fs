@@ -7,8 +7,14 @@ open Llama3.Core
 /// device that hosts the attention of some layers, and builds the transformer pipeline. Owns
 /// every device resource except the backends themselves.
 [<Sealed>]
-type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, resources: IDisposable list, backends: IComputeBackend list, kvLayers: struct (IComputeBackend * IKvPool * int)[]) =
+type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, resources: IDisposable list, backends: IComputeBackend list, kvLayers: struct (IComputeBackend * IKvPool * int)[], numerics: uint64) =
     let mutable disposed = false
+
+    /// The identity of the values this engine computes (EngineNumerics.key): the CPU's activation
+    /// mode counts when the plan computes on the CPU a layer part with a weight that takes int8
+    /// activations (CpuKernels.usesQuantizedActivations). The output stage never counts: no cached
+    /// value (keys and values, a pooled embedding) depends on the classifier.
+    member _.Numerics = numerics
 
     member _.Plan = plan
     member _.Transformer = transformer
@@ -108,7 +114,18 @@ type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, res
             let backends = cpu :: (plan.UsedGpus |> List.map (fun g -> backendOf (OnGpu g)))
             for b in backends do b.Synchronize()
             let kvLayers = stages |> Array.sortBy (fun s -> s.Layer) |> Array.map (fun s -> struct (s.KvBackend, s.Pool, s.PoolLayer))
-            new ExecutionEngine(plan, transformer, List.ofSeq resources, backends, kvLayers)
+            let takesInt8 (tensors: HostTensor list) =
+                tensors |> List.exists (fun t -> Llama3.Backend.Cpu.CpuKernels.usesQuantizedActivations t.Type)
+            let cpuInt8 =
+                plan.Layers
+                |> Array.exists (fun l ->
+                    (l.Attention = OnCpu && takesInt8 model.Layers.[l.Layer].Attention.Tensors)
+                    || (l.Ffn = OnCpu && takesInt8 model.Layers.[l.Layer].Ffn.Tensors))
+            let numerics =
+                match cpu with
+                | :? Llama3.Backend.Cpu.CpuBackend as c when cpuInt8 -> Llama3.EngineNumerics.key c.Options.QuantizedActivations c.Options.Outliers
+                | _ -> Llama3.EngineNumerics.key false Llama3.Simd.OutlierPolicy.Off
+            new ExecutionEngine(plan, transformer, List.ofSeq resources, backends, kvLayers, numerics)
         with _ ->
             for r in Seq.rev resources do r.Dispose()
             reraise ()

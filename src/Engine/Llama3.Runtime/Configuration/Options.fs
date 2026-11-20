@@ -1,7 +1,38 @@
 namespace Llama3
 
+open System
+open System.Buffers.Binary
+open System.IO.Hashing
 open Llama3.Backend.Cpu
 open Llama3.Simd
+
+/// The identity of the values an engine computes for a model and an input, beyond the model's
+/// content: caches of computed values (a conversation's keys and values, a view's embeddings) are
+/// keyed by it, so values computed another way are never mixed with them. It keys the engine's
+/// approximation choices (int8 activations, their outlier policy, the implementation version);
+/// rounding-order differences between ISA families and between devices are not keyed (caches stay
+/// portable across machines and plans, close but not bit-identical there), and the thread count and
+/// the step size give the same bits.
+[<RequireQualifiedAccess>]
+module EngineNumerics =
+
+    /// The version of the engine's numerics: raised by every change that alters a value the engine
+    /// computes for the same model, input, ISA family and device (a kernel, RoPE, attention, a
+    /// quantization, an accumulation order), so caches of the old values are no longer taken.
+    [<Literal>]
+    let Version = 1
+
+    /// The key of an engine whose CPU computes with <paramref name="quantized"/> int8 activations
+    /// under <paramref name="outliers"/> (the policy counts only with quantized activations; an
+    /// engine whose CPU computes no product of a weight that takes int8 activations passes false).
+    let key (quantized: bool) (outliers: OutlierPolicy) : uint64 =
+        let bytes = Array.zeroCreate<byte> 16
+        BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 0, 4), Version)
+        if quantized then
+            bytes.[4] <- 1uy
+            BinaryPrimitives.WriteSingleLittleEndian(Span(bytes, 8, 4), outliers.Ratio)
+            BinaryPrimitives.WriteSingleLittleEndian(Span(bytes, 12, 4), outliers.Dominance)
+        XxHash64.HashToUInt64(ReadOnlySpan bytes)
 
 /// Where inference runs.
 type ExecutionMode =

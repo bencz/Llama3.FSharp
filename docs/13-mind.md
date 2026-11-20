@@ -383,9 +383,9 @@ in RAM only (`Persistent` false).
 `EmbeddingView.Open(mind, embedder, fingerprint, format, passageTokens)` gives the embeddings of a
 mind's episodes under one embedder (an `IEmbedder`, block 08: an embedding model of the host or an
 encoder such as bge-m3 on the CPU), a view in `views/embeddings-<key>/`; the key combines the
-model's content fingerprint, the format, the dimensions, the passage budget and
-`EmbeddingView.ImplementationVersion`. Like every view it is a cache built from the text, one
-instance per key for as long as the mind is open, closed with it.
+model's content fingerprint, the embedder's numerics (block 07), the format, the dimensions, the
+passage budget and `EmbeddingView.ImplementationVersion`. Like every view it is a cache built from
+the text, one instance per key for as long as the mind is open, closed with it.
 
 An episode is embedded as its passages, so a long text (a message pasted by the user, a long reply)
 is reached by every part of it, not by its first tokens. `Passages.split` cuts a text at its
