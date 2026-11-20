@@ -170,6 +170,24 @@ and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol
     let history = List<int>()
     let messages = List<ChatMessage>()
     let mutable started = DateTime.Now
+    /// The session file this conversation restored from or saved to, kept open so each save
+    /// appends only what changed.
+    let mutable session: KvSessionLog voption = ValueNone
+
+    /// The log of <paramref name="path"/> for <paramref name="fingerprint"/>: the one held when it
+    /// is that file of that model, else a new one (the previous one closed); a segment size given
+    /// applies to its next writes.
+    let logFor (path: string) (fingerprint: Fingerprint) (segmentBytes: int64 voption) =
+        let log =
+            match session with
+            | ValueSome log when log.Path = path && log.Fingerprint = fingerprint -> log
+            | held ->
+                held |> ValueOption.iter (fun log -> (log :> IDisposable).Dispose())
+                let log = new KvSessionLog(path, fingerprint)
+                session <- ValueSome log
+                log
+        segmentBytes |> ValueOption.iter (fun b -> log.SegmentBytes <- b)
+        log
 
     let start () =
         messages.Clear()
@@ -203,26 +221,29 @@ and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol
         messages.AddRange loaded
         started <- startedAt
 
-    /// Writes the cache this conversation holds (its tokens and their keys and values) to
-    /// <paramref name="path"/> for the model whose content fingerprint is <paramref name="fingerprint"/>
-    /// (KvSession). Returns the tokens saved; raises InvalidOperationException when another
-    /// generation used the model since this conversation's last turn (its cache is gone).
-    member _.SaveSession(path: string, fingerprint: Fingerprint) =
+    /// Brings the session file <paramref name="path"/> of the model whose content fingerprint is
+    /// <paramref name="fingerprint"/> up to the cache this conversation holds (its tokens and their
+    /// keys and values; KvSessionLog.Sync): what the file already holds of it is kept, the rest is
+    /// appended and forced to the device. Returns the tokens the file holds and the positions
+    /// written; raises InvalidOperationException when another generation used the model since this
+    /// conversation's last turn (its cache is gone). <paramref name="segmentBytes"/> bounds a
+    /// segment of the file (KvSessionLog).
+    member _.SaveSession(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) : KvSaved =
         if history.Count > 0 && model.CacheOwner <> owner then invalidOp "Another generation used the model since this conversation's last turn"
-        KvSession.save model.Engine fingerprint (history.ToArray()) path
-        history.Count
+        (logFor path fingerprint (ValueOption.ofOption segmentBytes)).Sync(model.Engine, history)
 
-    /// Restores a session file into the model's cache for this conversation; returns the tokens it
-    /// holds, or why it could not. A refusal changes nothing (neither this conversation's tokens nor
-    /// the cache another conversation may hold).
-    member _.RestoreSession(path: string, fingerprint: Fingerprint) : Result<int, KvSessionError> =
+    /// Restores a session file into the model's cache for this conversation: its intact segments
+    /// (KvSessionLog.Restore); returns what it put back, or why it could not. A refusal changes
+    /// nothing (neither this conversation's tokens nor the cache another conversation may hold).
+    member _.RestoreSession(path: string, fingerprint: Fingerprint) : Result<KvRestored, KvSessionError> =
         let claim () =
             history.Clear()
             model.CacheOwner <- owner
-        match KvSession.restore model.Engine fingerprint path claim with
-        | Ok tokens ->
-            history.AddRange tokens
-            Ok tokens.Length
+        let log = logFor path fingerprint ValueNone
+        match log.Restore(model.Engine, claim) with
+        | Ok restored ->
+            history.AddRange log.HeldTokens
+            Ok restored
         | Error e -> Error e
 
     /// Feeds the new turn and generates the reply. The turn is transactional: if it stops before
@@ -269,6 +290,8 @@ and [<Sealed>] ChatSession internal (model: Llama3Model, protocol: ModelProtocol
 
     interface IDisposable with
         member _.Dispose() =
+            session |> ValueOption.iter (fun log -> (log :> IDisposable).Dispose())
+            session <- ValueNone
             history.Clear()
             messages.Clear()
 

@@ -1,6 +1,7 @@
 /// A mind's conversation with a model: reopened in a new process (a new mind instance, a new model
-/// of another block size) it continues token by token, feeding only the new message; without its
-/// session, or with a damaged one, it still continues exactly; episodes said by others join the
+/// of another block size) it continues token by token, feeding only the new message, also after a
+/// crash that never closed it; without its session, or with a damaged one, it still continues
+/// exactly; episodes said by others join the
 /// shown dialogue and suppressed ones leave it, exactly as a chat given that dialogue directly;
 /// reasoning and markup survive; a turn that stops before its prompt reached the model keeps the
 /// user's episode; the turn's events are recorded.
@@ -111,11 +112,14 @@ let ``a conversation reopened in a new process continues token by token`` (think
             Assert.Equal(0L, restored.[1].B)
             Assert.True(restored.[1].A > 0L)
 
+/// Without its session, with a damaged file header (refused) or with a damaged tail (the intact
+/// segments restored, the rest left out), a reopened conversation still continues exactly; the
+/// restore's event says which.
 [<Fact>]
 let ``without its session, or with a damaged one, a reopened conversation still continues exactly`` () =
     use f = new Fixture(false)
     let refReplies, refFed, _ = uninterrupted f "reference"
-    for damage, code in [ "missing", 4L; "damaged", 1L ] do
+    for damage, code in [ "missing", 4L; "header", 1L; "tail", 0L ] do
         let chat = damage
         do
             use mind = f.Mind chat
@@ -124,20 +128,84 @@ let ``without its session, or with a damaged one, a reopened conversation still 
             texts |> List.take 2 |> List.iteri (fun i t -> c.Turn(request i t) |> ignore)
         use mind = f.Mind chat
         let session = Conversation.SessionPath(mind, f.Fingerprint)
-        if damage = "missing" then File.Delete session
-        else
+        let length = FileInfo(session).Length
+        match damage with
+        | "missing" -> File.Delete session
+        | _ ->
             let bytes = File.ReadAllBytes session
-            bytes.[bytes.Length - 5] <- bytes.[bytes.Length - 5] ^^^ 1uy
+            let at = if damage = "header" then 5 else bytes.Length - 5
+            bytes.[at] <- bytes.[at] ^^^ 1uy
             File.WriteAllBytes(session, bytes)
         use model = f.Load 16
         use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
         let outcomes = texts |> List.indexed |> List.skip 2 |> List.map (fun (i, t) -> c.Turn(request i t))
         Assert.Equal<string list>(refReplies |> List.skip 2, outcomes |> List.map _.Result.Text)
-        // The first turn feeds the whole dialogue again; the later ones only their message.
+        // The first turn feeds again what the restore did not put back; the later ones only their
+        // message.
         Assert.True(outcomes.Head.Result.PromptTokensFed > refFed.[2])
         Assert.Equal<int list>(refFed |> List.skip 3, outcomes.Tail |> List.map _.Result.PromptTokensFed)
         let restored = mind.Events.Recent 1024 |> Array.findBack (fun e -> e.Kind = EventKind.Restored)
         Assert.Equal(code, restored.B)
+        if damage = "tail" then
+            // The damaged segment and what follows it are left out: at least the byte flipped.
+            Assert.True(restored.C > 0L && restored.C <= length - 64L, $"dropped %d{restored.C} of %d{length}")
+        else Assert.Equal(0L, restored.A)
+
+/// A process that dies after a turn (the conversation never closed, its session never saved on
+/// closing): the reopened conversation restores the cache as the last committed turn left it and
+/// feeds only the new message.
+[<Fact>]
+let ``a conversation that was never closed restores the cache of its last committed turn`` () =
+    use f = new Fixture(false)
+    let refReplies, refFed, _ = uninterrupted f "reference"
+    for split in 1 .. 3 do
+        let chat = $"crash-%d{split}"
+        let positions =
+            let mind = f.Mind chat
+            let model = f.Load 16
+            let c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+            let last = texts |> List.take split |> List.mapi (fun i t -> c.Turn(request i t)) |> List.last
+            // The crash: the claim goes with the process; the conversation is never closed.
+            (mind :> IDisposable).Dispose()
+            ignore c
+            ignore model
+            last.Result.FinalPosition
+        // A dead process's files are closed: the abandoned objects' handles are finalized.
+        GC.Collect()
+        GC.WaitForPendingFinalizers()
+        use mind = f.Mind chat
+        use model = f.Load 16
+        use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+        let outcomes = texts |> List.indexed |> List.skip split |> List.map (fun (i, t) -> c.Turn(request i t))
+        Assert.Equal<string list>(refReplies |> List.skip split, outcomes |> List.map _.Result.Text)
+        Assert.Equal<int list>(refFed |> List.skip split, outcomes |> List.map _.Result.PromptTokensFed)
+        let restored = mind.Events.Recent 1024 |> Array.findBack (fun e -> e.Kind = EventKind.Restored)
+        Assert.Equal(0L, restored.B)
+        Assert.Equal(int64 positions, restored.A)
+        Assert.Equal(0L, restored.C)
+
+/// A session file that cannot be written (a directory stands in its place) costs the cache, not
+/// the turns: each turn is committed and answered as without it, and records the failed save.
+[<Fact>]
+let ``a session that cannot be saved leaves every turn whole`` () =
+    use f = new Fixture(false)
+    let refReplies, _, refEpisodes = uninterrupted f "reference"
+    use mind = f.Mind "unwritable"
+    Directory.CreateDirectory(Conversation.SessionPath(mind, f.Fingerprint)) |> ignore
+    use model = f.Load 16
+    use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
+    let outcomes = texts |> List.mapi (fun i t -> c.Turn(request i t))
+    Assert.Equal<string list>(refReplies, outcomes |> List.map _.Result.Text)
+    Assert.Equal<string[]>(refEpisodes, episodeTexts mind)
+    let failed = mind.Events.Recent 1024 |> Array.filter (fun e -> e.Kind = EventKind.SessionSaved && e.C = 1L)
+    Assert.Equal<uint64[]>(outcomes |> List.map _.Turn |> Array.ofList, failed |> Array.map _.Turn)
+    let committed = mind.Events.Recent 1024 |> Array.filter (fun e -> e.Kind = EventKind.Committed)
+    Assert.Equal(texts.Length, committed.Length)
+    // Closing fails to save too, and says so instead of raising.
+    (c :> IDisposable).Dispose()
+    let closing = mind.Events.Recent 1 |> Array.exactlyOne
+    Assert.Equal(EventKind.SessionSaved, closing.Kind)
+    Assert.Equal((0UL, 1L), (closing.Turn, closing.C))
 
 /// The reply a plain chat gives to <paramref name="text"/> after exactly the episodes
 /// <paramref name="dialogue"/>, rendered with their markup.
@@ -252,16 +320,26 @@ let ``a turn records its events in order, and closing records the saved session`
     let events = mind.Events.Recent 64
     let kinds = events |> Array.map _.Kind |> Array.filter (fun k -> k <> EventKind.Opened && k <> EventKind.Snapshot)
     Assert.Equal<EventKind[]>(
-        [| EventKind.TurnBegan; EventKind.Restored; EventKind.Shown; EventKind.FirstToken; EventKind.Stopped; EventKind.Ended; EventKind.Committed; EventKind.SessionSaved |],
+        [| EventKind.TurnBegan; EventKind.Restored; EventKind.Shown; EventKind.FirstToken; EventKind.Stopped; EventKind.SessionSaved
+           EventKind.Ended; EventKind.Committed; EventKind.SessionSaved |],
         kinds)
     for e in events do
         if e.Kind <> EventKind.Opened && e.Kind <> EventKind.Snapshot && e.Kind <> EventKind.SessionSaved then
             Assert.Equal(turn.Turn, e.Turn)
+
     let ended = events |> Array.find (fun e -> e.Kind = EventKind.Ended)
     Assert.Equal(int64 turn.Result.GeneratedTokens, ended.A)
     Assert.Equal(int64 turn.Reply, ended.C)
-    let saved = events |> Array.find (fun e -> e.Kind = EventKind.SessionSaved)
+    // The turn saves its session (every position new); closing finds nothing to write.
+    let saves = events |> Array.filter (fun e -> e.Kind = EventKind.SessionSaved)
+    Assert.Equal(2, saves.Length)
+    let saved = saves.[0]
     Assert.Equal(int64 turn.Result.FinalPosition, saved.A)
+    Assert.Equal(saved.A, saved.B)
+    Assert.Equal(turn.Turn, saved.Turn)
+    Assert.Equal(saved.A, saves.[1].A)
+    Assert.Equal(0L, saves.[1].B)
+    Assert.Equal(0UL, saves.[1].Turn)
     let stopped = events |> Array.find (fun e -> e.Kind = EventKind.Stopped)
     Assert.Equal((match turn.Result.StopReason with EndOfTurn -> 1L | TokenLimit -> 2L | ContextFull -> 3L | Cancelled -> 4L), stopped.A)
     Assert.Equal(int64 turn.Result.PromptTokens, stopped.B)

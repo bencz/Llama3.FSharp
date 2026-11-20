@@ -55,14 +55,17 @@ let ``a conversation saved, restored after a restart and continued is the uninte
                     use model = load 16 256
                     use chat = model.CreateChat()
                     for t in turns |> List.take split do chat.Send(t, greedy 6) |> ignore
-                    let count = chat.SaveSession(session, fp)
-                    Seq.toArray chat.Messages, chat.Started, count
+                    let saved = chat.SaveSession(session, fp)
+                    Assert.Equal(chat.Position, saved.Written)
+                    Seq.toArray chat.Messages, chat.Started, saved.Tokens
                 // After it: another engine (another block size), the conversation and its cache back.
                 use model = load blockSize 256
                 use chat = model.CreateChat()
                 chat.Load(saved, started)
                 match chat.RestoreSession(session, fp) with
-                | Ok n -> Assert.Equal(savedTokens, n)
+                | Ok r ->
+                    Assert.Equal(savedTokens, r.Tokens)
+                    Assert.Equal(0L, r.Dropped)
                 | Error e -> failwith $"split %d{split}, block %d{blockSize}: %A{e}"
                 Assert.Equal(savedTokens, chat.Position)
                 let results = turns |> List.skip split |> List.map (fun t -> chat.Send(t, greedy 6))
@@ -71,8 +74,36 @@ let ``a conversation saved, restored after a restart and continued is the uninte
                 Assert.Equal<int list>(refFed |> List.skip split, results |> List.map _.PromptTokensFed)
                 Assert.Equal<int[]>(refHistory, chat.History |> Seq.toArray))
 
+/// The segments of a session file as its format lays them out: (first position, count, offset of
+/// the header, bytes with the body), read from the bytes, up to the first unsound header. A body is
+/// the tokens and a row of head-dim floats per run (layers x K|V x KV heads) and position.
+/// Segment bytes holding <paramref name="positions"/> positions of the synthetic model 41.
+let private segment (positions: int) =
+    let c = (ReferenceModel.synthetic 41 GgmlType.Q8_0 false).Config
+    64L + int64 positions * 4L * (1L + int64 c.NumLayers * 2L * int64 c.NumKvHeads * int64 c.HeadDim)
+
+let private segmentsOf (bytes: byte[]) =
+    let segments = Collections.Generic.List<struct (int * int * int * int)>()
+    if bytes.Length >= 64 then
+        let runs = BitConverter.ToInt32(bytes, 16) * 2 * BitConverter.ToInt32(bytes, 20)
+        let headDim = BitConverter.ToInt32(bytes, 24)
+        let mutable at = 64
+        let mutable go = true
+        while go && at + 64 <= bytes.Length do
+            let count = BitConverter.ToInt32(bytes, at + 12)
+            let size = 64 + 4 * count * (1 + runs * headDim)
+            if BitConverter.ToUInt64(bytes, at) <> BitConverter.ToUInt64("LLKVSEG1"B, 0) || count < 1 || at + size > bytes.Length then go <- false
+            else
+                segments.Add(struct (BitConverter.ToInt32(bytes, at + 8), count, at, size))
+                at <- at + size
+    segments.ToArray()
+
+/// A damaged file header, another model or geometry, a context too short and an empty file are
+/// refused; damage after the header (in any part of any segment, a cut anywhere, bytes grown)
+/// leaves that segment and the rest out and restores the segments before it. Either way the
+/// conversation goes on exactly, feeding what the restore did not put back.
 [<Fact>]
-let ``damaged, foreign and oversized sessions are refused and the conversation stays exact`` () =
+let ``damaged sessions restore their intact prefix or are refused, and the conversation stays exact`` () =
     inTempDirectory (fun dir ->
         let modelPath = writeModel dir "chat" (ReferenceModel.synthetic 41 GgmlType.Q8_0 false) 1
         let otherPath = writeModel dir "other" (ReferenceModel.synthetic 7 GgmlType.Q8_0 false) 1
@@ -81,23 +112,28 @@ let ``damaged, foreign and oversized sessions are refused and the conversation s
         let refReplies, _, refHistory =
             use model = load modelPath 256
             reference model
+        // Three turns, saved after each.
         let session = Path.Combine(dir, "good.kvs")
-        let saved, started =
+        let saved, started, whole =
             use model = load modelPath 256
             use chat = model.CreateChat()
-            for t in turns |> List.take 2 do chat.Send(t, greedy 6) |> ignore
-            chat.SaveSession(session, fp) |> ignore
-            Seq.toArray chat.Messages, chat.Started
+            // Segments of five positions: several per save, and saves that keep some of them.
+            for t in turns |> List.take 3 do
+                chat.Send(t, greedy 6) |> ignore
+                chat.SaveSession(session, fp, segment 5) |> ignore
+            Seq.toArray chat.Messages, chat.Started, chat.Position
         let good = File.ReadAllBytes session
-        let continuesExactly (model: Llama3Model) (path: string) (expected: KvSessionError -> bool) =
+        let segments = segmentsOf good
+        Assert.True(segments.Length >= 2, $"%d{segments.Length} segments")
+        let struct (lastFirst, lastCount, _, _) = segments.[segments.Length - 1]
+        Assert.Equal(whole, lastFirst + lastCount)
+        let continuesExactly (model: Llama3Model) (path: string) (expected: Result<KvRestored, KvSessionError> -> bool) =
             use chat = model.CreateChat()
             chat.Load(saved, started)
-            match chat.RestoreSession(path, fp) with
-            | Ok _ -> failwith $"%s{path}: restored"
-            | Error e -> Assert.True(expected e, $"%A{e}")
-            Assert.Equal(0, chat.Position)
-            let replies = turns |> List.skip 2 |> List.map (fun t -> (chat.Send(t, greedy 6)).Text)
-            Assert.Equal<string list>(refReplies |> List.skip 2, replies)
+            let r = chat.RestoreSession(path, fp)
+            Assert.True(expected r, $"%s{path}: %A{r}")
+            let replies = turns |> List.skip 3 |> List.map (fun t -> (chat.Send(t, greedy 6)).Text)
+            Assert.Equal<string list>(refReplies |> List.skip 3, replies)
             Assert.Equal<int[]>(refHistory, chat.History |> Seq.toArray)
         use model = load modelPath 256
         let variant (name: string) (bytes: byte[]) =
@@ -108,12 +144,32 @@ let ``damaged, foreign and oversized sessions are refused and the conversation s
             let b = Array.copy good
             b.[at] <- b.[at] ^^^ 0x04uy
             b
-        let damaged = function Damaged _ -> true | _ -> false
-        for at in [ 0; 9; 17; 40; 61; 64; good.Length / 2; good.Length - 1 ] do
-            continuesExactly model (variant $"flip%d{at}.kvs" (flip at)) damaged
-        continuesExactly model (variant "cut.kvs" good.[.. good.Length - 5]) damaged
-        continuesExactly model (variant "grown.kvs" (Array.append good [| 0uy |])) damaged
+        let damaged = function Error(Damaged _) -> true | _ -> false
+        let restores tokens dropped = function Ok(r: KvRestored) -> r.Tokens = tokens && r.Dropped = int64 dropped | _ -> false
+        // The file header: refused.
+        for at in [ 0; 9; 17; 22; 26; 40; 61 ] do
+            continuesExactly model (variant $"header%d{at}.kvs" (flip at)) damaged
+        // Any part of segment k (its magic, first, count, hash, CRC, tokens, rows, last byte): the
+        // segments before it restored, the file from it on left out.
+        for k, struct (first, _, offset, size) in Array.indexed segments do
+            for at in [ 0; 9; 13; 21; 61; 64; 64 + (size - 64) / 2; size - 1 ] do
+                continuesExactly model (variant $"flip%d{k}-%d{at}.kvs" (flip (offset + at))) (restores first (good.Length - offset))
+            // A write torn inside segment k, at every kind of place.
+            for keep in [ 1; 63; 64; size - 1 ] do
+                continuesExactly model (variant $"cut%d{k}-%d{keep}.kvs" good.[.. offset + keep - 1]) (restores first keep)
+            continuesExactly model (variant $"at%d{k}.kvs" good.[.. offset - 1]) (restores first 0)
+        continuesExactly model (variant "grown.kvs" (Array.append good [| 0uy; 1uy; 2uy |])) (restores whole 3)
+        // Whole, sound segments that do not follow: one taken out, one repeated. The chain stops
+        // at the first that does not start where the previous ended.
+        for k, struct (first, _, offset, size) in Array.indexed segments do
+            if k < segments.Length - 1 then
+                let without = Array.append good.[.. offset - 1] good.[offset + size ..]
+                continuesExactly model (variant $"without%d{k}.kvs" without) (restores first (good.Length - size - offset))
+            let repeated = Array.concat [ good.[.. offset + size - 1]; good.[offset .. offset + size - 1]; good.[offset + size ..] ]
+            let struct (_, count, _, _) = segments.[k]
+            continuesExactly model (variant $"twice%d{k}.kvs" repeated) (restores (first + count) (good.Length - offset))
         continuesExactly model (variant "empty.kvs" [||]) damaged
+        continuesExactly model (variant "short.kvs" good.[.. 62]) damaged
         // The right bytes under another model's fingerprint.
         do
             use chat = model.CreateChat()
@@ -129,13 +185,124 @@ let ``damaged, foreign and oversized sessions are refused and the conversation s
             use chat = other.CreateChat()
             chat.Send("hello there", greedy 2) |> ignore
             chat.SaveSession(otherSession, fp) |> ignore
-        continuesExactly model otherSession (function Foreign _ -> true | _ -> false)
-        // A context too short for the session.
-        use small = load modelPath 16
-        use chat = small.CreateChat()
-        match chat.RestoreSession(session, fp) with
-        | Error(TooLong(n, capacity)) -> Assert.True(n > capacity)
-        | other -> failwith $"%A{other}")
+        continuesExactly model otherSession (function Error(Foreign _) -> true | _ -> false)
+        // A context too short for the session: refused, but the log knows the file, so a save of
+        // a conversation that shares none of it starts again from the header.
+        do
+            use small = load modelPath 48
+            use chat = small.CreateChat()
+            match chat.RestoreSession(session, fp) with
+            | Error(TooLong(n, capacity)) -> Assert.True(n > capacity)
+            | other -> failwith $"%A{other}"
+            chat.Send("hi", greedy 2) |> ignore
+            let history = chat.History |> Seq.toArray
+            let mutable common = 0
+            while common < history.Length && history.[common] = refHistory.[common] do common <- common + 1
+            let kept = segmentsOf (File.ReadAllBytes session) |> Array.filter (fun (struct (f, c, _, _)) -> f + c <= common) |> Array.sumBy (fun (struct (_, c, _, _)) -> c)
+            Assert.Equal({ Tokens = chat.Position; Written = chat.Position - kept }, chat.SaveSession(session, fp))
+            use roomy = load modelPath 256
+            use back = roomy.CreateChat()
+            match back.RestoreSession(session, fp) with
+            | Ok r -> Assert.Equal({ Tokens = chat.Position; Dropped = 0L }, r)
+            | other -> failwith $"%A{other}"
+            Assert.Equal<int[]>(history, back.History |> Seq.toArray)
+        // Another model's file under this name: refused, then replaced by this model's session.
+        do
+            use chat = model.CreateChat()
+            chat.Send("hello there", greedy 2) |> ignore
+            match chat.RestoreSession(otherSession, fp) with
+            | Error(Foreign _) -> ()
+            | other -> failwith $"%A{other}"
+            chat.Send("and again", greedy 2) |> ignore
+            let saved = chat.SaveSession(otherSession, fp)
+            Assert.Equal({ Tokens = chat.Position; Written = chat.Position }, saved)
+            use again = model.CreateChat()
+            match again.RestoreSession(otherSession, fp) with
+            | Ok r -> Assert.Equal(chat.Position, r.Tokens)
+            | other -> failwith $"%A{other}")
+
+/// Saving after every turn keeps what the file already holds of the conversation: each save
+/// writes the positions from the last segment inside the common prefix of the file's tokens and
+/// the conversation's on (the rest kept byte for byte), the file always restores the conversation
+/// as it was at that save, and a save with nothing new writes nothing.
+[<Theory; InlineData(0); InlineData(5); InlineData(1)>]
+let ``saving after every turn writes only what the turn changed`` (positions: int) =
+    inTempDirectory (fun dir ->
+        let save (chat: ChatSession) (path: string) (fp: Fingerprint) =
+            if positions = 0 then chat.SaveSession(path, fp) else chat.SaveSession(path, fp, segment positions)
+        let modelPath = writeModel dir "chat" (ReferenceModel.synthetic 41 GgmlType.Q8_0 false) 1
+        let fp = fingerprintOf modelPath
+        let load () = Llama3.fromLoaded (options 16 256) (ModelLoader.load modelPath None LoadOptions.Default)
+        let refReplies, refFed, refHistory =
+            use model = load ()
+            reference model
+        let session = Path.Combine(dir, "turns.kvs")
+        use model = load ()
+        use chat = model.CreateChat()
+        let mutable before = Array.empty<byte>
+        let mutable held = Array.empty<int>
+        for i, t in List.indexed turns do
+            chat.Send(t, greedy 6) |> ignore
+            let history = chat.History |> Seq.toArray
+            let mutable common = 0
+            while common < min held.Length history.Length && held.[common] = history.[common] do common <- common + 1
+            let kept = segmentsOf before |> Array.filter (fun (struct (f, c, _, _)) -> f + c <= common) |> Array.sumBy (fun (struct (_, c, _, _)) -> c)
+            let keptBytes = segmentsOf before |> Array.filter (fun (struct (f, c, _, _)) -> f + c <= common) |> Array.sumBy (fun (struct (_, _, _, size)) -> size)
+            let saved = save chat session fp
+            Assert.Equal({ Tokens = history.Length; Written = history.Length - kept }, saved)
+            let after = File.ReadAllBytes session
+            // What was kept is the same bytes.
+            if before.Length > 0 then Assert.True(ReadOnlySpan(before, 0, 64 + keptBytes).SequenceEqual(ReadOnlySpan(after, 0, 64 + keptBytes)), $"turn %d{i}")
+            Assert.Equal({ Tokens = history.Length; Written = 0 }, save chat session fp)
+            Assert.True(ReadOnlySpan(after).SequenceEqual(ReadOnlySpan(File.ReadAllBytes session)))
+            // The same chat restores the file its log keeps open, and goes on from it.
+            match chat.RestoreSession(session, fp) with
+            | Ok r -> Assert.Equal({ Tokens = history.Length; Dropped = 0L }, r)
+            | Error e -> failwith $"%A{e}"
+            before <- after
+            held <- history
+            // The file restores this point of the conversation, and the rest follows exactly.
+            use other = load ()
+            use restored = other.CreateChat()
+            restored.Load(chat.Messages |> Seq.toArray, chat.Started)
+            match restored.RestoreSession(session, fp) with
+            | Ok r -> Assert.Equal({ Tokens = history.Length; Dropped = 0L }, r)
+            | Error e -> failwith $"%A{e}"
+            let rest = turns |> List.skip (i + 1) |> List.map (fun t -> restored.Send(t, greedy 6))
+            Assert.Equal<string list>(refReplies |> List.skip (i + 1), rest |> List.map _.Text)
+            Assert.Equal<int list>(refFed |> List.skip (i + 1), rest |> List.map _.PromptTokensFed)
+            Assert.Equal<int[]>(refHistory, restored.History |> Seq.toArray)
+        // A conversation that goes another way (an earlier message replaced): the file follows it,
+        // keeping the segments before the change.
+        let changed = chat.Messages |> Seq.toArray
+        let userAt = changed |> Array.findIndex (fun m -> m.Role = User)
+        changed.[userAt] <- ChatMessage.Create(User, "something else entirely")
+        chat.Load(changed, chat.Started)
+        chat.Send("after the change", greedy 6) |> ignore
+        let saved = save chat session fp
+        Assert.Equal(chat.Position, saved.Tokens)
+        Assert.True(saved.Written > 0 && saved.Written <= chat.Position)
+        use other = load ()
+        use restored = other.CreateChat()
+        restored.Load(chat.Messages |> Seq.toArray, chat.Started)
+        match restored.RestoreSession(session, fp) with
+        | Ok r -> Assert.Equal(chat.Position, r.Tokens)
+        | Error e -> failwith $"%A{e}"
+        Assert.Equal<int[]>(chat.History |> Seq.toArray, restored.History |> Seq.toArray)
+        // Garbage after the last segment (a crash during a later save) is cut by the next save.
+        let clean = File.ReadAllBytes session
+        File.AppendAllBytes(session, [| 1uy; 2uy; 3uy |])
+        do
+            use third = other.CreateChat()
+            third.Load(chat.Messages |> Seq.toArray, chat.Started)
+            match third.RestoreSession(session, fp) with
+            | Ok r -> Assert.Equal({ Tokens = chat.Position; Dropped = 3L }, r)
+            | Error e -> failwith $"%A{e}"
+            Assert.Equal({ Tokens = chat.Position; Written = 0 }, save third session fp)
+        Assert.True(ReadOnlySpan(File.ReadAllBytes session).SequenceEqual(ReadOnlySpan clean))
+        match restored.RestoreSession(session, fp) with
+        | Ok r -> Assert.Equal({ Tokens = chat.Position; Dropped = 0L }, r)
+        | Error e -> failwith $"%A{e}")
 
 [<Fact>]
 let ``blocks moved through the host keep their data and the summaries the kernel computes`` () =
@@ -202,12 +369,26 @@ let ``a restored engine holds the keys, values and key summaries of the uninterr
         let n = 18
         let feed (engine: ExecutionEngine) first last =
             [| for p in first .. last -> (engine.Forward(tokens.[p], p, true)).Value |]
-        for savedBlock, restoredBlock in [ 4, 8; 8, 4; 16, 16; 2, 32 ] do
-            let path = Path.Combine(dir, $"e%d{savedBlock}-%d{restoredBlock}.kvs")
+        let c = model.Config
+        let positionBytes = 4L * (1L + int64 c.NumLayers * 2L * int64 c.NumKvHeads * int64 c.HeadDim)
+        // One segment, and segments of 3 and 7 positions written over two saves (10 positions,
+        // then 18): segments crossing block boundaries, rows of one block from two segments.
+        for savedBlock, restoredBlock, segmentPositions in [ 4, 8, 0; 8, 4, 0; 16, 16, 0; 2, 32, 0; 4, 8, 3; 16, 2, 7; 8, 8, 1 ] do
+            let path = Path.Combine(dir, $"e%d{savedBlock}-%d{restoredBlock}-%d{segmentPositions}.kvs")
             do
                 use saved = engineWith model cpu savedBlock
-                feed saved 0 (n - 1) |> ignore
-                KvSession.save saved fp tokens.[.. n - 1] path
+                if segmentPositions = 0 then
+                    feed saved 0 (n - 1) |> ignore
+                    KvSession.save saved fp tokens.[.. n - 1] path
+                else
+                    use log = new KvSessionLog(path, fp, 64L + int64 segmentPositions * positionBytes)
+                    feed saved 0 9 |> ignore
+                    Assert.Equal({ Tokens = 10; Written = 10 }, log.Sync(saved, tokens.[.. 9]))
+                    feed saved 10 (n - 1) |> ignore
+                    // The first save's segments all end by position 10: kept, the second writes the rest.
+                    Assert.Equal({ Tokens = n; Written = n - 10 }, log.Sync(saved, tokens.[.. n - 1]))
+                    let segmentsOf positions = (positions + segmentPositions - 1) / segmentPositions
+                    Assert.Equal(segmentsOf 10 + segmentsOf (n - 10), log.Segments)
             use uninterrupted = engineWith model cpu restoredBlock
             feed uninterrupted 0 (n - 1) |> ignore
             use restored = engineWith model cpu restoredBlock
@@ -249,16 +430,9 @@ let ``a refused or missing session changes nothing, and an empty one round-trips
         match other.RestoreSession(damaged, fp) with
         | Error(Damaged _) -> ()
         | r -> failwith $"%A{r}"
-        // Refusals that pass the header: content that fails its hash, another model's fingerprint.
+        // A refusal that passes the header: another model's fingerprint.
         let good = Path.Combine(dir, "good.kvs")
         chat.SaveSession(good, fp) |> ignore
-        let flipped = File.ReadAllBytes good
-        flipped.[flipped.Length - 3] <- flipped.[flipped.Length - 3] ^^^ 0x10uy
-        let badHash = Path.Combine(dir, "hash.kvs")
-        File.WriteAllBytes(badHash, flipped)
-        match other.RestoreSession(badHash, fp) with
-        | Error(Damaged _) -> ()
-        | r -> failwith $"%A{r}"
         match other.RestoreSession(good, Fingerprint.ofBytes "kv-session-test" (ReadOnlySpan "another"B)) with
         | Error(Foreign _) -> ()
         | r -> failwith $"%A{r}"
@@ -268,9 +442,90 @@ let ``a refused or missing session changes nothing, and an empty one round-trips
         // A chat that never spoke saves an empty session, which restores to nothing.
         use empty = model.CreateChat()
         let path = Path.Combine(dir, "empty.kvs")
-        Assert.Equal(0, empty.SaveSession(path, fp))
+        Assert.Equal({ Tokens = 0; Written = 0 }, empty.SaveSession(path, fp))
         use again = model.CreateChat()
         match again.RestoreSession(path, fp) with
-        | Ok 0 -> ()
+        | Ok { Tokens = 0; Dropped = 0L } -> ()
         | r -> failwith $"%A{r}"
         Assert.Equal(0, again.Position))
+
+/// Tokens that fail when position <paramref name="at"/> is read: a save that breaks while it
+/// writes.
+type private FailingTokens(tokens: int[], at: int) =
+    interface Collections.Generic.IReadOnlyList<int> with
+        member _.Count = tokens.Length
+        member _.Item with get i = if i = at then raise (IOException "the device went away") else tokens.[i]
+        member _.GetEnumerator() : Collections.Generic.IEnumerator<int> = (Seq.ofArray tokens).GetEnumerator()
+        member _.GetEnumerator() : Collections.IEnumerator = tokens.GetEnumerator()
+
+/// A save that fails while it writes (before its first segment, or after some of them) keeps
+/// what earlier saves made durable: the file still restores at least the previous save, and the
+/// next save writes only from the cut the failed one made, not the whole sequence again.
+[<Fact>]
+let ``a save that fails keeps what earlier saves wrote, and the next save starts from its cut`` () =
+    inTempDirectory (fun dir ->
+        let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
+        use backend = new Llama3.Backend.Cpu.CpuBackend({ Llama3.Backend.Cpu.CpuOptions.Default with Threads = 1; QuantizedActivations = false })
+        let cpu = backend :> IComputeBackend
+        let fp = Fingerprint.ofBytes "kv-session-test" (ReadOnlySpan "synthetic 23"B)
+        let c = model.Config
+        let segmentOf positions = 64L + int64 positions * 4L * (1L + int64 c.NumLayers * 2L * int64 c.NumKvHeads * int64 c.HeadDim)
+        let rng = Random 5
+        let tokens = Array.init 18 (fun _ -> rng.Next(1, c.VocabSize))
+        use engine = engineWith model cpu 4
+        for p in 0 .. 17 do engine.Forward(tokens.[p], p, true) |> ignore
+        for failAt in [ 10; 14; 17 ] do
+            let path = Path.Combine(dir, $"fail%d{failAt}.kvs")
+            do
+                use log = new KvSessionLog(path, fp, segmentOf 3)
+                Assert.Equal({ Tokens = 10; Written = 10 }, log.Sync(engine, tokens.[.. 9]))
+                Assert.Throws<IOException>(fun () -> log.Sync(engine, FailingTokens(tokens, failAt)) |> ignore) |> ignore
+                Assert.Equal(10, log.Tokens)
+                // The same log restores (its writer closed first): at least the previous save.
+                match log.Restore(engine, ignore) with
+                | Ok r -> Assert.True(r.Tokens >= 10 && Seq.toArray log.HeldTokens = tokens.[.. r.Tokens - 1], $"%d{r.Tokens}")
+                | Error e -> failwith $"%A{e}"
+            do
+                // A log that knows only the previous save (the failed one's segments forgotten).
+                use log = new KvSessionLog(path, fp, segmentOf 3)
+                Assert.Equal({ Tokens = 10; Written = 10 }, log.Sync(engine, tokens.[.. 9]))
+                Assert.Throws<IOException>(fun () -> log.Sync(engine, FailingTokens(tokens, failAt)) |> ignore) |> ignore
+                Assert.Equal({ Tokens = 18; Written = 8 }, log.Sync(engine, tokens))
+            match KvSession.restore engine fp path ignore with
+            | Ok back -> Assert.Equal<int[]>(tokens, back)
+            | Error e -> failwith $"%A{e}")
+
+/// A crash can leave a later save's segment followed by an earlier save's stale ones (the cut not
+/// on the device): positions follow and every hash holds, but the chain does not, and the restore
+/// stops after the later save's segment.
+[<Fact>]
+let ``a stale segment after a rewritten one is never restored`` () =
+    inTempDirectory (fun dir ->
+        let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
+        use backend = new Llama3.Backend.Cpu.CpuBackend({ Llama3.Backend.Cpu.CpuOptions.Default with Threads = 1; QuantizedActivations = false })
+        let cpu = backend :> IComputeBackend
+        let fp = Fingerprint.ofBytes "kv-session-test" (ReadOnlySpan "synthetic 23"B)
+        let c = model.Config
+        let positionBytes = 4 * (1 + c.NumLayers * 2 * c.NumKvHeads * c.HeadDim)
+        let rng = Random 9
+        let earlier = Array.init 18 (fun _ -> rng.Next(1, c.VocabSize))
+        let later = Array.copy earlier
+        later.[7] <- (earlier.[7] % (c.VocabSize - 1)) + 1
+        let path = Path.Combine(dir, "spliced.kvs")
+        use engine = engineWith model cpu 4
+        let before, after =
+            use log = new KvSessionLog(path, fp, 64L + 3L * int64 positionBytes)
+            for p in 0 .. 17 do engine.Forward(earlier.[p], p, true) |> ignore
+            log.Sync(engine, earlier) |> ignore
+            let before = File.ReadAllBytes path
+            for p in 7 .. 17 do engine.Forward(later.[p], p, true) |> ignore
+            // The change at 7 falls in the segment [6, 9): kept [0, 6), rewritten from 6.
+            Assert.Equal({ Tokens = 18; Written = 12 }, log.Sync(engine, later))
+            before, File.ReadAllBytes path
+        let segment = 64 + 3 * positionBytes
+        // The later save's segment [6, 9), then the earlier save's [9, 12) onward.
+        let spliced = Array.append after.[.. 64 + 3 * segment - 1] before.[64 + 3 * segment ..]
+        File.WriteAllBytes(path, spliced)
+        match KvSession.restore engine fp path ignore with
+        | Ok back -> Assert.Equal<int[]>(later.[.. 8], back)
+        | Error e -> failwith $"%A{e}")

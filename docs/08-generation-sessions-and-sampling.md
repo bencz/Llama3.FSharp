@@ -132,39 +132,52 @@ with its reasoning) and the tokens whose KV is in the cache (`History`).
   included) and the clock, keeping the cache: the next turn feeds only what differs. `Started` is
   the clock.
 
-### Sessions in files (`KvSession`)
+### Sessions in files (`KvSessionLog`)
 
-`SaveSession(path, fingerprint)` writes the cache a conversation holds: its tokens and their keys
-and values (a conversation that has not sent anything saves an empty session); `HoldsCache` says
-whether the model's cache still holds them (no other generation used the model since the
-conversation's last turn), else saving raises. `RestoreSession(path,
-fingerprint)` puts them back into the model's cache for this conversation and returns the token
-count, or why it could not (`KvSessionError`: `Missing`, `Damaged`, `Foreign` for another model or
-geometry, `TooLong` for more tokens than the engine's capacity). Everything is verified before the
-conversation takes the cache, so a refusal changes nothing: neither this conversation's tokens nor
-the cache another conversation holds. A conversation loaded with its messages and clock and
-restored continues exactly as if it had never stopped: the same replies, feeding only what the
-uninterrupted conversation fed.
+`SaveSession(path, fingerprint)` brings the session file up to the cache a conversation holds: its
+tokens and their keys and values (a conversation that has not sent anything saves an empty
+session), and returns the tokens the file holds and the positions it wrote (`KvSaved`).
+`HoldsCache` says whether the model's cache still holds them (no other generation used the model
+since the conversation's last turn), else saving raises. `RestoreSession(path, fingerprint)` puts
+the file's intact segments back into the model's cache for this conversation and returns the tokens
+restored and the bytes of the file it left out (`KvRestored`), or why it could not
+(`KvSessionError`: `Missing`, `Damaged` for a file that is not a session or a damaged file header,
+`Foreign` for another model or geometry, `TooLong` for more tokens than the engine's capacity).
+Everything is verified before the conversation takes the cache, so a refusal changes nothing:
+neither this conversation's tokens nor the cache another conversation holds. A conversation loaded
+with its messages and clock and restored continues exactly as if it had never stopped, feeding only
+what the restore did not put back. The chat keeps the file's log open between saves.
 
-The file is a 64-byte header (magic `LLKVSES1`, version, token count, layers, KV heads, head dim,
-the model's content fingerprint, the content hash, CRC-32 of the header), the tokens, then for each
-layer its keys and values, each `[kv head][position][head dim]` float32. It does not depend on the
+The file is a log of segments: a 64-byte header (magic `LLKVLOG1`, version, layers, KV heads, head
+dim, the model's content fingerprint, CRC-32 of the header), then segments, each a 64-byte header
+(magic `LLKVSEG1`, its first position, its position count, XxHash64 of its body, its chain, CRC-32
+of the header) and a body: its tokens, then for each run (a layer, K or V, a KV head) the run's
+float32 rows of its positions. Each segment starts where the previous one ends and holds at most 16
+MiB (at least one position; `SaveSession` takes another bound). The layout does not depend on the
 block size or on the device each layer's cache is on, so a session restores into any plan of the
 same model (a plan splitting the cache between devices and a CPU-only one exchange the same bytes).
-Each run (a layer, K or V, a head, every position) is contiguous; the content hash is the sum of
-XxHash64 of the tokens and of each run, fed in chunks and computed over runs in parallel. Both
-directions map the file and move blocks between the devices and the mapping through pooled
-buffers (`ReadBlocks`, `WriteBlocks`), as many blocks at a time as fit in 64 MiB (at least one);
-restoring derives key summaries from the keys when the pool keeps them, exactly as the kernel
-computes them. Rows past the last token and blocks not used are left out of the file; a device pool
-is not cleared, so they hold whatever its memory held, and nothing attends to them.
+A segment's chain is XxHash64 of its tokens seeded with the previous segment's chain (0 for the
+first): it stands for every token from position 0, which is what a row's keys and values depend on,
+so a segment from an earlier save never follows a segment a later save rewrote, whatever a crash
+left on the device.
 
-Saving writes `path.tmp` (one writer per path at a time; a temporary file left by a crash is
-replaced) with its space reserved before it is mapped, so a full disk raises an `IOException`
-instead of a fault on a page of a sparse mapping, then renames it over the target. A session is a
-cache of the conversation: the rename is not forced to the device, and a session lost to a power
-cut costs feeding the conversation again. The file must not be changed by another process while it
-is restored (it is mapped).
+A save compares the tokens to save with the tokens the file holds, keeps the segments inside their
+common prefix, cuts the file after them and appends segments for the rest (blocks read from the
+devices in groups of up to 64 MiB and at most a segment's blocks, through buffers rented once per
+save), then forces the file to the device; a save with nothing new writes nothing. A save that
+fails forgets only the segments it appended (what precedes its cut was forced to the device by an
+earlier save), so the next save cuts the file there again; a save that started the file from its
+header and failed starts the next one from the header again. Restoring closes the log's own handle
+before it maps the file. A save therefore costs what changed plus at most one segment (when the
+tokens change inside the last segment kept), never the whole conversation. A restore keeps the
+segments up to the first one that is torn, damaged or out of place (a header that fails its CRC, a
+position or a chain that does not follow, a body past the end of the file or failing its hash; the
+body hashes are checked in parallel) and leaves the rest out, so a crash during a save costs at
+most what that save was writing; it derives key summaries from the keys when the pool keeps them,
+exactly as the kernel computes them. Rows past the last token and blocks not used are left out of
+the file; a device pool is not cleared, so they hold whatever its memory held, and nothing attends
+to them. The file must not be changed by another process while it is restored (it is mapped).
+`KvSession.save` and `KvSession.restore` save and restore a whole engine sequence at once.
 
 ## 5. Sampler (`Sampler.fs`)
 

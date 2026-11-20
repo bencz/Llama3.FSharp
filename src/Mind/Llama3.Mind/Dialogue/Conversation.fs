@@ -48,8 +48,9 @@ type TurnOutcome =
 /// model runs), renders the dialogue the model is shown with the chat template, feeds only the
 /// tokens the model's cache does not hold yet, records the reply as an assistant episode with its
 /// reasoning and markup, records what the turn showed (Shown) and commits. The conversation's cache
-/// is saved to <c>kv/&lt;model fingerprint&gt;.kvs</c> in the mind when it is closed and restored
-/// before its first turn, so a conversation reopened in another process continues token by token:
+/// is saved to <c>kv/&lt;model fingerprint&gt;.kvs</c> in the mind after every committed turn (only
+/// what the turn changed) and when it is closed, and restored before its first turn, so a
+/// conversation reopened in another process, also after a crash, continues token by token:
 /// the shown dialogue is rebuilt from the Shown records, renders the tokens the session holds, and
 /// only the new message is fed.
 ///
@@ -243,14 +244,14 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
             restoreTried <- true
             let started = Diagnostics.Stopwatch.GetTimestamp()
             let path = Conversation.SessionPath(mind, fingerprint)
-            let struct (tokens, code) =
+            let struct (tokens, code, dropped) =
                 match chat.RestoreSession(path, fingerprint) with
-                | Ok n -> struct (n, 0L)
-                | Error(Damaged _) -> struct (0, 1L)
-                | Error(Foreign _) -> struct (0, 2L)
-                | Error(TooLong _) -> struct (0, 3L)
-                | Error(Missing _) -> struct (0, 4L)
-            mind.Event(EventKind.Restored, turn, Diagnostics.Stopwatch.GetElapsedTime started, int64 tokens, code, 0L)
+                | Ok r -> struct (r.Tokens, 0L, r.Dropped)
+                | Error(Damaged _) -> struct (0, 1L, 0L)
+                | Error(Foreign _) -> struct (0, 2L, 0L)
+                | Error(TooLong _) -> struct (0, 3L, 0L)
+                | Error(Missing _) -> struct (0, 4L, 0L)
+            mind.Event(EventKind.Restored, turn, Diagnostics.Stopwatch.GetElapsedTime started, int64 tokens, code, dropped)
         mind.Event(EventKind.Shown, turn, Diagnostics.Stopwatch.GetElapsedTime began, int64 shownLsns.Count, int64 chat.Position, 0L)
         let before = chat.Messages.Count
         let mutable first = true
@@ -304,6 +305,12 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
             | Cancelled -> 4L
         mind.Event(EventKind.Stopped, turn, Diagnostics.Stopwatch.GetElapsedTime began, stopCode, int64 result.PromptTokens, int64 chat.Position)
         let durable = mind.Commit()
+        // The cache follows the turn to its session file (only what the turn changed), so a crash
+        // after this point costs no feeding again. The turn is committed: a save that fails (a
+        // file, a device, memory) is a lost cache, not a lost turn; an event records it and the
+        // turn goes on.
+        try this.SaveSessionOf turn |> ignore
+        with _ -> mind.Event(EventKind.SessionSaved, turn, TimeSpan.Zero, 0L, 0L, 1L)
         // The rest of the embeddings in the background, after the turn, until the next turn starts.
         // A file error stops it (an event records it); the next turn starts another.
         match options.Embeddings with
@@ -325,21 +332,26 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
         mind.Event(EventKind.Committed, turn, TimeSpan.Zero, int64 durable, 0L, 0L)
         { Turn = turn; Reply = reply; Shown = shown; Result = result }
 
-    /// Saves the conversation's cache to its session file (when the cache still holds it: another
-    /// generation on the model since the last turn leaves the previous file). Returns the tokens
-    /// saved, 0 when nothing was saved.
-    member _.SaveSession() =
+    /// Brings the conversation's session file up to its cache (ChatSession.SaveSession: what the
+    /// file holds of it is kept, the rest appended and forced to the device), when the cache still
+    /// holds the conversation (another generation on the model since the last turn leaves the file
+    /// as it is). Every committed turn does it; closing does it too. Returns the tokens the file
+    /// holds and the positions written, or ValueNone when nothing was saved.
+    member this.SaveSession() : KvSaved voption = this.SaveSessionOf 0UL
+
+    /// SaveSession, its event recorded under <paramref name="turn"/> (0 outside a turn).
+    member private _.SaveSessionOf(turn: uint64) : KvSaved voption =
         if closed then raise (ObjectDisposedException "Conversation")
         // The session lives in the mind's directory: only while the mind holds its claim.
         if mind.IsClosed then raise (ObjectDisposedException "Mind")
         let started = Diagnostics.Stopwatch.GetTimestamp()
-        if chat.Position = 0 || not chat.HoldsCache then 0
+        if chat.Position = 0 || not chat.HoldsCache then ValueNone
         else
             let path = Conversation.SessionPath(mind, fingerprint)
             Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
-            let n = chat.SaveSession(path, fingerprint)
-            mind.Event(EventKind.SessionSaved, 0UL, Diagnostics.Stopwatch.GetElapsedTime started, int64 n, 0L, 0L)
-            n
+            let saved = chat.SaveSession(path, fingerprint)
+            mind.Event(EventKind.SessionSaved, turn, Diagnostics.Stopwatch.GetElapsedTime started, int64 saved.Tokens, int64 saved.Written, 0L)
+            ValueSome saved
 
     /// Opens the conversation of <paramref name="mind"/> with <paramref name="model"/>, whose
     /// content fingerprint is <paramref name="fingerprint"/>: the shown dialogue is rebuilt from the
@@ -411,13 +423,17 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
         new Conversation(mind, model, fingerprint, options, chat, shownLsns, shownRows, shownMessages, added, broken, clock, seen, pending)
 
     interface IDisposable with
-        /// Saves the session, then closes the chat.
+        /// Saves the session (a failure is recorded as an event), then closes the chat.
         member this.Dispose() =
             if not closed then
                 // The background catch-up stops between two episodes and is waited for.
                 quiesce ()
                 stopBackground.Dispose()
-                try if not mind.IsClosed then this.SaveSession() |> ignore
+                try
+                    // A save that fails on closing is a lost cache: recorded, never raised.
+                    if not mind.IsClosed then
+                        try this.SaveSession() |> ignore
+                        with _ -> mind.Event(EventKind.SessionSaved, 0UL, TimeSpan.Zero, 0L, 0L, 1L)
                 finally
                     closed <- true
                     (chat :> IDisposable).Dispose()

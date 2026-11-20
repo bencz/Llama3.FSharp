@@ -318,14 +318,27 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   anything runs.
 - **KV sessions:** a conversation of four turns, saved after one, two or three turns and restored
   into a new engine with block size 16, 4 or 32, gives the uninterrupted conversation's replies and
-  cache tokens and feeds each turn exactly what it fed uninterrupted; a flipped byte anywhere, a
-  cut, a grown and an empty file are `Damaged`, another model's fingerprint and another geometry
-  are `Foreign`, a context too short is `TooLong`, a missing file is `Missing`, and after each
-  refusal the conversation still continues exactly; refusals that pass the header (a content hash
-  that does not match, another model) leave the cache another conversation holds in place; a
-  conversation that never spoke saves and restores an empty session. An engine with key summaries
-  restored from a session saved under another block size holds the uninterrupted engine's pools bit
-  for bit (data, zeros past the last token, summaries) and computes the same logits after; on the
+  cache tokens and feeds each turn exactly what it fed uninterrupted. Saved after every turn (one
+  segment, or segments of five or one position), each save writes exactly the positions from the
+  last segment inside the common prefix of the file's and the conversation's tokens on, keeps the
+  rest byte for byte, and a save with nothing new writes nothing; the file restores every point of
+  the conversation, which then continues exactly; a conversation that goes another way (an earlier
+  message replaced) is followed, and bytes after the last segment are left out by a restore and cut
+  by the next save; the same chat restores the file its log keeps open. A save that fails while it
+  writes (before its first segment or after some) keeps what earlier saves wrote, and the next save
+  writes only from its cut; a later save's segment followed by an earlier save's stale segments
+  (positions and hashes sound, the chain not) restores only up to the later segment. A flipped
+  byte in the file header, an empty and a short file are `Damaged`;
+  a flipped byte in any part of any segment, a cut at every kind of place inside it, a segment taken
+  out or repeated restore the segments before it, report the bytes left out, and the conversation
+  continues exactly; another model's fingerprint and another geometry are `Foreign`, a context too
+  short is `TooLong` (and a save after it keeps the segments the conversation shares with the
+  file), a missing file is `Missing`, another model's file is replaced by a save; a refusal that passes the header (another model)
+  leaves the cache another conversation holds in place; a conversation that never spoke saves and
+  restores an empty session. An engine with key summaries restored from a session saved under
+  another block size (in one segment, or in segments of 1, 3 or 7 positions over two saves, crossing
+  blocks) holds the uninterrupted engine's pools bit for bit (data, zeros past the last token,
+  summaries) and computes the same logits after; on the
   GPU, a plan splitting the cache between GPU and CPU (pool layers that are not the model's layers)
   and a CPU-only plan of another block size save the same bytes, and the split plan restored holds
   the uninterrupted one's rows and summaries and continues with its logits. Blocks written and read
@@ -412,8 +425,12 @@ allocate the same.
 - **Conversation:** a conversation of five turns closed after one to four turns and reopened (a
   new mind instance, a new model of block size 16 or 4), with and without reasoning, gives the
   uninterrupted conversation's replies and episodes and feeds each turn exactly what it fed
-  uninterrupted (only the new message), its restore event saying so; without its session or with a
-  damaged one it still gives the same replies, feeding the whole dialogue once; episodes said by
+  uninterrupted (only the new message), its restore event saying so; a conversation never closed
+  (the process died after one to three turns) restores the cache of its last committed turn and
+  feeds only the new message; without its session, with a damaged file header (refused) or a
+  damaged tail (its intact prefix restored, the bytes left out reported) it still gives the same
+  replies, feeding again what was not restored; a session file that cannot be written leaves every
+  turn committed and answered as without it, each turn and the closing recording the failed save; episodes said by
   others join the shown dialogue and a suppressed reply leaves it across a reopening, the next reply
   being the one a chat gives after exactly that dialogue and the Shown record holding just the
   change, and a reply suppressed while still pending in the change is in neither list of the next
@@ -422,7 +439,9 @@ allocate the same.
   disk but invalid in the middle of the chain makes the reopened conversation assume nothing shown,
   and the next turn writes a rebase with the whole dialogue that the next opening reproduces; replies keep reasoning and markup as the chat rendered them (both exercised); a turn
   cancelled before its prompt reached the model keeps the user's episode, durable, shown at the
-  next turn; a turn records its events in order and they read back from the file after reopening;
+  next turn; a turn records its events in order (its session saved inside the turn with every position
+  new, and again on closing with nothing to write) and they read back from the file after
+  reopening;
   turns written as clauses build the request a record builds, drive a conversation, refuse a turn
   without `says`, and allocate what building the records by hand allocates; a message left
   unanswered by a cancelled turn is `Pending`, still after reopening, and `Answer` gives the
@@ -521,7 +540,10 @@ LayerNorm variance, the bias correction of the VNNI Q8_0 dot (also in its groups
 with the lanes each block pair takes), the lane each block takes in the AVX2 and NEON Q8_0 groups
 (NEON on ARM64), the scales of each row in a group, the blocks after the last group, the infinity
 mask and the subnormal selection of the 256- and 128-bit half decoders, the rows of each tile of
-the exact path and its chunk size, the fourth row and the fused tail of `Gemm`, the normalization of
+the exact path and its chunk size, for KV session logs the segments kept by a save, the cut of the
+file, the hash check, the chain of positions, the chain of tokens and its seed, the state a failed
+save leaves, the segment holding a row and the hash over the tokens, the save after every turn and
+the catch of a failed one, the fourth row and the fused tail of `Gemm`, the normalization of
 the vector softmax, the head of the transposed keys in dense attention and the pairing of each
 family's weight and vector kernels; for the host pool one job at a time, the order of the queues, the move of a
 raised waiter, the exit of an interrupted one, the timed wait of a held-back head, the reservation,

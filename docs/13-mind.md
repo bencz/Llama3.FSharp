@@ -281,8 +281,8 @@ generation settings, an optional token callback and a cancellation token):
    turn's local time on the user's clock, kept for the whole conversation and carried by every
    Shown record;
 4. before the first turn after opening, the cache is restored from the session file
-   `kv/<fingerprint>.kvs` (block 08); a missing, damaged or foreign file only means the dialogue is
-   fed whole;
+   `kv/<fingerprint>.kvs` (block 08): its intact segments; a missing, damaged or foreign file, or a
+   torn tail, only means feeding what was not restored;
 5. the chat sends the message, feeding only the tokens the cache does not hold;
 6. when the whole prompt reached the model, the reply is recorded (a reply cut by cancellation
    too: it was shown) as an assistant episode (with its
@@ -309,11 +309,17 @@ id or else the offset the clock showed), without saying it again; a new `Turn` i
 said, before its own message.
 
 `TurnOutcome` gives the turn's and the reply's LSNs, the Shown record's LSN (0 without a reply) and
-the generation result. `SaveSession()` writes the session file when the cache still holds the
-conversation (`ChatSession.HoldsCache`; after another generation on the model it leaves the previous
-file, which still holds a prefix of the dialogue) and raises `ObjectDisposedException` once the
-mind is closed (the file lives under its claim); closing the conversation saves it while its mind
-is open, then closes its chat. The mind and the
+the generation result. `SaveSession()` brings the session file up to the cache when the cache still
+holds the conversation (`ChatSession.HoldsCache`; after another generation on the model it leaves
+the file, which still holds a prefix of the dialogue): it appends only what changed and forces the
+file to the device, and returns what the file holds and what it wrote. It raises
+`ObjectDisposedException` once the mind is closed (the file lives under its claim). Every committed
+turn saves the session right after its commit, so a process that dies after a turn (never closing
+the conversation) reopens with the cache of that turn. The turn is committed before it saves: a
+save that fails for any reason (a file, a device, memory) is recorded (`SessionSaved` under the
+turn, C = 1) and the turn returns its outcome as usual. Closing the conversation saves it too while
+its mind is open (a failure recorded the same way, under turn 0, never raised), then closes its
+chat. The mind and the
 model belong to the caller. A conversation is used by one turn at a time.
 
 Each turn renders the whole shown dialogue (the template's work) and makes one pass over it for
@@ -340,13 +346,13 @@ turns), the duration and three numbers whose meaning depends on the kind:
 | `CaughtUp` | the LSN a view covers, records it added |
 | `TurnBegan` | the user episode's LSN |
 | `Shown` | episodes shown, tokens the cache held before the turn |
-| `Restored` | tokens restored, 0 when restored else why not (1 damaged, 2 foreign, 3 too long, 4 none) |
+| `Restored` | tokens restored, 0 when restored else why not (1 damaged header, 2 foreign, 3 too long, 4 none), bytes of the file left out (a torn or damaged tail) |
 | `FirstToken` | the first token's position |
 | `Embedded` | episodes embedded (EmbeddingView), the view's prefix after; on the turn's path its turn is the message |
 | `EmbeddingFailed` | an episode's row, and 1 when it was stored as a zero vector (its text cannot be read or gives no token), 0 when a file error stopped the catch-up |
 | `Stopped` | why generation stopped (1 end of turn, 2 token limit, 3 context full, 4 cancelled), the prompt's tokens, the tokens the cache holds after the turn |
 | `Ended` | reply tokens, prompt tokens fed, the reply's LSN |
-| `SessionSaved` | tokens saved |
+| `SessionSaved` | tokens the file holds, positions written, 1 when the save failed (under the turn that saved, 0 on closing) |
 | `Committed` | the durable LSN |
 
 `events.bin` is a 64-byte header (magic `LLEVENT1`, version 1, record size 64, CRC-32 of bytes
