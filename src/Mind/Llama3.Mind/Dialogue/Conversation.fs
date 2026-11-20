@@ -57,6 +57,11 @@ type TurnOutcome =
 /// the shown dialogue is rebuilt from the Shown records, renders the tokens the session holds, and
 /// only the new message is fed.
 ///
+/// It is the cost ruler's baseline: it shows the whole dialogue (a context window), so a turn's
+/// cost grows with the conversation. No recall selects what is shown: every rendering is the
+/// system prompt followed by every non-suppressed episode of the mind in journal order, and Shown
+/// records which episodes those were.
+///
 /// The dialogue shown is every episode of the mind that is not suppressed, in journal order:
 /// episodes said by others between two turns join it, suppressed ones leave it. Each turn costs a
 /// rendering of the whole shown dialogue (the template's) and a pass over it for suppressions;

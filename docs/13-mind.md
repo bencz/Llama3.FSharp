@@ -254,6 +254,11 @@ assistant episode before the record and every listed LSN an episode is the mind'
 
 ## 8. The conversation (`Dialogue/Conversation.fs`)
 
+The conversation is the cost ruler's baseline (block 10, section 4): a turn's cost grows with the
+conversation. No recall selects what is shown: every rendering is the system prompt followed by
+every non-suppressed episode of the mind in journal order, and `Shown` records which episodes those
+were.
+
 `Conversation.Open(mind, model, fingerprint, options)` binds a mind to a model (`Llama3Model`, block
 08) whose content fingerprint is `fingerprint` (section 5). Opening rebuilds the dialogue the next
 turn shows from the Shown records (one pass over the journal): the episodes the last record showed,

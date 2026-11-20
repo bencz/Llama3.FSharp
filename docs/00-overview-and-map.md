@@ -104,4 +104,4 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 | Block | `BlockSize` consecutive token positions of a paged KV pool (every hosted layer, keys and values) |
 | Step | one run of the decoder over a batch of rows (tokens of any number of sequences) |
 | Session | in `Llama3.Kv`, a sequence kept between two requests; in the runtime, `ChatSession` is a multi-turn chat over the single-sequence KV |
-| Provenance | where a token came from (system, prompt, memory, sampled, injected, spliced) |
+| Provenance | where a token came from (system, prompt, sampled, injected, spliced; none for memory) |

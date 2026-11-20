@@ -53,8 +53,11 @@ registration ends (eviction bumps the generation), so registrations, not ids, na
 everyone: a system prompt); the block containing the offset and every later one use the request's
 `Salt` (a private conversation).
 
-**Provenance:** blocks containing `Spliced` tokens (KV reused from another position) are never
-sealed, and sealing stops for the rest of the sequence.
+**Provenance:** every token carries where it came from: `System` (the system prompt), `Prompt` (the
+conversation's messages as the chat template renders them), `Sampled` (generated), `Injected`
+(placed between two generated tokens by the caller driving the sequence) and `Spliced` (keys and
+values reused from another position or sequence). There is no provenance for memory. Blocks
+containing `Spliced` tokens are never sealed, and sealing stops for the rest of the sequence.
 
 `Open` reuses registered blocks of the longest prefix but never covers the last prompt token (its
 logits must be computed); this holds for fresh and resumed sequences.
