@@ -2,7 +2,7 @@
 
 > Cross-cutting block: how code is written in this repository. Follow these rules when generating
 > or changing code so the result fits the rest of the project. `AGENTS.md` holds the hard rules for
-> agents (approval, commits, documentation, confidentiality).
+> agents (approval, commits, documentation).
 
 ## 1. Build policy
 

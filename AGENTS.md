@@ -133,24 +133,6 @@ AND POWERFUL TOOLS OF F# AND .NET, AND DO NOT BE AFRAID OF COMPLEX CODE WHEN IT 
   background processes running when the user may need to restart the machine.
 - The user authorizes `git add`, `git commit` and `git push` in this repository, within these
   rules.
-
-## Branches, remotes and confidentiality (HARD RULE)
-
-- `origin` is the private repository `github.com/ThalaHive/Llama3.FSharp`; `main` and `colmeia`
-  are pushed there.
-- `main` is also published in the public repository `github.com/bencz/Llama3.FSharp`. Only `main`
-  ever goes there. Before any public push, an independent reviewer checks every commit reachable
-  from `main` for secrets and for confidential vocabulary: colmeia, ThalaHive, hive, and the terms
-  of the Colmeia section in their brain-system sense (brain, cortex, thalamus, areas, sleep, immune
-  system, quorum, honey, engram, mycelium, castes, metacognition). Generic engineering uses of these
-  words (a worker pool that sleeps) are not confidential.
-- The `colmeia` branch holds the confidential brain system (see Colmeia). Nothing of it (code,
-  comments, documentation, commit messages, plans, design notes) may reach `main` or any public
-  place. `AGENTS.md` on `main` is a neutral version of this file: it omits the Colmeia section, the
-  private remote and branch, the confidential word list and private paths (it names a data directory
-  outside the repository instead); everything else is kept in step. Generic engine code written on
-  `colmeia` uses neutral vocabulary (sessions, budgets, priorities) so it can later move to `main`
-  with the user's approval.
 - Never commit secrets, tokens, credentials or private paths. Model files other than the small
   llama2.c golden checkpoint in `models/` stay out of the repository (`*.gguf` is ignored).
 
@@ -189,7 +171,7 @@ PLAN, REVIEW REPORT OR RECORD OF USER/AGENT DECISIONS.**
 - **No F# nullable reference types** (`| null` annotations). Use options and value options; handle
   null only at interop boundaries.
 - **Organization by responsibility.** `src/Engine` (Core, Kv, Runtime, Simd, Storage),
-  `src/Backends` (CPU, CUDA), `src/Hosts` (CLI), `src/Mind` (Mind, on `colmeia` only), each
+  `src/Backends` (CPU, CUDA), `src/Hosts` (CLI), `src/Mind` (Mind), each
   project split into responsibility folders, mirrored as solution folders in
   `Llama3.FSharp.slnx`. Before adding a file, decide which domain and folder it belongs to.
 - **Exactness first.** Engine changes keep results exact against the existing references (the
@@ -226,24 +208,25 @@ The last command must report only intentional test data. Models for the tests ar
 `~/models` or `$LLAMA3_MODELS_DIR`. Core invariants (such as the KV bookkeeping in `Llama3.Kv`) are
 also checked by introducing a deliberate bug and confirming the tests fail.
 
-## Colmeia (branch `colmeia` only)
+## Colmeia
 
 Colmeia is a brain-like system built around an LLM cortex: areas as small computers that talk only
 by binary messages (Smalltalk-style late binding, a VM with a supervisor, `doesNotUnderstand` that
 teaches), an exact ALU called between two tokens, a memory substrate recalled by activation, sleep,
 an immune system, quorum, the KV of each conversation kept as state, taps and metacognition.
 
-### Premises (HARD RULE on this branch)
+### Premises (HARD RULE)
 
-Every design and every change on `colmeia` serves these premises; a design that contradicts one is
-wrong, however well it measures on something else.
+Every design and every change of the brain system (`src/Mind` and the engine primitives it uses)
+serves these premises; a design that contradicts one is wrong, however well it measures on
+something else.
 
 - **Integrated, not a plugin.** The engine's host is the colmeia host: minds are engine sessions,
   areas run on the process's worker pool, the request classes of minds are the scheduler's
-  priorities, every model of the brain (cortex, castes, specialists, embedders, the twin) is a
-  model of the same host, and the hook between two tokens and the taps are used from inside. No
-  part of colmeia reaches the engine through an outside API, and engine work exists to serve a
-  colmeia part. The architecture and its plan live in the tracker.
+  priorities, the cortex is the brain's one generative model (embedders serve its memory, on the
+  same host), and the hook between two tokens and the taps are used from inside. No
+  part of colmeia reaches the engine through an outside API. The architecture and its plan live
+  in the tracker.
 
 - **There is no context window.** The cost of a turn does not depend on how long the conversation
   has been: GPU time, prefill tokens and KV bytes per turn stay flat as a conversation grows from
@@ -265,21 +248,21 @@ wrong, however well it measures on something else.
   own past chosen by its own queries.
 - **Episodes are the truth.** Text is the truth; tokens, embeddings, KV and signatures are caches
   keyed by a model fingerprint and rebuilt from text. Areas decide and link episodes; they never
-  rewrite them. Auxiliary models answer short questions; they write no text into memory.
+  rewrite them. Embedders and the cortex's short judgments write no text into memory.
 - **Verified before it enters.** Anything written into the model's state (a vector, a KV block)
   passes a check first, on the backend that serves it; superseded and suppressed memories never
   enter.
 - **The cortex is the last resort.** An area that can answer, answers; what the cortex answers once
   leaves something behind (a reflex, a rule, a method) so it is not asked again. The share of turns
   and steps that need the cortex goes down over time.
-- **Areas are objects.** Each area is a VM object with its own model slot (the cortex, a caste
-  adapter, a specialist of another family, or none), messages are binary, behavior is late bound,
-  `doesNotUnderstand` asks a peer or teaches instead of failing, and a supervisor isolates what
-  keeps failing. The VM runs on the CLR and uses F#'s functional structure.
+- **Areas are objects.** Each area is a VM object (one that needs the model asks the cortex),
+  messages are binary, behavior is late bound, `doesNotUnderstand` asks a peer or teaches instead
+  of failing, and a supervisor isolates what keeps failing. The VM runs on the CLR and uses F#'s
+  functional structure.
 - **Performance first, at server scale.** Hundreds of users with many conversations each, served by
   one engine: one KV pool, one prefix cache, one scheduler, where a live turn has priority over
-  background work. Most of the brain runs on the CPU (VM, ALU, substrate, judges); the GPU runs the
-  cortex and its castes. SIMD, bit-level formats and compact binary encodings everywhere; no JSON
+  background work. Most of the brain runs on the CPU (VM, ALU, substrate); the GPU runs the
+  cortex. SIMD, bit-level formats and compact binary encodings everywhere; no JSON
   on hot paths or on disk.
 - **Permanent memory is in force all the time.** The user's rules (global, per user, per
   conversation) and the system's knowledge of itself are standing state or VM methods, not recalled
@@ -288,7 +271,8 @@ wrong, however well it measures on something else.
   areas and is reached by activation like any memory.
 - **Nothing hard-coded, never tied to a model.** No word or phrase lists, no model-specific
   strings; what reads text is learned, judged by a model or comes from Unicode data. Layers are
-  chosen by fraction of depth, protocols by the chat template. Trained parts are optional slots.
+  chosen by fraction of depth, protocols by the chat template. Trained parts are optional: the
+  system works without them.
 - **Measured before built,** on at least two model families; the cost ruler comes first, and each
   step names the measurement that accepts it.
 - **Engine primitives are native.** Sessions, KV splice, token injection, taps, priorities and the
@@ -296,8 +280,9 @@ wrong, however well it measures on something else.
 
 ### References
 
-- The llama.cpp fork (`~/programming/llama.cpp`, branch `colmeia`, `docs/colmeia*.md`) and the vLLM
-  fork (`~/programming/ThalaHive/vllm`, `docs/colmeia-vllm.md`, `vllm/colmeia/`) are references,
-  never sources of code. Bring their ideas, formats and measurements (and the failures they
-  document, such as model-written summaries inventing facts); design each part again for this
+- The earlier llama.cpp and vLLM experiments of this line of work (outside this repository) are
+  references, never sources of code. Bring their ideas, formats and measurements (and the failures
+  they document, such as model-written summaries inventing facts); design each part again for this
   engine.
+- An official llama.cpp release checked out beside the repository is the reference for model
+  architectures, formats and outputs (an oracle for tests), never a source of code.

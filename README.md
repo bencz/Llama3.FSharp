@@ -10,6 +10,7 @@ A single implementation of the transformer runs on **CPU**, **GPU (CUDA)** or **
 - **Op-level and multi-GPU placement:** attention and FFN of a layer are placed independently. Layers are pipelined across any number of GPUs plus the CPU.
 - **Loading (llama.cpp model):** GGUF files, including llama.cpp **splits** (`<prefix>-00001-of-0000N.gguf`), are **memory-mapped**. Tensors are zero-copy views with no 2 GiB limit, and the mapping is populated up front (`MADV_POPULATE_READ`, the equivalent of llama.cpp's `MAP_POPULATE`), so decoding never stalls on page faults. GPU uploads stream rows from the mapping through two pinned staging buffers. `--no-mmap` reads instead, with async positional I/O (`Task.parallelLimit`). Malformed files (counts, offsets, alignment, unknown types) are rejected before any allocation.
 - **F# 11 / .NET 11:** ILGPU kernels are curried module functions bound with *direct delegates* (no reflection, signatures checked by the compiler).
+- **Mind:** `Llama3.Mind` keeps a conversation on disk on top of the engine: episodes dated when they were said, a crash-safe journal, recall and per-model views (see [docs/13](docs/13-mind.md)).
 - **Build policy:** every warning is an error: compiler, MSBuild, NuGet, plus opt-in FS1182 (unused bindings) and FS3390 (XML docs). No `#nowarn` and no `unsafe` code. SIMD goes through `ref`/`MemoryMarshal`/`LoadUnsafe`.
 
 ## Quick start
@@ -69,7 +70,7 @@ attention on the GPU 24.3 ms, CPU<->GPU transfers 2 ms; the experts' memory read
 The documentation of the project lives in [`docs/`](docs/00-overview-and-map.md): a numbered set of
 blocks (architecture and conventions, formats and loading, tokenization, the transformer and the
 device abstraction, the CPU and CUDA backends, planning and execution, generation and sessions, KV
-bookkeeping, the command line, testing and validation). Start with the
+bookkeeping, the command line, testing and validation, durable storage, the mind). Start with the
 [overview and map](docs/00-overview-and-map.md). Agent rules are in [`AGENTS.md`](AGENTS.md).
 
-License of the original code: MIT (llama3.cuda / llama2.c).
+Licensed under the [MIT License](LICENSE), as is the original code (llama3.cuda / llama2.c).
