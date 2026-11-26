@@ -18,6 +18,11 @@ module PreTokenizers =
     let private llama3 =
         @"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 
+    /// o200k (GPT-4o): a word is an optional non-letter, then cased letters with marks, with an
+    /// optional contraction in any case; numbers in runs of up to three digits.
+    let private gpt4o =
+        @"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
     /// Regex cascade and whether a pre-token already in the vocabulary skips BPE (ignore_merges).
     type Spec = { Patterns: string list; IgnoreMerges: bool }
 
@@ -28,36 +33,42 @@ module PreTokenizers =
         | "qwen2" | "deepseek-r1-qwen" -> { Patterns = [ qwen2 ]; IgnoreMerges = false }
         | "llama3" | "llama-v3" | "llama-bpe" | "falcon3" -> { Patterns = [ llama3 ]; IgnoreMerges = true }
         | "gpt-2" | "gpt2" | "phi-2" -> { Patterns = [ gpt2Core ]; IgnoreMerges = false }
+        | "gpt-4o" | "llama4" | "kanana2" | "talkie" -> { Patterns = [ gpt4o ]; IgnoreMerges = false }
+        | "inkling2" -> { Patterns = [ gpt4o ]; IgnoreMerges = true }
         | "smollm" | "starcoder" | "refact" | "command-r" | "codeshell" | "exaone" | "minerva" ->
             { Patterns = [ @"\p{N}"; gpt2Core ]; IgnoreMerges = false }
         | "default" ->
             { Patterns = [ @"[\p{P}\$\+<=>\^~\|]+"; gpt2Core; @"\p{N}+"; "[0-9][0-9][0-9]" ]; IgnoreMerges = false }
         | other ->
             raise (NotSupportedException
-                    $"Pre-tokenizer '%s{other}' is not supported (qwen2, llama3/llama-bpe, gpt-2, smollm/starcoder, default)")
+                    $"Pre-tokenizer '%s{other}' is not supported (qwen2, llama3/llama-bpe, gpt-2, gpt-4o, inkling2, smollm/starcoder, default)")
 
 /// Applies a regex cascade with code-point semantics. .NET regexes see UTF-16 code units, so a
-/// supplementary-plane character (emoji, CJK extension B...) would be two surrogates that match
-/// neither \p{L} nor \p{N}. Each such character is replaced by a one-char representative of the
-/// same category (letter -> 'a', number -> '0', punctuation -> '!', other -> U+2603) and piece
-/// boundaries are mapped back, giving exactly the code-point behaviour of llama.cpp / tokenizers.
+/// supplementary-plane character (emoji, CJK extension B, mathematical letters...) would be two
+/// surrogates that match neither \p{L} nor \p{N}. Each such character is replaced by a one-char
+/// representative of its own general category (the first non-ASCII character of the Basic
+/// Multilingual Plane with that category in the runtime's tables, the ones the regexes read: never
+/// an ASCII character, so no ASCII class such as [0-9] or '[sS] can match it) and piece boundaries
+/// are mapped back, giving exactly the code-point behaviour of llama.cpp / tokenizers, with cased
+/// letter classes and marks too.
 [<Sealed>]
 type internal CascadeSplitter(patterns: string list) =
     let regexes =
         patterns |> List.map (fun p -> Regex(p, RegexOptions.Compiled ||| RegexOptions.CultureInvariant)) |> Array.ofList
 
-    static let representative (rune: Rune) =
-        match Rune.GetUnicodeCategory rune with
-        | Globalization.UnicodeCategory.UppercaseLetter | Globalization.UnicodeCategory.LowercaseLetter
-        | Globalization.UnicodeCategory.TitlecaseLetter | Globalization.UnicodeCategory.ModifierLetter
-        | Globalization.UnicodeCategory.OtherLetter -> 'a'
-        | Globalization.UnicodeCategory.DecimalDigitNumber | Globalization.UnicodeCategory.LetterNumber
-        | Globalization.UnicodeCategory.OtherNumber -> '0'
-        | Globalization.UnicodeCategory.ConnectorPunctuation | Globalization.UnicodeCategory.DashPunctuation
-        | Globalization.UnicodeCategory.OpenPunctuation | Globalization.UnicodeCategory.ClosePunctuation
-        | Globalization.UnicodeCategory.InitialQuotePunctuation | Globalization.UnicodeCategory.FinalQuotePunctuation
-        | Globalization.UnicodeCategory.OtherPunctuation -> '!'
-        | _ -> '\u2603'
+    /// One representative per UnicodeCategory value.
+    static let representatives =
+        let table = Array.create 30 '\u0378'
+        let found = Array.zeroCreate<bool> 30
+        for c in 0x80 .. 0xFFFF do
+            if c < 0xD800 || c > 0xDFFF then
+                let category = int (Char.GetUnicodeCategory(char c))
+                if not found.[category] then
+                    found.[category] <- true
+                    table.[category] <- char c
+        table
+
+    static let representative (rune: Rune) = representatives.[int (Rune.GetUnicodeCategory rune)]
 
     /// Splits <paramref name="text"/> into pre-tokens, appended to <paramref name="output"/>.
     member _.Split(text: string, output: List<string>) =
@@ -76,8 +87,8 @@ type internal CascadeSplitter(patterns: string list) =
                         sb.Append(if consumed = 1 then text.[i] else representative rune) |> ignore
                         i <- i + consumed
                     | _ ->
-                        // Lone surrogate: keep it as an "other" character.
-                        sb.Append('\u2603') |> ignore
+                        // Lone surrogate: UTF-8 carries it as U+FFFD, another symbol.
+                        sb.Append(representatives.[int Globalization.UnicodeCategory.OtherSymbol]) |> ignore
                         i <- i + 1
                 map.Add text.Length
                 sb.ToString(), map.ToArray()

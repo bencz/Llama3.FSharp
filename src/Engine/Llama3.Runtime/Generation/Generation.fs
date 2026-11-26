@@ -131,5 +131,7 @@ type ModelInfo =
       StopMask: uint64[]
       /// The model's recommended sampling.
       Sampling: SamplingSettings
-      ThinkOpen: int option
-      ThinkClose: int option }
+      /// The frame the model writes around its reasoning (from the chat template), if any.
+      Reasoning: Frame option
+      /// The frame the model writes around its answer (empty for most templates).
+      Answer: Frame }

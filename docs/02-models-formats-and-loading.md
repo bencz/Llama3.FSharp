@@ -101,8 +101,10 @@ assistant turn, the tokens that structure turns (a model that opens a new turn h
 own), and every control token the chat template never writes (end-of-text and other markers
 outside the conversation format; without a template, every control token). Control tokens the
 template writes that are not turn structure (tool-call or channel markers) are output, and so are
-the reasoning and tool-call delimiters. `AddBos` follows `tokenizer.ggml.add_bos_token` (default:
-true for `llama`).
+the tokens of the reasoning and answer frames and the tool-call delimiters. EOS and the template's
+end of turn always stop; a metadata end of turn or of message that is a frame's token or a
+tool-call delimiter (an end of message that closes every span of a turn) stops only when the
+template has no end of turn of its own. `AddBos` follows `tokenizer.ggml.add_bos_token` (default: true for `llama`).
 
 ## 4. llama2.c checkpoints
 

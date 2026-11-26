@@ -21,7 +21,7 @@ module Tokenization =
     /// Raised whenever a change to any encoder in this build can change the ids it gives some text:
     /// caches of token ids are named by it, so they are rebuilt instead of reused.
     [<Literal>]
-    let ImplementationVersion = 1
+    let ImplementationVersion = 2
 
 /// Text <-> token ids.
 type ITokenizer =

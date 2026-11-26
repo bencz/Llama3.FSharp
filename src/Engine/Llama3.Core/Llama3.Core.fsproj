@@ -5,6 +5,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="AssemblyInfo.fs" />
     <Compile Include="Numerics/Numerics.fs" />
     <Compile Include="Tensors/GgmlType.fs" />
     <Compile Include="Storage/MappedFile.fs" />

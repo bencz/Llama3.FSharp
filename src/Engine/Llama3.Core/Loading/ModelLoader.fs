@@ -371,32 +371,39 @@ module ModelLoader =
     /// finished its own), and every control token the chat template never writes (end-of-text
     /// and other markers outside the conversation format). Control tokens the template writes
     /// that are not turn structure (tool-call and channel markers) are output, and so are the
-    /// reasoning and tool-call delimiters.
+    /// tokens of the reasoning and answer frames and the tool-call delimiters. EOS and the
+    /// template's end of turn always stop; a metadata end of turn or of message that is a frame's
+    /// token or a tool-call delimiter (an end of message that closes every span of a turn) stops
+    /// only when the template has no end of turn of its own.
     let stopTokens (tokenizer: ITokenizer) (metadata: StopMetadata) (protocol: ModelProtocol option) : Set<int> =
         let delimiters =
             match protocol with
             | Some p ->
-                [ for d in Option.toList p.Thinking @ Option.toList p.ToolCall do
+                [ for f in Option.toList p.Reasoning @ [ p.Answer ] do yield! f.Tokens
+                  for d in Option.toList p.ToolCall do
                       yield d.Open
                       yield d.Close ]
             | None -> []
             |> Set.ofList
         let inVocabulary t = t >= 0 && t < tokenizer.VocabSize
         let isControl t = tokenizer.Kind t = TokenKind.Control
+        let ownEnd = protocol |> Option.bind (fun p -> p.EndOfTurn)
+        let metadataEnds = Option.toList metadata.EndOfTurn @ Option.toList metadata.EndOfMessage
         [ yield! Option.toList tokenizer.EosId
-          yield! Option.toList metadata.EndOfTurn
-          yield! Option.toList metadata.EndOfMessage
-          yield! metadata.Padding |> Option.filter (fun t -> inVocabulary t && isControl t) |> Option.toList
-          match protocol with
-          | Some p ->
-              yield! Option.toList p.EndOfTurn
-              yield! p.Structural
-              for t in 0 .. tokenizer.VocabSize - 1 do
-                  if isControl t && not (p.Mentioned.Contains t) then yield t
-          | None ->
-              for t in 0 .. tokenizer.VocabSize - 1 do
-                  if isControl t then yield t ]
-        |> List.filter (fun t -> t >= 0 && t < tokenizer.VocabSize && not (delimiters.Contains t))
+          yield! Option.toList ownEnd
+          yield! metadataEnds |> List.filter (fun t -> ownEnd.IsNone || not (delimiters.Contains t))
+          yield!
+              [ yield! metadata.Padding |> Option.filter (fun t -> inVocabulary t && isControl t) |> Option.toList
+                match protocol with
+                | Some p ->
+                    yield! p.Structural
+                    for t in 0 .. tokenizer.VocabSize - 1 do
+                        if isControl t && not (p.Mentioned.Contains t) then yield t
+                | None ->
+                    for t in 0 .. tokenizer.VocabSize - 1 do
+                        if isControl t then yield t ]
+              |> List.filter (fun t -> not (delimiters.Contains t)) ]
+        |> List.filter (fun t -> t >= 0 && t < tokenizer.VocabSize)
         |> Set.ofList
 
     /// Loads a GGUF model (single or split). With mmap every tensor is a view of its file and the

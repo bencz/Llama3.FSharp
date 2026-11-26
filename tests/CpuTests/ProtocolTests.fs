@@ -58,13 +58,14 @@ type private VocabularyOnly(gguf: GgufFile) =
         member _.Kind token = enum<TokenKind> (int kinds.[token])
         member _.TokenText token = tokens.[token]
 
-/// Chat-tuned models of four families, looked up in the models directory.
+/// Chat-tuned models of five families, looked up in the models directory.
 let private chatModels =
     [ "Qwen3-0.6B-Q8_0.gguf"
       "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
       "qwen2.5-3b-instruct-q4_k_m.gguf"
       "Llama-3.2-1B-Instruct-Q4_K_M.gguf"
-      "google_gemma-3-4b-it-Q4_K_M.gguf" ]
+      "google_gemma-3-4b-it-Q4_K_M.gguf"
+      "Inkling-2-Mini-Q8_0.gguf" ]
 
 let private protocolOf (file: string) =
     match tryModel [ file ] with
@@ -121,7 +122,7 @@ let private scenarios =
                  Options = { AddGenerationPrompt = s.GetProperty("generation").GetBoolean(); EnableThinking = thinking; Tools = tools; Now = goldenNow } } ])
 
 [<Fact>]
-let ``chat templates of four families render exactly as jinja2 does`` () =
+let ``chat templates of five families render exactly as jinja2 does`` () =
     let goldens =
         File.ReadAllLines(Path.Combine(dataDir, "protocol-goldens.txt"))
         |> Array.filter (fun l -> l.Length > 0)
@@ -162,25 +163,44 @@ let ``the protocol is discovered from each template`` () =
         | None -> ()
     check "Qwen3-0.6B-Q8_0.gguf" (fun t p ->
         Assert.Equal(Some(idOf t "<|im_end|>"), p.EndOfTurn)
-        Assert.Equal(Some { Open = idOf t "<think>"; Close = idOf t "</think>" }, p.Thinking)
+        Assert.Equal(Some { Open = [| idOf t "<think>" |]; Close = [| idOf t "</think>" |] }, p.Reasoning)
+        Assert.Equal(Frame.Empty, p.Answer)
+        // Thinking off writes an empty reasoning block after the header: the longest prompt.
+        Assert.Equal(Text.Encoding.UTF8.GetByteCount "<|im_start|>assistant\n<think>\n\n</think>\n\n", p.GenerationPromptBound)
         Assert.True(p.ThinkingToggle)
-        Assert.Equal(Some { Open = idOf t "<tool_call>"; Close = idOf t "</tool_call>" }, p.ToolCall))
+        Assert.Equal(Some({ Open = idOf t "<tool_call>"; Close = idOf t "</tool_call>" }: Delimiters), p.ToolCall))
     check "Qwen3-4B-Instruct-2507-Q4_K_M.gguf" (fun t p ->
         Assert.Equal(Some(idOf t "<|im_end|>"), p.EndOfTurn)
+        Assert.Equal(Frame.Empty, p.Answer)
         Assert.False(p.ThinkingToggle))
     check "qwen2.5-3b-instruct-q4_k_m.gguf" (fun t p ->
         Assert.Equal(Some(idOf t "<|im_end|>"), p.EndOfTurn)
-        Assert.Equal(None, p.Thinking)
+        Assert.Equal(None, p.Reasoning)
+        Assert.Equal(Frame.Empty, p.Answer)
         Assert.False(p.ThinkingToggle)
-        Assert.Equal(Some { Open = idOf t "<tool_call>"; Close = idOf t "</tool_call>" }, p.ToolCall))
+        Assert.Equal(Some({ Open = idOf t "<tool_call>"; Close = idOf t "</tool_call>" }: Delimiters), p.ToolCall))
     check "Llama-3.2-1B-Instruct-Q4_K_M.gguf" (fun t p ->
         Assert.Equal(Some(idOf t "<|eot_id|>"), p.EndOfTurn)
-        Assert.Equal(None, p.Thinking)
+        Assert.Equal(None, p.Reasoning)
+        Assert.Equal(Frame.Empty, p.Answer)
         Assert.Equal(None, p.ToolCall))
     check "google_gemma-3-4b-it-Q4_K_M.gguf" (fun t p ->
         Assert.Equal(Some(idOf t "<end_of_turn>"), p.EndOfTurn)
-        Assert.Equal(None, p.Thinking)
+        Assert.Equal(None, p.Reasoning)
+        Assert.Equal(Frame.Empty, p.Answer)
         Assert.Equal(None, p.ToolCall))
+    // Turns made of framed messages, with no generation prompt: the model writes its own header,
+    // reasoning and answer are messages of their own, and a token after the last message ends the
+    // turn.
+    check "Inkling-2-Mini-Q8_0.gguf" (fun t p ->
+        let model, text, thinking, close = idOf t "<|message_model|>", idOf t "<|content_text|>", idOf t "<|content_thinking|>", idOf t "<|end_message|>"
+        Assert.Equal(Some(idOf t "<|content_model_end_sampling|>"), p.EndOfTurn)
+        Assert.Equal(Some { Open = [| model; thinking |]; Close = [| close |] }, p.Reasoning)
+        Assert.Equal({ Open = [| model; text |]; Close = [| close |] }, p.Answer)
+        Assert.Equal<Set<int>>(set [ idOf t "<|message_user|>"; idOf t "<|message_system|>"; idOf t "<|content_model_end_sampling|>" ], p.Structural)
+        // Its tool calls write the name between the header and their content marker: no pair.
+        Assert.Equal(None, p.ToolCall)
+        Assert.False(p.ThinkingToggle))
     if found = 0 then skipUnavailable "no chat model found (set LLAMA3_MODELS_DIR)"
 
 [<Fact>]
@@ -198,6 +218,8 @@ let ``stop tokens are taken from metadata and the vocabulary, delimiters excepte
     check "Qwen3-4B-Instruct-2507-Q4_K_M.gguf" [ "<|im_end|>"; "<|endoftext|>" ] [ "<tool_call>" ]
     check "Llama-3.2-1B-Instruct-Q4_K_M.gguf" [ "<|eot_id|>"; "<|end_of_text|>"; "<|eom_id|>" ] []
     check "google_gemma-3-4b-it-Q4_K_M.gguf" [ "<end_of_turn>"; "<eos>" ] []
+    check "Inkling-2-Mini-Q8_0.gguf" [ "<|content_model_end_sampling|>"; "<|message_user|>"; "<|message_system|>"; "<|endoftext|>" ]
+        [ "<|message_model|>"; "<|content_text|>"; "<|content_thinking|>"; "<|end_message|>" ]
     if found = 0 then skipUnavailable "no chat model found (set LLAMA3_MODELS_DIR)"
 
 /// A vocabulary given as (text, kind) pairs, for synthetic templates.
@@ -231,8 +253,9 @@ let ``discovery ignores turn structure and takes the outermost tool-call pair`` 
     let protocol = ModelProtocol.Create(source, tokenizer, [])
     let id t = (tokenizer.TryGetSpecial t).Value
     Assert.Equal(Some(id "<|end|>"), protocol.EndOfTurn)
-    Assert.Equal(None, protocol.Thinking)
-    Assert.Equal(Some { Open = id "<|calls|>"; Close = id "<|/calls|>" }, protocol.ToolCall)
+    Assert.Equal(None, protocol.Reasoning)
+    Assert.Equal(Frame.Empty, protocol.Answer)
+    Assert.Equal(Some({ Open = id "<|calls|>"; Close = id "<|/calls|>" }: Delimiters), protocol.ToolCall)
     // Stops: the end of turn, turn structure and control tokens the template never writes; the
     // markers the template writes inside a turn are output.
     let stops = ModelLoader.stopTokens tokenizer StopMetadata.None (Some protocol)
@@ -256,8 +279,208 @@ let ``reasoning opened by the generation prompt is discovered`` () =
             + "{% else %}<|A|>" + reasoning + "{{ m.content }}<|end|>{% endif %}"
             + "{% endfor %}{% if add_generation_prompt %}<|A|><think>\n{% endif %}"
         let protocol = ModelProtocol.Create(source, tokenizer, [])
-        Assert.Equal(Some { Open = id "<think>"; Close = id "</think>" }, protocol.Thinking)
+        Assert.Equal(Some { Open = [| id "<think>" |]; Close = [| id "</think>" |] }, protocol.Reasoning)
+        Assert.Equal(Frame.Empty, protocol.Answer)
         Assert.Equal<Set<int>>(set [ id "<|U|>"; id "<|A|>"; id "<|end|>" ], protocol.Structural)
+
+/// A vocabulary of framed-message protocols: user and system headers, the model's header, content
+/// markers for text and reasoning, the end of a message, the end of a turn and an unused token.
+let private framedVocabulary () =
+    ListVocabulary
+        [ "a", TokenKind.Normal; "<|U|>", TokenKind.Control; "<|S|>", TokenKind.Control; "<|M|>", TokenKind.Control
+          "<|T|>", TokenKind.Control; "<|R|>", TokenKind.Control; "<|E|>", TokenKind.Control; "<|end|>", TokenKind.Control
+          "<|unused|>", TokenKind.Control ]
+    :> ITokenizer
+
+/// A turn of messages, each "<|M|><content kind>text<|E|>", ended by <|end|>; the user's turn the
+/// same with its own header; the system writes a message first. <paramref name="prompt"/> is the
+/// generation prompt.
+let private framedTemplate (prompt: string) =
+    "<|S|><|T|>be brief<|E|>{% for m in messages %}{% if m.role == 'user' %}<|U|><|T|>{{ m.content }}<|E|>"
+    + "{% else %}{% if m.reasoning_content %}<|M|><|R|>{{ m.reasoning_content }}<|E|>{% endif %}"
+    + "<|M|><|T|>{{ m.content }}<|E|><|end|>{% endif %}{% endfor %}"
+    + "{% if add_generation_prompt %}" + prompt + "{% endif %}"
+
+[<Fact>]
+let ``turns of framed messages are discovered with and without a generation prompt`` () =
+    let t = framedVocabulary ()
+    let id s = (t.TryGetSpecial s).Value
+    let m, r, e, txt, endTurn = id "<|M|>", id "<|R|>", id "<|E|>", id "<|T|>", id "<|end|>"
+    // No generation prompt: the model writes every message header itself.
+    let free = ModelProtocol.Create(framedTemplate "", t, [])
+    Assert.Equal(Some endTurn, free.EndOfTurn)
+    Assert.Equal(Some { Open = [| m; r |]; Close = [| e |] }, free.Reasoning)
+    Assert.Equal({ Open = [| m; txt |]; Close = [| e |] }, free.Answer)
+    Assert.Equal<Set<int>>(set [ id "<|U|>"; id "<|S|>"; endTurn ], free.Structural)
+    Assert.Equal<Set<int>>(set [ id "<|U|>"; id "<|S|>"; endTurn; id "<|unused|>" ], ModelLoader.stopTokens t StopMetadata.None (Some free))
+    // The generation prompt writes the first header, and the model writes the next ones: the
+    // header is part of the reasoning's closing frame and never a stop token.
+    let led = ModelProtocol.Create(framedTemplate "<|M|>", t, [])
+    Assert.Equal(Some endTurn, led.EndOfTurn)
+    Assert.Equal(Some { Open = [| r |]; Close = [| e; m |] }, led.Reasoning)
+    Assert.Equal({ Open = [| txt |]; Close = [| e |] }, led.Answer)
+    Assert.Equal<Set<int>>(set [ id "<|U|>"; id "<|S|>"; endTurn ], led.Structural)
+    Assert.False((ModelLoader.stopTokens t StopMetadata.None (Some led)).Contains m)
+    // Metadata that names the end of a message as the end of turn or of message does not make it
+    // stop while the template has its own end of turn: it closes every span of a turn.
+    for named in [ { StopMetadata.None with EndOfMessage = Some e }; { StopMetadata.None with EndOfTurn = Some e } ] do
+        let stops = ModelLoader.stopTokens t named (Some free)
+        Assert.False(stops.Contains e)
+        Assert.True(stops.Contains endTurn)
+    // With no end of turn of its own, a metadata end inside a frame stops: something must.
+    let bare =
+        ModelProtocol.Create(
+            "{% for m in messages %}{% if m.role == 'user' %}<|U|><|T|>{{ m.content }}<|E|>{% else %}<|M|><|T|>{{ m.content }}{% endif %}{% endfor %}",
+            t, [])
+    Assert.Equal(None, bare.EndOfTurn)
+    Assert.Equal({ Open = [| m; txt |]; Close = Array.empty }, bare.Answer)
+    Assert.True((ModelLoader.stopTokens t { StopMetadata.None with EndOfTurn = Some txt } (Some bare)).Contains txt)
+    // EOS always stops, even when a frame holds it.
+    let withEos =
+        { new ITokenizer with
+            member _.VocabSize = t.VocabSize
+            member _.BosId = None
+            member _.EosId = Some e
+            member _.Encode text = t.Encode text
+            member _.Decode(a, b) = t.Decode(a, b)
+            member _.TryGetSpecial text = t.TryGetSpecial text
+            member _.Kind token = t.Kind token
+            member _.TokenText token = t.TokenText token }
+    Assert.True((ModelLoader.stopTokens withEos StopMetadata.None (Some free)).Contains e)
+    // The generation prompt's length bounds what the reading of a prompt's end needs.
+    Assert.Equal(0, free.GenerationPromptBound)
+    Assert.Equal(Text.Encoding.UTF8.GetByteCount "<|M|>", led.GenerationPromptBound)
+
+[<Fact>]
+let ``frames that cannot be read as frames are refused`` () =
+    let t = framedVocabulary ()
+    let id s = (t.TryGetSpecial s).Value
+    let m, r, e, txt, endTurn = id "<|M|>", id "<|R|>", id "<|E|>", id "<|T|>", id "<|end|>"
+    let template (reasoning: string) (answer: string) =
+        "{% for m in messages %}{% if m.role == 'user' %}<|U|><|T|>{{ m.content }}<|E|>"
+        + "{% else %}{% if m.reasoning_content %}" + reasoning + "{% endif %}" + answer + "<|end|>{% endif %}{% endfor %}"
+    let probe reasoning answer = ModelProtocol.Create(template reasoning answer, t, [])
+    let answer = "<|M|><|T|>{{ m.content }}<|E|>"
+    Assert.Equal(Some { Open = [| m; r |]; Close = [| e |] }, (probe "<|M|><|R|>{{ m.reasoning_content }}<|E|>" answer).Reasoning)
+    for reasoning in
+        [ // Text between the frame and the reasoning, on either side.
+          "<|M|><|R|>note: {{ m.reasoning_content }}<|E|>"
+          "<|M|><|R|>{{ m.reasoning_content }} done<|E|>"
+          // Text between the frame's tokens.
+          "<|M|>name<|R|>{{ m.reasoning_content }}<|E|>"
+          // The same opening and closing.
+          "<|R|>{{ m.reasoning_content }}<|R|>"
+          // A token only a user turn writes.
+          "<|U|>{{ m.reasoning_content }}<|E|>"
+          // The end of turn inside the frame.
+          "<|M|><|R|>{{ m.reasoning_content }}<|end|>"
+          // The answer's own opening.
+          "<|M|><|T|>{{ m.reasoning_content }}<|E|>" ] do
+        let p = probe reasoning answer
+        Assert.True(p.Reasoning.IsNone, $"%s{reasoning}: %A{p.Reasoning}")
+        Assert.Equal({ Open = [| m; txt |]; Close = [| e |] }, p.Answer)
+        // Whatever the model writes inside its turn is not structure, frame or not.
+        Assert.False(p.Structural.Contains m || p.Structural.Contains e, $"%s{reasoning}: %A{p.Structural}")
+    Assert.False((probe "<|U|>{{ m.reasoning_content }}<|E|>" answer).Structural.Contains(id "<|U|>"))
+    // An answer frame with text between its tokens is never read as one; its tokens stay out of the
+    // turn's structure all the same.
+    let named = probe "" "<|M|>name<|T|>{{ m.content }}<|E|>"
+    Assert.Equal(Frame.Empty, named.Answer)
+    Assert.False(named.Structural.Contains m || named.Structural.Contains txt)
+    // A closing that would hold the end of turn is not a frame.
+    let doubled = probe "" "<|M|><|T|>{{ m.content }}<|E|><|E|>"
+    Assert.Equal(Some e, doubled.EndOfTurn)
+    Assert.Equal(Frame.Empty, doubled.Answer)
+    Assert.True((ModelLoader.stopTokens t StopMetadata.None (Some doubled)).Contains e)
+    Assert.True((ModelLoader.stopTokens t StopMetadata.None (Some (probe "" answer))).Contains endTurn)
+
+[<Fact>]
+let ``a template that closes the conversation when nothing follows still shows its frames`` () =
+    // The last user turn renders a closing token only when no message follows (as Phi-3 writes
+    // its EOS): the rendering of a user turn is then no prefix of the conversation that goes on.
+    let t = framedVocabulary ()
+    let id s = (t.TryGetSpecial s).Value
+    let source =
+        "{% for m in messages %}{% if m.role == 'user' %}<|U|><|T|>{{ m.content }}<|E|>"
+        + "{% else %}{% if m.reasoning_content %}<|M|><|R|>{{ m.reasoning_content }}<|E|>{% endif %}"
+        + "<|M|><|T|>{{ m.content }}<|E|><|end|>{% endif %}{% endfor %}"
+        + "{% if not add_generation_prompt %}<|unused|>{% endif %}"
+    let p = ModelProtocol.Create(source, t, [])
+    Assert.Equal(Some(id "<|end|>"), p.EndOfTurn)
+    Assert.Equal(Some { Open = [| id "<|M|>"; id "<|R|>" |]; Close = [| id "<|E|>" |] }, p.Reasoning)
+    Assert.Equal({ Open = [| id "<|M|>"; id "<|T|>" |]; Close = [| id "<|E|>" |] }, p.Answer)
+
+/// Counts what a frame reader delivers, allocating nothing.
+type private CountingSink() =
+    member val Outputs = 0 with get, set
+    member val Frames = 0 with get, set
+    interface IFrameSink<struct (int * int)> with
+        member this.Output _ = this.Outputs <- this.Outputs + 1
+        member this.Frame _ = this.Frames <- this.Frames + 1
+
+[<Fact>]
+let ``the frame reader allocates nothing per token`` () =
+    let reader = FrameReader<struct (int * int)>(Some { Open = [| 100; 102 |]; Close = [| 103 |] }, { Open = [| 100; 101 |]; Close = [| 103 |] })
+    let sink = CountingSink()
+    let turn = [| 100; 102; 1; 2; 103; 100; 101; 3; 100; 4; 103 |]
+    let run () =
+        for _ in 1 .. 2000 do
+            for k in 0 .. turn.Length - 1 do
+                reader.Read(turn.[k], turn.[k] >= 100, struct (turn.[k], k), sink)
+        reader.Flush sink
+    run ()
+    let before = GC.GetAllocatedBytesForCurrentThread()
+    run ()
+    Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before)
+    Assert.True(sink.Outputs > 0 && sink.Frames > 0)
+
+
+/// Records what a frame reader lets through and the frames it completes, in order.
+type private Recorder() =
+    let events = ResizeArray<string>()
+    member _.Events = List.ofSeq events
+    interface IFrameSink<int> with
+        member _.Output token = events.Add(string token)
+        member _.Frame f = events.Add(sprintf "%A" f)
+
+let private readAll (reader: FrameReader<int>) (special: int -> bool) (tokens: int list) =
+    let sink = Recorder()
+    for token in tokens do reader.Read(token, special token, token, sink)
+    reader.Flush sink
+    sink.Events
+
+[<Fact>]
+let ``the frame reader drops completed frames and lets everything else through in order`` () =
+    // Specials 100..; plain tokens below.
+    let special t = t >= 100
+    let m, txt, r, e = 100, 101, 102, 103
+    let framed () = FrameReader<int>(Some { Open = [| m; r |]; Close = [| e |] }, { Open = [| m; txt |]; Close = [| e |] })
+    // A turn of a reasoning message and an answer message: only the content passes.
+    Assert.Equal<string list>([ "OpensReasoning"; "1"; "2"; "ClosesReasoning"; "OpensAnswer"; "3"; "ClosesAnswer" ],
+                              readAll (framed ()) special [ m; r; 1; 2; e; m; txt; 3; e ])
+    // A header that opens no frame is output, as is a lone content marker; held tokens keep their order.
+    Assert.Equal<string list>([ "100"; "5"; "101"; "6" ], readAll (framed ()) special [ m; 5; txt; 6 ])
+    Assert.Equal<string list>([ "100"; "OpensAnswer"; "7" ], readAll (framed ()) special [ m; m; txt; 7 ])
+    // A partial frame at the end is output.
+    Assert.Equal<string list>([ "9"; "100" ], readAll (framed ()) special [ 9; m ])
+    // The end of a message closes the channel it is in.
+    let reader = framed ()
+    Assert.Equal<string list>([ "OpensReasoning"; "ClosesReasoning"; "ClosesAnswer" ], readAll reader special [ m; r; e; e ])
+    Assert.False(reader.Thinking)
+    // Single-token frames (a reasoning pair, the answer bare); special tokens outside frames pass.
+    let pair = FrameReader<int>(Some { Open = [| 110 |]; Close = [| 111 |] }, Frame.Empty)
+    Assert.Equal<string list>([ "1"; "OpensReasoning"; "2"; "120"; "ClosesReasoning"; "3" ], readAll pair special [ 1; 110; 2; 120; 111; 3 ])
+    // No frames at all: every token passes as it comes.
+    Assert.Equal<string list>([ "100"; "1"; "103" ], readAll (FrameReader<int>(None, Frame.Empty)) special [ m; 1; e ])
+    // A frame another extends waits for the next token: the longer wins when it completes, the
+    // shorter when it does not (with the token that broke the longer one read afterwards).
+    let nested = FrameReader<int>(Some { Open = [| m |]; Close = [| e |] }, { Open = [| m; txt |]; Close = Array.empty })
+    Assert.Equal<string list>([ "OpensAnswer"; "4" ], readAll nested special [ m; txt; 4 ])
+    Assert.Equal<string list>([ "OpensReasoning"; "4" ], readAll (FrameReader<int>(Some { Open = [| m |]; Close = [| e |] }, { Open = [| m; txt |]; Close = Array.empty })) special [ m; 4 ])
+    Assert.Equal<string list>([ "OpensReasoning"; "ClosesReasoning" ], readAll (FrameReader<int>(Some { Open = [| m |]; Close = [| e |] }, { Open = [| m; txt |]; Close = Array.empty })) special [ m; e ])
+    Assert.Equal<string list>([ "OpensReasoning" ], readAll (FrameReader<int>(Some { Open = [| m |]; Close = [| e |] }, { Open = [| m; txt |]; Close = Array.empty })) special [ m ])
+    // Plain tokens are never part of a frame, even with a frame's id.
+    Assert.Equal<string list>([ "100"; "102" ], readAll (framed ()) (fun _ -> false) [ m; r ])
 
 [<Fact>]
 let ``tokens the model wrote as control tokens render as control tokens again`` () =

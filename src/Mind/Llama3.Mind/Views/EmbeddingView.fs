@@ -199,14 +199,23 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
         XxHash64.HashToUInt64(ReadOnlySpan payload)
 
     /// The view key: the embedding model's content fingerprint and numerics (IEmbedder.Numerics),
-    /// the format, the dimensions, the passage budget and the implementation.
+    /// the format, the dimensions, the passage budget, the implementation, and what the passages'
+    /// token ids depend on beyond the model: the tokenizers' implementation
+    /// (Tokenization.ImplementationVersion) and the runtime's major version (whose Unicode tables
+    /// the pre-tokenizers read).
     static member KeyOf(fingerprint: Fingerprint, numerics: uint64, format: EmbeddingFormat, dim: int, budget: int) =
-        let bytes = Array.zeroCreate<byte> 24
+        EmbeddingView.KeyWith(fingerprint, numerics, format, dim, budget, Tokenization.ImplementationVersion, Environment.Version.Major)
+
+    /// The view key under a given tokenizer implementation version and runtime major version.
+    static member internal KeyWith(fingerprint: Fingerprint, numerics: uint64, format: EmbeddingFormat, dim: int, budget: int, tokenization: int, runtime: int) =
+        let bytes = Array.zeroCreate<byte> 32
         BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 0, 4), int format)
         BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 4, 4), dim)
         BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 8, 4), EmbeddingView.ImplementationVersion)
         BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 12, 4), budget)
         BinaryPrimitives.WriteUInt64LittleEndian(Span(bytes, 16, 8), numerics)
+        BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 24, 4), tokenization)
+        BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 28, 4), runtime)
         Fingerprint.combine "llama3.view.embeddings.v2" [ fingerprint; Fingerprint.ofBytes "llama3.view.embeddings.format.v2" (ReadOnlySpan bytes) ]
 
     member _.Directory = directory

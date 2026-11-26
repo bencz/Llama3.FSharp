@@ -1083,3 +1083,13 @@ let ``embeddings of other numerics are another view`` () =
     Assert.Equal(0, other.PassageCount)
     Assert.False(other.Covers 0)
     Assert.True(view.Covers 0)
+
+[<Fact>]
+let ``a view's key names the tokenizers' implementation and the runtime`` () =
+    // Passages are cut and embedded from token ids: a tokenizer that cuts some text differently,
+    // or other Unicode tables, gives another view.
+    let fp = Fingerprint.ofBytes "embedding-view-key" (ReadOnlySpan "model"B)
+    let key (tokenization: int) (runtime: int) = EmbeddingView.KeyWith(fp, 7UL, EmbeddingFormat.Float16, 64, 256, tokenization, runtime)
+    Assert.Equal(EmbeddingView.KeyOf(fp, 7UL, EmbeddingFormat.Float16, 64, 256), key Tokenization.ImplementationVersion Environment.Version.Major)
+    Assert.NotEqual(key 1 Environment.Version.Major, key 2 Environment.Version.Major)
+    Assert.NotEqual(key Tokenization.ImplementationVersion 10, key Tokenization.ImplementationVersion 11)

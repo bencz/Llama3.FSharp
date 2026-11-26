@@ -537,8 +537,8 @@ module Llama3 =
                           if t >= 0 && t < width then mask.[t >>> 6] <- mask.[t >>> 6] ||| (1UL <<< (t &&& 63))
                       mask
                   Sampling = loaded.Sampling
-                  ThinkOpen = loaded.Protocol |> Option.bind (fun p -> p.Thinking) |> Option.map (fun d -> d.Open)
-                  ThinkClose = loaded.Protocol |> Option.bind (fun p -> p.Thinking) |> Option.map (fun d -> d.Close) }
+                  Reasoning = loaded.Protocol |> Option.bind (fun p -> p.Reasoning)
+                  Answer = loaded.Protocol |> Option.map (fun p -> p.Answer) |> Option.defaultValue Frame.Empty }
             let engine =
                 try new SequenceEngine(execution, info.StopMask)
                 with _ ->

@@ -69,7 +69,7 @@ documented, tested and its gains measured. The specific rules:
   `Embedding` in Runtime).
 - F# compile order follows dependencies; a new file is placed in the folder of its domain and in
   the matching position of the `.fsproj`.
-- Internal APIs shared with tests use `InternalsVisibleTo` (Llama3.Kv, Llama3.Storage,
+- Internal APIs shared with tests use `InternalsVisibleTo` (Llama3.Core, Llama3.Kv, Llama3.Storage,
   Llama3.Runtime, Llama3.Mind) rather than widening visibility.
 
 ## 4. Test tiers

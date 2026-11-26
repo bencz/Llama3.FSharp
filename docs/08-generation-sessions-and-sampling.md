@@ -108,16 +108,20 @@ publishes into text until it completes:
 - the prompt (its tokens, the cached part included) must leave one position free for the first
   sampled token, else `ContextOverflowException` before anything is submitted; settings out of
   range are refused the same way;
-- each published token is decoded through `Utf8StreamDecoder` and delivered as a `GeneratedToken`
-  (token, text, channel, position, whether it is an echoed prompt token); echoed prompt tokens
-  (`EchoPrompt`) are delivered as the run reaches them and are not part of the result's text;
-  bytes of an incomplete UTF-8 sequence left at the end are flushed into the stream too;
+- each published token is read through the frame reader (below), decoded through
+  `Utf8StreamDecoder` and delivered as a `GeneratedToken` (token, text, channel, position, whether it
+  is an echoed prompt token), in order; the tokens of a completed frame are not delivered, and a
+  special token that may begin a frame is delivered when the next token (or the end) settles it;
+  echoed prompt tokens (`EchoPrompt`) are delivered as the run reaches them and are not part of the
+  result's text; bytes of an incomplete UTF-8 sequence are flushed into the stream on their channel
+  when a frame changes it and at the end;
 - stop reasons: `EndOfTurn` (a stop token was sampled, checked with one bit of
   `ModelInfo.StopMask`; it is not fed or published), `TokenLimit` (`MaxNewTokens` sampled tokens,
   or `MaxTotalTokens` positions, the prompt included), `ContextFull` (the context), `Cancelled`
   (the cancellation token) and `Halted` (the hook); a callback that raises abandons the run (the
   engine stops it as cancelled) and the exception propagates;
-- a control token the model writes as output (one that is not a stop token) keeps its token text;
+- a control token the model writes as output (one that is neither a stop token nor part of a
+  completed frame) keeps its token text;
   control and user-defined tokens the model writes are recorded as character ranges of the answer
   and thinking text (`TextMarkup`, `ThinkingMarkup`), so a chat session renders them as the same
   tokens on the next turn;
@@ -130,14 +134,23 @@ publishes into text until it completes:
 
 ### Thinking channel
 
-Tokens between the reasoning delimiters the chat protocol discovered (`ModelProtocol.Thinking`, see
-[03](03-tokenization-and-chat.md)) are delivered on `TokenChannel.Thinking` and accumulated in
-`Thinking`; the delimiters themselves are not emitted. When the prompt (the cached prefix included)
-leaves reasoning open (its last delimiter is the opener, as a generation prompt that pre-fills it
-does), the output starts on the thinking channel; when the prompt is echoed, the channel starts from
-the state before the echoed tokens and their delimiters switch it. `EnableThinking` reaches the
-template as `enable_thinking`; what it changes is up to the template (a hybrid reasoning model's
-template, for instance, pre-fills an empty reasoning block when it is off).
+The decode loop reads the prompt and then the output through a `FrameReader` over the frames the
+chat protocol discovered (`ModelInfo.Reasoning` and `Answer`, from `ModelProtocol`, see
+[03](03-tokenization-and-chat.md)). Tokens inside the reasoning frame are delivered on
+`TokenChannel.Thinking` and accumulated in `Thinking`, the rest on `TokenChannel.Answer` and
+accumulated in `Text`; the frame tokens themselves are not emitted, so a turn of framed messages
+leaves only its contents in the result, and a turn of one reasoning message and one answer message
+renders back to the same tokens (several messages of one kind are joined into one, which the next
+turn feeds again from the first difference). The end of the prompt is read first without output,
+so a prompt that leaves reasoning open (as a generation prompt that pre-fills its opener does)
+starts the output on the thinking channel: a rendered prompt holds whole turns before its
+generation prompt, so only its last `GenerationPromptBound` tokens and the longest frame are read,
+whatever the conversation's length (nothing when the model has no frames). When the prompt is
+echoed, only its first token is read that way and the echoed tokens are read as they are fed.
+Special tokens held at the end of the output (the start of a frame cut by a limit) are output as
+their own text. `EnableThinking` reaches the template as `enable_thinking`; what it changes is up
+to the template (a hybrid reasoning model's template, for instance, pre-fills an empty reasoning
+block when it is off).
 
 ## 4. Single prompts
 

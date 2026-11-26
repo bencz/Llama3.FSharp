@@ -88,20 +88,47 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   and the reference logits. Malformed files (huge strings or arrays, bad alignment, unknown types,
   truncation, data past the end) must be rejected.
 - **Tokenizer:** byte-level BPE ids identical to `llama-tokenize` (accents, CJK, emoji, digits,
-  contractions, special tokens); special-token markup in user text is never a control token.
+  contractions, special tokens); special-token markup in user text is never a control token. The
+  o200k pre-tokenizer (`inkling2`) gives the ids the model's own tokenizer (Hugging Face
+  `tokenizers` on its `tokenizer.json`) gives for the 468 texts of
+  `tests/CpuTests/data/inkling2-hf-ids.json` (contractions in every case, cased runs of non-ASCII
+  letters, titlecase and modifier letters, combining marks, supplementary-plane letters of either
+  case, marks and digits, digit runs, slashes and newlines, whitespace runs, scripts, emoji, random
+  mixtures), and every text decodes back exactly; its pieces are those the models' own
+  pre-tokenizer gives for the 313 texts of `tests/CpuTests/data/o200k-pieces.json`, dense in
+  supplementary-plane characters of every category (cased and modifier letters, marks, digits,
+  letter and other numbers, punctuation, symbols, private use, format); a lone surrogate is cut as
+  U+FFFD is, and the `default` cascade's three-digit groups leave a run of supplementary digits
+  whole. Pre-tokenizers are named by
+  `tokenizer.ggml.pre`: `inkling2` ignores merges, `gpt-4o` applies them with the same pattern, and
+  an unknown name raises `NotSupportedException`.
 - **Chat protocol** (`ProtocolTests`, data in `tests/CpuTests/data`): the Jinja interpreter renders
   every case of `jinja-cases.json` (whitespace control, raw blocks, loops and per-iteration scope,
   namespaces, macros, filters, tests, string methods, slicing, operators, literals, dictionary keys,
   printf formatting, tojson, strftime, errors) exactly as jinja2 configured like Hugging Face's
-  `apply_chat_template` does; the chat templates of Qwen3 (0.6B and 4B-2507), Qwen2.5, Llama 3.2 and
-  Gemma 3 render every scenario of `protocol-scenarios.json` to the SHA-256 that jinja2 produced
-  (`protocol-goldens.txt`, keyed by template hash; templates that raise must raise); the discovered
-  end-of-turn, reasoning and tool-call tokens and the thinking toggle are the expected ones per
-  family; on synthetic templates an assistant header is never taken for a reasoning delimiter, the
-  outermost tool-call pair is chosen, a reasoning opener written only by the generation prompt is
-  discovered, and the stop set holds exactly the end of turn, the turn structure and the control
-  tokens the template never writes; the stop tokens of each family include its end-of-text and
-  end-of-message tokens and exclude the delimiters; ranges the model wrote as control tokens render
+  `apply_chat_template` does; the chat templates of Qwen3 (0.6B and 4B-2507), Qwen2.5, Llama 3.2,
+  Gemma 3 and Inkling 2 render every scenario of `protocol-scenarios.json` to the SHA-256 that jinja2
+  produced (`protocol-goldens.txt`, keyed by template hash; templates that raise must raise); the
+  discovered end of turn, reasoning and answer frames, structure, tool-call tokens and thinking
+  toggle are the expected ones per family (Inkling's turns of framed messages with no generation
+  prompt included); on synthetic templates an assistant header is never taken for a reasoning
+  frame, the outermost tool-call pair is chosen, a reasoning opener written only by the generation
+  prompt is discovered, turns of framed messages are discovered with and without a generation
+  prompt (a header the model writes again between its messages is part of a frame and never a
+  stop) and when the template closes the conversation differently when nothing follows, and the
+  stop set holds exactly the end of turn, the turn structure and the control tokens the template
+  never writes; a metadata end of turn or of message inside a frame does not stop while the
+  template has its own end of turn and stops when it has none, EOS always stops, and the generation
+  prompt's bound is its UTF-8 length (Qwen3's, its thinking-off prompt); frames are refused when text stands on either side of the reasoning or between a
+  frame's tokens, when opening and closing are equal, when the opening is the answer's, when a
+  frame holds a token only a user turn writes or the end of turn, and when an answer's closing
+  would hold the end of turn (whose tokens then still stop or stay out of the structure, a token the
+  model writes in its turn never being structure, frame or not); the stop
+  tokens of each family include its end-of-turn and end-of-text tokens (and Llama's end of message)
+  and exclude the frames and delimiters (Inkling's end of message among them); the frame reader
+  drops completed frames and outputs everything else in order (partial frames, a frame a longer
+  one extends, single-token frames, no frames, a shared closing frame by channel, held tokens at
+  the end) and allocates nothing per token; ranges the model wrote as control tokens render
   as control tokens again; message content holding control-token markup yields the same control
   tokens as plain content, also after the template splits and strips it; the encoding equals
   tokenizing the rendered text with specials when the content holds no markup; provenance survives
@@ -199,7 +226,16 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   after every turn, with thinking on and off, the session holds the tokens the template renders
   for the conversation; an oversized prompt raises `ContextOverflowException` without side effects;
   streamed pieces reassemble the result, echoed prompt tokens stay out of it, and a generation
-  prompt that opens reasoning starts the output on the thinking channel. On Qwen3-0.6B
+  prompt that opens reasoning starts the output on the thinking channel, echoed or not (the echoed
+  opener switches the channel and is not shown), turn after turn with a history longer than what
+  the prompt's end is read over; a framed turn the template renders, read back through the frame
+  reader, gives back its reasoning and answer, which render to the same tokens; with a protocol of
+  framed messages, a reply
+  injected between the hook's calls leaves only its reasoning on the thinking channel and its
+  answer (with the model's own tokens around it) in the text, no frame token is streamed, a
+  character left incomplete when a frame closes the reasoning stays on the reasoning, an output
+  cut right after a header keeps the header as its own text, and over three turns of a chat the
+  cache holds the prompt the template renders and no reply holds a frame token. On Qwen3-0.6B
   (NumericalParityTests), a chat continued on its session equals the same chat with another
   generation between its turns, which feeds what the first fed, and a chat loaded with the first
   turn and fed whole at its second; a check raises
@@ -469,7 +505,8 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   another mind's files copied over a view make it begin again, also from a mind with the same LSNs
   and other words, with the headers intact or at 0; a catch-up asked to stop does nothing, a text
   longer than a passage is embedded as passages that cover it in order, each within the budget,
-  with its parts and its row, one key gives one instance and another format another view; a
+  with its parts and its row, one key gives one instance and another format another view (the key
+  also changes with the tokenizers' implementation version and the runtime's major version); a
   conversation embeds each turn's message on the turn's path (an event per turn), its background
   catch-up embeds the replies, and a view of another mind is refused; two views of one embedder
   catching up at once beside turn-path embeddings and reads give, for every passage, the embedding
@@ -480,8 +517,7 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   embedded again into the same passages, headers with another magic, CRC or version (either file)
   or an episode prefix past the mind's rows begin the view again, and a passage count past the log
   keeps what the log holds; an episode with no token to embed (a model adding neither BOS nor EOS)
-  has no passage and no failure event, and a conversation whose own model is the view's embedder is
-  refused; passages an episode embedded again left behind are not current and never found, and such
+  has no passage and no failure event; passages an episode embedded again left behind are not current and never found, and such
   a passage damaged is not repaired and adds no passage; a record in the middle of a long episode's
   run damaged with the signature file lost takes the episode's entry away and a catch-up embeds it
   again; a damaged record of one episode with the signature file lost leaves that passage of no

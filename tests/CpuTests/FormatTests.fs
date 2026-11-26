@@ -3,6 +3,7 @@ module Llama3.Tests.FormatTests
 open System
 open System.IO
 open System.Text
+open System.Text.Json
 open Xunit
 open Llama3.Core
 open Llama3.Tests.TestSupport
@@ -295,6 +296,69 @@ let ``byte-level BPE matches the reference Qwen tokenization`` () =
     Assert.Equal<int[]>(
         [| 151644; 872; 198; 42719; 1953; 0; 19572; 3958; 264; 6722; 653; 41925; 30; 151645; 198; 151644; 77091; 198 |],
         tok.EncodeWithSpecials "<|im_start|>user\nOlá! Qual é a capital do Brasil?<|im_end|>\n<|im_start|>assistant\n")
+
+/// The ids the model's own tokenizer (Hugging Face tokenizers on its tokenizer.json) gives for
+/// texts built to stress the o200k pre-tokenizer: contractions in every case, cased runs of
+/// non-ASCII letters (where llama.cpp's rewritten regex splits differently), titlecase and modifier
+/// letters, combining marks, digit runs, slashes and newlines, whitespace runs, scripts, emoji and
+/// random mixtures.
+[<Fact>]
+let ``byte-level BPE gives the ids of the model's own o200k tokenizer`` () =
+    match tryModel [ "Inkling-2-Mini-Q8_0.gguf" ] with
+    | None -> skipUnavailable "Inkling-2-Mini GGUF not found (set LLAMA3_MODELS_DIR)"
+    | Some path ->
+        let tok = BpeTokenizer.FromGguf(GgufFile.Open path) :> ITokenizer
+        use doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(repoRoot, "tests", "CpuTests", "data", "inkling2-hf-ids.json")))
+        let failures = ResizeArray<string>()
+        let mutable cases = 0
+        for c in doc.RootElement.GetProperty("cases").EnumerateArray() do
+            let text = c.GetProperty("text").GetString()
+            let expected = [| for x in c.GetProperty("ids").EnumerateArray() -> x.GetInt32() |]
+            let actual = tok.Encode text
+            if actual <> expected then failures.Add $"%A{text}: expected %A{expected}, got %A{actual}"
+            Assert.Equal(text, decodeAll tok 0 actual)
+            cases <- cases + 1
+        Assert.True(cases > 450, $"%d{cases} cases")
+        Assert.True(failures.Count = 0, String.Join("\n", failures))
+
+/// The pieces the models' own pre-tokenizer (Hugging Face tokenizers, the o200k Split of
+/// Inkling-2-Mini's tokenizer.json) gives for texts dense in supplementary-plane letters of every
+/// case, marks, digits and symbols, mixed with cased Latin letters, contractions and whitespace.
+[<Fact>]
+let ``the o200k pre-tokenizer cuts supplementary characters by their own categories`` () =
+    let splitter = CascadeSplitter((PreTokenizers.forName "inkling2").Patterns)
+    use doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(repoRoot, "tests", "CpuTests", "data", "o200k-pieces.json")))
+    let failures = ResizeArray<string>()
+    let mutable cases = 0
+    for c in doc.RootElement.GetProperty("cases").EnumerateArray() do
+        let text = c.GetProperty("text").GetString()
+        let expected = [| for p in c.GetProperty("pieces").EnumerateArray() -> p.GetString() |]
+        let pieces = Collections.Generic.List<string>()
+        splitter.Split(text, pieces)
+        if pieces.ToArray() <> expected then failures.Add $"%A{text}: expected %A{expected}, got %A{pieces.ToArray()}"
+        cases <- cases + 1
+    Assert.True(cases > 300, $"%d{cases} cases")
+    Assert.True(failures.Count = 0, String.Join("\n", failures))
+    // A lone surrogate is cut as U+FFFD, the symbol UTF-8 carries it as (a symbol may lead a word).
+    let piecesOf (spec: PreTokenizers.Spec) (text: string) =
+        let pieces = Collections.Generic.List<string>()
+        CascadeSplitter(spec.Patterns).Split(text, pieces)
+        pieces.ToArray()
+    let o200k = PreTokenizers.forName "inkling2"
+    Assert.Equal<string[]>([| "a"; "\uFFFDb"; " \u2603!" |], piecesOf o200k "a\uFFFDb \u2603!")
+    Assert.Equal<string[]>([| "a"; "\uD800b"; " \uD800!" |], piecesOf o200k "a\uD800b \uD800!")
+    // ASCII classes never match a supplementary character: the default cascade's three-digit groups
+    // leave a run of mathematical digits whole, as llama.cpp's code-point regex does.
+    let digits = "\U0001D7D9\U0001D7DA\U0001D7DB\U0001D7DC"
+    Assert.Equal<string[]>([| digits |], piecesOf (PreTokenizers.forName "default") digits)
+    Assert.Equal<string[]>([| "000"; "0" |], piecesOf (PreTokenizers.forName "default") "0000")
+
+[<Fact>]
+let ``pre-tokenizers are named by tokenizer.ggml.pre`` () =
+    Assert.True((PreTokenizers.forName "inkling2").IgnoreMerges)
+    Assert.False((PreTokenizers.forName "gpt-4o").IgnoreMerges)
+    Assert.Equal<string list>((PreTokenizers.forName "gpt-4o").Patterns, (PreTokenizers.forName "inkling2").Patterns)
+    Assert.Throws<NotSupportedException>(fun () -> PreTokenizers.forName "unknown-pre" |> ignore) |> ignore
 
 [<Fact>]
 let ``byte-level BPE round-trips arbitrary text and isolates specials`` () =

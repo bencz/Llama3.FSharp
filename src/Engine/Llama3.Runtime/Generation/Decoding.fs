@@ -44,37 +44,63 @@ module internal Decoding =
         let thinking = StringBuilder()
         let answerMarkup = ResizeArray<int * int>()
         let thinkingMarkup = ResizeArray<int * int>()
-        // A prompt that leaves reasoning open (a generation prompt ending with the reasoning
-        // opener) starts the output on the thinking channel; when the prompt is echoed, the echoed
-        // delimiters switch the channel themselves, so the channel starts from the state before
-        // the echoed tokens.
-        let channelAfter (prompt: int[]) (count: int) =
-            match info.ThinkOpen, info.ThinkClose with
-            | Some o, Some c ->
-                let mutable i = count - 1
-                while i >= 0 && tokens.[i] <> o && tokens.[i] <> c do i <- i - 1
-                if i >= 0 && prompt.[i] = o then Thinking else Answer
-            | _ -> Answer
-        let mutable channel = channelAfter tokens (if settings.EchoPrompt then min 1 tokens.Length else tokens.Length)
+        // A token read: (previous token, token, position, source), the source being the model,
+        // the echoed prompt (shown on the stream) or the prompt (only read).
+        let reader = FrameReader<struct (int * int * int * int)>(info.Reasoning, info.Answer)
+        let mutable channel = Answer
+        let isSpecial (token: int) =
+            match info.Tokenizer.Kind token with
+            | TokenKind.Control | TokenKind.UserDefined -> true
+            | _ -> false
+        let fromModel, fromEcho, fromPrompt = 0, 1, 2
+        // The last token delivered (token, position, echoed): bytes of a character it left
+        // incomplete belong to its channel.
+        let mutable lastToken = struct (-1, 0, false)
+        // Tokens the frame reader lets through.
+        let sink =
+            { new IFrameSink<struct (int * int * int * int)> with
+                member _.Frame _ =
+                    // A frame ends the text of its channel: bytes of an incomplete character stay on it.
+                    let tail = utf8.Flush()
+                    if tail.Length > 0 then
+                        let struct (token, position, isPrompt) = lastToken
+                        if not isPrompt then (if channel = Thinking then thinking else answer).Append(tail) |> ignore
+                        onToken { Token = token; Text = tail; Channel = channel; Position = position; IsPrompt = isPrompt }
+                    channel <- (if reader.Thinking then Thinking else Answer)
+                member _.Output(struct (previous, next, position, source)) =
+                    if source <> fromPrompt then
+                        let isPrompt = source = fromEcho
+                        lastToken <- struct (next, position, isPrompt)
+                        let kind = info.Tokenizer.Kind next
+                        // Control tokens decode to nothing; one the model writes as output (it is
+                        // not a stop token) keeps its text, so it can render as the same token again.
+                        let bytes =
+                            if kind = TokenKind.Control && not isPrompt then Encoding.UTF8.GetBytes(info.Tokenizer.TokenText next)
+                            else info.Tokenizer.Decode(previous, next)
+                        let text = utf8.Push bytes
+                        // Echoed prompt tokens reach the stream only; the result holds the generated text.
+                        if not isPrompt then
+                            let target, markup = if channel = Thinking then thinking, thinkingMarkup else answer, answerMarkup
+                            match kind with
+                            | TokenKind.Control | TokenKind.UserDefined when text.Length > 0 -> markup.Add((target.Length, target.Length + text.Length))
+                            | _ -> ()
+                            target.Append(text) |> ignore
+                        onToken { Token = next; Text = text; Channel = channel; Position = position; IsPrompt = isPrompt } }
+        let read (previous: int) (next: int) (position: int) (source: int) =
+            reader.Read(next, isSpecial next, struct (previous, next, position, source), sink)
         let emit (previous: int) (next: int) (position: int) (isPrompt: bool) =
-            if Some next = info.ThinkOpen then channel <- Thinking
-            elif Some next = info.ThinkClose then channel <- Answer
-            else
-                let kind = info.Tokenizer.Kind next
-                // Control tokens decode to nothing; one the model writes as output (it is not a
-                // stop token) keeps its text, so it can render as the same token again.
-                let bytes =
-                    if kind = TokenKind.Control && not isPrompt then Encoding.UTF8.GetBytes(info.Tokenizer.TokenText next)
-                    else info.Tokenizer.Decode(previous, next)
-                let text = utf8.Push bytes
-                // Echoed prompt tokens reach the stream only; the result holds the generated text.
-                if not isPrompt then
-                    let target, markup = if channel = Thinking then thinking, thinkingMarkup else answer, answerMarkup
-                    match kind with
-                    | TokenKind.Control | TokenKind.UserDefined when text.Length > 0 -> markup.Add((target.Length, target.Length + text.Length))
-                    | _ -> ()
-                    target.Append(text) |> ignore
-                onToken { Token = next; Text = text; Channel = channel; Position = position; IsPrompt = isPrompt }
+            read previous next position (if isPrompt then fromEcho else fromModel)
+        // The prompt sets the channel the output starts in (a generation prompt that ends with the
+        // reasoning frame's opening starts it in reasoning). A rendered prompt holds whole turns
+        // before its generation prompt, so its reading state depends only on its last tokens: the
+        // generation prompt and a frame. When the prompt is echoed, the echoed tokens are read as
+        // they are fed instead, from the second one on (the first is never shown).
+        if reader.Longest > 0 then
+            let bound = info.Protocol |> Option.map (fun p -> p.GenerationPromptBound) |> Option.defaultValue 0
+            let quiet = if settings.EchoPrompt then min 1 tokens.Length else tokens.Length
+            let first = if settings.EchoPrompt then 0 else max 0 (tokens.Length - bound - reader.Longest)
+            for i in first .. quiet - 1 do
+                read (if i = 0 then -1 else tokens.[i - 1]) tokens.[i] i fromPrompt
         let run = engine.Submit job
         let mutable seen = 0
         let mutable echoed = 0
@@ -98,6 +124,7 @@ module internal Decoding =
             run.WaitBeyond(Int32.MaxValue, Int32.MaxValue)
             reraise ()
         let outcome = run.Outcome
+        reader.Flush sink
         // Bytes of an incomplete UTF-8 sequence left at the end reach the stream as well.
         let tail = utf8.Flush()
         if tail.Length > 0 then

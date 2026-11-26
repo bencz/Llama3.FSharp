@@ -31,16 +31,25 @@ of regular expressions, as llama.cpp does:
 | `qwen2`, `deepseek-r1-qwen` | Qwen2 pattern | applied |
 | `llama3`, `llama-v3`, `llama-bpe`, `falcon3` | Llama 3 pattern | `ignore_merges`: a word already in the vocabulary is one token |
 | `gpt-2`, `gpt2`, `phi-2` | GPT-2 pattern | applied |
+| `gpt-4o`, `llama4`, `kanana2`, `talkie` | o200k pattern (cased words with marks and a contraction in any case, digit runs of up to three, punctuation runs with trailing newlines and slashes) | applied |
+| `inkling2` | o200k pattern | `ignore_merges` |
 | `smollm`, `starcoder`, `refact`, `command-r`, `codeshell`, `exaone`, `minerva` | single digits, then GPT-2 | applied |
 | `default` | punctuation, GPT-2, digit runs, three-digit groups | applied |
 
-Any other value is rejected (`NotSupportedException`) rather than tokenized wrongly.
+Any other value is rejected (`NotSupportedException`) rather than tokenized wrongly. The o200k
+pattern is the one of the models' own tokenizer (Hugging Face `tokenizer.json`), which is the
+reference; llama.cpp approximates its cased classes with ASCII ranges ("a letter or mark that is not
+a-z", "... not A-Z"), which splits runs of non-ASCII capitals differently (a Greek capital delta
+before `EL`).
 
 .NET regular expressions see UTF-16 code units, so a supplementary-plane character (emoji, CJK
-extension B) would be two surrogates matching neither `\p{L}` nor `\p{N}`. The splitter replaces
-each such character with a one-character representative of its Unicode category (letter `a`,
-number `0`, punctuation `!`, other U+2603) in a shadow string, matches there, and maps the piece
-boundaries back: the result has the code-point semantics of llama.cpp and Hugging Face tokenizers.
+extension B, mathematical letters) would be two surrogates matching neither `\p{L}` nor `\p{N}`.
+The splitter replaces each such character with a one-character representative of its own general
+category in a shadow string (the first non-ASCII character of the Basic Multilingual Plane with
+that category in the runtime's tables, the ones the regexes read; a lone surrogate takes the
+category of U+FFFD, which UTF-8 carries it as), matches there, and maps the piece boundaries back:
+the result has the code-point semantics of the models' tokenizers, cased letter classes and marks
+included, and no ASCII class (`[0-9]`, `'[sS]`) ever matches a supplementary character.
 
 ### Merging
 
@@ -195,22 +204,55 @@ passes to every template (`bos_token`, `eos_token`, `unk_token`, `pad_token`).
   data) stays together so the tokenizer sees it as one string. `Encode` returns the ids. Message
   content can therefore never produce a control token, whatever it contains.
 - **Discovery by sentinels.** At creation the template is rendered with private-use sentinel strings
-  as messages. Structural tokens (`Structural`) are those of a user turn, the end of turn, and the
-  generation prompt's tokens that also open an assistant turn in the history (its role header, read
-  from an assistant turn that is not the last one, since templates render the last turn
-  differently); they never delimit a span of the output. A token only the generation prompt writes,
-  such as a reasoning opener, is not structure. `Mentioned` holds the control and user-defined
-  tokens the template source writes literally.
-  - `EndOfTurn`: the first control token after an assistant message.
-  - `Thinking`: the two non-structural tokens right around a sentinel `reasoning_content` (only
-    whitespace between them and the sentinel).
-  - `ToolCall`: the outermost pair, around a sentinel tool-call name, of non-structural tokens that
-    appear only when the assistant turn holds a call.
+  as messages. The assistant turn's header is the generation prompt's tokens that also open an
+  assistant turn in the history (read from an assistant turn that is not the last one, since
+  templates render the last turn differently); a token only the generation prompt writes, such as a
+  reasoning opener, is not the header; the generation prompt is what follows the user turn when it
+  is asked for. A user turn ends, in a rendering that goes on after it, where the rendering stops
+  agreeing with how a last user turn ends (never inside a special token: a template may close the
+  conversation differently when nothing follows, as one that writes EOS then). What the model itself
+  writes in its turn is read from the renderings of a user turn followed by an assistant turn, after
+  the user turn and without the header. Spans of the turn are framed (`Frame`: an `Open` and a
+  `Close` sequence of control or user-defined tokens), which covers both a bare answer between
+  reasoning tags and turns made of messages, each with its own header, content kind and end (a
+  template with no generation prompt, whose model writes its own headers).
+  - `EndOfTurn` and the answer's closing frame: of the special tokens after the last assistant
+    message, those it shares with the end of a user message close a message (the closing frame),
+    and the first one after them ends the turn; when the turn ends as a message does, the first one
+    ends it.
+  - `Answer`: the special tokens the model writes before its content in an assistant turn of the
+    history (empty for most templates), and the closing frame above; empty when the closing would
+    hold the end of turn or text stands between a frame's tokens (it could never be read as one).
+  - `Reasoning`: the special tokens the model writes before a sentinel `reasoning_content`, and those
+    between it and the content without the answer's opening frame, with only whitespace on both
+    sides of the sentinel and between a frame's tokens; None when either side is empty, the two are
+    equal, the opening is the answer's, or a frame holds a token only a user turn writes or the end
+    of turn.
+  - `Structural`: the tokens of a user turn and the header, but none the model writes inside its own
+    turn (whether or not they form a frame), and the end of turn; they never delimit a span of the
+    output, and a model that writes one has finished its turn.
+  - `GenerationPromptBound`: the UTF-8 length of the longest generation prompt (with
+    `enable_thinking` absent, true or false), a bound on its tokens (every token of a byte-level
+    BPE vocabulary, the kind chat models load, holds at least one byte).
+  - `ToolCall`: the outermost pair, around a sentinel tool-call name, of tokens that appear only when
+    the assistant turn holds a call and are neither structure nor frames.
   - `ThinkingToggle`: whether `enable_thinking` changes the generation prompt.
 
-  Each is None when the template renders no such tokens; a probe the template rejects yields None.
+  `Mentioned` holds the control and user-defined tokens the template source writes literally. Each
+  is None (or empty) when the template renders no such tokens; a probe the template rejects yields
+  None.
   A template that fails to parse leaves the model without a protocol and reports why
   (`ProtocolError`).
+- **Reading frames** (`FrameReader`): the model's output (and a prompt) is read token by token
+  against the frames. A special token that could begin or continue a frame is held; held tokens that
+  complete a frame report it (`FrameEvent`: opens or closes the reasoning or the answer; a sequence
+  that closes both closes the one the output is in) and are dropped, since the template writes them
+  again when the turn is rendered; tokens that cannot be part of one are output in order, the
+  longest frame they begin with applied first. A frame that a longer one extends waits for the next
+  token; `Flush` settles what is held at the end. Nothing is allocated per token. Frames are read
+  as the template writes them: a model that writes text between a frame's tokens (a name after a
+  message header, as Inkling's tool calls do) produces no frame there, and those tokens stay in the
+  text as markup.
 - **Markup written by the model.** `ChatMessage.ContentMarkup` and `ReasoningMarkup` are character
   ranges the model itself wrote as control or user-defined tokens (the decode loop records them);
   they render as template text, so those tokens come back as the same tokens. Callers set them only

@@ -212,12 +212,158 @@ let ``a generation prompt that opens reasoning starts the output on the thinking
     // The model's template replaced by one whose generation prompt ends with the reasoning opener.
     let source =
         "{%- for m in messages %}<|im_start|>{{ m.role }}\n{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}"
-        + "{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n<think>{% endif %}"
+        + "{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n<think>\n\n{% endif %}"
     withModel (fun l -> { l with Protocol = Some(ModelProtocol.Create(source, l.Tokenizer, [])) }) (fun model ->
-        Assert.True(model.Info.ThinkOpen.IsSome, "reasoning delimiters not discovered")
+        Assert.True(model.Info.Reasoning.IsSome, "reasoning frame not discovered")
+        // The opener is followed by text: the prompt's end is read as far as its generation prompt.
+        Assert.True(model.Info.Protocol.Value.GenerationPromptBound >= 2)
         use chat = model.CreateChat()
         let channels = ResizeArray<TokenChannel>()
         let r = chat.Send("hello there", greedy 4, (fun t -> if not t.IsPrompt then channels.Add t.Channel))
         Assert.NotEmpty(channels)
         Assert.Equal(Thinking, channels.[0])
-        Assert.Equal(r.Thinking.Length > 0, true))
+        Assert.Equal(r.Thinking.Length > 0, true)
+        // Turn after turn, with the history past what the prompt's end is read over, every reply
+        // starts on the thinking channel again.
+        let window = model.Info.Protocol.Value.GenerationPromptBound + 1
+        for message in [ "and again"; "one more"; "and the last" ] do
+            let channels = ResizeArray<TokenChannel>()
+            chat.Send(message, greedy 4, (fun t -> if not t.IsPrompt then channels.Add t.Channel)) |> ignore
+            Assert.Equal(Thinking, channels.[0])
+        Assert.True(chat.Position > 2 * window, $"%d{chat.Position} tokens")
+        // Echoed, the prompt's own opener switches the channel and is not shown.
+        let opener = (model.Info.Tokenizer.TryGetSpecial "<think>").Value
+        let echoed = ResizeArray<GeneratedToken>()
+        let r = model.GenerateStream("hello there", { greedy 4 with UseChatTemplate = Some true; EchoPrompt = true }, echoed.Add)
+        Assert.Contains(echoed, fun t -> t.IsPrompt)
+        Assert.DoesNotContain(echoed, fun t -> t.Token = opener)
+        Assert.Equal(Thinking, (echoed |> Seq.find (fun t -> not t.IsPrompt)).Channel)
+        Assert.True(r.Thinking.Length > 0))
+
+/// Injects a framed reasoning message and a framed answer after the first sampled token, then
+/// halts at the next one.
+type private FramedReply(reply: int[]) =
+    let mutable calls = 0
+    member _.Calls = calls
+    interface Llama3.Runtime.ITokenHook with
+        member _.After(_, _) =
+            calls <- calls + 1
+            if calls = 1 then Llama3.Runtime.Inject reply else Llama3.Runtime.Halt
+
+[<Fact>]
+let ``framed messages split reasoning from the answer and leave no frame in the text`` () =
+    // A protocol of framed messages with no generation prompt (the model writes its headers):
+    // user-defined tokens stand for the headers, content kinds and end of a message.
+    let source =
+        "{% for m in messages %}{% if m.role == 'user' %}<filler_0><filler_2>{{ m.content }}<filler_4>"
+        + "{% else %}{% if m.reasoning_content %}<filler_1><filler_3>{{ m.reasoning_content }}<filler_4>{% endif %}"
+        + "<filler_1><filler_2>{{ m.content }}<filler_4><|im_end|>{% endif %}{% endfor %}"
+    withModel (fun l -> { l with Protocol = Some(ModelProtocol.Create(source, l.Tokenizer, [])) }) (fun model ->
+        let t = model.Info.Tokenizer
+        let id s = (t.TryGetSpecial s).Value
+        let header, text, thinking, close = id "<filler_1>", id "<filler_2>", id "<filler_3>", id "<filler_4>"
+        Assert.Equal(Some { Open = [| header; thinking |]; Close = [| close |] }, model.Info.Reasoning)
+        Assert.Equal({ Open = [| header; text |]; Close = [| close |] }, model.Info.Answer)
+        let reasoning, answer = t.Encode "the", t.Encode "in"
+        let hook = FramedReply(Array.concat [ [| header; thinking |]; reasoning; [| close; header; text |]; answer; [| close |] ])
+        let prompt = model.Info.Protocol.Value.Encode([ ChatMessage.Create(User, "hello") ], { RenderOptions.Default with AddGenerationPrompt = true })
+        let job: Llama3.Runtime.GenerationJob =
+            { Tokens = prompt
+              SharedTokens = 0
+              Salt = Llama3.Runtime.SequenceEngine.NewSalt()
+              Session = ValueNone
+              Settings = greedy 64
+              Priority = Llama3.Backend.Cpu.CpuPriority.Normal
+              Hook = ValueSome(hook :> Llama3.Runtime.ITokenHook)
+              Cancellation = CancellationToken.None }
+        let streamed = ResizeArray<GeneratedToken>()
+        let outcome = Decoding.run model.Engine model.Info job streamed.Add
+        Assert.Equal(2, hook.Calls)
+        let r = outcome.Result
+        // The first sampled token and the one the hook halted at are the model's own answer text
+        // (a special token among them stays as its own text, marked as markup); the injected
+        // frames are dropped and their contents land on their channels.
+        let first, last = outcome.Published.[0], outcome.Published.[outcome.Published.Length - 1]
+        let textOf (previous: int) (token: int) =
+            if t.Kind token = TokenKind.Control then t.TokenText token else Text.Encoding.UTF8.GetString(t.Decode(previous, token))
+        Assert.False(Array.contains first [| header; text; thinking; close |] || Array.contains last [| header; text; thinking; close |])
+        Assert.Equal("the", r.Thinking)
+        Assert.Equal(textOf prompt.[prompt.Length - 1] first + "in" + textOf close last, r.Text)
+        Assert.Empty(r.ThinkingMarkup)
+        let special token = t.Kind token <> TokenKind.Normal
+        Assert.Equal((if special first then 1 else 0) + (if special last then 1 else 0), r.TextMarkup.Length)
+        Assert.DoesNotContain(streamed, fun s -> s.Token = header || s.Token = text || s.Token = thinking || s.Token = close)
+        let onChannel channel = streamed |> Seq.filter (fun s -> s.Channel = channel) |> Seq.map (fun s -> s.Text) |> String.concat ""
+        Assert.Equal("the", onChannel Thinking)
+        Assert.Equal(r.Text, onChannel Answer)
+        // A character left incomplete when a frame closes its channel stays on that channel (as a
+        // replacement character), not on the next one.
+        let broken = FramedReply(Array.concat [ [| header; thinking |]; reasoning; [| 0xC3; close; header; text |]; answer; [| close |] ])
+        let streamed = ResizeArray<GeneratedToken>()
+        let split = Decoding.run model.Engine model.Info { job with Hook = ValueSome(broken :> Llama3.Runtime.ITokenHook) } streamed.Add
+        Assert.Equal("the\uFFFD", split.Result.Thinking)
+        Assert.Equal("the\uFFFD", streamed |> Seq.filter (fun s -> s.Channel = Thinking) |> Seq.map (fun s -> s.Text) |> String.concat "")
+        Assert.Contains("in", split.Result.Text)
+        // Output that ends in the middle of a frame (the token limit right after a header) keeps
+        // the held header as its own text.
+        let cut = FramedReply([| header |])
+        let streamed = ResizeArray<GeneratedToken>()
+        let outcome = Decoding.run model.Engine model.Info { job with Settings = greedy 1; Hook = ValueSome(cut :> Llama3.Runtime.ITokenHook) } streamed.Add
+        Assert.Equal(TokenLimit, outcome.Result.StopReason)
+        Assert.Equal(header, outcome.Published.[outcome.Published.Length - 1])
+        Assert.Equal(textOf prompt.[prompt.Length - 1] outcome.Published.[0] + "<filler_1>", outcome.Result.Text)
+        Assert.Contains(streamed, fun s -> s.Token = header && s.Text = "<filler_1>"))
+
+[<Fact>]
+let ``with framed messages the cache holds what the template renders turn after turn`` () =
+    let source =
+        "{% for m in messages %}{% if m.role == 'user' %}<filler_0><filler_2>{{ m.content }}<filler_4>"
+        + "{% else %}{% if m.reasoning_content %}<filler_1><filler_3>{{ m.reasoning_content }}<filler_4>{% endif %}"
+        + "<filler_1><filler_2>{{ m.content }}<filler_4><|im_end|>{% endif %}{% endfor %}"
+    withModel (fun l -> { l with Protocol = Some(ModelProtocol.Create(source, l.Tokenizer, [])) }) (fun model ->
+        let protocol = model.Info.Protocol.Value
+        use chat = model.CreateChat()
+        for message in [ "hello there"; "and again"; "one more" ] do
+            let prompt = protocol.Encode(Seq.append chat.Messages [ ChatMessage.Create(User, message) ], RenderOptions.Default)
+            chat.Send(message, greedy 3) |> ignore
+            Assert.Equal<int[]>(prompt, (history chat).[.. prompt.Length - 1])
+        // No frame token reached the text of a reply.
+        for m in chat.Messages do
+            Assert.DoesNotContain("<filler_1>", m.Content)
+            Assert.DoesNotContain("<filler_4>", m.Content))
+
+[<Fact>]
+let ``a framed turn read back gives the reasoning and answer that render to its own tokens`` () =
+    let source =
+        "{% for m in messages %}{% if m.role == 'user' %}<filler_0><filler_2>{{ m.content }}<filler_4>"
+        + "{% else %}{% if m.reasoning_content %}<filler_1><filler_3>{{ m.reasoning_content }}<filler_4>{% endif %}"
+        + "<filler_1><filler_2>{{ m.content }}<filler_4><|im_end|>{% endif %}{% endfor %}"
+    withModel (fun l -> { l with Protocol = Some(ModelProtocol.Create(source, l.Tokenizer, [])) }) (fun model ->
+        let protocol = model.Info.Protocol.Value
+        let t = model.Info.Tokenizer
+        let user = [ ChatMessage.Create(User, "hello there") ]
+        let prompt = protocol.Encode(user, { RenderOptions.Default with AddGenerationPrompt = true })
+        let turn = { ChatMessage.Create(Assistant, "the answer, in the end") with Reasoning = Some "then the thinking" }
+        let full = protocol.Encode(user @ [ turn ], { RenderOptions.Default with AddGenerationPrompt = false })
+        Assert.Equal<int[]>(prompt, full.[.. prompt.Length - 1])
+        // What the model writes for that turn, up to its end of turn (a stop, never published).
+        let written = full.[prompt.Length .. full.Length - 2]
+        Assert.Equal(protocol.EndOfTurn, Some full.[full.Length - 1])
+        let reader = FrameReader<int>(model.Info.Reasoning, model.Info.Answer)
+        let thinking, answer = Text.StringBuilder(), Text.StringBuilder()
+        let mutable previous = prompt.[prompt.Length - 1]
+        let sink =
+            { new IFrameSink<int> with
+                member _.Frame _ = ()
+                member _.Output token =
+                    (if reader.Thinking then thinking else answer).Append(Text.Encoding.UTF8.GetString(t.Decode(previous, token))) |> ignore
+                    previous <- token }
+        for token in written do
+            match t.Kind token with
+            | TokenKind.Control | TokenKind.UserDefined -> reader.Read(token, true, token, sink)
+            | _ -> reader.Read(token, false, token, sink)
+        reader.Flush sink
+        Assert.Equal("then the thinking", thinking.ToString())
+        Assert.Equal("the answer, in the end", answer.ToString())
+        let again = { ChatMessage.Create(Assistant, answer.ToString()) with Reasoning = Some(thinking.ToString()) }
+        Assert.Equal<int[]>(full, protocol.Encode(user @ [ again ], { RenderOptions.Default with AddGenerationPrompt = false })))
