@@ -16,7 +16,7 @@ type EpisodeFlags =
     | None = 0UL
     /// Said by the assistant (else by the user).
     | Assistant = 1UL
-    /// Must not enter the cortex's state any more.
+    /// Must not enter the model's state any more.
     | Suppressed = 2UL
     /// Replaced by another episode (its Parent).
     | Superseded = 4UL
@@ -31,13 +31,13 @@ type EpisodeState =
       /// When it was said, in Unix seconds (floored; the episode holds the exact instant).
       SaidSeconds: int64
       Flags: EpisodeFlags
-      /// The pheromone, as log2(sum(amount_i * 2^((t_i - origin) / halfLife))): the current
+      /// The salience, as log2(sum(amount_i * 2^((t_i - origin) / halfLife))): the current
       /// strength at t is 2^(this - (t - origin) / halfLife); negative infinity when never touched.
-      Pheromone: float
+      Salience: float
       /// The episode that replaced it, or 0.
       Parent: uint64 }
 
-/// The pheromone model: deposits decay with a half-life, in the log domain.
+/// The salience model: deposits decay with a half-life, in the log domain.
 ///
 /// A strength is a sum of deposits that halve every halfLife: s(t) = sum(a_i * 2^-((t - t_i) / H)).
 /// The table keeps L = log2(sum(a_i * 2^((t_i - origin) / H))), so s(t) = 2^(L - (t - origin) / H):
@@ -45,7 +45,7 @@ type EpisodeState =
 /// row), deposits commute (dated in any order they give the same state, up to rounding), and
 /// nothing overflows for millennia. A deposit is a log-sum-exp. The relative error of a strength is
 /// about |t - origin| / halfLife * 2^-52: negligible for half-lives of hours or more at any date.
-module Pheromone =
+module Salience =
 
     /// 2000-01-01T00:00:00Z: times enter as seconds since it, keeping L small.
     let Origin = Instant.FromUtc(2000, 1, 1, 0, 0)
@@ -71,7 +71,7 @@ type internal EpisodeChunk() =
     member val Lsn = Array.zeroCreate<uint64> EpisodeChunk.Rows
     member val Said = Array.zeroCreate<int64> EpisodeChunk.Rows
     member val Flags = Array.zeroCreate<uint64> EpisodeChunk.Rows
-    member val Pheromone = Array.create<float> EpisodeChunk.Rows Double.NegativeInfinity
+    member val Salience = Array.create<float> EpisodeChunk.Rows Double.NegativeInfinity
     member val Parent = Array.zeroCreate<uint64> EpisodeChunk.Rows
     /// A row the episode's replacement chain reaches (-1: it is not replaced): a union-find link,
     /// shortened by every walk, never part of the snapshot.
@@ -81,22 +81,22 @@ type internal EpisodeChunk() =
     static member Bits = 14
     static member Rows = 1 <<< EpisodeChunk.Bits
 
-/// The best k (pheromone, row) pairs offered so far: a min-heap whose root is the bar to beat.
-/// Higher pheromone is better; on equal pheromone the earlier row is.
+/// The best k (salience, row) pairs offered so far: a min-heap whose root is the bar to beat.
+/// Higher salience is better; on equal salience the earlier row is.
 [<Sealed>]
 type internal TopK(k: int) =
-    let pheromone = Array.zeroCreate<float> (max 1 k)
+    let salience = Array.zeroCreate<float> (max 1 k)
     let rows = Array.zeroCreate<int> (max 1 k)
     let mutable size = 0
 
-    let worse (i: int) (j: int) = pheromone.[i] < pheromone.[j] || (pheromone.[i] = pheromone.[j] && rows.[i] > rows.[j])
+    let worse (i: int) (j: int) = salience.[i] < salience.[j] || (salience.[i] = salience.[j] && rows.[i] > rows.[j])
 
     let swap (i: int) (j: int) =
-        let l = pheromone.[i]
+        let l = salience.[i]
         let r = rows.[i]
-        pheromone.[i] <- pheromone.[j]
+        salience.[i] <- salience.[j]
         rows.[i] <- rows.[j]
-        pheromone.[j] <- l
+        salience.[j] <- l
         rows.[j] <- r
 
     let siftDown () =
@@ -112,20 +112,20 @@ type internal TopK(k: int) =
                     i <- c
                 else go <- false
 
-    /// The pheromone a candidate must exceed (negative infinity until k are held).
-    member _.Bar = if size < k then Double.NegativeInfinity else pheromone.[0]
+    /// The salience a candidate must exceed (negative infinity until k are held).
+    member _.Bar = if size < k then Double.NegativeInfinity else salience.[0]
 
     member _.Offer(l: float, row: int) =
         if size < k then
-            pheromone.[size] <- l
+            salience.[size] <- l
             rows.[size] <- row
             let mutable i = size
             size <- size + 1
             while i > 0 && worse i ((i - 1) >>> 1) do
                 swap i ((i - 1) >>> 1)
                 i <- (i - 1) >>> 1
-        elif k > 0 && (l > pheromone.[0] || (l = pheromone.[0] && row < rows.[0])) then
-            pheromone.[0] <- l
+        elif k > 0 && (l > salience.[0] || (l = salience.[0] && row < rows.[0])) then
+            salience.[0] <- l
             rows.[0] <- row
             siftDown ()
 
@@ -136,7 +136,7 @@ type internal TopK(k: int) =
             result.[j] <- rows.[0]
             size <- size - 1
             if size > 0 then
-                pheromone.[0] <- pheromone.[size]
+                salience.[0] <- salience.[size]
                 rows.[0] <- rows.[size]
                 siftDown ()
         result
@@ -157,7 +157,7 @@ type EpisodeTableImage internal (rows: int, columns: struct (byte[] * int)[][], 
     /// last record applied at 24, <paramref name="tie"/> at 32 (a hash of that record, so a snapshot
     /// is only used over the journal it was made from), the half-life in seconds as a double at 40,
     /// CRC-32 of the data at 48, the LSN of the last Shown record applied at 52, CRC-32 of bytes
-    /// 0..59 at 60), then each column whole (LSN, said, flags, pheromone, parent), little-endian
+    /// 0..59 at 60), then each column whole (LSN, said, flags, salience, parent), little-endian
     /// 8-byte values. Raises OperationCanceledException when <paramref name="cancellation"/> stops
     /// it between two chunks.
     member _.Write(stream: Stream, applied: uint64, tie: uint64, verified: uint64, ?cancellation: CancellationToken) =
@@ -193,7 +193,7 @@ type EpisodeTableImage internal (rows: int, columns: struct (byte[] * int)[][], 
                     for struct (buffer, _) in column do ArrayPool<byte>.Shared.Return buffer
 
 /// The state of every episode of a mind, in episode (LSN) order: when each was said, its flags,
-/// its pheromone and what replaced it. Rows live in chunks of 16384 that never move; readers on any
+/// its salience and what replaced it. Rows live in chunks of 16384 that never move; readers on any
 /// thread need no lock (the chunk table and the row count are published with release writes, and
 /// every column field is one aligned 8-byte word, never torn). Writers are serialized by the mind;
 /// readers also write one thing, the union-find links of replacement chains (aligned int32 words,
@@ -239,7 +239,7 @@ type EpisodeTable(halfLife: Duration) =
         chunk.Lsn.[i] <- lsn
         chunk.Said.[i] <- said.ToUnixTimeSeconds()
         chunk.Flags.[i] <- (match speaker with Speaker.Assistant -> uint64 EpisodeFlags.Assistant | Speaker.User -> 0UL)
-        chunk.Pheromone.[i] <- Double.NegativeInfinity
+        chunk.Salience.[i] <- Double.NegativeInfinity
         chunk.Parent.[i] <- 0UL
         chunk.Jump.[i] <- -1
         Volatile.Write(&count, row + 1)
@@ -268,11 +268,11 @@ type EpisodeTable(halfLife: Duration) =
         { Lsn = chunk.Lsn.[i]
           SaidSeconds = chunk.Said.[i]
           Flags = LanguagePrimitives.EnumOfValue(Volatile.Read &chunk.Flags.[i])
-          Pheromone = Volatile.Read &chunk.Pheromone.[i]
+          Salience = Volatile.Read &chunk.Salience.[i]
           Parent = Volatile.Read &chunk.Parent.[i] }
 
     /// The current strength of row <paramref name="row"/> at <paramref name="at"/>.
-    member this.Strength(row: int, at: Instant) = Pheromone.strength halfLife (this.State row).Pheromone at
+    member this.Strength(row: int, at: Instant) = Salience.strength halfLife (this.State row).Salience at
 
     /// Applies a decision whose target (and replacing episode) are rows of the table (writer only).
     member this.Apply(decision: Decision, at: Instant) =
@@ -285,7 +285,7 @@ type EpisodeTable(halfLife: Duration) =
         let i = target &&& (EpisodeChunk.Rows - 1)
         match decision with
         | Decision.Touch(_, amount) ->
-            Volatile.Write(&chunk.Pheromone.[i], Pheromone.deposit halfLife chunk.Pheromone.[i] at amount)
+            Volatile.Write(&chunk.Salience.[i], Salience.deposit halfLife chunk.Salience.[i] at amount)
         | Decision.Suppress _ ->
             Volatile.Write(&chunk.Flags.[i], chunk.Flags.[i] ||| uint64 EpisodeFlags.Suppressed)
         | Decision.Supersede(_, by) ->
@@ -383,7 +383,7 @@ type EpisodeTable(halfLife: Duration) =
     /// The <paramref name="k"/> strongest episodes (touched at least once) whose flags have none of
     /// <paramref name="exclude"/> and that were said between <paramref name="fromSeconds"/> and
     /// <paramref name="toSeconds"/> (Unix seconds, inclusive), strongest first (ties: earlier row
-    /// first). One SIMD pass over the pheromone, flags and said columns; O(n log k).
+    /// first). One SIMD pass over the salience, flags and said columns; O(n log k).
     member _.Strongest(k: int, exclude: EpisodeFlags, fromSeconds: int64, toSeconds: int64) : int[] =
         if k < 0 then raise (ArgumentOutOfRangeException(nameof k, k, "Not negative"))
         let n = Volatile.Read &count
@@ -399,7 +399,7 @@ type EpisodeTable(halfLife: Duration) =
                 let chunk = table.[c]
                 let baseRow = c <<< EpisodeChunk.Bits
                 let rows = min EpisodeChunk.Rows (n - baseRow)
-                let pheromone = chunk.Pheromone
+                let salience = chunk.Salience
                 let flags = chunk.Flags
                 let said = chunk.Said
                 let mutable i = 0
@@ -407,16 +407,16 @@ type EpisodeTable(halfLife: Duration) =
                     while i + width <= rows do
                         // Lanes that pass every filter and beat the current bar.
                         let candidates =
-                            Vector.GreaterThan(Vector<float>(ReadOnlySpan(pheromone, i, width)), Vector<float> best.Bar)
+                            Vector.GreaterThan(Vector<float>(ReadOnlySpan(salience, i, width)), Vector<float> best.Bar)
                             &&& Vector.AsVectorInt64(Vector.Equals(Vector<uint64>(ReadOnlySpan(flags, i, width)) &&& excludeV, Vector<uint64>.Zero))
                             &&& Vector.GreaterThanOrEqual(Vector<int64>(ReadOnlySpan(said, i, width)), fromV)
                             &&& Vector.LessThanOrEqual(Vector<int64>(ReadOnlySpan(said, i, width)), toV)
                         if candidates <> Vector<int64>.Zero then
                             for lane in 0 .. width - 1 do
-                                if candidates.[lane] <> 0L then best.Offer(pheromone.[i + lane], baseRow + i + lane)
+                                if candidates.[lane] <> 0L then best.Offer(salience.[i + lane], baseRow + i + lane)
                         i <- i + width
                 while i < rows do
-                    let l = pheromone.[i]
+                    let l = salience.[i]
                     if not (Double.IsNegativeInfinity l) && flags.[i] &&& excludeBits = 0UL
                        && said.[i] >= fromSeconds && said.[i] <= toSeconds then
                         best.Offer(l, baseRow + i)
@@ -490,7 +490,7 @@ type EpisodeTable(halfLife: Duration) =
         lastShown <- shownAt
         shownBroken <- broken
 
-    /// Whether the rows are a valid table: LSNs strictly increasing, only known flags, a pheromone
+    /// Whether the rows are a valid table: LSNs strictly increasing, only known flags, a salience
     /// that is finite or never set, parents that are episodes of the table and no loop of
     /// replacements (each chain walked once: O(n log n)).
     member private this.WellFormed() =
@@ -504,7 +504,7 @@ type EpisodeTable(halfLife: Duration) =
             let flags = uint64 s.Flags
             ok <- s.Lsn > previous
                   && flags &&& ~~~known = 0UL
-                  && (Double.IsNegativeInfinity s.Pheromone || Double.IsFinite s.Pheromone)
+                  && (Double.IsNegativeInfinity s.Salience || Double.IsFinite s.Salience)
                   && ((s.Parent = 0UL) = (flags &&& uint64 EpisodeFlags.Superseded = 0UL))
                   && (s.Parent = 0UL || this.RowOf s.Parent >= 0)
             previous <- s.Lsn
@@ -535,14 +535,14 @@ type EpisodeTable(halfLife: Duration) =
         ok
 
     /// The bytes of the first <paramref name="rows"/> values of column <paramref name="column"/>
-    /// (0 LSN, 1 said, 2 flags, 3 pheromone, 4 parent) of a chunk, little-endian (every platform
+    /// (0 LSN, 1 said, 2 flags, 3 salience, 4 parent) of a chunk, little-endian (every platform
     /// .NET runs on).
     static member internal ColumnBytes(chunk: EpisodeChunk, column: int, rows: int) : Span<byte> =
         match column with
         | 0 -> MemoryMarshal.AsBytes(Span(chunk.Lsn, 0, rows))
         | 1 -> MemoryMarshal.AsBytes(Span(chunk.Said, 0, rows))
         | 2 -> MemoryMarshal.AsBytes(Span(chunk.Flags, 0, rows))
-        | 3 -> MemoryMarshal.AsBytes(Span(chunk.Pheromone, 0, rows))
+        | 3 -> MemoryMarshal.AsBytes(Span(chunk.Salience, 0, rows))
         | _ -> MemoryMarshal.AsBytes(Span(chunk.Parent, 0, rows))
 
     static member SnapshotMagic = BinaryPrimitives.ReadUInt64LittleEndian("LLEPTAB1"B)

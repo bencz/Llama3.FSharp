@@ -1,4 +1,4 @@
-/// The episode table: the pheromone model, decisions applied in place, replacement chains, the SIMD
+/// The episode table: the salience model, decisions applied in place, replacement chains, the SIMD
 /// top-k scan against a brute-force reference, readers beside a writer, snapshots, and the table as
 /// a mind keeps it (decisions in the journal, replay, snapshot ties, upgrades from format 1).
 module Llama3.Tests.EpisodeTableTests
@@ -19,33 +19,33 @@ let private t0 = Instant.FromUtc(2026, 1, 1, 0, 0)
 let private close (d: IDisposable) = d.Dispose()
 
 [<Fact>]
-let ``pheromone deposits commute, halve every half-life and never overflow`` () =
+let ``salience deposits commute, halve every half-life and never overflow`` () =
     let rng = Random 3
     for _ in 1 .. 200 do
         let deposits = [| for _ in 1 .. rng.Next(1, 30) -> struct (t0.Plus(Duration.FromHours(rng.NextDouble() * 2000.0)), float32 (rng.NextDouble() * 5.0 + 0.01)) |]
         let apply (order: struct (Instant * float32)[]) =
-            order |> Array.fold (fun l (struct (at, a)) -> Pheromone.deposit halfLife l at a) Double.NegativeInfinity
+            order |> Array.fold (fun l (struct (at, a)) -> Salience.deposit halfLife l at a) Double.NegativeInfinity
         let forward = apply deposits
         let shuffled = apply (deposits |> Array.sortBy (fun _ -> rng.Next()))
         Assert.Equal(forward, shuffled, 9)
         // The direct sum of decayed deposits.
         let now = t0.Plus(Duration.FromDays 200)
         let direct = deposits |> Array.sumBy (fun (struct (at, a)) -> float a * Math.Pow(2.0, -((now - at).TotalSeconds / halfLife.TotalSeconds)))
-        Assert.Equal(1.0, Pheromone.strength halfLife forward now / direct, 9)
-    let l = Pheromone.deposit halfLife Double.NegativeInfinity t0 8.0f
-    Assert.Equal(8.0, Pheromone.strength halfLife l t0, 9)
-    Assert.Equal(4.0, Pheromone.strength halfLife l (t0 + halfLife), 9)
-    Assert.Equal(2.0, Pheromone.strength halfLife l (t0 + halfLife + halfLife), 9)
-    Assert.Equal(0.0, Pheromone.strength halfLife Double.NegativeInfinity t0)
+        Assert.Equal(1.0, Salience.strength halfLife forward now / direct, 9)
+    let l = Salience.deposit halfLife Double.NegativeInfinity t0 8.0f
+    Assert.Equal(8.0, Salience.strength halfLife l t0, 9)
+    Assert.Equal(4.0, Salience.strength halfLife l (t0 + halfLife), 9)
+    Assert.Equal(2.0, Salience.strength halfLife l (t0 + halfLife + halfLife), 9)
+    Assert.Equal(0.0, Salience.strength halfLife Double.NegativeInfinity t0)
     // The ends of the calendar, and a tiny half-life.
     for at in [ Instant.FromUtc(1, 1, 1, 0, 0); Instant.FromUtc(9999, 12, 31, 0, 0) ] do
-        let edge = Pheromone.deposit (Duration.FromSeconds 1L) (Pheromone.deposit halfLife Double.NegativeInfinity at 1.0f) at 1.0f
+        let edge = Salience.deposit (Duration.FromSeconds 1L) (Salience.deposit halfLife Double.NegativeInfinity at 1.0f) at 1.0f
         Assert.True(Double.IsFinite edge)
-        let tiny = Pheromone.deposit (Duration.FromSeconds 1L) Double.NegativeInfinity at 3.0f
+        let tiny = Salience.deposit (Duration.FromSeconds 1L) Double.NegativeInfinity at 3.0f
         Assert.True(Double.IsFinite tiny)
         // The relative error grows with |t - origin| / halfLife: about that times 2^-52.
-        let bound = abs (at - Pheromone.Origin).TotalSeconds * Math.Pow(2.0, -50.0)
-        Assert.True(abs (Pheromone.strength (Duration.FromSeconds 1L) tiny at / 3.0 - 1.0) <= bound)
+        let bound = abs (at - Salience.Origin).TotalSeconds * Math.Pow(2.0, -50.0)
+        Assert.True(abs (Salience.strength (Duration.FromSeconds 1L) tiny at / 3.0 - 1.0) <= bound)
 
 let private filled (n: int) (seed: int) =
     let rng = Random seed
@@ -123,8 +123,8 @@ let ``a long chain built backwards is checked and followed in nearly constant ti
 let private reference (table: EpisodeTable) (k: int) (exclude: EpisodeFlags) (from: int64) (until: int64) =
     [| for row in 0 .. table.Count - 1 do
            let s = table.State row
-           if not (Double.IsNegativeInfinity s.Pheromone) && s.Flags &&& exclude = EpisodeFlags.None && s.SaidSeconds >= from && s.SaidSeconds <= until then
-               yield struct (s.Pheromone, row) |]
+           if not (Double.IsNegativeInfinity s.Salience) && s.Flags &&& exclude = EpisodeFlags.None && s.SaidSeconds >= from && s.SaidSeconds <= until then
+               yield struct (s.Salience, row) |]
     |> Array.sortWith (fun (struct (l1, r1)) (struct (l2, r2)) -> if l1 <> l2 then compare l2 l1 else compare r1 r2)
     |> Array.truncate k
     |> Array.map (fun (struct (_, r)) -> r)
@@ -132,7 +132,7 @@ let private reference (table: EpisodeTable) (k: int) (exclude: EpisodeFlags) (fr
 [<Fact>]
 let ``the top-k scan equals a brute-force reference under every filter`` () =
     let table, rng = filled 70000 7
-    // Pheromone on most rows, many exact ties, some suppressed and superseded rows.
+    // Salience on most rows, many exact ties, some suppressed and superseded rows.
     let amounts = [| 1.0f; 1.0f; 2.0f; 0.5f; 3.0f |]
     for row in 0 .. table.Count - 1 do
         let lsn = (table.State row).Lsn
@@ -312,7 +312,7 @@ let private openMind (root: string) =
     | Error e -> failwith $"%A{e}"
 
 let private say (m: Mind) (i: int) =
-    m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), $"episodio %d{i}", t0.Plus(Duration.FromHours(float i)).InUtc())
+    m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.model), $"episodio %d{i}", t0.Plus(Duration.FromHours(float i)).InUtc())
 
 [<Fact>]
 let ``a mind decides about its episodes, refuses what is not valid and keeps it all across reopenings`` () =

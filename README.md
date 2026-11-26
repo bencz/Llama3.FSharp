@@ -1,6 +1,6 @@
 # Llama3.FSharp
 
-Inference runtime for Llama/Qwen in F#, which started as a port of [likejazz/llama3.cuda](https://github.com/likejazz/llama3.cuda) (`llama3.cu`).
+Inference runtime for Llama/Qwen in F#, which started from [likejazz/llama3.cuda](https://github.com/likejazz/llama3.cuda) (`llama3.cu`).
 A single implementation of the transformer runs on **CPU**, **GPU (CUDA)** or **both (hybrid)**, with GPU memory planning and weight offloading.
 
 - **CPU:** kernels selected by ISA (x86-64 AVX2/AVX-512, ARM64 NEON/DotProd, portable `Vector<T>`), with int8 integer dot products for quantized weights.
@@ -73,4 +73,5 @@ device abstraction, the CPU and CUDA backends, planning and execution, generatio
 bookkeeping, the command line, testing and validation, durable storage, the mind). Start with the
 [overview and map](docs/00-overview-and-map.md). Agent rules are in [`AGENTS.md`](AGENTS.md).
 
-Licensed under the [MIT License](LICENSE), as is the original code (llama3.cuda / llama2.c).
+Licensed under the [MIT License](LICENSE). The llama2.c checkpoint and tokenizer in `models/` come from
+[karpathy/llama2.c](https://github.com/karpathy/llama2.c) (MIT).

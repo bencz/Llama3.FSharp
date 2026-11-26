@@ -38,7 +38,7 @@ type private Fixture() =
             Directory.Delete(root, true)
 
 let private say (m: Mind) (i: int) (text: string) =
-    m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), text, (t0 + Duration.FromMinutes(float i)).InUtc())
+    m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.model), text, (t0 + Duration.FromMinutes(float i)).InUtc())
 
 let private texts = [| "eu moro em Curitiba"; "hello there"; "\u4f60\u597d"; "a much longer message about bridges and tides"; "x"; "fim" |]
 
@@ -205,10 +205,10 @@ let ``a conversation embeds each turn's message on the turn's path`` () =
     use f = new Fixture()
     use mind = f.Mind "conversation"
     let chatPath = writeModel f.Root "chat" (ReferenceModel.synthetic 41 GgmlType.Q8_0 false) 1
-    use cortex = Llama3.load { ModelOptions.Default with ExecutionMode = CpuOnly; ContextLength = Some 256; QuantizedCpuActivations = false; CpuThreads = 2 } chatPath
+    use chatModel = Llama3.load { ModelOptions.Default with ExecutionMode = CpuOnly; ContextLength = Some 256; QuantizedCpuActivations = false; CpuThreads = 2 } chatPath
     let view = EmbeddingView.Open(mind, f.Embedder, f.Fingerprint, EmbeddingFormat.Int8)
     let options = { ConversationOptions.Default with Embeddings = Some view }
-    use c = Conversation.Open(mind, cortex, Fingerprint.ofFiles [| chatPath |] 1, options)
+    use c = Conversation.Open(mind, chatModel, Fingerprint.ofFiles [| chatPath |] 1, options)
     let greedy = { GenerationSettings.Default with MaxNewTokens = 4; Sampling = SamplingSettings.Greedy }
     let turns =
         [ for i, text in List.indexed [ "first message"; "second one" ] ->
@@ -225,7 +225,7 @@ let ``a conversation embeds each turn's message on the turn's path`` () =
     use other = f.Mind "elsewhere"
     let otherView = EmbeddingView.Open(other, f.Embedder, f.Fingerprint, EmbeddingFormat.Int8)
     Assert.Throws<ArgumentException>(fun () ->
-        Conversation.Open(mind, cortex, Fingerprint.ofFiles [| chatPath |] 1, { options with Embeddings = Some otherView }) |> ignore) |> ignore
+        Conversation.Open(mind, chatModel, Fingerprint.ofFiles [| chatPath |] 1, { options with Embeddings = Some otherView }) |> ignore) |> ignore
 
 [<Fact>]
 let ``records of a mind with the same LSNs but other text are not taken`` () =
@@ -478,7 +478,7 @@ let private calibrationMind (root: string) (chat: string) (count: int) (text: in
     | Error e -> failwith $"%A{e}"
     | Ok mind ->
         for i in 0 .. count - 1 do
-            mind.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), text i, (t0 + Duration.FromMinutes(float i)).InUtc()) |> ignore
+            mind.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.model), text i, (t0 + Duration.FromMinutes(float i)).InUtc()) |> ignore
         mind.Commit() |> ignore
         mind
 
@@ -506,7 +506,7 @@ let ``a view calibrates its embedder on its own episodes`` () =
         view.CatchUp() |> ignore
         Assert.Equal(ValueNone, view.Calibrate())
         for i in 8 .. 59 do
-            mind.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), text i, (t0 + Duration.FromMinutes(float i)).InUtc()) |> ignore
+            mind.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.model), text i, (t0 + Duration.FromMinutes(float i)).InUtc()) |> ignore
         mind.Commit() |> ignore
         view.CatchUp() |> ignore
         match view.Calibrate 512 with
@@ -559,7 +559,7 @@ let ``calibration takes the rows ahead and leaves episodes without passages out`
         use mind = calibrationMind root "ahead" 20 (randomText 5)
         let view = EmbeddingView.Open(mind, encoder, fingerprint, EmbeddingFormat.Float16)
         view.CatchUp() |> ignore
-        let late = Array.init 40 (fun i -> mind.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), randomText (100 + i) 0, (t0 + Duration.FromMinutes(float (20 + i))).InUtc()))
+        let late = Array.init 40 (fun i -> mind.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.model), randomText (100 + i) 0, (t0 + Duration.FromMinutes(float (20 + i))).InUtc()))
         mind.Commit() |> ignore
         // Rows 50..59 embedded ahead of the prefix (20), as a turn's EmbedEpisode does.
         for lsn in late.[30..] do Assert.True(view.EmbedEpisode lsn)

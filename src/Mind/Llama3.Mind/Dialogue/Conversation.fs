@@ -308,7 +308,7 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
                 let answer = chat.Messages.[before + 1]
                 let said = options.Clock.GetCurrentInstant().InZone zone
                 let reply =
-                    mind.Say(EpisodeOrigin.Cortex fingerprint, answer.Content, said,
+                    mind.Say(EpisodeOrigin.Model fingerprint, answer.Content, said,
                              ?reasoning = answer.Reasoning,
                              textMarkup = structRanges answer.ContentMarkup,
                              reasoningMarkup = structRanges answer.ReasoningMarkup)

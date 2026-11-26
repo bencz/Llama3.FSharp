@@ -106,7 +106,7 @@ let messageRow (replies: int) (turn: int) = turn + min turn replies
 exception private Refused of code: int * message: string
 
 /// The replies of a cost ruler's output, in turn order, as its mind holds them (with their origin,
-/// the cortex that generated them): its script.tsv must be this script's, and its mind's messages
+/// the model that generated them): its script.tsv must be this script's, and its mind's messages
 /// the script's.
 let private rulerReplies (dir: string) (script: ScriptTurn[]) (options: RecallOptions) =
     let scriptPath = Path.Combine(dir, "script.tsv")
@@ -131,7 +131,7 @@ let private rulerReplies (dir: string) (script: ScriptTurn[]) (options: RecallOp
         replies.ToArray()
 
 /// The mind of the measurement: every message of the script at its date, said through the bench's
-/// client, each of the first replies a minute after its message, from the cortex that generated it.
+/// client, each of the first replies a minute after its message, from the model that generated it.
 /// What it holds must begin the same sequence (a run stopped while saying it is completed); anything
 /// else is another run's and refused.
 let private measurementMind (root: string) (script: ScriptTurn[]) (replies: Episode[]) =

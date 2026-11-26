@@ -47,8 +47,8 @@ created at version 4; a mind of another version is refused at opening.
 
 | Member | Meaning |
 |---|---|
-| `Mind.Open(root, user, chat, options)` | claims and opens the mind, creating it when missing; `Error` with `InvalidName`, `Busy` (another owner has it), `Unavailable`, `Corrupt` (its files are damaged on disk), `NewerFormat` or `OlderFormat`. `MindOptions`: the journal's options and the pheromone's half-life (14 days by default) |
-| `Say(origin, text, said, ?reasoning, ?textMarkup, ?reasoningMarkup)` | buffers an episode said by `origin` (a person through a client, or the cortex; with the reasoning that preceded it and the character ranges written as control tokens, when there are), adds it to the episode table and returns its LSN; nothing is durable yet |
+| `Mind.Open(root, user, chat, options)` | claims and opens the mind, creating it when missing; `Error` with `InvalidName`, `Busy` (another owner has it), `Unavailable`, `Corrupt` (its files are damaged on disk), `NewerFormat` or `OlderFormat`. `MindOptions`: the journal's options and the salience's half-life (14 days by default) |
+| `Say(origin, text, said, ?reasoning, ?textMarkup, ?reasoningMarkup)` | buffers an episode said by `origin` (a person through a client, or the model; with the reasoning that preceded it and the character ranges written as control tokens, when there are), adds it to the episode table and returns its LSN; nothing is durable yet |
 | `Decide(decision, at)` | buffers a decision made at `at` (section 6), applies it to the table and returns its LSN; `ArgumentException`, appending nothing, when it names no episode, an episode would replace itself, be replaced a second time (its current value is what a new value replaces) or close a loop of replacements, or a Touch amount is not finite and positive |
 | `Commit()` | makes everything said so far durable at once: one group commit per turn |
 | `Episode(lsn)`, `Episodes(fromLsn, visitor)` | committed episodes, one or in order |
@@ -86,7 +86,7 @@ a mind is derived from.
 | Field | Meaning |
 |---|---|
 | `Lsn` | its place in the journal: unique, and the order in which the mind received it |
-| `Origin` | who said it (`EpisodeOrigin`): `Person client`, a person typing through the client named (printable ASCII, 1 to 255 bytes), or `Cortex model`, the model (its content fingerprint) whose generation it is. These are the only sources of what a conversation says and no other kind of origin exists: code that is neither (an area, an auxiliary model, a summary) never calls `Say`, and an origin claimed is recorded with the episode. `Say` is called by the conversation (the person's message through the request's client, the cortex's reply) and by hosts recording a person's message |
+| `Origin` | who said it (`EpisodeOrigin`): `Person client`, a person typing through the client named (printable ASCII, 1 to 255 bytes), or `Model fingerprint`, the model (its content fingerprint) whose generation it is. These are the only sources of what a conversation says and no other kind of origin exists: code that is neither (an embedder, a summary, any other code) never calls `Say`, and an origin claimed is recorded with the episode. `Say` is called by the conversation (the person's message through the request's client, the model's reply) and by hosts recording a person's message |
 | `Said` | the instant it was said (not when it was processed), to the nanosecond |
 | `ZoneId` | the speaker's zone: a tzdb id or a fixed-offset id |
 | `Offset` | the UTC offset the speaker's clock showed then, kept as it was: a later tzdb that redraws the zone's history does not move it |
@@ -94,7 +94,7 @@ a mind is derived from.
 | `Reasoning` | the reasoning that preceded a reply (models that reason), when there was one |
 | `TextMarkup`, `ReasoningMarkup` | character ranges `[start, end)` of the text and of the reasoning that the model wrote as control or user-defined tokens: they render as those tokens again, the rest is data |
 | `Local` | the local date and time the speaker saw (`Said` at `Offset`) |
-| `Speaker` | `User` for a person, `Assistant` for the cortex (`Origin.Speaker`) |
+| `Speaker` | `User` for a person, `Assistant` for the model (`Origin.Speaker`) |
 
 `Say` takes the time as a NodaTime `ZonedDateTime`, so the reading always comes from a valid
 clock. It refuses (with `ArgumentException`, appending nothing) text or reasoning that is not
@@ -109,7 +109,7 @@ Journal record kind 1 (`MindRecord.Episode`), little endian, encoding version 3:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | version (3) |
-| 1 | 1 | origin (1 a person, 2 the cortex) |
+| 1 | 1 | origin (1 a person, 2 the model) |
 | 2 | 2 | zone id length in bytes |
 | 4 | 4 | UTC offset in seconds (within +-18 h) |
 | 8 | 8 | Unix seconds of the instant (floored) |
@@ -118,7 +118,7 @@ Journal record kind 1 (`MindRecord.Episode`), little endian, encoding version 3:
 | 24 | 4 | reasoning length in bytes + 1 (0: no reasoning) |
 | 28 | 2 | text markup ranges |
 | 30 | 2 | reasoning markup ranges |
-| 32 | 2 | origin length in bytes (a person: the client's name, 1 to 255; the cortex: 16) |
+| 32 | 2 | origin length in bytes (a person: the client's name, 1 to 255; the model: 16) |
 | 34 | 2 | zero |
 | 36 | n | zone id (printable ASCII, 0x20 to 0x7E) |
 | 36+n | m | origin: the client's name (printable ASCII), or the model's content fingerprint |
@@ -133,7 +133,7 @@ valid over their text (in UTF-16 characters), so a damaged payload is refused, n
 
 A view is a cache derived from the mind's journal for one model: it is rebuilt from the text
 whenever it is missing, damaged, stale or made for another model, and the views of other models
-are never touched. Switching the cortex therefore rebuilds only the caches of the new model, and
+are never touched. Switching the model therefore rebuilds only the caches of the new model, and
 switching back reuses the old ones. The mind owns its views: opening a view returns the one
 instance of its key for as long as the mind is open, and closing the mind closes them.
 
@@ -183,8 +183,8 @@ rewritten. Each is a journal record, dated when it was made:
 
 | Decision | Effect |
 |---|---|
-| `Touch(target, amount)` | the cortex attended to the episode (what its attention read of it, not that the episode was shown or reached a turn): deposits `amount` of pheromone |
-| `Suppress target` | the episode must not enter the cortex's state any more |
+| `Touch(target, amount)` | the model attended to the episode (what its attention read of it, not that the episode was shown or reached a turn): deposits `amount` of salience |
+| `Suppress target` | the episode must not enter the model's state any more |
 | `Supersede(target, by)` | the episode is replaced by `by`: it becomes history, with `by` as its parent. An episode is replaced once: a later value replaces its current value, so a chain only grows at its end |
 
 Record format (40 bytes, little endian; the record kind says which decision): version (1), 7 zero
@@ -194,7 +194,7 @@ are zero. Decoding accepts exactly what encoding produces.
 
 The `EpisodeTable` is the state the journal implies, one row per episode in LSN order, in chunks of
 16384 rows that never move, each column a contiguous array (struct of arrays): LSN, when it was
-said (Unix seconds), flags (`Assistant`, `Suppressed`, `Superseded`, `Shown`), pheromone, parent.
+said (Unix seconds), flags (`Assistant`, `Suppressed`, `Superseded`, `Shown`), salience, parent.
 Readers on any thread need no lock: the chunk table and the row count are published with release
 writes, and each column value is one aligned 8-byte word. Costs: adding a row O(1), finding an
 episode's row O(log n) (binary search on the LSN column), applying a decision O(1), checking a
@@ -210,7 +210,7 @@ the last Shown record applied (`LastShown`) and whether one since the last rebas
 applied (`ShownBroken`, cleared by a rebase), so what the last turn showed is known without reading
 the journal.
 
-The pheromone is a sum of deposits that halve every half-life H. The table keeps `L = log2(sum(a_i *
+The salience is a sum of deposits that halve every half-life H. The table keeps `L = log2(sum(a_i *
 2^((t_i - origin) / H)))` (origin 2000-01-01), so the strength at t is `2^(L - (t - origin) / H)`:
 ranking by current strength is ranking by L whatever the time, deposits commute (dated in any order
 they give the same state, up to rounding), a deposit is a log-sum-exp, and nothing overflows for
@@ -218,7 +218,7 @@ millennia. The relative error of a strength is about `|t - origin| / H * 2^-52`.
 
 `Strongest(k, exclude, from, to)` returns the k strongest touched episodes whose flags have none of
 `exclude` and that were said in `[from, to]`, strongest first (ties: the earlier row): one pass over
-the pheromone, flags and said columns with `Vector<T>`, lanes that pass every filter and beat the
+the salience, flags and said columns with `Vector<T>`, lanes that pass every filter and beat the
 current k-th checked by a k-heap, O(n log k).
 
 A query can be written as clauses of the `recall` computation expression, run over a table:
@@ -292,8 +292,8 @@ crashed, or another one), each record once.
 
 `Turn(request)` takes one turn (`TurnRequest`: the text, the client the person said it through,
 when it was said on the user's clock, the generation settings, an optional token callback and a
-cancellation token). The message is the person's episode (`Person client`), the reply the cortex's
-(`Cortex` of the conversation's model fingerprint). A message the conversation cannot show at the
+cancellation token). The message is the person's episode (`Person client`), the reply the model's
+(`Model` with the conversation's model fingerprint). A message the conversation cannot show at the
 time of the turn (the rendered dialogue with it does not fit the context:
 `ContextOverflowException`) or settings out of range are refused before anything is recorded
 (`ChatSession.Check`, whose rendering the send reuses when nothing changed in between). Otherwise:
@@ -537,7 +537,7 @@ passage of each (SplitMix64 from a fixed seed, so the same episodes give the sam
 the episode first keeps a long text from weighing as all its passages), and as many message-reply
 pairs (consecutive rows of the table, a user's then an assistant's, both with passages, their first
 passages; a fixed reservoir sample when there are more). Every episode counts, superseded and
-suppressed ones too (it measures the embedder, not what enters the cortex). It is background work:
+suppressed ones too (it measures the embedder, not what enters the model). It is background work:
 its memory is O(samples), one pass over the table finds the reply pairs, and it reads without a
 lock.
 

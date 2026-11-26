@@ -42,7 +42,7 @@ let private texts =
        String.replicate 300 "palavra " |]
 
 let private say (m: Mind) (i: int) (text: string) =
-    m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), text, Instant.FromUnixTimeSeconds(1_700_000_000L + int64 i).InUtc()) |> ignore
+    m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.model), text, Instant.FromUnixTimeSeconds(1_700_000_000L + int64 i).InUtc()) |> ignore
 
 let private snapshot (dir: string) =
     Directory.GetFiles(dir, "*", SearchOption.AllDirectories)

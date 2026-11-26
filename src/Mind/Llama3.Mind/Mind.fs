@@ -31,7 +31,7 @@ type MindError =
 /// How a mind is opened.
 type MindOptions =
     { Journal: JournalOptions
-      /// The pheromone's half-life: a deposit counts half as much after it. Part of the episode
+      /// The salience's half-life: a deposit counts half as much after it. Part of the episode
       /// table's identity (a snapshot of another half-life is not used).
       HalfLife: Duration
       /// Events kept in RAM (the mind's event log keeps every one in its file).
@@ -50,7 +50,7 @@ type EpisodeVisitor() =
 /// of the episode table.
 ///
 /// The episode table (EpisodeTable) is the state the journal implies: every episode's time, flags,
-/// pheromone and replacement. Opening loads the snapshot when it is intact and made over this
+/// salience and replacement. Opening loads the snapshot when it is intact and made over this
 /// journal, then applies the records after it; without one it applies every record once. Say and
 /// Decide append and apply under one lock, so the table's rows follow the journal; readers of the
 /// table need no lock. Commit makes everything appended durable at once (one group commit per turn).
@@ -126,7 +126,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     /// Whether this mind's format holds records of <paramref name="kind"/>.
     member internal _.Knows(kind: uint32) = MindRecord.isKnown format kind
 
-    /// Records that <paramref name="origin"/> (a person through a client, or the cortex: the only
+    /// Records that <paramref name="origin"/> (a person through a client, or the model: the only
     /// sources of what a conversation says) said <paramref name="text"/> at <paramref name="said"/>,
     /// on the speaker's clock, with the reasoning that preceded it and the character ranges of text
     /// and reasoning the model wrote as control tokens, when there are; returns the episode's LSN.

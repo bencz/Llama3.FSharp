@@ -558,7 +558,7 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
     /// drawing the episode first keeps a long text from weighing as all its passages), and as many
     /// user message - reply pairs (the first passages of consecutive rows of the table, a user's then
     /// an assistant's; a fixed reservoir sample when there are more). Every episode counts,
-    /// superseded and suppressed ones too (it measures the embedder, not what enters the cortex).
+    /// superseded and suppressed ones too (it measures the embedder, not what enters the model).
     /// ValueNone with fewer than 16 episodes with passages or random pairs, or when the 90th
     /// percentile is not above the mean (or not below 1). Work for the background: memory is
     /// O(samples), and it reads without a lock.
@@ -650,7 +650,7 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
     /// in RAM: the <paramref name="candidates"/> passages (4 q.Count by default, at least q.Count)
     /// at the least Hamming distance from the query's signature, ties to the later passage
     /// (SignatureIndex), whose stored vectors then decide. Episodes never touched are taken (unlike
-    /// RecallQuery.Run, which ranks by pheromone). It takes no lock and reads only RAM until the
+    /// RecallQuery.Run, which ranks by salience). It takes no lock and reads only RAM until the
     /// candidates' records; the signatures are searched as a job of the host's CPU pool, so Nearest
     /// is not called from a chunk of another job on that pool (SignatureIndex.Nearest).
     member this.Nearest(query: float32[], q: RecallQuery, ?candidates: int) : Neighbor[] =

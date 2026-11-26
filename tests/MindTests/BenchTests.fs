@@ -254,7 +254,7 @@ let private fakeRuler (dir: string) (script: ScriptTurn[]) (turns: int) (said: i
         use mind = mind
         for i in 0 .. said - 1 do
             mind.Say(EpisodeTests.person, script.[i].Text, script.[i].Said) |> ignore
-            if i < answered then mind.Say(EpisodeTests.cortex, $"reply %d{i}", script.[i].Said.PlusMinutes 1) |> ignore
+            if i < answered then mind.Say(EpisodeTests.model, $"reply %d{i}", script.[i].Said.PlusMinutes 1) |> ignore
         mind.Commit() |> ignore
     | Error e -> failwith $"%A{e}"
 
@@ -314,10 +314,10 @@ let ``the recall measurement ranks every question and reruns on the same mind`` 
             Assert.Equal(EpisodeOrigin.Person ReferenceConversation.BenchClient, e.Origin)
             Assert.Equal(t.Text, e.Text)
             if t.Index < 37 then
-                // The ruler's reply, with its origin: the cortex that generated it.
+                // The ruler's reply, with its origin: the model that generated it.
                 let r = episodes.[RecallBench.messageRow 37 t.Index + 1]
                 Assert.Equal($"reply %d{t.Index}", r.Text)
-                Assert.Equal(EpisodeTests.cortex, r.Origin)
+                Assert.Equal(EpisodeTests.model, r.Origin)
         // The same mind without the replies (or with others) is another measurement.
         Assert.Equal(2, RecallBench.run { withReplies with Replies = None })
         // A run stopped while saying: what it said is completed.

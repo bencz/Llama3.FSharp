@@ -103,13 +103,13 @@ let ``a turn is durable whole or not at all`` () =
         do
             let m = openOk root "bob" "chat"
             m.Say(EpisodeTests.person, "primeiro", at "UTC" 2026 1 1 0 0) |> ignore
-            m.Say(EpisodeTests.cortex, "ok", at "UTC" 2026 1 1 0 1) |> ignore
+            m.Say(EpisodeTests.model, "ok", at "UTC" 2026 1 1 0 1) |> ignore
             m.Commit() |> ignore
             let before = File.ReadAllBytes commitFile
             // A second turn whose commit never returned: its records reach the disk, its commit
             // slot does not (the commit file is put back as it was).
             m.Say(EpisodeTests.person, "segundo", at "UTC" 2026 1 2 0 0) |> ignore
-            m.Say(EpisodeTests.cortex, "ok de novo", at "UTC" 2026 1 2 0 1) |> ignore
+            m.Say(EpisodeTests.model, "ok de novo", at "UTC" 2026 1 2 0 1) |> ignore
             m.Commit() |> ignore
             close m
             File.WriteAllBytes(commitFile, before)
@@ -213,7 +213,7 @@ let ``text, zones or clients that cannot be stored are refused and nothing is ap
                 Assert.Throws<ArgumentException>(fun () -> m.Say(EpisodeOrigin.Person client, "x", at "UTC" 2026 1 1 0 0) |> ignore) |> ignore
             Assert.Throws<ArgumentNullException>(fun () -> m.Say(Unchecked.defaultof<EpisodeOrigin>, "x", at "UTC" 2026 1 1 0 0) |> ignore) |> ignore
             Assert.Equal(1UL, m.LastLsn)
-            m.Say(EpisodeTests.cortex, "depois", at "UTC" 2026 1 1 0 1) |> ignore
+            m.Say(EpisodeTests.model, "depois", at "UTC" 2026 1 1 0 1) |> ignore
             // A Windows-style id with spaces is stored as it is.
             let windows = Instant.FromUnixTimeSeconds(1_800_000_000L).InZone(OddZone "E. South America Standard Time")
             m.Say(EpisodeTests.person, "fuso do Windows", windows) |> ignore
@@ -272,7 +272,7 @@ let ``invalid records are found by verification and reads, never returned`` () =
                 let m = openOk root "frank" chat
                 // Replayed after the snapshot: the record the table cannot apply is skipped.
                 Assert.Equal<uint64[]>([| 2UL |], m.Skipped)
-                m.Say(EpisodeTests.cortex, "depois", at "UTC" 2026 1 1 0 2) |> ignore
+                m.Say(EpisodeTests.model, "depois", at "UTC" 2026 1 1 0 2) |> ignore
                 m.Commit() |> ignore
                 close m
             let m = openOk root "frank" chat
@@ -355,7 +355,7 @@ let ``opening a long conversation reads only its last segment`` () =
             | Ok m ->
                 let start = Instant.FromUtc(2020, 1, 1, 0, 0)
                 for i in 0 .. count - 1 do
-                    m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), $"mensagem %d{i}", start.Plus(Duration.FromHours(float i)).InZone(tz "America/Sao_Paulo")) |> ignore
+                    m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.model), $"mensagem %d{i}", start.Plus(Duration.FromHours(float i)).InZone(tz "America/Sao_Paulo")) |> ignore
                     if i % 2 = 1 then m.Commit() |> ignore
                 m.Commit() |> ignore
                 close m
@@ -389,7 +389,7 @@ let ``concurrent speakers keep their own order and large conversations reopen wh
                            Task.Run(fun () ->
                                for i in 0 .. perThread - 1 do
                                    let when' = Instant.FromUnixTimeSeconds(1_700_000_000L + int64 i).InZone(DateTimeZone.ForOffset(Offset.FromHours(t - 4)))
-                                   m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.cortex), $"%d{t}:%d{i}:" + String('\u00e7', i % 40), when') |> ignore
+                                   m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.model), $"%d{t}:%d{i}:" + String('\u00e7', i % 40), when') |> ignore
                                    if i % 5 = 0 then m.Commit() |> ignore
                                m.Commit() |> ignore) |]
                 Task.WaitAll tasks
@@ -472,7 +472,7 @@ let ``episodes can be read from any point and a visitor can stop`` () =
     try
         let m = openOk root "iris" "chat"
         try
-            for i in 1 .. 50 do m.Say((if i % 2 = 1 then EpisodeTests.person else EpisodeTests.cortex), string i, at "America/Sao_Paulo" 2026 6 1 12 i) |> ignore
+            for i in 1 .. 50 do m.Say((if i % 2 = 1 then EpisodeTests.person else EpisodeTests.model), string i, at "America/Sao_Paulo" 2026 6 1 12 i) |> ignore
             m.Commit() |> ignore
             let from = Collect()
             m.Episodes(37UL, from)

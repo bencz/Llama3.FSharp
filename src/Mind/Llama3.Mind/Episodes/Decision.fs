@@ -8,10 +8,10 @@ open NodaTime
 /// mind's journal, dated when they were made; episodes themselves are never rewritten.
 [<RequireQualifiedAccess; Struct>]
 type Decision =
-    /// The cortex attended to the episode (what its attention read of it, not that the episode was
-    /// shown or reached a turn): deposits <c>amount</c> of pheromone.
+    /// The model attended to the episode (what its attention read of it, not that the episode was
+    /// shown or reached a turn): deposits <c>amount</c> of salience.
     | Touch of target: uint64 * amount: float32
-    /// The episode must not enter the cortex's state any more.
+    /// The episode must not enter the model's state any more.
     | Suppress of target: uint64
     /// The episode is replaced by episode <c>by</c>: it becomes history, not noise.
     | Supersede of target: uint64 * by: uint64

@@ -15,7 +15,7 @@ $L "Explain AI" -m ~/models/Qwen3-0.6B-Q8_0.gguf
 $L -m model.gguf --chat                    # interactive chat
 $L -m model.gguf --gpu-mem 1500 --plan     # placement plan only
 $L --devices
-$L bench conversation -m model.gguf --out ~/colmeia-data/bench/run   # the cost ruler (section 4)
+$L bench conversation -m model.gguf --out ~/llama3-data/bench/run   # the cost ruler (section 4)
 ```
 
 - With `--plan`, the plan is printed and the program exits (the file is only mapped).
@@ -136,7 +136,7 @@ the engine (`Llama3.load` with the command line's model options).
 
 With `--replies`, a cost ruler's output (its `script.tsv` header must be this script's and its
 mind's messages the script's), the replies its mind holds join the messages they answer, a minute
-after each, with their origin (the cortex that generated them). The run's mind (`<out>/minds`, user
+after each, with their origin (the model that generated them). The run's mind (`<out>/minds`, user
 `bench`, chat `recall`) holds every message of the script at its date, said by a person through the
 client `bench`, each of the first replies after its message: what it already holds must begin that
 sequence (a run stopped while saying it is completed), and a mind of another script or with other

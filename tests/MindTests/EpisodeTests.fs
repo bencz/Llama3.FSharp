@@ -1,6 +1,6 @@
 /// The episode codec: exact round trips of text and reasoning in every script, with markup, of
 /// instants to the nanosecond across the whole range, of zones with odd offsets, of every origin (a
-/// person through clients of every storable name, the cortex of any model); refusal of every
+/// person through clients of every storable name, a model (its fingerprint)); refusal of every
 /// malformed payload and of origins that cannot be stored.
 module Llama3.Tests.EpisodeTests
 
@@ -14,11 +14,11 @@ open Llama3.Mind
 /// The person of the tests, through the tests' client.
 let person = EpisodeOrigin.Person "test"
 
-/// The cortex of the tests: a model of its own fingerprint.
-let cortex = EpisodeOrigin.Cortex(Fingerprint.ofBytes "episode-tests" (ReadOnlySpan "cortex"B))
+/// The model of the tests: a fingerprint of its own.
+let model = EpisodeOrigin.Model(Fingerprint.ofBytes "episode-tests" (ReadOnlySpan "assistant"B))
 
-/// The tests' origin of a speaker: the person for the user, the cortex for the assistant.
-let originOf (speaker: Speaker) = if speaker = Speaker.User then person else cortex
+/// The tests' origin of a speaker: the person for the user, the model for the assistant.
+let originOf (speaker: Speaker) = if speaker = Speaker.User then person else model
 
 let internal encodeFull (origin: EpisodeOrigin) (said: Instant) (zoneId: string) (offset: Offset) (text: string) (reasoning: string voption) (textMarkup: struct (int * int)[]) (reasoningMarkup: struct (int * int)[]) =
     let bytes = Array.zeroCreate<byte> (EpisodeCodec.encodedSize origin zoneId text reasoning textMarkup reasoningMarkup)
@@ -70,7 +70,7 @@ let ``episodes round-trip exactly`` () =
     for text in texts do
         for said in instants do
             for zone in zones do
-                for origin in [ person; cortex; EpisodeOrigin.Person "c"; EpisodeOrigin.Person(String('~', 255)) ] do
+                for origin in [ person; model; EpisodeOrigin.Person "c"; EpisodeOrigin.Person(String('~', 255)) ] do
                     let offset = zone.GetUtcOffset said
                     let bytes = encodeOf origin said zone.Id offset text
                     // At the ends of the range a large offset shows a local time no clock can: such
@@ -108,7 +108,7 @@ let ``reasoning and markup round-trip exactly`` () =
         for reasoning in [ ValueNone; ValueSome ""; ValueSome "pensando \u4f60\u597d"; ValueSome(List.last texts) ] do
             let textMarkup = markupOver text
             let reasoningMarkup = match reasoning with ValueSome r -> markupOver r | ValueNone -> [||]
-            let bytes = encodeFull cortex said "Asia/Kathmandu" (Offset.FromHoursAndMinutes(5, 45)) text reasoning textMarkup reasoningMarkup
+            let bytes = encodeFull model said "Asia/Kathmandu" (Offset.FromHoursAndMinutes(5, 45)) text reasoning textMarkup reasoningMarkup
             Assert.True((EpisodeCodec.problem (ReadOnlySpan bytes)).IsNone)
             let e = EpisodeCodec.decode 3UL (ReadOnlySpan bytes)
             Assert.Equal(text, e.Text)
@@ -118,7 +118,7 @@ let ``reasoning and markup round-trip exactly`` () =
 
 [<Fact>]
 let ``markup that does not fit its text is refused before encoding`` () =
-    let encode text reasoning tm rm = encodeFull cortex (Instant.FromUnixTimeSeconds 0L) "UTC" Offset.Zero text reasoning tm rm |> ignore
+    let encode text reasoning tm rm = encodeFull model (Instant.FromUnixTimeSeconds 0L) "UTC" Offset.Zero text reasoning tm rm |> ignore
     let refuses tm rm reasoning =
         Assert.Throws<ArgumentException>(fun () -> encode "abcdef" reasoning tm rm) |> ignore
     refuses [| struct (2, 2) |] [||] ValueNone
@@ -162,7 +162,7 @@ let ``every malformed payload is refused`` () =
     refused "version 4" (fun b -> b.[0] <- 4uy; b)
     refused "origin 0" (fun b -> b.[1] <- 0uy; b)
     refused "origin 3" (fun b -> b.[1] <- 3uy; b)
-    refused "the cortex with a client's name" (fun b -> b.[1] <- 2uy; b)
+    refused "the model with a client's name" (fun b -> b.[1] <- 2uy; b)
     refused "reserved field set" (fun b -> b.[35] <- 1uy; b)
     refused "empty client" (fun b -> BinaryPrimitives.WriteUInt16LittleEndian(Span(b, 32, 2), 0us); b)
     refused "client past the payload" (fun b -> BinaryPrimitives.WriteUInt16LittleEndian(Span(b, 32, 2), uint16 b.Length); b)
@@ -199,13 +199,13 @@ let ``every malformed payload is refused`` () =
     for length, accepted in [ 0, false; 1, true; 255, true; 256, false ] do
         let b = withClient (Array.create length (byte 'a'))
         Assert.Equal(accepted, (EpisodeCodec.problem (ReadOnlySpan b)).IsNone)
-    // The cortex's fingerprint: 16 bytes, no other length.
-    let fromCortex = encodeOf cortex (Instant.FromUtc(2026, 1, 2, 3, 4, 5)) "UTC" Offset.Zero "ok"
-    Assert.True((EpisodeCodec.problem (ReadOnlySpan fromCortex)).IsNone)
+    // The model's fingerprint: 16 bytes, no other length.
+    let fromModel = encodeOf model (Instant.FromUtc(2026, 1, 2, 3, 4, 5)) "UTC" Offset.Zero "ok"
+    Assert.True((EpisodeCodec.problem (ReadOnlySpan fromModel)).IsNone)
     for length in [ 0; 15; 17; 255 ] do
-        let b = Array.copy fromCortex
+        let b = Array.copy fromModel
         BinaryPrimitives.WriteUInt16LittleEndian(Span(b, 32, 2), uint16 length)
-        Assert.True((EpisodeCodec.problem (ReadOnlySpan b)).IsSome, $"cortex origin of %d{length} bytes")
+        Assert.True((EpisodeCodec.problem (ReadOnlySpan b)).IsSome, $"model origin of %d{length} bytes")
 
 /// Origins that cannot be stored are refused before encoding: an empty client, a name longer than
 /// 255 characters, one with a character outside printable ASCII; any fingerprint is a model.
@@ -216,13 +216,13 @@ let ``origins that cannot be stored are refused before encoding`` () =
         Assert.Throws<ArgumentException>(fun () -> EpisodeCodec.encodedSize (EpisodeOrigin.Person client) "UTC" "x" ValueNone [||] [||] |> ignore) |> ignore
     for client in [ "a"; "cli"; "web app 2"; String('~', 255) ] do
         Assert.True((EpisodeCodec.originProblem (EpisodeOrigin.Person client)).IsNone, client)
-    Assert.True((EpisodeCodec.originProblem (EpisodeOrigin.Cortex Unchecked.defaultof<Fingerprint>)).IsNone)
+    Assert.True((EpisodeCodec.originProblem (EpisodeOrigin.Model Unchecked.defaultof<Fingerprint>)).IsNone)
     Assert.Equal(Speaker.User, (EpisodeOrigin.Person "x").Speaker)
-    Assert.Equal(Speaker.Assistant, cortex.Speaker)
+    Assert.Equal(Speaker.Assistant, model.Speaker)
 
 [<Fact>]
 let ``malformed reasoning and markup are refused`` () =
-    let good = encodeFull cortex (Instant.FromUtc(2026, 1, 2, 3, 4, 5)) "UTC" Offset.Zero "abcdef" (ValueSome "xyz") [| struct (1, 3); struct (4, 6) |] [| struct (0, 2) |]
+    let good = encodeFull model (Instant.FromUtc(2026, 1, 2, 3, 4, 5)) "UTC" Offset.Zero "abcdef" (ValueSome "xyz") [| struct (1, 3); struct (4, 6) |] [| struct (0, 2) |]
     Assert.True((EpisodeCodec.problem (ReadOnlySpan good)).IsNone)
     let rangesAt = good.Length - 24
     let refused (name: string) (mutate: byte[] -> unit) =

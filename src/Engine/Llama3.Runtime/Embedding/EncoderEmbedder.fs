@@ -20,9 +20,9 @@ type EncoderOptions =
 
     static member Default = { CpuThreads = 0; QuantizedActivations = true; Outliers = OutlierPolicy.Default; CpuIsa = None; ContextLength = None }
 
-/// A bidirectional encoder (BERT, XLM-RoBERTa: bge-m3) that embeds texts on the CPU, where the
-/// brain's other models run while the GPU serves the cortex. A text's tokens (CLS and SEP around
-/// them when the model adds them) get their token, position and first token-type embeddings, a
+/// A bidirectional encoder (BERT, XLM-RoBERTa: bge-m3) that embeds texts on the CPU, leaving the
+/// GPU to the model that generates. A text's tokens (CLS and SEP around them when the model adds
+/// them) get their token, position and first token-type embeddings, a
 /// LayerNorm, then each layer: attention over every token (no mask, every token sees every other),
 /// LayerNorm(attention + input), GELU feed-forward, LayerNorm(feed-forward + its input); the
 /// result is pooled as the model says (CLS: the first token) and scaled to unit length. The

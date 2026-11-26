@@ -14,30 +14,30 @@ type Speaker =
     | Assistant
 
 /// Where an episode came from. There are only two sources of what a conversation says, and every
-/// episode names its own: a person typing through a client, and the cortex generating a reply. No
-/// other kind of origin exists, so nothing else (an area, an auxiliary model, a summary) has an
+/// episode names its own: a person typing through a client, and the model generating a reply. No
+/// other kind of origin exists, so nothing else (an embedder, a summary, any other code) has an
 /// origin to say an episode with: such code must never call Mind.Say, and an origin it claimed
 /// would stay recorded with the episode. Mind.Say is called by the conversation (a person's message
-/// through the request's client, the cortex's reply) and by hosts recording a person's message.
+/// through the request's client, the model's reply) and by hosts recording a person's message.
 [<RequireQualifiedAccess>]
 type EpisodeOrigin =
     /// A person, through the client named (printable ASCII, 1 to 255 bytes: "cli", "web").
     | Person of client: string
-    /// The cortex: the model (its content fingerprint) whose generation it is.
-    | Cortex of model: Fingerprint
+    /// The model (its content fingerprint) whose generation it is.
+    | Model of fingerprint: Fingerprint
 
-    /// The speaker of an episode of this origin: a person is the user, the cortex the assistant.
+    /// The speaker of an episode of this origin: a person is the user, the model the assistant.
     member o.Speaker =
         match o with
         | Person _ -> Speaker.User
-        | Cortex _ -> Speaker.Assistant
+        | Model _ -> Speaker.Assistant
 
 /// Something said in a conversation, as it was said: the truth everything else in a mind is
 /// derived from. It is dated when it was said (not when it was processed), on the speaker's clock.
 type Episode =
     { /// Its place in the mind's journal: unique, and the order in which the mind received it.
       Lsn: uint64
-      /// Who said it: a person through a client, or the cortex.
+      /// Who said it: a person through a client, or the model.
       Origin: EpisodeOrigin
       /// The instant it was said, to the nanosecond.
       Said: Instant
@@ -55,7 +55,7 @@ type Episode =
       /// The same for Reasoning.
       ReasoningMarkup: struct (int * int)[] }
 
-    /// The speaker: the user for a person, the assistant for the cortex.
+    /// The speaker: the user for a person, the assistant for the model.
     member e.Speaker = e.Origin.Speaker
 
     /// The local date and time the speaker saw.
@@ -66,7 +66,7 @@ type Episode =
 /// | offset | size | field |
 /// |---|---|---|
 /// | 0 | 1 | version (3) |
-/// | 1 | 1 | origin (1 a person, 2 the cortex) |
+/// | 1 | 1 | origin (1 a person, 2 the model) |
 /// | 2 | 2 | zone id length in bytes |
 /// | 4 | 4 | UTC offset in seconds (within +-18 h) |
 /// | 8 | 8 | Unix seconds of the instant (floored) |
@@ -75,7 +75,7 @@ type Episode =
 /// | 24 | 4 | reasoning length in bytes + 1 (0: no reasoning) |
 /// | 28 | 2 | text markup ranges |
 /// | 30 | 2 | reasoning markup ranges |
-/// | 32 | 2 | origin length in bytes (a person: the client's name, 1 to 255; the cortex: 16) |
+/// | 32 | 2 | origin length in bytes (a person: the client's name, 1 to 255; the model: 16) |
 /// | 34 | 2 | zero |
 /// | 36 | n | zone id (printable ASCII) |
 /// | 36+n | m | origin: the client's name (printable ASCII), or the model's content fingerprint |
@@ -114,12 +114,12 @@ module internal EpisodeCodec =
             elif client.Length > 255 then ValueSome "the client's name is longer than 255 characters"
             elif client.AsSpan().IndexOfAnyExceptInRange(' ', '~') >= 0 then ValueSome "the client's name is not printable ASCII"
             else ValueNone
-        | EpisodeOrigin.Cortex _ -> ValueNone
+        | EpisodeOrigin.Model _ -> ValueNone
 
     let private originBytes (origin: EpisodeOrigin) =
         match origin with
         | EpisodeOrigin.Person client -> client.Length
-        | EpisodeOrigin.Cortex _ -> 16
+        | EpisodeOrigin.Model _ -> 16
 
     let private bytesOf (name: string) (text: string) =
         try strictUtf8.GetByteCount text
@@ -167,7 +167,7 @@ module internal EpisodeCodec =
         let origins = originBytes origin
         dest.Slice(0, HeaderSize).Clear()
         dest.[0] <- Version
-        dest.[1] <- (match origin with EpisodeOrigin.Person _ -> 1uy | EpisodeOrigin.Cortex _ -> 2uy)
+        dest.[1] <- (match origin with EpisodeOrigin.Person _ -> 1uy | EpisodeOrigin.Model _ -> 2uy)
         BinaryPrimitives.WriteUInt16LittleEndian(dest.Slice 2, uint16 zoneId.Length)
         BinaryPrimitives.WriteInt32LittleEndian(dest.Slice 4, offset.Seconds)
         BinaryPrimitives.WriteInt64LittleEndian(dest.Slice 8, seconds)
@@ -182,7 +182,7 @@ module internal EpisodeCodec =
         let mutable at = HeaderSize + zoneId.Length
         match origin with
         | EpisodeOrigin.Person client -> Encoding.ASCII.GetBytes(client.AsSpan(), dest.Slice(at, origins)) |> ignore
-        | EpisodeOrigin.Cortex model -> model.WriteTo(dest.Slice(at, 16))
+        | EpisodeOrigin.Model fingerprint -> fingerprint.WriteTo(dest.Slice(at, 16))
         at <- at + origins
         at <- at + strictUtf8.GetBytes(text.AsSpan(), dest.Slice(at, textBytes))
         match reasoning with
@@ -228,7 +228,7 @@ module internal EpisodeCodec =
             elif not (isPrintable (src.Slice(HeaderSize, zoneLength))) then ValueSome "the zone id is not printable ASCII"
             elif src.[1] = 1uy && (origins > 255 || not (isPrintable (src.Slice(HeaderSize + zoneLength, origins)))) then
                 ValueSome "the client's name is not 1 to 255 printable ASCII bytes"
-            elif src.[1] = 2uy && origins <> 16 then ValueSome "the cortex's model is not a fingerprint"
+            elif src.[1] = 2uy && origins <> 16 then ValueSome "the model's fingerprint is not 16 bytes"
             elif offset < -maxOffsetSeconds || offset > maxOffsetSeconds then ValueSome "the UTC offset is out of range"
             elif seconds < minSeconds || seconds > maxSeconds then ValueSome "the instant is out of range"
             elif nanos < 0 || nanos > 999_999_999 then ValueSome "the nanoseconds are out of range"
@@ -276,7 +276,7 @@ module internal EpisodeCodec =
         let originAt = HeaderSize + zoneLength
         let origin =
             if src.[1] = 1uy then EpisodeOrigin.Person(Encoding.ASCII.GetString(src.Slice(originAt, origins)))
-            else EpisodeOrigin.Cortex(Fingerprint.Read(src.Slice(originAt, 16)))
+            else EpisodeOrigin.Model(Fingerprint.Read(src.Slice(originAt, 16)))
         let textBytes = int (BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 20))
         let reasoningField = int (BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 24))
         let reasoningBytes = max 0 (reasoningField - 1)

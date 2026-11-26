@@ -9,7 +9,7 @@
 An inference engine for decoder-only transformer models (Llama 2/3, Qwen2, Qwen3, Qwen3-MoE)
 written in F# 11 on .NET 11. One device-agnostic implementation of the transformer runs on the
 CPU, on NVIDIA GPUs through CUDA, or on both at once (hybrid), with memory planning, op-level and
-multi-GPU placement, and weight streaming from pinned host memory. It started as a port of
+multi-GPU placement, and weight streaming from pinned host memory. It started from
 `llama3.cu` (likejazz/llama3.cuda) and still reproduces its output byte for byte on the llama2.c
 `stories15M` checkpoint.
 

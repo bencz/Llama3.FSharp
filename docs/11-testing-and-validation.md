@@ -247,11 +247,11 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   to distinct segments that stay inside the root. Episodes round-trip exactly for texts of every
   script (surrogate pairs, combining marks, NUL, controls, right-to-left), instants to the
   nanosecond across NodaTime's whole range, zones with odd offsets and every origin (a person
-  through clients of one and of 255 characters, the cortex of a model), and a reading whose local
+  through clients of one and of 255 characters, a model), and a reading whose local
   time leaves the range is refused; every malformed payload (each field out of range, cut, grown,
   invalid or overlong UTF-8, an encoded surrogate, sizes that do not add up, another encoding
   version, an unknown origin, a client's name empty, of 256 bytes (the sizes kept consistent), past
-  the payload or not printable ASCII, a cortex model of other than 16 bytes, the reserved field
+  the payload or not printable ASCII, a model fingerprint of other than 16 bytes, the reserved field
   set) is refused; origins that cannot be stored (an empty client, one of 256 characters, one
   outside printable ASCII) are refused before encoding, and a mind refuses them in `Say` (and a
   missing origin) appending nothing. Reasoning and markup round-trip for texts of every script;
@@ -424,7 +424,7 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   tokenizes differently and fingerprints differently); loaded models record their files' stamps,
   taken before each file is read, and a file that changes after that (time or size) is refused; a
   file that shrinks while it is fingerprinted raises `IOException`, never a wrapper.
-- **Episode table:** pheromone deposits commute (random orders), match the direct sum of decayed
+- **Episode table:** salience deposits commute (random orders), match the direct sum of decayed
   deposits, halve every half-life and stay finite at both ends of the calendar within the stated
   error; decisions change state in place, replacement chains end at the current value, loops, a
   second replacement of an episode and decisions about non-episodes are refused (a check whose
@@ -540,7 +540,7 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   calibration); on a synthetic encoder and the 300-turn script every question is ranked, a second
   run finds the mind whole, the script's messages are a person's through the bench's client, a
   ruler's replies follow their messages at the rows `messageRow` gives with their origin (the
-  cortex that generated them), a run stopped while saying is completed, and another script, other
+  model that generated them), a run stopped while saying is completed, and another script, other
   replies, a ruler of another script or with other messages, a missing ruler (not created) and a
   repeated embedder are refused; the command line of `bench recall` and its refusals.
 - **Events:** events round-trip through the file and the RAM ring (reopened with another ring
@@ -555,7 +555,7 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
 - **Conversation:** opening and each turn verify what was committed since the last verification in
   the background (every record verified, a forged invalid record found and recorded), and after a
   turn the table's snapshot is written when due (70000 decisions, all verified); every message is
-  the person's episode through the request's client and every reply the cortex's, of the
+  the person's episode through the request's client and every reply the model's, of the
   conversation's model fingerprint; a message that cannot be shown (the dialogue with it past the
   context) and settings out of range are refused before anything is recorded, nothing pending, the
   next turn going on with the suppression queued before them in its Shown record; a conversation

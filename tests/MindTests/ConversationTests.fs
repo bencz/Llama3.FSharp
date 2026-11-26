@@ -76,10 +76,10 @@ let private uninterrupted (f: Fixture) (chat: string) =
     use model = f.Load 16
     use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
     let outcomes = texts |> List.mapi (fun i t -> c.Turn(request i t))
-    // A person said each message through the request's client; the cortex, this model, each reply.
+    // A person said each message through the request's client; this model said each reply.
     for o in outcomes do
         Assert.Equal(EpisodeOrigin.Person "test", (mind.Episode o.Turn).Origin)
-        Assert.Equal(EpisodeOrigin.Cortex f.Fingerprint, (mind.Episode o.Reply).Origin)
+        Assert.Equal(EpisodeOrigin.Model f.Fingerprint, (mind.Episode o.Reply).Origin)
     outcomes |> List.map _.Result.Text,
     outcomes |> List.map _.Result.PromptTokensFed,
     [| for o in outcomes do

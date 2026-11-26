@@ -187,7 +187,7 @@ PLAN, REVIEW REPORT OR RECORD OF USER/AGENT DECISIONS.**
   (it breaks the IDE's restore state; suggest Reload All Projects if the editor turns red).
 - When the user asks for the CPU or GPU to be free, stop heavy work and start nothing new until
   they say so. Never share the GPU between a measurement and another job.
-- Large outputs (logs, dumps, model outputs) go under `~/colmeia-data`, never to `/tmp`: it is
+- Large outputs (logs, dumps, model outputs) go under `~/llama3-data`, never to `/tmp`: it is
   RAM-backed on this machine.
 - Remote GPUs (RunPod) are used only for measurements the user approves; delete the pod when the
   work is done and report the cost.
@@ -208,67 +208,51 @@ The last command must report only intentional test data. Models for the tests ar
 `~/models` or `$LLAMA3_MODELS_DIR`. Core invariants (such as the KV bookkeeping in `Llama3.Kv`) are
 also checked by introducing a deliberate bug and confirming the tests fail.
 
-## Colmeia
+## Memory without a context window
 
-Colmeia is a brain-like system built around an LLM cortex: areas as small computers that talk only
-by binary messages (Smalltalk-style late binding, a VM with a supervisor, `doesNotUnderstand` that
-teaches), an exact ALU called between two tokens, a memory substrate recalled by activation, sleep,
-an immune system, quorum, the KV of each conversation kept as state, taps and metacognition.
+The mind (`src/Mind`) keeps each conversation on disk and gives the model a bounded working memory
+instead of a growing transcript: episodes dated when they were said, recalled by activation, with
+the engine's sessions, KV and scheduler underneath.
 
 ### Premises (HARD RULE)
 
-Every design and every change of the brain system (`src/Mind` and the engine primitives it uses)
-serves these premises; a design that contradicts one is wrong, however well it measures on
-something else.
-
-- **Integrated, not a plugin.** The engine's host is the colmeia host: minds are engine sessions,
-  areas run on the process's worker pool, the request classes of minds are the scheduler's
-  priorities, the cortex is the brain's one generative model (embedders serve its memory, on the
-  same host), and the hook between two tokens and the taps are used from inside. No
-  part of colmeia reaches the engine through an outside API. The architecture and its plan live
-  in the tracker.
+Every design and every change of the mind and of the engine primitives it uses serves these
+premises; a design that contradicts one is wrong, however well it measures on something else.
 
 - **There is no context window.** The cost of a turn does not depend on how long the conversation
   has been: GPU time, prefill tokens and KV bytes per turn stay flat as a conversation grows from
-  minutes to years. The cortex sees a bounded working memory chosen by activation (what was just
+  minutes to years. The model sees a bounded working memory chosen by activation (what was just
   said, similarity, exact words, links), never cut by position or kept for being recent. What was
   just said is the most active memory, not the tail of a transcript.
 - **Conversations last years.** One conversation may run for years, across restarts, crashes and
   model changes: a power cut loses at most the turn in flight, a restart continues where it
-  stopped, and the substrate scales to millions of memories per conversation without loading
+  stopped, and the mind scales to millions of episodes per conversation without loading
   everything into RAM.
 - **Time is first class.** Everything is dated when it was said (not when it was processed). A
   replaced fact is history, not noise: the past comes with the present, and spans (since when, for
   how long) are computed by the system in calendar units, never left to the model's arithmetic.
   Relative dates ("yesterday") resolve against the date of the message that said them. Temporal
   order ("what came first", "which part of the conversation") is answerable, and events carry times.
-- **A brain, not a retriever.** It is never top-k text pasted into a prompt with a recent window
-  and summaries (RAG). Memory reaches the cortex as state: its own KV kept between turns, KV of
-  memories made in their neighborhood, gated additions to the residual stream, attention over its
-  own past chosen by its own queries.
+- **Memory, not a retriever.** It is never top-k text pasted into a prompt with a recent window and
+  summaries (RAG). Memory reaches the model as state: its own KV kept between turns, KV of memories
+  made in their neighborhood, attention over its own past chosen by its own queries.
 - **Episodes are the truth.** Text is the truth; tokens, embeddings, KV and signatures are caches
-  keyed by a model fingerprint and rebuilt from text. Areas decide and link episodes; they never
-  rewrite them. Embedders and the cortex's short judgments write no text into memory.
+  keyed by a model fingerprint and rebuilt from text. Decisions and links about episodes are journal
+  records of their own; nothing rewrites an episode. Embedders and the model's short judgments
+  write no text into memory.
 - **Verified before it enters.** Anything written into the model's state (a vector, a KV block)
   passes a check first, on the backend that serves it; superseded and suppressed memories never
   enter.
-- **The cortex is the last resort.** An area that can answer, answers; what the cortex answers once
-  leaves something behind (a reflex, a rule, a method) so it is not asked again. The share of turns
-  and steps that need the cortex goes down over time.
-- **Areas are objects.** Each area is a VM object (one that needs the model asks the cortex),
-  messages are binary, behavior is late bound, `doesNotUnderstand` asks a peer or teaches instead
-  of failing, and a supervisor isolates what keeps failing. The VM runs on the CLR and uses F#'s
-  functional structure.
-- **Performance first, at server scale.** Hundreds of users with many conversations each, served by
-  one engine: one KV pool, one prefix cache, one scheduler, where a live turn has priority over
-  background work. Most of the brain runs on the CPU (VM, ALU, substrate); the GPU runs the
-  cortex. SIMD, bit-level formats and compact binary encodings everywhere; no JSON
-  on hot paths or on disk.
+- **Inside the engine, at server scale.** The mind runs on the engine's host: conversations are
+  engine sessions, background memory work runs on the process's worker pool at a lower priority
+  than a live turn, and the hook between two tokens and the taps are used from inside, never
+  through an outside API. Hundreds of users with many conversations each share one KV pool, one
+  prefix cache and one scheduler. SIMD, bit-level formats and compact binary encodings everywhere;
+  no JSON on hot paths or on disk.
 - **Permanent memory is in force all the time.** The user's rules (global, per user, per
-  conversation) and the system's knowledge of itself are standing state or VM methods, not recalled
-  by similarity.
-- **Long texts are documents, not messages.** A book or a long paste goes to the reader and study
-  areas and is reached by activation like any memory.
+  conversation) are standing state, not recalled by similarity.
+- **Long texts are documents, not messages.** A book or a long paste is split into passages and
+  reached by activation like any memory.
 - **Nothing hard-coded, never tied to a model.** No word or phrase lists, no model-specific
   strings; what reads text is learned, judged by a model or comes from Unicode data. Layers are
   chosen by fraction of depth, protocols by the chat template. Trained parts are optional: the
@@ -280,9 +264,5 @@ something else.
 
 ### References
 
-- The earlier llama.cpp and vLLM experiments of this line of work (outside this repository) are
-  references, never sources of code. Bring their ideas, formats and measurements (and the failures
-  they document, such as model-written summaries inventing facts); design each part again for this
-  engine.
 - An official llama.cpp release checked out beside the repository is the reference for model
   architectures, formats and outputs (an oracle for tests), never a source of code.

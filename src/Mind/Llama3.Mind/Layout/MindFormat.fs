@@ -56,7 +56,7 @@ module MindRecord =
     [<Literal>]
     let Episode = 1u
 
-    /// A decision (DecisionCodec): pheromone deposited on an episode.
+    /// A decision (DecisionCodec): salience deposited on an episode.
     [<Literal>]
     let Touch = 2u
 
