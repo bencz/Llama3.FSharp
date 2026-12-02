@@ -22,9 +22,6 @@ module MindFormat =
     let Version = 4u
 
     [<Literal>]
-    let FileName = "format"
-
-    [<Literal>]
     let Size = 32
 
     let private magic = BinaryPrimitives.ReadUInt64LittleEndian("LLMIND01"B)
@@ -47,7 +44,7 @@ module MindFormat =
     /// Writes the marker of <paramref name="version"/> into <paramref name="mindPath"/>, atomically
     /// and durably.
     let internal write (mindPath: string) (version: uint32) =
-        Durable.replaceFile (Path.Combine(mindPath, FileName)) (ReadOnlySpan(encode version))
+        Durable.replaceFile (MindLayout.format mindPath) (ReadOnlySpan(encode version))
 
 /// The kinds of record in a mind's journal.
 module MindRecord =

@@ -35,7 +35,7 @@ let ``a model's fingerprint is computed once and recomputed when its files chang
         // cache's is not touched.
         let cache = ModelFingerprints.cachePath root files
         let leftover = cache + ".0123abcd.tmp"
-        let others = Path.Combine(root, ModelFingerprints.DirectoryName, "other.fp.0123abcd.tmp")
+        let others = Path.Combine(root, MindLayout.ModelsDirectory, "other.fp.0123abcd.tmp")
         Directory.CreateDirectory(Path.GetDirectoryName leftover) |> ignore
         File.WriteAllBytes(leftover, [| 1uy |])
         File.WriteAllBytes(others, [| 1uy |])
@@ -44,7 +44,7 @@ let ``a model's fingerprint is computed once and recomputed when its files chang
         Assert.True(File.Exists others)
         File.Delete others
         Assert.True(File.Exists cache)
-        Assert.Equal(Path.Combine(root, ModelFingerprints.DirectoryName), Path.GetDirectoryName cache)
+        Assert.Equal(Path.Combine(root, MindLayout.ModelsDirectory), Path.GetDirectoryName cache)
         // From the cache: a forged cached value proves the files were not read again.
         let stamp (p: string) = struct (Path.GetFullPath p, FileInfo(p).Length, FileInfo(p).LastWriteTimeUtc.Ticks)
         let forged = { High = 1UL; Low = 2UL }

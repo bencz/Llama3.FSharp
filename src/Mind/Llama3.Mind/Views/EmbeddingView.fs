@@ -561,7 +561,7 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
             invalidArg (nameof passageTokens) "A passage has room for the embedder's own tokens and four more"
         let dim = embedder.Dimensions
         let key = EmbeddingView.KeyOf(fingerprint, embedder.Numerics, format, dim, budget)
-        let directory = Path.Combine(mind.Path, TokenView.ViewsDirectory, $"embeddings-%O{key}")
+        let directory = MindLayout.embeddingView mind.Path key
         mind.View(directory, fun () ->
             Directory.CreateDirectory directory |> ignore
             let handles = List<SafeFileHandle>()

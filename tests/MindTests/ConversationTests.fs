@@ -462,7 +462,7 @@ let ``a broken chain of Shown records is rebased by the next turn`` () =
         mind.Path, o
     // A Shown record intact on disk but invalid (its reply is no episode) in the chain.
     do
-        match Llama3.Storage.Journal.Open(Path.Combine(path, Mind.JournalDirectory)) with
+        match Llama3.Storage.Journal.Open(MindLayout.journal path) with
         | Ok j ->
             let bad = { Turn = outcomes.[1].Turn; Reply = 999UL; Clock = DateTime(2026, 1, 1); Rebase = false; Added = [||]; Removed = [||] }
             let b = Array.zeroCreate<byte> (ShownCodec.encodedSize bad)
@@ -615,7 +615,7 @@ let ``the shown dialogue is rebuilt by replaying the Shown records without a sna
     let path =
         use mind = f.Mind "replay"
         mind.Path
-    File.Delete(Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap"))
+    File.Delete(MindLayout.snapshot path)
     use mind = f.Mind "replay"
     Assert.True(mind.Replayed > 0UL)
     use model = f.Load 16

@@ -22,7 +22,7 @@ let private event (i: int) =
       B = -int64 i
       C = Int64.MaxValue - int64 i }
 
-let private fileOf (dir: string) = Path.Combine(dir, EventLog.FileName)
+let private fileOf (dir: string) = Path.Combine(dir, MindLayout.EventsFile)
 
 [<Fact>]
 let ``events round-trip through the file and the ring`` () =

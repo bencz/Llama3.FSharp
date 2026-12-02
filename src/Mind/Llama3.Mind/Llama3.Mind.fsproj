@@ -7,6 +7,7 @@
   <ItemGroup>
     <Compile Include="AssemblyInfo.fs" />
     <Compile Include="Layout/MindNames.fs" />
+    <Compile Include="Layout/MindLayout.fs" />
     <Compile Include="Layout/MindFormat.fs" />
     <Compile Include="Layout/ModelFingerprints.fs" />
     <Compile Include="Episodes/Episode.fs" />

@@ -87,7 +87,7 @@ let ``a conversation over years keeps every episode dated on the speaker's clock
             Assert.Equal(Offset.Zero, read.[2].Offset)
             Assert.Equal(Offset.FromHours 1, read.[3].Offset)
             Assert.Equal(Offset.FromHoursAndMinutes(5, 45), read.[4].Offset)
-            Assert.True(Directory.Exists(Path.Combine(root, "alice", "casa", Mind.JournalDirectory)))
+            Assert.True(Directory.Exists(Path.Combine(root, "alice", "casa", MindLayout.JournalDirectory)))
             Assert.Equal(Path.Combine(root, "alice", "casa"), m.Path)
         finally
             close m)
@@ -95,7 +95,7 @@ let ``a conversation over years keeps every episode dated on the speaker's clock
 [<Fact>]
 let ``a turn is durable whole or not at all`` () =
     Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
-        let commitFile = Path.Combine(root, "bob", "chat", Mind.JournalDirectory, JournalFormat.CommitFileName)
+        let commitFile = Path.Combine(root, "bob", "chat", MindLayout.JournalDirectory, JournalFormat.CommitFileName)
         do
             let m = openOk root "bob" "chat"
             m.Say(EpisodeTests.person, "primeiro", at "UTC" 2026 1 1 0 0) |> ignore
@@ -158,6 +158,37 @@ let ``another process cannot open a mind that is open`` () =
         close m
         Assert.Equal(0, tryLock ()))
 
+/// The places of a mind's files are its on-disk format: a change would orphan every mind already
+/// written, so they are pinned here as written out, and a mind opened, written and closed puts the
+/// files it writes at open (format, journal, events) at those literal places.
+[<Fact>]
+let ``a mind's files are where the layout says`` () =
+    let sep = string Path.DirectorySeparatorChar
+    let root = Path.GetFullPath "root"
+    let m = root + sep + "u" + sep + "c"
+    let key: Llama3.Core.Fingerprint = { High = 0x0123456789abcdefUL; Low = 0xfedcba9876543210UL }
+    let hex = "0123456789abcdeffedcba9876543210"
+    Assert.Equal(m, MindLayout.mind "root" "u" "c")
+    Assert.Equal(m + sep + "format", MindLayout.format m)
+    Assert.Equal(m + sep + "journal", MindLayout.journal m)
+    Assert.Equal(m + sep + "snap", MindLayout.snapshotDirectory m)
+    Assert.Equal(m + sep + "snap" + sep + "episodes.snap", MindLayout.snapshot m)
+    Assert.Equal(m + sep + "views" + sep + "tokens-" + hex, MindLayout.tokenView m key)
+    Assert.Equal(m + sep + "views" + sep + "embeddings-" + hex, MindLayout.embeddingView m key)
+    Assert.Equal(m + sep + "kv" + sep + hex + ".kvs", MindLayout.session m key)
+    Assert.Equal(m + sep + "events.bin", MindLayout.events m)
+    Assert.Equal(root + sep + "%models", MindLayout.models "root")
+    Assert.Equal(root + sep + "%models" + sep + "abc.fp", MindLayout.modelFingerprint "root" "abc")
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun dir ->
+        let mind = openOk dir "alice" "casa"
+        let place = Path.Combine(dir, "alice", "casa")
+        Assert.Equal(place, mind.Path)
+        mind.Commit() |> ignore
+        close mind
+        Assert.True(File.Exists(Path.Combine(place, "format")))
+        Assert.True(File.Exists(Path.Combine(place, "events.bin")))
+        Assert.True(Directory.Exists(Path.Combine(place, "journal"))))
+
 [<Fact>]
 let ``hostile names stay inside the root and invalid ones are refused`` () =
     Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
@@ -168,7 +199,7 @@ let ``hostile names stay inside the root and invalid ones are refused`` () =
         // Every directory made is a user or a chat (and its journal) below the root, nothing else.
         for d in Directory.GetDirectories(root, "*", SearchOption.AllDirectories) do
             let relative = Path.GetRelativePath(root, d).Split(Path.DirectorySeparatorChar)
-            Assert.True(relative.Length <= 3 && (relative.Length < 3 || relative.[2] = Mind.JournalDirectory), d)
+            Assert.True(relative.Length <= 3 && (relative.Length < 3 || relative.[2] = MindLayout.JournalDirectory), d)
             for part in relative.[.. min 1 (relative.Length - 1)] do
                 Assert.True(MindNames.isPlain part || (part.StartsWith '%' && part.Length = MindNames.HashedLength), part)
         let lone (code: int) = string (char code)
@@ -209,7 +240,7 @@ let ``text, zones or clients that cannot be stored are refused and nothing is ap
 
 /// Appends a raw record to a closed mind's journal, as a damaged or newer writer would.
 let private forge (mindPath: string) (kind: uint32) (payload: byte[]) =
-    match Journal.Open(Path.Combine(mindPath, Mind.JournalDirectory)) with
+    match Journal.Open(MindLayout.journal mindPath) with
     | Ok j ->
         j.Append(kind, ReadOnlySpan payload) |> ignore
         j.Commit() |> ignore
@@ -289,7 +320,7 @@ let ``a mind of a newer format, or with a damaged or missing marker, is refused 
             let p = m.Path
             close m
             p
-        let format = Path.Combine(path, MindFormat.FileName)
+        let format = MindLayout.format path
         let original = File.ReadAllBytes format
         Assert.Equal(Ok MindFormat.Version, MindFormat.decode (ReadOnlySpan original))
         let refused (name: string) (prepare: unit -> unit) (expected: MindError -> bool) =
@@ -402,7 +433,7 @@ let ``a damaged journal byte, an unusable root and damage after opening are repo
             let p = m.Path
             close m
             p
-        let segment = Directory.GetFiles(Path.Combine(path, Mind.JournalDirectory), "*.seg") |> Array.exactlyOne
+        let segment = Directory.GetFiles(MindLayout.journal path, "*.seg") |> Array.exactlyOne
         let original = File.ReadAllBytes segment
         let flipped = Array.copy original
         flipped.[200] <- flipped.[200] ^^^ 0x08uy
@@ -465,15 +496,15 @@ let ``a crash at any step of creating a mind leaves a mind that opens`` () =
             let m = openOk root "mia" chat
             let path = m.Path
             close m
-            Directory.Delete(Path.Combine(path, Mind.JournalDirectory), true)
-            let format = Path.Combine(path, MindFormat.FileName)
+            Directory.Delete(MindLayout.journal path, true)
+            let format = MindLayout.format path
             match step with
             | 0 -> File.Delete format
             | 1 ->
                 // The marker replaced, its temporary file not yet gone.
                 File.WriteAllBytes(format + ".0123456789abcdef0123456789abcdef.tmp", MindFormat.encode MindFormat.Version)
             | 2 -> ()
-            | _ -> Directory.CreateDirectory(Path.Combine(path, Mind.JournalDirectory)) |> ignore
+            | _ -> Directory.CreateDirectory(MindLayout.journal path) |> ignore
             path
         for step in 0 .. 3 do
             let chat = $"passo-%d{step}"

@@ -382,40 +382,41 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   file.
 - **Mind:** plain names are kept and every other one (uppercase, dots, separators, device names,
   NUL, every script) is hashed to `%` and 64 hex digits; empty names and lone surrogates are
-  refused; case and Unicode form make different names; 50000 random names of thirteen scripts map
-  to distinct segments that stay inside the root. Episodes round-trip exactly for texts of every
-  script (surrogate pairs, combining marks, NUL, controls, right-to-left), instants to the
-  nanosecond across NodaTime's whole range, zones with odd offsets and every origin (a person
-  through clients of one and of 255 characters, a model), and a reading whose local
-  time leaves the range is refused; every malformed payload (each field out of range, cut, grown,
-  invalid or overlong UTF-8, an encoded surrogate, sizes that do not add up, another encoding
-  version, an unknown origin, a client's name empty, of 256 bytes (the sizes kept consistent), past
-  the payload or not printable ASCII, a model fingerprint of other than 16 bytes, the reserved field
-  set) is refused; origins that cannot be stored (an empty client, one of 256 characters, one
-  outside printable ASCII) are refused before encoding, and a mind refuses them in `Say` (and a
-  missing origin) appending nothing. Reasoning and markup round-trip for texts of every script;
-  markup that does not fit its text (empty, reversed, overlapping, past the end, reasoning markup
-  without reasoning) is refused before encoding and when decoding. Shown records round-trip (empty
-  lists, the extremes of LSNs and clock, thousands of LSNs, a rebase); each invalid field is
-  refused before encoding and, written past that check, when decoding, as are cuts, growth,
-  reserved bytes, an unknown flag, a rebase that removes, negative and moved counts and clocks out
-  of range. A conversation over five years and three zones, across a daylight-saving change,
-  reopens with every episode dated on the speaker's clock; a turn whose commit did not return
-  vanishes whole; a mind has one owner (in this process and in another one) while other minds of
-  the same user or chat name stay independent; hostile names stay inside the root; text or zones
-  (from a custom provider) that cannot be stored append nothing and Windows ids with spaces are
-  stored; a flipped byte in the journal's last segment refuses the open; a format marker of a newer
-  version, of version 0, damaged, cut, empty, with reserved bytes set or missing next to a journal
-  refuses the open with every file unchanged and the claim released; records intact on disk but
-  invalid for the format (unknown kind, another episode version, bad text, empty) are found by
-  `Verify` at their LSN and by reads, while the episodes around them still read, and Shown records
-  naming no reply, naming themselves or cut are found by `Verify`, skipped at opening and passed
-  over by reads of episodes; a conversation of 20000 episodes in more than 20 segments opens
-  through the indexes, reading only its last segment; every state a crash can leave while a mind is
-  created (its directory and lock only, the marker with its temporary file left, the marker without
-  a journal, an empty journal) opens and works; a root that is a file is unavailable; damage made
-  while a mind is open is reported by reads, never returned; episodes are read from any point and a
-  visitor can stop; eight concurrent speakers keep their order and a 2 MB episode reopens whole.
+  refused; case and Unicode form make different names; 50000 random names of thirteen scripts map to
+  distinct segments that stay inside the root. Episodes round-trip exactly for texts of every script
+  (surrogate pairs, combining marks, NUL, controls, right-to-left), instants to the nanosecond
+  across NodaTime's whole range, zones with odd offsets and every origin (a person through clients
+  of one and of 255 characters, a model), and a reading whose local time leaves the range is
+  refused; every malformed payload (each field out of range, cut, grown, invalid or overlong UTF-8,
+  an encoded surrogate, sizes that do not add up, another encoding version, an unknown origin, a
+  client's name empty, of 256 bytes (the sizes kept consistent), past the payload or not printable
+  ASCII, a model fingerprint of other than 16 bytes, the reserved field set) is refused; origins
+  that cannot be stored (an empty client, one of 256 characters, one outside printable ASCII) are
+  refused before encoding, and a mind refuses them in `Say` (and a missing origin) appending
+  nothing. Reasoning and markup round-trip for texts of every script; markup that does not fit its
+  text (empty, reversed, overlapping, past the end, reasoning markup without reasoning) is refused
+  before encoding and when decoding. Shown records round-trip (empty lists, the extremes of LSNs and
+  clock, thousands of LSNs, a rebase); each invalid field is refused before encoding and, written
+  past that check, when decoding, as are cuts, growth, reserved bytes, an unknown flag, a rebase
+  that removes, negative and moved counts and clocks out of range. A conversation over five years
+  and three zones, across a daylight-saving change, reopens with every episode dated on the
+  speaker's clock; a turn whose commit did not return vanishes whole; a mind has one owner (in this
+  process and in another one) while other minds of the same user or chat name stay independent;
+  hostile names stay inside the root; the places of a mind's files are pinned as written out (a
+  renamed file or directory fails); text or zones (from a custom provider) that cannot be stored
+  append nothing and Windows ids with spaces are stored; a flipped byte in the journal's last
+  segment refuses the open; a format marker of a newer version, of version 0, damaged, cut, empty,
+  with reserved bytes set or missing next to a journal refuses the open with every file unchanged
+  and the claim released; records intact on disk but invalid for the format (unknown kind, another
+  episode version, bad text, empty) are found by `Verify` at their LSN and by reads, while the
+  episodes around them still read, and Shown records naming no reply, naming themselves or cut are
+  found by `Verify`, skipped at opening and passed over by reads of episodes; a conversation of
+  20000 episodes in more than 20 segments opens through the indexes, reading only its last segment;
+  every state a crash can leave while a mind is created (its directory and lock only, the marker
+  with its temporary file left, the marker without a journal, an empty journal) opens and works; a
+  root that is a file is unavailable; damage made while a mind is open is reported by reads, never
+  returned; episodes are read from any point and a visitor can stop; eight concurrent speakers keep
+  their order and a 2 MB episode reopens whole.
 - **llama2.c tokenizer:** the ids are those of the reference algorithm (kept in the tests) for
   3000 random texts of thirteen Unicode ranges and controls, edge and adversarial inputs (empty,
   spaces, long runs, lone surrogates, NUL, emoji runs), at the full vocabulary and at 300 pieces;

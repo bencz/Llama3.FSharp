@@ -86,13 +86,6 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     static let tie (kind: uint32) (payload: byte[]) =
         XxHash64.HashToUInt64(ReadOnlySpan payload, int64 kind)
 
-    static let snapshotPath (mindPath: string) = Path.Combine(mindPath, Mind.SnapshotDirectory, "episodes.snap")
-
-    /// Name of the journal directory inside a mind.
-    static member JournalDirectory = "journal"
-    /// Name of the snapshot directory inside a mind.
-    static member SnapshotDirectory = "snap"
-
     /// The mind's directory (absolute).
     member _.Path = path
     member _.User = user
@@ -265,7 +258,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
         | ValueSome(struct (image, applied, tieValue, verified)) ->
             use _ = image
             let started = Diagnostics.Stopwatch.GetTimestamp()
-            let file = snapshotPath path
+            let file = MindLayout.snapshot path
             let entered = if wait then (Monitor.Enter snapshotLock; true) else Monitor.TryEnter snapshotLock
             if entered then
               try
@@ -475,7 +468,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     static member private BuildTable(mindPath: string, journal: Journal, version: uint32, halfLife: Duration) =
         let loaded =
             try
-                let file = snapshotPath mindPath
+                let file = MindLayout.snapshot mindPath
                 if not (File.Exists file) then ValueNone
                 else
                     use stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 1 <<< 16)
@@ -538,18 +531,18 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
         | Error reason, _ -> Error(InvalidName(user, reason))
         | _, Error reason -> Error(InvalidName(chat, reason))
         | Ok userSegment, Ok chatSegment ->
-            let path = Path.Combine(Path.GetFullPath root, userSegment, chatSegment)
+            let path = MindLayout.mind root userSegment chatSegment
             match DirectoryClaim.Acquire path with
             | Error(Held p) -> Error(Busy p)
             | Error(ClaimError.Unavailable(p, reason)) -> Error(Unavailable(p, reason))
             | Ok claim ->
-                let journalPath = Path.Combine(path, Mind.JournalDirectory)
-                let formatPath = Path.Combine(path, MindFormat.FileName)
+                let journalPath = MindLayout.journal path
+                let formatPath = MindLayout.format path
                 let opened =
                     try
                         // A crash inside an atomic replacement leaves its temporary file.
                         Durable.removeTemporaries path
-                        Durable.removeTemporaries (Path.Combine(path, Mind.SnapshotDirectory))
+                        Durable.removeTemporaries (MindLayout.snapshotDirectory path)
                         let format =
                             if File.Exists formatPath then
                                 match MindFormat.decode (ReadOnlySpan(File.ReadAllBytes formatPath)) with

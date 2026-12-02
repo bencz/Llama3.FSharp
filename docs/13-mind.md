@@ -7,7 +7,7 @@
 > events, and the conversation of a mind with a model.
 > Code: `src/Mind/Llama3.Mind`.
 
-## 1. Layout (`Layout/MindNames.fs`, `Mind.fs`)
+## 1. Layout (`Layout/MindNames.fs`, `Layout/MindLayout.fs`, `Mind.fs`)
 
 A mind is the directory `<root>/<user>/<chat>/`, where each name is turned into one directory
 segment by `MindNames.segment`:
@@ -25,7 +25,8 @@ segment by `MindNames.segment`:
 Beside the users, the root holds `%models/`, the cache of model fingerprints (section 5); `%` keeps
 it apart from every user directory.
 
-Inside a mind:
+Inside a mind (every path comes from `MindLayout`, but the claim's `.lock`, named by
+`DirectoryClaim`, and the journal's own files):
 
 | Path | Content |
 |---|---|

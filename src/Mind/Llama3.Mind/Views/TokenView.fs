@@ -61,9 +61,6 @@ type TokenView private (directory: string, key: Fingerprint, mind: Mind, tokeniz
         for i in 0 .. ids.Length - 1 do BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 8 + 4 * i, 4), ids.[i])
         Fingerprint.combine "llama3.view.tokens.v1" [ tokenizerFingerprint; Fingerprint.ofBytes "llama3.view.tokens.probe.v1" (ReadOnlySpan bytes) ]
 
-    /// Name of the views directory inside a mind.
-    static member ViewsDirectory = "views"
-
     /// The view's directory.
     member _.Directory = directory
     member _.Key = key
@@ -148,7 +145,7 @@ type TokenView private (directory: string, key: Fingerprint, mind: Mind, tokeniz
     /// handles, no access) raises instead of being removed.
     static member Open(mind: Mind, tokenizer: ITokenizer, tokenizerFingerprint: Fingerprint, ?options: JournalOptions) : TokenView =
         let key = TokenView.KeyOf(tokenizer, tokenizerFingerprint)
-        let directory = Path.Combine(mind.Path, TokenView.ViewsDirectory, $"tokens-%O{key}")
+        let directory = MindLayout.tokenView mind.Path key
         let options = defaultArg options JournalOptions.Default
         mind.View(directory, fun () ->
             let usable (journal: Journal) =

@@ -147,7 +147,7 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
 
     /// The session file of this mind for the model.
     static member SessionPath(mind: Mind, fingerprint: Fingerprint) =
-        Path.Combine(mind.Path, "kv", fingerprint.ToString() + ".kvs")
+        MindLayout.session mind.Path fingerprint
 
     member _.Mind = mind
 

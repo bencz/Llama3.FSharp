@@ -22,10 +22,6 @@ open Llama3.Core
 /// are read.
 module ModelFingerprints =
 
-    /// The cache directory's name under the root ('%' keeps it apart from every user directory).
-    [<Literal>]
-    let DirectoryName = "%models"
-
     let private magic = BinaryPrimitives.ReadUInt64LittleEndian("LLMODFP1"B)
 
     /// What identifies the files on disk now: full path, size, modification time.
@@ -84,7 +80,7 @@ module ModelFingerprints =
     /// The cache file of a list of files under <paramref name="root"/>.
     let cachePath (root: string) (files: string[]) =
         let key = files |> Array.map Path.GetFullPath |> String.concat "\u0000"
-        Path.Combine(Path.GetFullPath root, DirectoryName, Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes key)) + ".fp")
+        MindLayout.modelFingerprint root (Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes key)))
 
     /// The content fingerprint of the model made of <paramref name="files"/> (in order) as it was
     /// loaded, when the files still are what <paramref name="loaded"/> recorded at loading: from the

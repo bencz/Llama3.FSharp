@@ -351,7 +351,7 @@ let ``a mind decides about its episodes, refuses what is not valid and keeps it 
         m.Commit() |> ignore
         // A crash (no close): the next opening replays the tail.
         let path = m.Path
-        let snapshot = Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap")
+        let snapshot = MindLayout.snapshot path
         let snapBytes = File.ReadAllBytes snapshot
         close m
         File.WriteAllBytes(snapshot, snapBytes)
@@ -379,7 +379,7 @@ let ``a snapshot is used only over the journal it was made from`` () =
             let p = m.Path
             close m
             p
-        let snapshot = Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap")
+        let snapshot = MindLayout.snapshot path
         // Another mind with as many records but other text: the tie fails, the table is rebuilt.
         let otherPath =
             let m =
@@ -392,7 +392,7 @@ let ``a snapshot is used only over the journal it was made from`` () =
             let p = m.Path
             close m
             p
-        File.Copy(snapshot, Path.Combine(otherPath, Mind.SnapshotDirectory, "episodes.snap"), true)
+        File.Copy(snapshot, MindLayout.snapshot otherPath, true)
         match Mind.Open(other, "nina", "chat") with
         | Ok m ->
             Assert.Equal(m.LastLsn, m.Replayed)
@@ -411,7 +411,7 @@ let ``a snapshot is used only over the journal it was made from`` () =
             m.Commit() |> ignore
             let p = m.Path
             close m
-            File.WriteAllBytes(Path.Combine(p, Mind.SnapshotDirectory, "episodes.snap"), ahead)
+            File.WriteAllBytes(MindLayout.snapshot p, ahead)
             match Mind.Open(fewer, "nina", "chat") with
             | Ok m ->
                 Assert.Equal(5, m.Table.Count)
@@ -434,7 +434,7 @@ let ``older minds are refused, and closing never commits`` () =
             let p = m.Path
             close m
             p
-        let format = Path.Combine(path, MindFormat.FileName)
+        let format = MindLayout.format path
         let current = File.ReadAllBytes format
         for older in [ 1u; 2u; 3u ] do
             File.WriteAllBytes(format, MindFormat.encode older)
@@ -468,7 +468,7 @@ let ``Shown state replayed over a snapshot from any point equals the whole journ
             m.Commit() |> ignore
             let snap () =
                 m.Snapshot() |> ignore
-                snapshots.Add(File.ReadAllBytes(Path.Combine(m.Path, Mind.SnapshotDirectory, "episodes.snap")))
+                snapshots.Add(File.ReadAllBytes(MindLayout.snapshot m.Path))
             let record (turn: uint64) (rebase: bool) (added: uint64[]) (removed: uint64[]) =
                 m.RecordShown { Turn = turn; Reply = turn + 1UL; Clock = DateTime(2026, 1, 1); Rebase = rebase; Added = added; Removed = removed } |> ignore
                 m.Commit() |> ignore
@@ -486,7 +486,7 @@ let ``Shown state replayed over a snapshot from any point equals the whole journ
             let p = m.Path
             close m
             state, p
-        let snapPath = Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap")
+        let snapPath = MindLayout.snapshot path
         for i, snapshot in Array.indexed (snapshots.ToArray()) do
             File.WriteAllBytes(snapPath, snapshot)
             let m = openMind root
@@ -514,12 +514,12 @@ let ``records the table cannot apply are skipped at opening and reported by veri
             m.Commit() |> ignore
             let p = m.Path
             close m
-            File.Delete(Path.Combine(p, Mind.SnapshotDirectory, "episodes.snap"))
+            File.Delete(MindLayout.snapshot p)
             p
         // Forged behind the mind's back: a decision about LSN 3 (an episode), one about LSN 2000
         // (none), and one replacing 1 by a later LSN that is not an episode.
         let forge (kind: uint32) (decision: Decision) =
-            match Journal.Open(Path.Combine(path, Mind.JournalDirectory), { SegmentBytes = 1L <<< 16 }) with
+            match Journal.Open(MindLayout.journal path, { SegmentBytes = 1L <<< 16 }) with
             | Ok j ->
                 let b = Array.zeroCreate<byte> DecisionCodec.Size
                 DecisionCodec.encode (Span b) decision t0
@@ -587,7 +587,7 @@ let ``a snapshot of rows that names no record falls back to replaying everything
             let p = m.Path
             close m
             p
-        let file = Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap")
+        let file = MindLayout.snapshot path
         // The same rows, claiming to have applied nothing (LSN 0, no tie).
         File.WriteAllBytes(file, reseal (File.ReadAllBytes file) (fun b ->
             Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(Span(b, 24, 8), 0UL)
@@ -609,10 +609,10 @@ let ``a replacement that closes a loop is skipped at opening and reported by ver
             m.Commit() |> ignore
             let p = m.Path
             close m
-            File.Delete(Path.Combine(p, Mind.SnapshotDirectory, "episodes.snap"))
+            File.Delete(MindLayout.snapshot p)
             p
         // 2 -> 1 behind the mind's back: with 1 -> 2 already there, a loop.
-        match Journal.Open(Path.Combine(path, Mind.JournalDirectory), { SegmentBytes = 1L <<< 16 }) with
+        match Journal.Open(MindLayout.journal path, { SegmentBytes = 1L <<< 16 }) with
         | Ok j ->
             let b = Array.zeroCreate<byte> DecisionCodec.Size
             DecisionCodec.encode (Span b) (Decision.Supersede(2UL, 1UL)) t0
@@ -638,7 +638,7 @@ let ``closing a mind whose last record went bad still releases it`` () =
         m.Commit() |> ignore
         // Damage the last record's payload on disk while the mind is open: the closing snapshot
         // cannot read the record it would tie to.
-        let segment = Directory.GetFiles(Path.Combine(m.Path, Mind.JournalDirectory), "*.seg") |> Array.exactlyOne
+        let segment = Directory.GetFiles(MindLayout.journal m.Path, "*.seg") |> Array.exactlyOne
         let b = File.ReadAllBytes segment
         b.[b.Length - 4] <- b.[b.Length - 4] ^^^ 0x01uy
         do
@@ -731,7 +731,7 @@ let ``the tail of the journal is verified once, incrementally`` () =
                 close m
         // Two decisions about no episode, forged with valid checksums: each reported once, in
         // order, then passed.
-        match Llama3.Storage.Journal.Open(Path.Combine(path, Mind.JournalDirectory)) with
+        match Llama3.Storage.Journal.Open(MindLayout.journal path) with
         | Ok j ->
             let payload = Array.zeroCreate<byte> DecisionCodec.Size
             for missing in [ 999UL; 998UL ] do
@@ -797,7 +797,7 @@ let ``a second replacement forged into the journal is skipped and reported`` () 
             close m
             p
         let forged =
-            match Llama3.Storage.Journal.Open(Path.Combine(path, Mind.JournalDirectory)) with
+            match Llama3.Storage.Journal.Open(MindLayout.journal path) with
             | Ok j ->
                 let b = Array.zeroCreate<byte> DecisionCodec.Size
                 DecisionCodec.encode (Span b) (Decision.Supersede(1UL, 3UL)) t0
@@ -806,7 +806,7 @@ let ``a second replacement forged into the journal is skipped and reported`` () 
                 (j :> IDisposable).Dispose()
                 lsn
             | Error e -> failwith $"%A{e}"
-        File.Delete(Path.Combine(path, Mind.SnapshotDirectory, "episodes.snap"))
+        File.Delete(MindLayout.snapshot path)
         let m = openMind root
         try
             Assert.Equal<uint64[]>([| forged |], m.Skipped)

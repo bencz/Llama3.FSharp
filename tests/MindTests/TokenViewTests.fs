@@ -334,7 +334,7 @@ let ``a view that cannot be read is not removed, and records of no kind stop a c
             let p = m.Path
             close m
             p
-        match Journal.Open(Path.Combine(mindPath, Mind.JournalDirectory), { SegmentBytes = 4096L }) with
+        match Journal.Open(MindLayout.journal mindPath, { SegmentBytes = 4096L }) with
         | Ok j ->
             j.Append(77u, ReadOnlySpan "x"B) |> ignore
             j.Commit() |> ignore

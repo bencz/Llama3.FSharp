@@ -144,9 +144,6 @@ type EventLog private (path: string, stream0: FileStream option, ring: MindEvent
     /// Events in the file (or, in RAM only, recorded).
     let mutable count = count0
 
-    /// The file name inside a mind.
-    static member FileName = "events.bin"
-
     /// Whether events reach the file (false: a foreign file was found, or a write failed; RAM only).
     member _.Persistent = lock gate (fun () -> stream.IsSome)
     member _.Path = path
@@ -220,7 +217,7 @@ type EventLog private (path: string, stream0: FileStream option, ring: MindEvent
     /// read or written (no access, a full disk, a device) leaves the log in RAM only.
     static member Open(mindPath: string, ringSize: int) =
         if ringSize < 1 then raise (ArgumentOutOfRangeException(nameof ringSize, ringSize, "At least one"))
-        let path = Path.Combine(mindPath, EventLog.FileName)
+        let path = MindLayout.events mindPath
         let ring = Array.zeroCreate<MindEvent> ringSize
         try EventLog.OpenFile(path, ring)
         with
