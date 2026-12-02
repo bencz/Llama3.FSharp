@@ -25,9 +25,11 @@
 
 | Folder | Content |
 |---|---|
-| `Platform/` | `CpuTopology` (physical cores, caches, NUMA nodes), `CpuAffinity` (pinning), `ChunkClaims` (chunks by node), `CpuWorkerPool` (the host's fork-join pool, admission by priority), `CpuPriority`, `PriorityCell`, `CpuPriorityScope`, `PriorityLock` |
-| `Kernels/` | `CpuKernels` (a row's dot by tensor format, exact or integer, the multi-row K-quant dots, the outlier correction, row decoding), `Autotune` (`TunedKernels`) |
-| `CpuOperations.fs` | `CpuBackend` (`IComputeBackend`), `CpuBuffer`, `CpuIndexBuffer`, `CpuWeight`, `CpuKvPool`, `CpuOptions` |
+| `Platform/` | `CpuTopology` (physical cores, caches, NUMA nodes), `CpuAffinity` (pinning), `CpuPriority` (`CpuPriority`, `PriorityCell`, `CpuPriorityScope`, the admission queue and blocker interfaces), `ChunkClaims` (chunks by node), `CpuWorkerPool` (`IChunkJob`, the host's fork-join pool, admission by priority), `PriorityLock`, `HostMemory` (`/proc/meminfo`) |
+| `Kernels/` | `CpuKernels` (a row's dot by tensor format, exact or integer, the multi-row K-quant dots, the outlier correction, row decoding), `Scratch` (per-thread buffers), `Autotune` (`TunedKernels`), `MatMul` (the backend's matrix products), `EncoderKernels` (LayerNorm, GELU, dense attention) |
+| `CpuOptions.fs` | `CpuOptions` |
+| `Buffers.fs` | `CpuBuffer`, `CpuIndexBuffer`, `CpuWeight`, `CpuKvPool`, and `CpuArgs` (the CPU types taken from the interfaces, shared by the backend and the Inkling 2 operations) |
+| `CpuOperations.fs` | `CpuBackend` (`IComputeBackend`): job claims, paged attention, RoPE, the element-wise operations and KV operations, delegating products to `MatMul` and the encoder kernels to `EncoderKernels` |
 | `InklingOperations.fs` | `InklingOperations`: the Inkling 2 operations on a `CpuBackend` |
 
 ## 2. Instruction sets
@@ -177,7 +179,7 @@ when no vector instruction set exists. `TunedKernels` routes each format to its 
 is
 the span kernels of the family that won the F32 dot.
 
-## 5. Worker pool (`Platform/CpuWorkerPool.fs`, `Platform/PriorityLock.fs`)
+## 5. Worker pool (`Platform/CpuWorkerPool.fs`, `Platform/CpuPriority.fs`, `Platform/ChunkClaims.fs`, `Platform/PriorityLock.fs`)
 
 A persistent fork-join pool replaces `Parallel.For`: dedicated threads plus the calling thread
 claim chunk indices from atomic counters (one range per NUMA node with stealing, section 6:
@@ -272,7 +274,7 @@ than workers is balanced by stealing instead. On one node nothing is restricted 
 the machine) and the split is a single range. Weight pages land on the node that first reads them
 (the loader's prefetch); nothing moves them. None of this changes a result.
 
-## 7. The backend (`CpuOperations.fs`)
+## 7. The backend (`CpuOptions.fs`, `Buffers.fs`, `CpuOperations.fs`, `Kernels/MatMul.fs`, `Kernels/EncoderKernels.fs`, `Platform/HostMemory.fs`)
 
 - `CpuOptions`: `Threads` (0 = physical cores; the backend's jobs use that many threads of the
   host's pool), `QuantizedActivations` (default true), `Isa`

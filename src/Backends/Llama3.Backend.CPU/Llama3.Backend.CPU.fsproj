@@ -7,10 +7,18 @@
   <ItemGroup>
     <Compile Include="Platform/CpuTopology.fs" />
     <Compile Include="Platform/CpuAffinity.fs" />
+    <Compile Include="Platform/CpuPriority.fs" />
+    <Compile Include="Platform/ChunkClaims.fs" />
     <Compile Include="Platform/CpuWorkerPool.fs" />
     <Compile Include="Platform/PriorityLock.fs" />
+    <Compile Include="Platform/HostMemory.fs" />
+    <Compile Include="CpuOptions.fs" />
+    <Compile Include="Buffers.fs" />
+    <Compile Include="Kernels/Scratch.fs" />
     <Compile Include="Kernels/CpuKernels.fs" />
     <Compile Include="Kernels/Autotune.fs" />
+    <Compile Include="Kernels/MatMul.fs" />
+    <Compile Include="Kernels/EncoderKernels.fs" />
     <Compile Include="CpuOperations.fs" />
     <Compile Include="InklingOperations.fs" />
   </ItemGroup>

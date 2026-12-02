@@ -183,6 +183,30 @@ let ``the encoder kernels check their shapes`` () =
     backend.LayerNorm(a, a, 0, w, w, 1e-5f)
     backend.Gelu(a, 0)
 
+/// Element-wise weights are F32 values of the weight's own rows: a weight of another type is
+/// refused, and a weight sliced from a larger tensor reads only its rows.
+[<Fact>]
+let ``element-wise weights are the F32 rows of the weight`` () =
+    use backend = cpu 1
+    let compute = backend :> IComputeBackend
+    let x = compute.Allocate(1, 32)
+    let out = compute.Allocate(1, 32)
+    compute.Upload(Array.init 32 (fun i -> float32 (i + 1)), x, 1)
+    use quantized = compute.LoadWeight(Llama3.Tests.TestSupport.randomTensor (Random 3) GgmlType.Q8_0 1 32)
+    Assert.Throws<ArgumentException>(fun () -> compute.RmsNorm(out, x, 1, quantized, 1e-6f)) |> ignore
+    // Two rows of 32: the slice of the second row scales by 2, the first by 1.
+    use both = compute.LoadWeight(HostTensor.OfSingles("w", [| 32L; 2L |], ReadOnlySpan(Array.init 64 (fun i -> if i < 32 then 1.0f else 2.0f))))
+    use second = compute.SliceRows(both, 1, 1)
+    use first = compute.SliceRows(both, 0, 1)
+    let read (w: IWeight) =
+        compute.RmsNorm(out, x, 1, w, 1e-6f)
+        let host = Array.zeroCreate<float32> 32
+        compute.Download(out, host, 1)
+        host
+    let one = read first
+    let two = read second
+    Assert.True(Array.forall2 (fun (a: float32) b -> b = 2.0f * a) one two, $"%A{one} vs %A{two}")
+
 // ------------------------------------------------------------------------------------------------
 // Unigram tokenizer
 // ------------------------------------------------------------------------------------------------

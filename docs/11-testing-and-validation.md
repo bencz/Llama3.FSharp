@@ -459,38 +459,39 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   infinity giving 0; every member refuses short spans before it writes anything; the detected family
   is the widest, others are refused, and each family's weight kernels carry its own vector kernels.
   Lengths cover empty, one value, every vector width and its neighbors and long rows.
-- **Encoder:** the backend's LayerNorm and GELU on the pool equal the row kernels for 1 to 300 rows
-  on one and four threads and leave later rows alone; dense attention matches float64 within the
-  rounding of its scores (also with scores near 2000), is equal on one and three threads (also for
-  97 rows, where both run on the pool), reuses its key buffer across longer and shorter steps, and
-  neither reads rows past the step (filled with NaN and 1e30) nor writes columns past the heads;
-  shapes are checked. The unigram tokenizer gives llama.cpp's ids for the 300 recorded texts,
-  follows its space rules in the four combinations of prefix and merging and its defaults when the
-  flags are missing, gives the segmentation an exhaustive search finds (after splitting at the
-  user-defined pieces, longest first) for over 500 texts on 25 random vocabularies (normal,
-  user-defined, unused and control pieces, a two-byte letter, unknown code points), keeps the last
-  of two equal pieces, scores the unknown token exactly the lowest normal score minus 10, splits
-  user-defined pieces out and keeps a prefix of one outside the character map, merges unknown code
-  points in a row (a lone surrogate included), replaces the longest key of a character map built
-  here, deletes, folds widths and feeds the space rules, turns an orphan byte into U+FFFD, accepts a
-  last replacement without its NUL, refuses damaged maps (a size not in whole units or past the
-  data, a root outside the units, a value past the strings) and vocabularies it cannot read (a
-  0xFFFFFFFF unknown counts as missing; a 0xFFFFFFFF BOS or EOS is absent), and decodes normal
-  pieces with spaces and user-defined ones as they are. The synthetic encoder matches the float64
-  reference within 3e-6 for F32 and Q8_0 weights, CLS, mean and last pooling, with two token types,
-  one stored as a vector and none, and within 2e-2 with int8 activations; an encoder split in three
-  files gives the bits of the whole one, `isEncoder` tells encoders from decoders, llama2.c
-  checkpoints and a file cut short, tensors whose shapes disagree with the metadata (feed-forward
-  width, embedding width, layer count) are refused, and the exact path matches the reference on
-  every family; an embedding is the same bits after longer and shorter texts, on one or four threads
-  and from 32 concurrent callers; a text past the positions is refused, or cut to its first tokens
-  and its SEP (also under a smaller `ContextLength`); tokens outside the vocabulary, an empty token
-  list and a context of 0 are refused; a disposed encoder refuses; CLS and SEP follow the
-  vocabulary's flags and llama.cpp's defaults without them; a causal model, another architecture, no
-  or rank pooling, heads that do not divide the width, no heads, a head count past 32 bits, a
-  missing tensor, width, pooling or epsilon and a vocabulary of another size are refused; an
-  encoder's numerics follow its activation mode only with Q8_0 weights (int8 and float differ, F32
-  agrees).
+- **Encoder:** element-wise weights are the F32 values of the weight's own rows (another type
+  refused, a sliced weight read from its rows); the backend's LayerNorm and GELU on the pool equal
+  the row kernels for 1 to 300 rows on one and four threads and leave later rows alone; dense
+  attention matches float64 within the rounding of its scores (also with scores near 2000), is equal
+  on one and three threads (also for 97 rows, where both run on the pool), reuses its key buffer
+  across longer and shorter steps, and neither reads rows past the step (filled with NaN and 1e30)
+  nor writes columns past the heads; shapes are checked. The unigram tokenizer gives llama.cpp's ids
+  for the 300 recorded texts, follows its space rules in the four combinations of prefix and merging
+  and its defaults when the flags are missing, gives the segmentation an exhaustive search finds
+  (after splitting at the user-defined pieces, longest first) for over 500 texts on 25 random
+  vocabularies (normal, user-defined, unused and control pieces, a two-byte letter, unknown code
+  points), keeps the last of two equal pieces, scores the unknown token exactly the lowest normal
+  score minus 10, splits user-defined pieces out and keeps a prefix of one outside the character
+  map, merges unknown code points in a row (a lone surrogate included), replaces the longest key of
+  a character map built here, deletes, folds widths and feeds the space rules, turns an orphan byte
+  into U+FFFD, accepts a last replacement without its NUL, refuses damaged maps (a size not in whole
+  units or past the data, a root outside the units, a value past the strings) and vocabularies it
+  cannot read (a 0xFFFFFFFF unknown counts as missing; a 0xFFFFFFFF BOS or EOS is absent), and
+  decodes normal pieces with spaces and user-defined ones as they are. The synthetic encoder matches
+  the float64 reference within 3e-6 for F32 and Q8_0 weights, CLS, mean and last pooling, with two
+  token types, one stored as a vector and none, and within 2e-2 with int8 activations; an encoder
+  split in three files gives the bits of the whole one, `isEncoder` tells encoders from decoders,
+  llama2.c checkpoints and a file cut short, tensors whose shapes disagree with the metadata
+  (feed-forward width, embedding width, layer count) are refused, and the exact path matches the
+  reference on every family; an embedding is the same bits after longer and shorter texts, on one or
+  four threads and from 32 concurrent callers; a text past the positions is refused, or cut to its
+  first tokens and its SEP (also under a smaller `ContextLength`); tokens outside the vocabulary, an
+  empty token list and a context of 0 are refused; a disposed encoder refuses; CLS and SEP follow
+  the vocabulary's flags and llama.cpp's defaults without them; a causal model, another
+  architecture, no or rank pooling, heads that do not divide the width, no heads, a head count past
+  32 bits, a missing tensor, width, pooling or epsilon and a vocabulary of another size are refused;
+  an encoder's numerics follow its activation mode only with Q8_0 weights (int8 and float differ,
+  F32 agrees).
 - **Embeddings:** a synthetic model written with an embedding model's metadata embeds four texts
   (English, accents and ideographs, one letter, a long one) as the float64 reference does, by the
   last token and by the mean, at unit length, its tokens the encoded text and the tokenizer's EOS;
