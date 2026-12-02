@@ -46,7 +46,7 @@ type StopMetadata =
     static member None = { EndOfTurn = None; EndOfMessage = None; Padding = None }
 
     static member Of(gguf: GgufFile) =
-        let id key = gguf.TryGetInt key |> Option.map int
+        let id key = gguf.TryGetTokenId key
         { EndOfTurn = id "tokenizer.ggml.eot_token_id"
           EndOfMessage = id "tokenizer.ggml.eom_token_id"
           Padding = id "tokenizer.ggml.padding_token_id" }
@@ -331,7 +331,7 @@ module ModelLoader =
         | other -> raise (NotSupportedException $"GGUF architecture '%s{other}' is not supported (llama, qwen2, qwen3, qwen3moe, inkling2, inkling2_loop)")
 
     /// An integer metadata value as an int32; one that does not fit is damage, not a value.
-    let private narrow (key: string) (value: GgufValue) : int =
+    let internal narrow (key: string) (value: GgufValue) : int =
         match value with
         | GInt v when v >= int64 Int32.MinValue && v <= int64 Int32.MaxValue -> int v
         | GUInt v when v <= uint64 Int32.MaxValue -> int v
@@ -405,7 +405,8 @@ module ModelLoader =
         let archName = gguf.GetString "general.architecture"
         let arch = architectureOf archName
         let key (k: string) = $"%s{archName}.%s{k}"
-        let getInt k = gguf.GetInt(key k) |> int
+        let getInt k =
+            gguf.TryGet(key k) |> Option.map (narrow (key k)) |> Option.defaultWith (fun () -> raise (InvalidDataException $"GGUF key '%s{key k}' missing"))
         let layers = getInt "block_count"
         let tryInt k = uniform gguf (key k) layers
         let required k = tryInt k |> Option.defaultWith (fun () -> raise (InvalidDataException $"'%s{key k}' missing"))
@@ -419,7 +420,7 @@ module ModelLoader =
             match tryInt "feed_forward_length" with
             | Some h -> h
             | None when arch = Inkling2 -> required "expert_feed_forward_length"
-            | None -> getInt "feed_forward_length"
+            | None -> required "feed_forward_length"
         let embeddingInfo =
             gguf.TryFindTensor "token_embd.weight" |> Option.defaultWith (fun () -> raise (InvalidDataException "token_embd.weight missing"))
         if embeddingInfo.Shape.Length <> 2 then raise (InvalidDataException "token_embd.weight must be 2-D")
@@ -516,12 +517,6 @@ module ModelLoader =
             struct (files, stamps)
         | _ -> struct ([| first |], [| firstStamp |])
 
-    /// All files of a (possibly split) GGUF model, in split order. llama.cpp names splits
-    /// "&lt;prefix&gt;-00001-of-0000N.gguf" (llama_split_path) and records split.count in each file.
-    let splitFiles (path: string) : GgufFile[] =
-        let struct (files, _) = splitFilesStamped path
-        files
-
     /// Tensor directory of a model across its splits (types and shapes only; used for planning).
     let tensorDirectory (files: GgufFile[]) (config: ModelConfig) : (GgufTensorInfo * int)[] =
         tensorNames config
@@ -540,8 +535,8 @@ module ModelLoader =
                     "eos_token", "tokenizer.ggml.eos_token_id"
                     "unk_token", "tokenizer.ggml.unknown_token_id"
                     "pad_token", "tokenizer.ggml.padding_token_id" ] do
-                  match gguf.TryGetInt key with
-                  | Some id when id >= 0L && id < int64 tokens.Length -> yield name, tokens.[int id]
+                  match gguf.TryGetTokenId key with
+                  | Some id when id >= 0 && id < tokens.Length -> yield name, tokens.[id]
                   | _ -> () ]
         match gguf.TryGetString "tokenizer.chat_template" with
         | None -> None, None
@@ -750,7 +745,12 @@ module ModelLoader =
             let sampling =
                 let d = SamplingSettings.Default
                 let f key fallback = gguf.TryGetFloat key |> Option.map float32 |> Option.defaultValue fallback
-                let i key fallback = gguf.TryGetInt key |> Option.map int |> Option.defaultValue fallback
+                // Integers past 32 bits are damage; a value of another type is no default (the
+                // built-in one stays).
+                let i key fallback =
+                    match gguf.TryGet key with
+                    | Some(GInt _ | GUInt _ as v) -> narrow key v
+                    | _ -> fallback
                 { d with
                     Temperature = f "general.sampling.temp" d.Temperature
                     TopK = i "general.sampling.top_k" d.TopK
@@ -775,8 +775,9 @@ module ModelLoader =
               AddBos = addBos && itok.BosId.IsSome
               AddEos = (gguf.TryGetBool "tokenizer.ggml.add_eos_token" |> Option.defaultValue false) && itok.EosId.IsSome
               Pooling =
-                  match gguf.TryGetString "general.architecture" |> Option.bind (fun a -> gguf.TryGetInt(a + ".pooling_type")) with
-                  | Some v -> Pooling.OfGguf v
+                  let key = (gguf.TryGetString "general.architecture" |> Option.defaultValue "") + ".pooling_type"
+                  match gguf.TryGet key with
+                  | Some v -> Pooling.OfGguf(int64 (narrow key v))
                   | None -> NoPooling
               StopTokens = stopTokens
               Sampling = sampling

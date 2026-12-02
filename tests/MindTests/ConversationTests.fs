@@ -468,6 +468,10 @@ let ``a broken chain of Shown records is rebased by the next turn`` () =
             let b = Array.zeroCreate<byte> (ShownCodec.encodedSize bad)
             ShownCodec.encode (Span b) bad
             j.Append(MindRecord.Shown, ReadOnlySpan b) |> ignore
+            // And a decision about no episode after it.
+            let d = Array.zeroCreate<byte> DecisionCodec.Size
+            DecisionCodec.encode (Span d) (Decision.Suppress 999UL) (Instant.FromUtc(2026, 1, 1, 0, 0))
+            j.Append(MindRecord.Suppress, ReadOnlySpan d) |> ignore
             j.Commit() |> ignore
             (j :> IDisposable).Dispose()
         | Error e -> failwith $"%A{e}"
@@ -475,12 +479,14 @@ let ``a broken chain of Shown records is rebased by the next turn`` () =
         use mind = f.Mind "broken"
         use model = f.Load 16
         use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
-        // The upkeep started at opening verifies what was committed since, finds the invalid
-        // record and records it.
+        // The upkeep started at opening verifies what was committed since, finds both invalid
+        // records, records each, and goes on past them.
         c.Background.Wait()
-        let verified = mind.Events.Recent 1024 |> Array.findBack (fun e -> e.Kind = EventKind.Verified)
-        Assert.Equal(0L, verified.A)
-        Assert.True(verified.B > int64 outcomes.[1].Shown)
+        let problems = mind.Events.Recent 1024 |> Array.filter (fun e -> e.Kind = EventKind.Verified && e.A = 0L)
+        Assert.Equal(2, problems.Length)
+        Assert.True(problems.[0].B > int64 outcomes.[1].Shown)
+        Assert.Equal(problems.[0].B + 1L, problems.[1].B)
+        Assert.Equal(mind.DurableLsn, mind.VerifiedLsn)
         // The chain cannot be trusted: nothing is assumed shown until the next turn shows it all.
         Assert.Empty c.Shown
         let third = c.Turn(request 2 texts.[2])

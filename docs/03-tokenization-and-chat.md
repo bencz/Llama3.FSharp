@@ -18,8 +18,9 @@ which may split a UTF-8 sequence), `TryGetSpecial literal` (id of a special toke
 ## 2. Byte-level BPE (`BpeTokenizer.fs`)
 
 Built from GGUF metadata by `BpeTokenizer.FromGguf`: `tokenizer.ggml.model` must be `gpt2`;
-`tokens`, `token_type`, `merges`, `pre`, `bos_token_id`, `eos_token_id` are read. Every one of the
-256 byte symbols must be in the vocabulary.
+`tokens`, `token_type`, `merges`, `pre`, `bos_token_id`, `eos_token_id` are read; a BOS or EOS
+id outside the vocabulary is no token. Every one of the 256 byte
+symbols must be in the vocabulary.
 
 ### Pre-tokenization
 
@@ -33,7 +34,7 @@ of regular expressions, as llama.cpp does:
 | `gpt-2`, `gpt2`, `phi-2` | GPT-2 pattern | applied |
 | `gpt-4o`, `llama4`, `kanana2`, `talkie` | o200k pattern (cased words with marks and a contraction in any case, digit runs of up to three, punctuation runs with trailing newlines and slashes) | applied |
 | `inkling2` | o200k pattern | `ignore_merges` |
-| `smollm`, `starcoder`, `refact`, `command-r`, `codeshell`, `exaone`, `minerva` | single digits, then GPT-2 | applied |
+| `smollm`, `starcoder`, `refact`, `command-r`, `codeshell`, `exaone`, `minerva-7b` | single digits, then GPT-2 | applied |
 | `default` | punctuation, GPT-2, digit runs, three-digit groups | applied |
 
 Any other value is rejected (`NotSupportedException`) rather than tokenized wrongly. The o200k
@@ -88,10 +89,12 @@ first id. It gets those ids in O(n log n) instead of the reference's O(n^2) resc
 `UnigramTokenizer.FromGguf gguf` reads a SentencePiece unigram vocabulary from GGUF
 (`tokenizer.ggml.model` "t5": bge-m3 and other XLM-RoBERTa and T5 conversions) and gives the ids
 llama.cpp gives for plain text (no special-token parsing). Pieces, scores (`tokenizer.ggml.scores`)
-and kinds (`token_type`) come from the file; the unknown token (`unknown_token_id`) is required,
-BOS and EOS are optional, and every id must be in the vocabulary. `add_space_prefix` and
-`remove_extra_whitespaces` default to false, as llama.cpp reads them. A vocabulary without normal
-pieces is refused. A piece text present twice means its last id, as llama.cpp's trie keeps it.
+and kinds (`token_type`) come from the file; the unknown token (`unknown_token_id`) is required, BOS
+and EOS are optional, and every id must be in the vocabulary (a negative id or one past
+`Int32.MaxValue`, such as -1 or 0xFFFFFFFF, or a key of another type, is none: such a BOS or EOS is
+absent and such an unknown missing). `add_space_prefix` and `remove_extra_whitespaces` default to
+false, as llama.cpp reads them. A vocabulary without normal pieces is refused. A piece text present
+twice means its last id, as llama.cpp's trie keeps it.
 
 Encoding (`EncodeIds`) has three steps, as llama.cpp's:
 
@@ -137,19 +140,23 @@ it, and nothing about a model family is written in the code.
 environment is Hugging Face's: `trim_blocks` and `lstrip_blocks` on, `keep_trailing_newline` off
 (one trailing newline dropped, `\r\n` and `\r` normalized), loop controls (`break`, `continue`), an
 immutable sandbox (lists and dicts cannot be mutated; only `namespace` attributes are assigned),
-`tojson` as `json.dumps` with `ensure_ascii` off (no HTML escaping), and the globals
+`tojson` as `json.dumps` with `ensure_ascii` off (no HTML escaping; with it on, DEL and every
+non-ASCII character are escaped), and the globals
 `raise_exception` and `strftime_now`.
 
 - **Syntax:** output, statement and comment tags with `-` and `+` whitespace control, raw blocks
-  (the newline after `{% raw %}` is kept), `if`/`elif`/`else`, `for` (tuple targets, an `if`
-  filter, `else`, a fresh scope per iteration, the `loop` object with `index`, `index0`,
-  `revindex`, `revindex0`, `first`, `last`, `length`, `previtem`, `nextitem`, `cycle`, `changed`),
-  `set` (names, `ns.attribute`, tuples, block form), `macro` with defaults and keyword arguments
-  (unknown ones are an error), `filter` and `with` blocks, `generation` blocks (rendered as is).
-  Expressions follow Jinja2's precedence: conditional expressions, `or`, `and`, `not`, comparison
-  chains with `in` and `not in`, `+ -`, `~`, `* / // %`, `**`, unary signs, filters and tests (with
-  arguments, with or without parentheses), attribute, item and slice access, calls, list, tuple and
-  dict literals; integer literals in decimal, `0x`, `0o` and `0b` with `_` separators.
+  (the newline after `{% raw %}` is kept), `if`/`elif`/`else`, `for` (tuple targets, an `if` filter,
+  `else`, a fresh scope per iteration, the `loop` object with `index`, `index0`, `revindex`,
+  `revindex0`, `first`, `last`, `length`, `previtem`, `nextitem`, `cycle`, `changed`), `set` (names,
+  `ns.attribute`, tuples, block form), `macro` with defaults and keyword arguments (unknown ones are
+  an error), `filter` and `with` blocks, `generation` blocks (rendered as is). Expressions follow
+  Jinja2's precedence: conditional expressions, `or`, `and`, `not`, comparison chains with `in` and
+  `not in`, `+ -`, `~`, `* / // %`, `**`, unary signs, filters and tests (with arguments, with or
+  without parentheses), attribute, item and slice access, calls, list, tuple and dict literals;
+  integer literals in decimal, `0x`, `0o` and `0b` with single `_` separators (between digits, or
+  after the prefix): a prefixed literal ends at the first character that is no digit of its base
+  (`0b0else` is `0b0 else`), a prefix with no such digit is `0` and a name (`0or 1` is `0 or 1`),
+  and a decimal with a leading zero is zero or invalid.
 - **Values** (`Value`) follow Python: `Undefined` (prints nothing, false, empty when iterated, an
   error when used further), `Null`, `Bool`, `Int`, `Float` (printed with Python's shortest repr),
   `Str`, `PyList`, `PyTuple` (printed `(a, b)`, never equal to a list), `Dict` (insertion-ordered,
@@ -158,7 +165,15 @@ immutable sandbox (lists and dicts cannot be mutated; only `namespace` attribute
   truthiness, `%` and `//` semantics, string indexing by code point, `round` (exact binary value,
   half to even; an int stays an int), printf-style `%` formatting (flags, width, precision,
   `s r a d i u x X o c f F e E g G`) and `sameas` on small integers match CPython. `Int` is 64-bit:
-  where Python would grow a big integer, rendering fails instead of wrapping.
+  where Python would grow a big integer (a literal in any base, a product, a repetition count, an
+  indent), rendering fails instead of wrapping. `sort` and `dictsort` are stable, reversed or not.
+  `int` follows jinja2: a text is read as Python's `int(text, base)` (whitespace, a sign, bases 0
+  and 2 to 36 with their prefixes, single underscores between digits), then as `int(float(text))`
+  (Python's float syntax, underscores included), else the default; `int` of an infinite float
+  fails. `float` reads Python's float syntax. Both first transform the text as CPython does:
+  decimal digits of every script become ASCII digits (by the build's Unicode data), other
+  non-ASCII whitespace a space, anything else non-ASCII no number, and only ASCII whitespace is
+  stripped.
 - **Filters:** `abs`, `attr`, `capitalize`, `center`, `count`/`length`, `default`/`d`, `dictsort`,
   `escape`/`e`, `first`, `last`, `float` (`inf` and `nan` included), `int`, `items`, `join`,
   `list`, `lower`, `upper`, `title` (Jinja2's word splitting), `map`, `max`, `min`, `select`,

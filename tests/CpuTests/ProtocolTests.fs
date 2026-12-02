@@ -580,6 +580,27 @@ let ``hostile templates fail cleanly`` () =
     fails "{% set ns = namespace() %}{% set ns.s = ns %}{{ ns }}" []
     fails "{% set ns = namespace() %}{% set ns.s = ns %}{{ ns == ns.s.s }}{{ [ns] | tojson }}" []
     fails "{{ 99999999999999999999 }}" []
+    // Integers past int64 in every base fail instead of wrapping (two's complement included).
+    fails "{{ 0xFFFFFFFFFFFFFFFF }}" []
+    fails "{{ 0x8000000000000000 }}" []
+    fails ("{{ 0b" + String('1', 64) + " }}") []
+    fails "{{ 0o1777777777777777777777 }}" []
+    fails "{{ [1, 2] * 9223372036854775807 }}" []
+    fails "{{ [1, 2] * 4294967297 }}" []
+    // A repetition past the longest string fails before building anything.
+    let allocated = GC.GetAllocatedBytesForCurrentThread()
+    fails "{{ ('ab' * 600000000) | length }}" []
+    fails "{{ 'a' * 9223372036854775807 }}" []
+    let spent = GC.GetAllocatedBytesForCurrentThread() - allocated
+    Assert.True(spent < 1_000_000L, $"hopeless repetitions allocated %d{spent} bytes")
+    // Python's int of a text or a float past int64 is a big integer: rendering fails.
+    fails "{{ '1e19' | int }}" []
+    fails "{{ '-9223372036854775809' | int }}" []
+    fails "{{ '0x8000000000000000' | int(base=16) }}" []
+    fails "{{ x | int }}" [ "x", Float 1e19 ]
+    // int(inf) is an OverflowError in Python.
+    fails "{{ x | int }}" [ "x", Float Double.PositiveInfinity ]
+    fails "{{ [1] | tojson(indent=4294967297) }}" []
     fails "{{ '\\xZZ' }}" []
     fails "{{ '\\U00110000' }}" []
     fails "{{ 2 ** 64 }}" []

@@ -300,10 +300,11 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     /// journal's checksums and lengths) and are valid records of the mind's format that the table
     /// applied (a record it could not apply at opening is reported). VerifiedLsn advances record by
     /// record, so the work is O(records since the last call) and a cancelled call resumes where it
-    /// stopped. Records the first problem as a Verified event (none when there was nothing to
-    /// verify) and returns it. Background work: a conversation runs it after each turn and when it
-    /// opens. Raises OperationCanceledException when <paramref name="cancellation"/> stops it
-    /// between two records.
+    /// stopped. Stops at the first problem, records it as a Verified event (none when there was
+    /// nothing to verify) and returns it; VerifiedLsn then passes that record only, so the next
+    /// call reports the next problem. Background work: a conversation runs it after each turn and
+    /// when it opens, again after each invalid record. Raises OperationCanceledException when
+    /// <paramref name="cancellation"/> stops it between two records.
     member this.VerifyTail(?cancellation: CancellationToken) : Result<unit, MindError> =
         let cancellation = defaultArg cancellation CancellationToken.None
         // Another call running advances VerifiedLsn for both: this one returns at once instead of
@@ -324,15 +325,16 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                         member _.Visit(lsn, kind, payload) =
                             if lsn > until || cancellation.IsCancellationRequested then false
                             else
-                                if failure.IsNone then
-                                    match Mind.RecordProblem(format, lsn, kind, payload, isEpisode) with
-                                    | ValueSome reason -> failure <- Some(InvalidRecord(lsn, reason))
-                                    | ValueNone ->
-                                        if skippedSet.Contains lsn then
-                                            failure <- Some(InvalidRecord(lsn, "the episode table could not apply it"))
+                                match Mind.RecordProblem(format, lsn, kind, payload, isEpisode) with
+                                | ValueSome reason -> failure <- Some(InvalidRecord(lsn, reason))
+                                | ValueNone ->
+                                    if skippedSet.Contains lsn then
+                                        failure <- Some(InvalidRecord(lsn, "the episode table could not apply it"))
                                 count <- count + 1L
                                 Volatile.Write(&verifiedLsn, lsn)
-                                true }
+                                // A problem ends the call: VerifiedLsn passes the record (reported
+                                // once) and the next call checks the records after it.
+                                failure.IsNone }
                 let result =
                     match journal.Verify(from, check), failure with
                     | Error(JournalError.Corrupt(file, offset, reason)), _ -> Error(Corrupt(file, offset, reason))

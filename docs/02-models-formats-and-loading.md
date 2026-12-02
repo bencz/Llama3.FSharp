@@ -24,7 +24,7 @@ the GGUF magic goes to `loadGguf`; anything else must be a llama2.c checkpoint. 
 | `AddEos` | append EOS to a text to embed (`tokenizer.ggml.add_eos_token`, when the tokenizer has an EOS) |
 | `Pooling` | how an embedding model pools its hidden states (`<arch>.pooling_type`: 0 none, 1 mean, 2 CLS, 3 last token, 4 rank, llama.cpp's numbering; another value fails the load); `NoPooling` for generative models and llama2.c |
 | `StopTokens` | sampling any of them ends generation |
-| `Sampling` | the model's recommended sampling: `general.sampling.temp`, `top_k`, `top_p`, `min_p`, `penalty_repeat`, `penalty_last_n` (-1: the whole context) over `SamplingSettings.Default` |
+| `Sampling` | the model's recommended sampling: `general.sampling.temp`, `top_k`, `top_p`, `min_p`, `penalty_repeat`, `penalty_last_n` (-1: the whole context) over `SamplingSettings.Default`; a key of another type is ignored |
 | `Resources` | the file mappings that back the tensors; disposed after every consumer of the weights |
 
 `LoadOptions` controls how payloads are brought in: `UseMmap` (map the files, the default),
@@ -54,7 +54,10 @@ and arrays of each) and the tensor directory, and validates before allocating an
 - at most 4 dimensions per tensor, checked element counts, only known `GgmlType`s;
 - `general.alignment` must be a positive power of two; every tensor offset must be aligned and its
   data must lie inside the file;
-- a truncated header raises `InvalidDataException`, like every other format error.
+- a metadata key or a tensor name written twice is refused (as llama.cpp does);
+- a string longer than the file or than an array can hold is refused;
+- a truncated header raises `InvalidDataException`, like every other format error, and so does a
+  required key read with `GetInt` or `GetString` that is missing or of another type.
 
 `ReadTensor` and `ReadTensorAsync` read one payload with positional I/O (used when not mapping);
 a payload read this way lives in a managed array, so it is limited to 2 GiB per tensor (mapped
@@ -62,8 +65,8 @@ tensors have no such limit).
 
 ### Split files
 
-`ModelLoader.splitFiles` follows llama.cpp's naming, `<prefix>-00001-of-0000N.gguf`, when the first
-file declares `split.count > 1`. Opening any other part, or missing a part, is an error.
+`ModelLoader.splitFilesStamped` follows llama.cpp's naming, `<prefix>-00001-of-0000N.gguf`, when
+the first file declares `split.count > 1`. Opening any other part, or missing a part, is an error.
 `tensorDirectory` locates every tensor the configuration needs across the parts.
 
 ### Configuration (`configOf`)
@@ -84,11 +87,16 @@ Every integer key read through the per-layer reader (the head counts, `attention
 `feed_forward_length`) may be one value or one value per layer: an array of another length than
 `block_count` or a value that is not an integer is `InvalidDataException`, per-layer values that
 differ are refused (`NotSupportedException`), and an integer that does not fit 32 bits is
-`InvalidDataException` (so are the Inkling 2 keys). For Inkling 2, a missing Inkling key, a missing
-`vocab_size_unpadded`, `vocab_size`, `expert_used_count`, `expert_feed_forward_length` or
-`attention.layer_norm_rms_epsilon` (keys llama.cpp requires of it), a `vocab_size` other than the
-embedding's rows or below the unpadded size, or a window pattern of another length than the layers
-is `InvalidDataException`; window layers of another head size
+`InvalidDataException` (so are `block_count`, `embedding_length`, `pooling_type`, the Inkling 2
+keys, the integer sampling defaults and the encoder's keys); a missing `general.architecture`,
+`block_count` or `embedding_length`, and a `pooling_type` outside 0 to 4, are `InvalidDataException`
+too, and so is a token id key (BOS, EOS, end of turn, end of message, padding, unknown) that fits
+neither a signed nor an unsigned 32-bit integer; a negative id or one past `Int32.MaxValue` (the -1
+and 0xFFFFFFFF sentinels), or a value of another type, is no token. For Inkling 2, a missing Inkling
+key, a missing `vocab_size_unpadded`, `vocab_size`, `expert_used_count`,
+`expert_feed_forward_length` or `attention.layer_norm_rms_epsilon` (keys llama.cpp requires of it),
+a `vocab_size` other than the embedding's rows or below the unpadded size, or a window pattern of
+another length than the layers is `InvalidDataException`; window layers of another head size
 (`attention.key_length_swa`, `attention.value_length_swa`, or `attention.value_length` different
 from the head size) and multi-token-prediction layers (`nextn_predict_layers` above 0) are
 `NotSupportedException`; `feed_forward_length` is optional (it has no dense FFN).

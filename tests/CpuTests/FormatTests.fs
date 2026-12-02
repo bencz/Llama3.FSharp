@@ -359,6 +359,9 @@ let ``pre-tokenizers are named by tokenizer.ggml.pre`` () =
     Assert.False((PreTokenizers.forName "gpt-4o").IgnoreMerges)
     Assert.Equal<string list>((PreTokenizers.forName "gpt-4o").Patterns, (PreTokenizers.forName "inkling2").Patterns)
     Assert.Throws<NotSupportedException>(fun () -> PreTokenizers.forName "unknown-pre" |> ignore) |> ignore
+    // llama.cpp's names: Minerva's pre-tokenizer is "minerva-7b", grouped with StarCoder's.
+    Assert.Equal<string list>((PreTokenizers.forName "starcoder").Patterns, (PreTokenizers.forName "minerva-7b").Patterns)
+    Assert.Throws<NotSupportedException>(fun () -> PreTokenizers.forName "minerva" |> ignore) |> ignore
 
 [<Fact>]
 let ``byte-level BPE round-trips arbitrary text and isolates specials`` () =

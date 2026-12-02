@@ -42,7 +42,7 @@ type Pooling =
         | 2L -> ClsPooling
         | 3L -> LastPooling
         | 4L -> RankPooling
-        | other -> invalidOp $"Unknown pooling_type %d{other}"
+        | other -> raise (System.IO.InvalidDataException $"Unknown pooling_type %d{other}")
 
 /// How rotary embeddings pair the dimensions of a head.
 type RopeMode =

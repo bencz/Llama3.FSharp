@@ -89,13 +89,17 @@ let private header (w: BinaryWriter) (tensors: uint64) (kvs: uint64) =
     w.Write tensors
     w.Write kvs
 
-let private malformed (name: string) (build: BinaryWriter -> unit) =
+/// A hand-made file refused with InvalidDataException, its message holding <paramref name="fragment"/>.
+let private malformedWith (name: string) (fragment: string) (build: BinaryWriter -> unit) =
     inTempDirectory (fun dir ->
         let path = Path.Combine(dir, name + ".gguf")
         do
             use w = new BinaryWriter(File.Create path)
             build w
-        Assert.Throws<InvalidDataException>(fun () -> GgufFile.Open path |> ignore) |> ignore)
+        let e = Assert.Throws<InvalidDataException>(fun () -> GgufFile.Open path |> ignore)
+        Assert.Contains(fragment, e.Message))
+
+let private malformed (name: string) (build: BinaryWriter -> unit) = malformedWith name "" build
 
 [<Fact>]
 let ``malformed GGUF files are rejected with InvalidDataException`` () =
@@ -131,6 +135,11 @@ let ``malformed GGUF files are rejected with InvalidDataException`` () =
     malformed "truncated" (fun w ->
         header w 2UL 3UL
         w.Write 5UL)
+    // A key length inside a large (sparse) file but past what an array holds.
+    malformedWith "array-length" "the largest array" (fun w ->
+        header w 0UL 1UL
+        w.Write(uint64 Array.MaxLength + 1UL)
+        w.BaseStream.SetLength(3L <<< 30))
 
 [<Fact>]
 let ``tensor data beyond the end of the file is rejected`` () =

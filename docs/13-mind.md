@@ -53,7 +53,7 @@ created at version 4; a mind of another version is refused at opening.
 | `Commit()` | makes everything said so far durable at once: one group commit per turn |
 | `Episode(lsn)`, `Episodes(fromLsn, visitor)` | committed episodes, one or in order |
 | `Verify(cancellation)` | reads and verifies every committed record in one pass (checksums and lengths, and that each is a valid record of the format); the first problem as `Corrupt` or `InvalidRecord`, recorded as a `Verified` event; `OperationCanceledException`, recording nothing, when the token stops it between two records. Its cost grows with the journal: a maintenance tool |
-| `VerifyTail(cancellation)`, `VerifiedLsn` | verifies the committed records after `VerifiedLsn`, once each (they read back intact, are valid records of the format, and the table applied them), advancing `VerifiedLsn` record by record, so its cost is the records since the last call and a cancelled call resumes where it stopped; the first problem is returned and recorded as a `Verified` event (none when nothing was verified); a call while another runs returns at once (the other advances `VerifiedLsn`); `OperationCanceledException` when the token stops it between two records (what it verified stays verified and is recorded); a damaged record stops it before that record, so each call reads it again; a replacement that closes a loop is reported when the table refused it at opening (the full `Verify` walks every chain); `VerifiedLsn` is kept in the table's snapshot, written again for it alone when it advanced. A conversation runs it in the background when it opens and after each turn |
+| `VerifyTail(cancellation)`, `VerifiedLsn` | verifies the committed records after `VerifiedLsn`, once each (they read back intact, are valid records of the format, and the table applied them), advancing `VerifiedLsn` record by record, so its cost is the records since the last call and a cancelled call resumes where it stopped; an invalid record ends the call: it is returned and recorded as a `Verified` event (none when nothing was verified), `VerifiedLsn` passes that record only, and the next call reports the next one; a call while another runs returns at once (the other advances `VerifiedLsn`); `OperationCanceledException` when the token stops it between two records (what it verified stays verified and is recorded); a damaged record stops it before that record, so each call reads it again; a replacement that closes a loop is reported when the table refused it at opening (the full `Verify` walks every chain); `VerifiedLsn` is kept in the table's snapshot, written again for it alone when it advanced. A conversation runs it in the background when it opens and after each turn |
 | `Table` | the episode table (section 6), readable from any thread |
 | `Snapshot(cancellation)`, `SnapshotDue` | commits and writes the table's snapshot (appends wait only for the commit and a copy of the table, O(rows) memory copied into rented buffers per chunk; the file is written without the mind's lock, under the snapshot lock that closing waits for (none is written after closing), a call while another write runs returns without writing (the next due snapshot, or closing, writes it), and a cancellation stops it between two chunks, leaving the last snapshot); whether the records since the last one are at least as many as the table's rows (and at least 65536), so snapshots taken when due cost O(1) per record |
 | `Events` | the mind's event log (section 9) |
@@ -288,7 +288,9 @@ system prompt every rendering starts with, `EnableThinking`, the clock replies a
 the embedding view (section 10) each turn embeds its message into, when there is one (a view of the
 same mind). Opening also starts the mind's upkeep in the background (`Background`):
 `Mind.VerifyTail` verifies what was committed since the last verification (by a process that
-crashed, or another one), each record once.
+crashed, or another one), each record once, calling it again after each invalid record until
+everything committed is verified (a damaged record, an unreadable journal, cancellation or
+another verification running ends it).
 
 `Turn(request)` takes one turn (`TurnRequest`: the text, the client the person said it through,
 when it was said on the user's clock, the generation settings, an optional token callback and a
@@ -333,7 +335,8 @@ time of the turn (the rendered dialogue with it does not fit the context:
    episodes and waits for it (at most one episode) before anything else, and closing the
    conversation does the same. A file error stops a catch-up (an event records it); the next turn
    starts another. After the catch-up (or alone, without a view), the mind's upkeep runs in the
-   background: the turn's records are verified (`Mind.VerifyTail`, each record once), then the
+   background: the turn's records are verified (`Mind.VerifyTail`, each record once, again after
+   each invalid record), then the
    episode table's snapshot is written when one is due (`Mind.SnapshotDue`), so the records
    replayed at opening stay bounded; a failed snapshot leaves the last one. A turn stops the upkeep
    between two records or two chunks of a snapshot and waits for it (a record, or a chunk of 16384

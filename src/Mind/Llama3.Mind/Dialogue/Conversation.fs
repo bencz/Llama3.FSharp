@@ -96,14 +96,21 @@ type Conversation private (mind: Mind, model: Llama3Model, fingerprint: Fingerpr
     let mutable background = Task.CompletedTask
     let mutable stopBackground = new CancellationTokenSource()
     /// The mind's upkeep between turns: the records committed since the last verification are
-    /// verified (Mind.VerifyTail: each once; its result is an event), then the episode table's
+    /// verified (Mind.VerifyTail: each once, called again after each invalid record; each call's
+    /// result is an event), then the episode table's
     /// snapshot is written when one is due (a cache: a failure leaves the last one). A turn stops
     /// it between two records or two chunks of the snapshot; the snapshot holds the mind only to
     /// copy the table.
     let upkeep (token: CancellationToken) =
         if not token.IsCancellationRequested && not mind.IsClosed then
             try
-                mind.VerifyTail token |> ignore
+                // An invalid record ends a call after passing it: the next call goes on, so every
+                // record committed so far is verified (a damaged one ends the verification).
+                let mutable verifying = true
+                while verifying && not token.IsCancellationRequested do
+                    match mind.VerifyTail token with
+                    | Error(InvalidRecord _) -> ()
+                    | _ -> verifying <- false
                 if not token.IsCancellationRequested && mind.SnapshotDue then mind.Snapshot token |> ignore
             with
             | :? OperationCanceledException

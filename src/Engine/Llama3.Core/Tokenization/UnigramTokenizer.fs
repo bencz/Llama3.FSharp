@@ -331,7 +331,7 @@ type UnigramTokenizer
                 Array.init (blob / 4) (fun i -> BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(b, 4 + 4 * i, 4))), b.[4 + blob ..]
             | _ -> Array.empty, Array.empty
         let flag key fallback = gguf.TryGetBool key |> Option.defaultValue fallback
-        let id key = gguf.TryGetInt key |> Option.map int
+        let id key = gguf.TryGetTokenId key
         let unknown =
             match id "tokenizer.ggml.unknown_token_id" with
             | Some u when u >= 0 && u < pieces.Length -> u
@@ -340,7 +340,7 @@ type UnigramTokenizer
         if not (kinds |> Array.exists ((=) TokenKind.Normal)) then raise (InvalidDataException "A unigram vocabulary without normal pieces")
         let special key =
             match id key with
-            | Some t when t < 0 || t >= pieces.Length -> raise (InvalidDataException $"%s{key} %d{t} is outside the vocabulary")
+            | Some t when t >= pieces.Length -> raise (InvalidDataException $"%s{key} %d{t} is outside the vocabulary")
             | t -> t
         UnigramTokenizer(
             pieces, scores, kinds, charsmap, replacements,

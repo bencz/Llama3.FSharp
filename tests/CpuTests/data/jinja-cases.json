@@ -484,5 +484,236 @@
   "context": {},
   "ok": false,
   "expected": "TypeError"
+ },
+ {
+  "name": "sort-reverse-stable",
+  "template": "{{ items | sort(attribute='k', reverse=true) | map(attribute='n') | join(',') }}",
+  "context": {
+   "items": [
+    {
+     "k": 1,
+     "n": "a"
+    },
+    {
+     "k": 2,
+     "n": "b"
+    },
+    {
+     "k": 1,
+     "n": "c"
+    },
+    {
+     "k": 2,
+     "n": "d"
+    }
+   ]
+  },
+  "ok": true,
+  "expected": "b,d,a,c"
+ },
+ {
+  "name": "sort-stable",
+  "template": "{{ items | sort(attribute='k') | map(attribute='n') | join(',') }}",
+  "context": {
+   "items": [
+    {
+     "k": 2,
+     "n": "a"
+    },
+    {
+     "k": 1,
+     "n": "b"
+    },
+    {
+     "k": 2,
+     "n": "c"
+    },
+    {
+     "k": 1,
+     "n": "d"
+    }
+   ]
+  },
+  "ok": true,
+  "expected": "b,d,a,c"
+ },
+ {
+  "name": "dictsort-reverse-stable",
+  "template": "{% for k, v in d | dictsort(reverse=true) %}{{ k }}{{ v }};{% endfor %}",
+  "context": {
+   "d": {
+    "a": 1,
+    "B": 2,
+    "A": 3,
+    "b": 4
+   }
+  },
+  "ok": true,
+  "expected": "B2;b4;a1;A3;"
+ },
+ {
+  "name": "lstrip-unicode-space",
+  "template": "a\n\u00a0 {% if true %}x{% endif %}\n\t\u000b\f\u2003 {% if true %}y{% endif %}\n\u001c{% if true %}z{% endif %}",
+  "context": {},
+  "ok": true,
+  "expected": "a\nxyz"
+ },
+ {
+  "name": "tojson-ensure-ascii-del",
+  "template": "{{ s | tojson(ensure_ascii=true) }}|{{ s | tojson }}",
+  "context": {
+   "s": "a\u007fb\u00e9"
+  },
+  "ok": true,
+  "expected": "\"a\\u007fb\\u00e9\"|\"a\u007fb\u00e9\""
+ },
+ {
+  "name": "int-filter-sign",
+  "template": "{{ '-ff' | int(base=16) }}|{{ '+0x1F' | int(base=16) }}|{{ '-0b101' | int(base=2) }}|{{ ' -12 ' | int }}|{{ '0o17' | int(base=8) }}",
+  "context": {},
+  "ok": true,
+  "expected": "-255|31|-5|-12|15"
+ },
+ {
+  "name": "radix-literals",
+  "template": "{{ 0x7FFFFFFFFFFFFFFF }}|{{ 0b1_01 }}|{{ 0o17 }}|{{ 0xff }}",
+  "context": {},
+  "ok": true,
+  "expected": "9223372036854775807|5|15|255"
+ },
+ {
+  "name": "non-ascii-digit",
+  "template": "{{ \u0663 }}",
+  "context": {},
+  "ok": false,
+  "expected": "TemplateSyntaxError"
+ },
+ {
+  "name": "int-filter-python-text",
+  "template": "{{ '1__2'|int }}|{{ '_1'|int }}|{{ '1_'|int }}|{{ '-_1'|int }}|{{ '1__0.5'|int }}|{{ '1_0.5'|int }}|{{ '12'|int(base=3) }}|{{ 'z'|int(base=36) }}|{{ '0x10'|int(base=0) }}|{{ '012'|int(base=0) }}|{{ '0_0'|int(base=0) }}|{{ ' 0b1_1 '|int(base=0) }}|{{ '0x_ff'|int(base=16) }}|{{ '0x__ff'|int(base=16) }}|{{ '9.21e18'|int }}|{{ 'nan'|int }}|{{ 'inf'|int }}|{{ '12'|int(base=1) }}|{{ 'abc'|int(default=7) }}|{{ 'ff'|int(base=16) }}|{{ '0b2'|int(base=0) }}",
+  "context": {},
+  "ok": true,
+  "expected": "0|0|0|0|0|10|5|35|16|12|0|3|255|0|9210000000000000000|0|0|12|7|255|0"
+ },
+ {
+  "name": "int-filter-limits",
+  "template": "{{ '-9223372036854775808'|int }}|{{ '-0x8000000000000000'|int(base=16) }}|{{ '9223372036854775807'|int }}|{{ '-9223372036854775808.0'|int }}|{{ 9.2e18|int }}|{{ -2.5|int }}",
+  "context": {},
+  "ok": true,
+  "expected": "-9223372036854775808|-9223372036854775808|9223372036854775807|-9223372036854775808|9200000000000000000|-2"
+ },
+ {
+  "name": "float-filter-python-text",
+  "template": "{{ '1_0.5'|float }}|{{ '1__0.5'|float }}|{{ '_1.5'|float }}|{{ '1e1_0'|float }}|{{ ' -Infinity '|float }}|{{ 'nAn'|float }}|{{ '1._5'|float }}|{{ '.5'|float }}|{{ '5.'|float }}|{{ 'x'|float(default=2.5) }}",
+  "context": {},
+  "ok": true,
+  "expected": "10.5|0.0|0.0|10000000000.0|-inf|nan|0.0|0.5|5.0|2.5"
+ },
+ {
+  "name": "repeat-empty-and-zero",
+  "template": "{{ [] * 4294967297 }}|{{ '' * 9223372036854775807 }}|{{ [1, 2] * 2 }}|{{ 'ab' * 0 }}|{{ (1,) * 3 }}|{{ 'ab' * -2 }}",
+  "context": {},
+  "ok": true,
+  "expected": "[]||[1, 2, 1, 2]||(1, 1, 1)|"
+ },
+ {
+  "name": "tojson-bool-indent",
+  "template": "{{ [1, 2]|tojson(indent=true) }}|{{ [1]|tojson(indent=false) }}",
+  "context": {},
+  "ok": true,
+  "expected": "[\n 1,\n 2\n]|[\n1\n]"
+ },
+ {
+  "name": "int-float-unicode-digits",
+  "template": "{{ a|int }}|{{ b|int }}|{{ c|float }}|{{ d|int }}|{{ e|int(base=0) }}|{{ f|int(base=16) }}|{{ g|int }}|{{ h|float }}",
+  "context": {
+   "a": "\u0663",
+   "b": "\uff11\uff12",
+   "c": "\u0661\u0662.5",
+   "d": "\ud835\udfce\ud835\udfcf",
+   "e": "0x\u0661",
+   "f": "\uff41",
+   "g": "\u00a012\u3000",
+   "h": "\u2003-1.5\u2028"
+  },
+  "ok": true,
+  "expected": "3|12|12.5|1|1|0|12|-1.5"
+ },
+ {
+  "name": "int-float-ascii-controls",
+  "template": "{{ a|int }}|{{ b|int }}|{{ c|float }}|{{ d|float }}|{{ e|int }}|{{ f|int }}",
+  "context": {
+   "a": "\u001c1",
+   "b": "1\u001f",
+   "c": "\u001c1.5",
+   "d": "1\u0000",
+   "e": "1\u0000",
+   "f": "\t\n\u000b\f\r7\r"
+  },
+  "ok": true,
+  "expected": "0|0|0.0|0.0|0|7"
+ },
+ {
+  "name": "int-base0-leading-zero",
+  "template": "{{ '09007199254740993'|int(base=0) }}|{{ '012'|int(base=0) }}|{{ '0_0'|int(base=0) }}|{{ '00'|int(base=0) }}",
+  "context": {},
+  "ok": true,
+  "expected": "9007199254740992|12|0|0"
+ },
+ {
+  "name": "radix-literal-underscores",
+  "template": "{{ 0x_ff }}|{{ 0b1_1 }}|{{ 0o_7 }}",
+  "context": {},
+  "ok": true,
+  "expected": "255|3|7"
+ },
+ {
+  "name": "radix-literal-double-underscore",
+  "template": "{{ 0x__ff }}",
+  "context": {},
+  "ok": false,
+  "expected": "TemplateSyntaxError"
+ },
+ {
+  "name": "radix-literal-trailing-underscore",
+  "template": "{{ 0xff_ }}",
+  "context": {},
+  "ok": false,
+  "expected": "TemplateSyntaxError"
+ },
+ {
+  "name": "radix-literal-stops-at-base",
+  "template": "{{ 0or 1 }}|{{ 1 if 0b0else 2 }}|{{ 0b1and 1 }}|{{ 0o7and 0 }}",
+  "context": {},
+  "ok": true,
+  "expected": "1|2|1|0"
+ },
+ {
+  "name": "decimal-literal-leading-zero",
+  "template": "{{ 012 }}",
+  "context": {},
+  "ok": false,
+  "expected": "TemplateSyntaxError"
+ },
+ {
+  "name": "decimal-literal-zero-underscore",
+  "template": "{{ 0_1 }}",
+  "context": {},
+  "ok": false,
+  "expected": "TemplateSyntaxError"
+ },
+ {
+  "name": "decimal-literal-zeros",
+  "template": "{{ 00 }}|{{ 0_0 }}|{{ 012.5 }}|{{ 1_000 }}",
+  "context": {},
+  "ok": true,
+  "expected": "0|0|12.5|1000"
+ },
+ {
+  "name": "radix-prefix-without-digit",
+  "template": "{{ 0b2 }}",
+  "context": {},
+  "ok": false,
+  "expected": "TemplateSyntaxError"
  }
 ]

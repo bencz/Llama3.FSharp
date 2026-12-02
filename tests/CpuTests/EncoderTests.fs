@@ -402,6 +402,12 @@ let ``vocabularies that cannot be read are refused`` () =
         Assert.Equal(typeof<InvalidDataException>, refused "nounk" [ "tokenizer.ggml.unknown_token_id", None ])
         Assert.Equal(typeof<InvalidDataException>, refused "farunk" [ "tokenizer.ggml.unknown_token_id", Some(U32 999u) ])
         Assert.Equal(typeof<InvalidDataException>, refused "farbos" [ "tokenizer.ggml.bos_token_id", Some(U32 23u) ])
+        // The 0xFFFFFFFF sentinel is no token: an unknown that is none is missing, a BOS or EOS
+        // that is none is absent.
+        Assert.Equal(typeof<InvalidDataException>, refused "noneunk" [ "tokenizer.ggml.unknown_token_id", Some(U32 0xFFFFFFFFu) ])
+        let none = tokenizerIn dir "nonebos" (edit good [ "tokenizer.ggml.bos_token_id", Some(U32 0xFFFFFFFFu); "tokenizer.ggml.eos_token_id", Some(U32 0xFFFFFFFFu) ])
+        Assert.Equal(None, (none :> ITokenizer).BosId)
+        Assert.Equal(None, (none :> ITokenizer).EosId)
         let kinds = encoderVocabulary |> Array.map (fun p -> if p.Kind = TokenKind.Normal then int TokenKind.Unused else int p.Kind)
         Assert.Equal(typeof<InvalidDataException>, refused "nonormal" [ "tokenizer.ggml.token_type", Some(I32s kinds) ]))
 
@@ -581,6 +587,7 @@ let ``encoders that cannot be read are refused`` () =
         Assert.Equal(typeof<InvalidDataException>, refused "nopooling" spec [ "bert.pooling_type", None ] [])
         Assert.Equal(typeof<InvalidDataException>, refused "noeps" spec [ "bert.attention.layer_norm_epsilon", None ] [])
         Assert.Equal(typeof<InvalidDataException>, refused "noheads" spec [ "bert.attention.head_count", Some(U32 0u) ] [])
+        Assert.Equal(typeof<InvalidDataException>, refused "wideheads" spec [ "bert.attention.head_count", Some(U64((1UL <<< 32) + 4UL)) ] [])
         let fewer = Array.truncate 20 encoderVocabulary
         Assert.Equal(
             typeof<InvalidDataException>,

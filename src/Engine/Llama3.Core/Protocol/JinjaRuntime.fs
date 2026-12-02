@@ -818,7 +818,10 @@ type Template private (body: Statement list) =
 
         and repeat (x: JString) (n: int64) =
             let out = JStringBuilder()
-            for _ in 1L .. n do out.Append x
+            if n > 0L && x.Length > 0 then
+                // The longest string .NET holds.
+                if n > int64 (0x3FFFFFDF / x.Length) then fail "string repetition too large"
+                for _ in 1L .. n do out.Append x
             out.ToJString()
 
         and binary (op: BinaryOp) (a: Value) (b: Value) : Value =
@@ -851,8 +854,14 @@ type Template private (body: Statement list) =
                 | (Int _ | Bool _), Str x -> Str(repeat x (defaultValueArg (asInt a) 0L))
                 | Items x, (Int _ | Bool _)
                 | (Int _ | Bool _), Items x ->
-                    let n = int (max 0L (defaultValueArg (asInt (match a with Items _ -> b | _ -> a)) 0L))
-                    let items = Array.concat (Array.replicate n x)
+                    let n = max 0L (defaultValueArg (asInt (match a with Items _ -> b | _ -> a)) 0L)
+                    let items =
+                        if n = 0L || x.Length = 0 then Array.empty
+                        elif n > int64 (Array.MaxLength / x.Length) then fail "list repetition too large"
+                        else
+                            let items = Array.zeroCreate<Value> (int n * x.Length)
+                            for k in 0 .. int n - 1 do Array.blit x 0 items (k * x.Length) x.Length
+                            items
                     match a, b with
                     | PyTuple _, _ | _, PyTuple _ -> PyTuple items
                     | _ -> PyList items
@@ -967,16 +976,7 @@ type Template private (body: Statement list) =
             path.Split '.' |> Array.fold (fun acc part -> match Int32.TryParse part with | true, i -> getItem acc (Int(int64 i)) | _ -> getAttr acc part) v
 
         /// Python's float() of a string: decimal and exponent forms, inf, infinity and nan.
-        and parseFloat (text: string) =
-            let t = text.Trim().Replace("_", "")
-            match t.ToLowerInvariant() with
-            | "inf" | "+inf" | "infinity" | "+infinity" -> ValueSome Double.PositiveInfinity
-            | "-inf" | "-infinity" -> ValueSome Double.NegativeInfinity
-            | "nan" | "+nan" | "-nan" -> ValueSome Double.NaN
-            | _ ->
-                match Double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture) with
-                | true, f -> ValueSome f
-                | _ -> ValueNone
+        and parseFloat (text: string) = Value.pythonFloat text
 
         and filter (name: string) (v: Value) (a: Arguments) : Value =
             match name with
@@ -1005,8 +1005,10 @@ type Template private (body: Statement list) =
                     let reverse = boolArg a 2 "reverse" false
                     let pairs = d.Pairs |> Seq.map (fun (k, x) -> PyTuple [| k; x |]) |> Seq.toArray
                     let key (p: Value) = match p with PyTuple [| k; x |] -> sortKey caseSensitive (if byValue then x else k) | _ -> p
-                    let sorted = pairs |> Array.sortWith (fun x y -> Value.compareValues (key x) (key y))
-                    PyList(if reverse then Array.rev sorted else sorted)
+                    // A stable sort, the comparison flipped for reverse (equal keys keep their order,
+                    // as Python's sorted).
+                    let order = if reverse then -1 else 1
+                    PyList(pairs |> List.ofArray |> List.sortWith (fun x y -> order * Value.compareValues (key x) (key y)) |> Array.ofList)
                 | other -> fail $"dictsort needs a mapping, got %s{Value.typeName other}"
             | "escape" | "e" | "forceescape" ->
                 let s = Value.toJString v
@@ -1023,33 +1025,34 @@ type Template private (body: Statement list) =
                 | Str s -> (match parseFloat s.Text with ValueSome f -> Float f | ValueNone -> fallback)
                 | _ -> fallback
             | "int" ->
+                // jinja2's do_int: int(text, base) for a string, int(value) otherwise, then
+                // int(float(value)); the default when both fail. Where Python would grow a big
+                // integer, rendering fails; int(inf) of a float value is Python's OverflowError.
                 let fallback = argOr a 0 "default" (Int 0L)
                 let numberBase = intArg a 1 "base" 10
+                let tooLarge () = fail "integer too large for int64"
                 match v with
                 | Int _ -> v
                 | Bool b -> Int(if b then 1L else 0L)
-                | Float f when not (Double.IsNaN f || Double.IsInfinity f) && abs f < 9.2e18 -> Int(int64 (Math.Truncate f))
+                | Float f when Double.IsInfinity f -> fail "cannot convert float infinity to integer"
+                | Float f ->
+                    match Value.truncate f with
+                    | ValueSome(Some i) -> Int i
+                    | ValueSome None -> tooLarge ()
+                    | ValueNone -> fallback
                 | Str s ->
-                    let t = s.Text.Trim().Replace("_", "")
-                    let body =
-                        if numberBase = 16 && t.StartsWith("0x", StringComparison.OrdinalIgnoreCase) then t.Substring 2
-                        elif numberBase = 8 && t.StartsWith("0o", StringComparison.OrdinalIgnoreCase) then t.Substring 2
-                        elif numberBase = 2 && t.StartsWith("0b", StringComparison.OrdinalIgnoreCase) then t.Substring 2
-                        else t
-                    let parsed =
-                        if numberBase = 10 then
-                            match Int64.TryParse(body, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture) with
-                            | true, i -> ValueSome i
-                            | _ -> ValueNone
-                        elif numberBase = 2 || numberBase = 8 || numberBase = 16 then
-                            try ValueSome(Convert.ToInt64(body, numberBase)) with _ -> ValueNone
-                        else ValueNone
-                    match parsed with
-                    | ValueSome i -> Int i
+                    match Value.pythonInt s.Text numberBase with
+                    | ValueSome(Some i) -> Int i
+                    | ValueSome None -> tooLarge ()
                     | ValueNone ->
-                        match parseFloat t with
-                        | ValueSome f when not (Double.IsNaN f || Double.IsInfinity f) && abs f < 9.2e18 -> Int(int64 (Math.Truncate f))
-                        | _ -> fallback
+                        match parseFloat s.Text with
+                        | ValueSome f when Double.IsInfinity f -> fallback
+                        | ValueSome f ->
+                            match Value.truncate f with
+                            | ValueSome(Some i) -> Int i
+                            | ValueSome None -> tooLarge ()
+                            | ValueNone -> fallback
+                        | ValueNone -> fallback
                 | _ -> fallback
             | "items" ->
                 match v with
@@ -1145,8 +1148,8 @@ type Template private (body: Statement list) =
                 let caseSensitive = boolArg a 1 "case_sensitive" false
                 let attribute = stringArg a 2 "attribute"
                 let key item = sortKey caseSensitive (match attribute with Some p -> attributePath item p.Text | None -> item)
-                let sorted = iterate v |> Array.sortWith (fun x y -> Value.compareValues (key x) (key y))
-                PyList(if reverse then Array.rev sorted else sorted)
+                let order = if reverse then -1 else 1
+                PyList(iterate v |> List.ofArray |> List.sortWith (fun x y -> order * Value.compareValues (key x) (key y)) |> Array.ofList)
             | "string" -> Str(Value.toJString v)
             | "sum" ->
                 let attribute = stringArg a 0 "attribute"
@@ -1156,7 +1159,8 @@ type Template private (body: Statement list) =
                 let ensureAscii = boolArg a 0 "ensure_ascii" false
                 let indent =
                     match arg a 1 "indent" with
-                    | ValueSome(Int i) -> Some(Value.JsonIndent.Spaces(int i))
+                    | ValueSome(Int i) -> Some(Value.JsonIndent.Spaces(int (Checked.int32 i)))
+                    | ValueSome(Bool b) -> Some(Value.JsonIndent.Spaces(if b then 1 else 0))
                     | ValueSome(Str s) -> Some(Value.JsonIndent.Text s)
                     | _ -> None
                 let separators =

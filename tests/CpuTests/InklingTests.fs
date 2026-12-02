@@ -232,6 +232,37 @@ let ``the loader refuses what it cannot run exactly`` () =
     // A loop core off the residual blocks, or past the layers.
     refuses true typeof<InvalidOperationException> "invalid loop core" (setKey "inkling2_loop.loop.start" (U32 3u))
     refuses true typeof<InvalidOperationException> "invalid loop core" (setKey "inkling2_loop.loop.end" (U32 8u))
+    // The layer count and the width missing or past 32 bits, and a pooling type no file defines:
+    // damage, not values.
+    refuses false typeof<InvalidDataException> "inkling2.block_count" (dropKey "inkling2.block_count")
+    refuses false typeof<InvalidDataException> "does not fit" (setKey "inkling2.block_count" (U64((1UL <<< 32) + 6UL)))
+    refuses false typeof<InvalidDataException> "does not fit" (setKey "inkling2.embedding_length" (U64((1UL <<< 32) + 64UL)))
+    refuses false typeof<InvalidDataException> "general.architecture" (dropKey "general.architecture")
+    refuses false typeof<InvalidDataException> "pooling_type" (setKey "inkling2.pooling_type" (U32 9u))
+    refuses false typeof<InvalidDataException> "does not fit" (setKey "inkling2.pooling_type" (U64((1UL <<< 32) + 1UL)))
+    refuses false typeof<InvalidDataException> "does not fit" (setKey "general.sampling.top_k" (U64((1UL <<< 32) + 5UL)))
+    refuses false typeof<InvalidDataException> "is not an integer" (setKey "inkling2.pooling_type" (Str "1"))
+    refuses false typeof<InvalidDataException> "does not fit" (setKey "tokenizer.ggml.eos_token_id" (U64((1UL <<< 32) + 5UL)))
+    refuses false typeof<InvalidDataException> "does not fit" (setKey "tokenizer.ggml.eot_token_id" (U64((1UL <<< 32) + 5UL)))
+    // A sampling default of another type is no default: the built-in one stays.
+    inTemp (fun dir ->
+        let path = SyntheticInkling.writeEdited dir "sampling" (specOf false) (setKey "general.sampling.top_k" (Str "40"))
+        let loaded = ModelLoader.load path None LoadOptions.Default
+        try Assert.Equal(SamplingSettings.Default.TopK, loaded.Sampling.TopK)
+        finally
+            for r in loaded.Resources do r.Dispose())
+    // A BOS or EOS id outside the vocabulary is no token, the 0xFFFFFFFF sentinel included.
+    inTemp (fun dir ->
+        let edit = setKey "tokenizer.ggml.bos_token_id" (U32 1000000u) >> setKey "tokenizer.ggml.eos_token_id" (U32 0xFFFFFFFFu)
+        let loaded = ModelLoader.load (SyntheticInkling.writeEdited dir "ids" (specOf false) edit) None LoadOptions.Default
+        try
+            Assert.Equal(None, loaded.Tokenizer.BosId)
+            Assert.Equal(None, loaded.Tokenizer.EosId)
+        finally
+            for r in loaded.Resources do r.Dispose())
+    // A metadata key or a tensor written twice.
+    refuses false typeof<InvalidDataException> "appears twice" (fun (metadata, tensors) -> metadata @ [ "inkling2.block_count", U32 6u ], tensors)
+    refuses false typeof<InvalidDataException> "appears twice" (fun (metadata, tensors: (string * HostTensor) list) -> metadata, tensors @ [ List.head tensors ])
     // A full-attention layer with one depth query instead of three, and a loop gate of another rank.
     refuses false typeof<InvalidDataException> "blk.2.attn_res_query.weight" (reshapeTensor "blk.2.attn_res_query.weight" [| int64 SyntheticInkling.dim; 1L |])
     refuses true typeof<InvalidDataException> "blk.2.loop_q_ctrl_down.weight"

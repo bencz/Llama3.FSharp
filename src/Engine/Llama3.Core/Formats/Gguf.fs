@@ -69,7 +69,7 @@ module internal GgufWire =
 
     let readString (r: BinaryReader) =
         let len = r.ReadUInt64()
-        if len > uint64 (remaining r) then invalid $"GGUF string length %d{len} exceeds the file"
+        if len > uint64 (remaining r) || len > uint64 Array.MaxLength then invalid $"GGUF string length %d{len} exceeds the file or the largest array"
         let bytes = r.ReadBytes(int len)
         if bytes.Length <> int len then raise (EndOfStreamException "Truncated GGUF string")
         Encoding.UTF8.GetString bytes
@@ -151,7 +151,7 @@ type GgufFile private (path: string, version: uint32, metadata: IReadOnlyDiction
             for _ in 1 .. kvCount do
                 let key = GgufWire.readString r
                 let t = r.ReadUInt32()
-                metadata.[key] <- GgufWire.readValue r t
+                if not (metadata.TryAdd(key, GgufWire.readValue r t)) then GgufWire.invalid $"GGUF metadata key '%s{key}' appears twice"
             let tensorCount = GgufWire.count r tensorCountRaw 24L "tensor"
             let raw =
                 Array.init tensorCount (fun _ ->
@@ -168,6 +168,9 @@ type GgufFile private (path: string, version: uint32, metadata: IReadOnlyDiction
                     if not (GgmlTypes.isKnown dtype) then GgufWire.invalid $"Tensor '%s{name}' uses unknown ggml type %d{int dtype}"
                     let offset = r.ReadUInt64()
                     struct (name, shape, dtype, offset))
+            let names = HashSet<string>(tensorCount)
+            for struct (name, _, _, _) in raw do
+                if not (names.Add name) then GgufWire.invalid $"GGUF tensor '%s{name}' appears twice"
             let alignment =
                 match metadata.TryGetValue "general.alignment" with
                 | true, GInt a -> a
@@ -231,11 +234,23 @@ type GgufFile private (path: string, version: uint32, metadata: IReadOnlyDiction
         | Some(GBool b) -> Some b
         | _ -> None
 
+    /// A token id key (GGUF stores them as 32-bit integers, signed or not): the id when it is
+    /// within 0 .. Int32.MaxValue; None for an id no vocabulary holds (a negative one such as -1,
+    /// or one past Int32.MaxValue such as 0xFFFFFFFF) or a value of another type. A value that
+    /// fits neither 32-bit form is damage (InvalidDataException).
+    member internal this.TryGetTokenId(key: string) =
+        match this.TryGet key with
+        | Some(GInt v) when v >= int64 Int32.MinValue && v <= int64 UInt32.MaxValue ->
+            if v >= 0L && v <= int64 Int32.MaxValue then Some(int v) else None
+        | Some(GUInt v) when v <= uint64 UInt32.MaxValue -> if v <= uint64 Int32.MaxValue then Some(int v) else None
+        | Some(GInt _ | GUInt _) -> GgufWire.invalid $"GGUF key '%s{key}' does not fit a 32-bit integer"
+        | _ -> None
+
     member this.GetInt(key: string) =
-        this.TryGetInt key |> Option.defaultWith (fun () -> raise (KeyNotFoundException $"GGUF key '%s{key}' missing"))
+        this.TryGetInt key |> Option.defaultWith (fun () -> GgufWire.invalid $"GGUF key '%s{key}' missing or of another type")
 
     member this.GetString(key: string) =
-        this.TryGetString key |> Option.defaultWith (fun () -> raise (KeyNotFoundException $"GGUF key '%s{key}' missing"))
+        this.TryGetString key |> Option.defaultWith (fun () -> GgufWire.invalid $"GGUF key '%s{key}' missing or of another type")
 
     member _.TryFindTensor(name: string) =
         match byName.TryGetValue name with

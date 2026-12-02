@@ -715,9 +715,9 @@ let ``recall queries select what direct calls select, and allocate the same`` ()
 
 /// VerifyTail verifies each committed record once, after the last one verified: a second call
 /// finds nothing (and records nothing), later records are verified by the next call, a cancelled
-/// call raises and records nothing (as does a cancelled snapshot), a forged record is reported once
-/// and passed, and the LSN verified through survives closing in the snapshot, also when nothing
-/// new was committed since the last one.
+/// call raises and records nothing (as does a cancelled snapshot), two forged records are reported
+/// once each, in order, one per call, and passed, and the LSN verified through survives closing in
+/// the snapshot, also when nothing new was committed since the last one.
 [<Fact>]
 let ``the tail of the journal is verified once, incrementally`` () =
     let root = tempRoot ()
@@ -752,18 +752,24 @@ let ``the tail of the journal is verified once, incrementally`` () =
                 m.Path
             finally
                 close m
-        // A decision about no episode, forged with valid checksums: reported once, then passed.
+        // Two decisions about no episode, forged with valid checksums: each reported once, in
+        // order, then passed.
         match Llama3.Storage.Journal.Open(Path.Combine(path, Mind.JournalDirectory)) with
         | Ok j ->
             let payload = Array.zeroCreate<byte> DecisionCodec.Size
-            DecisionCodec.encode (Span payload) (Decision.Suppress 999UL) t0
-            j.Append(MindRecord.Suppress, ReadOnlySpan payload) |> ignore
+            for missing in [ 999UL; 998UL ] do
+                DecisionCodec.encode (Span payload) (Decision.Suppress missing) t0
+                j.Append(MindRecord.Suppress, ReadOnlySpan payload) |> ignore
             j.Commit() |> ignore
             (j :> IDisposable).Dispose()
         | Error e -> failwith $"%A{e}"
         let m = openMind root
         try
-            // The snapshot written at closing says what was verified; only the forged record is new.
+            // The snapshot written at closing says what was verified; only the forged records are new.
+            Assert.Equal(m.DurableLsn - 2UL, m.VerifiedLsn)
+            match m.VerifyTail() with
+            | Error(InvalidRecord(lsn, _)) -> Assert.Equal(m.DurableLsn - 1UL, lsn)
+            | other -> failwith $"%A{other}"
             Assert.Equal(m.DurableLsn - 1UL, m.VerifiedLsn)
             match m.VerifyTail() with
             | Error(InvalidRecord(lsn, _)) -> Assert.Equal(m.DurableLsn, lsn)

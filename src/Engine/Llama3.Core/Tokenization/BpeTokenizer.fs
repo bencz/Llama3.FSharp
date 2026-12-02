@@ -35,7 +35,7 @@ module PreTokenizers =
         | "gpt-2" | "gpt2" | "phi-2" -> { Patterns = [ gpt2Core ]; IgnoreMerges = false }
         | "gpt-4o" | "llama4" | "kanana2" | "talkie" -> { Patterns = [ gpt4o ]; IgnoreMerges = false }
         | "inkling2" -> { Patterns = [ gpt4o ]; IgnoreMerges = true }
-        | "smollm" | "starcoder" | "refact" | "command-r" | "codeshell" | "exaone" | "minerva" ->
+        | "smollm" | "starcoder" | "refact" | "command-r" | "codeshell" | "exaone" | "minerva-7b" ->
             { Patterns = [ @"\p{N}"; gpt2Core ]; IgnoreMerges = false }
         | "default" ->
             { Patterns = [ @"[\p{P}\$\+<=>\^~\|]+"; gpt2Core; @"\p{N}+"; "[0-9][0-9][0-9]" ]; IgnoreMerges = false }
@@ -260,8 +260,10 @@ type BpeTokenizer(tokens: string[], kinds: TokenKind[], merges: string[], preTok
             | Some(GStringArray m) -> m
             | _ -> Array.empty
         let pre = gguf.TryGetString "tokenizer.ggml.pre" |> Option.defaultValue "default"
-        let bos = gguf.TryGetInt "tokenizer.ggml.bos_token_id" |> Option.map int
-        let eos = gguf.TryGetInt "tokenizer.ggml.eos_token_id" |> Option.map int
+        // An id outside the vocabulary is no token.
+        let inVocabulary key = gguf.TryGetTokenId key |> Option.filter (fun t -> t >= 0 && t < tokens.Length)
+        let bos = inVocabulary "tokenizer.ggml.bos_token_id"
+        let eos = inVocabulary "tokenizer.ggml.eos_token_id"
         BpeTokenizer(tokens, kinds, merges, pre, bos, eos)
 
     member _.PreTokenizer = preTokenizer

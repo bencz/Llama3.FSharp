@@ -296,6 +296,127 @@ module Value =
     /// Python's str.isspace for one UTF-16 unit (Unicode whitespace plus the separators 0x1C-0x1F).
     let isSpace (c: char) = Char.IsWhiteSpace c || (c >= '\u001c' && c <= '\u001f')
 
+    /// The value of digit <paramref name="c"/> in bases up to 36 (36 for a character that is none).
+    let private digitValue (c: char) =
+        if c >= '0' && c <= '9' then int c - int '0'
+        elif c >= 'a' && c <= 'z' then int c - int 'a' + 10
+        elif c >= 'A' && c <= 'Z' then int c - int 'A' + 10
+        else 36
+
+    /// The value of decimal digit <paramref name="cp"/> (category Nd): Unicode places every
+    /// decimal digit in runs of ten from 0 to 9, adjacent runs one after another.
+    let private decimalValue (cp: int) =
+        let mutable start = cp
+        while start > 0 && Llama3.Core.Text.Unicode.generalCategory (start - 1) = Llama3.Core.Text.GeneralCategory.Nd do start <- start - 1
+        (cp - start) % 10
+
+    /// <paramref name="text"/> as CPython reads numbers (_PyUnicode_TransformDecimalAndSpaceToASCII,
+    /// then the ASCII strip): ASCII below DEL kept, other whitespace a space, a decimal digit of any
+    /// script its ASCII digit, anything else (an unpaired surrogate included) '?', which no number
+    /// holds; then the ASCII whitespace (space, \t, \n, \v, \f, \r) at both ends removed.
+    let private numberText (text: string) =
+        let sb = StringBuilder(text.Length)
+        let mutable i = 0
+        while i < text.Length do
+            let c = text.[i]
+            if c < '\u007f' then
+                sb.Append c |> ignore
+                i <- i + 1
+            else
+                let cp, width =
+                    if Char.IsHighSurrogate c && i + 1 < text.Length && Char.IsLowSurrogate text.[i + 1] then Char.ConvertToUtf32(c, text.[i + 1]), 2
+                    elif Char.IsSurrogate c then -1, 1
+                    else int c, 1
+                if cp < 0 then sb.Append '?' |> ignore
+                elif Llama3.Core.Text.Unicode.isWhiteSpace cp then sb.Append ' ' |> ignore
+                elif Llama3.Core.Text.Unicode.generalCategory cp = Llama3.Core.Text.GeneralCategory.Nd then sb.Append(char (int '0' + decimalValue cp)) |> ignore
+                else sb.Append '?' |> ignore
+                i <- i + width
+        let s = sb.ToString()
+        let isAsciiSpace (c: char) = c = ' ' || (c >= '\t' && c <= '\r')
+        let mutable a = 0
+        let mutable b = s.Length
+        while a < b && isAsciiSpace s.[a] do a <- a + 1
+        while b > a && isAsciiSpace s.[b - 1] do b <- b - 1
+        s.Substring(a, b - a)
+
+    /// <paramref name="text"/> read as Python's int(text, base) (through numberText): whitespace
+    /// around, a sign, the base's prefix (any of 0x, 0o, 0b for base 0, where a number without one
+    /// is decimal and starts with 0 only when it is zero), digits up to the base (2 to 36) with
+    /// single underscores between them or after the prefix. ValueNone when it is not one (an
+    /// invalid base included); ValueSome None when it is one past int64.
+    let internal pythonInt (text: string) (radix: int) : int64 option voption =
+        if radix <> 0 && (radix < 2 || radix > 36) then ValueNone
+        else
+            let s = numberText text
+            let mutable i = 0
+            let negative = s.Length > 0 && s.[0] = '-'
+            if s.Length > 0 && (s.[0] = '-' || s.[0] = '+') then i <- 1
+            let mutable b = radix
+            let mutable prefixed = false
+            if s.Length - i >= 2 && s.[i] = '0' then
+                let p = match Char.ToLowerInvariant s.[i + 1] with 'x' -> 16 | 'o' -> 8 | 'b' -> 2 | _ -> 0
+                if p <> 0 && (radix = 0 || radix = p) then
+                    b <- p
+                    prefixed <- true
+                    i <- i + 2
+                    if i < s.Length && s.[i] = '_' then i <- i + 1
+            if b = 0 then b <- 10
+            let first = i
+            let limit = if negative then 1UL <<< 63 else uint64 Int64.MaxValue
+            let mutable magnitude = 0UL
+            let mutable digits = 0
+            let mutable ok = true
+            let mutable afterUnderscore = false
+            let mutable tooLarge = false
+            let mutable nonZero = false
+            while ok && i < s.Length do
+                let c = s.[i]
+                if c = '_' then
+                    if digits = 0 || afterUnderscore then ok <- false else afterUnderscore <- true
+                else
+                    let d = digitValue c
+                    if d >= b then ok <- false
+                    else
+                        digits <- digits + 1
+                        afterUnderscore <- false
+                        if d <> 0 then nonZero <- true
+                        if not tooLarge then
+                            if magnitude > (limit - uint64 d) / uint64 b then tooLarge <- true
+                            else magnitude <- magnitude * uint64 b + uint64 d
+                i <- i + 1
+            if not ok || digits = 0 || afterUnderscore then ValueNone
+            elif radix = 0 && not prefixed && s.[first] = '0' && nonZero then ValueNone
+            elif tooLarge then ValueSome None
+            elif negative then ValueSome(Some(if magnitude = (1UL <<< 63) then Int64.MinValue else -(int64 magnitude)))
+            else ValueSome(Some(int64 magnitude))
+
+    /// <paramref name="text"/> read as Python's float(text) (through numberText): whitespace
+    /// around, a sign, inf, infinity or nan in any case, or a decimal number (digits, a point, an
+    /// exponent) whose underscores each stand between two digits. ValueNone when it is not one.
+    let internal pythonFloat (text: string) : float voption =
+        let s = (numberText text).AsSpan()
+        let body = if s.Length > 0 && (s.[0] = '-' || s.[0] = '+') then s.Slice 1 else s
+        let negative = s.Length > 0 && s.[0] = '-'
+        if body.Equals("inf".AsSpan(), StringComparison.OrdinalIgnoreCase) || body.Equals("infinity".AsSpan(), StringComparison.OrdinalIgnoreCase) then ValueSome(if negative then Double.NegativeInfinity else Double.PositiveInfinity)
+        elif body.Equals("nan".AsSpan(), StringComparison.OrdinalIgnoreCase) then ValueSome Double.NaN
+        else
+            let mutable ok = s.Length > 0
+            for k in 0 .. s.Length - 1 do
+                if s.[k] = '_' && (k = 0 || k = s.Length - 1 || not (Char.IsAsciiDigit s.[k - 1]) || not (Char.IsAsciiDigit s.[k + 1])) then ok <- false
+                elif not (Char.IsAsciiDigit s.[k] || s.[k] = '_' || s.[k] = '.' || s.[k] = 'e' || s.[k] = 'E' || s.[k] = '+' || s.[k] = '-') then ok <- false
+            if not ok then ValueNone
+            else
+                match Double.TryParse(s.ToString().Replace("_", ""), NumberStyles.AllowLeadingSign ||| NumberStyles.AllowDecimalPoint ||| NumberStyles.AllowExponent, CultureInfo.InvariantCulture) with
+                | true, f -> ValueSome f
+                | _ -> ValueNone
+
+    /// Python's int(f) within int64: ValueSome None past it, ValueNone for NaN.
+    let internal truncate (f: float) : int64 option voption =
+        if Double.IsNaN f then ValueNone
+        elif f >= -9223372036854775808.0 && f < 9223372036854775808.0 then ValueSome(Some(int64 (Math.Truncate f)))
+        else ValueSome None
+
     let typeName v =
         match v with
         | Undefined _ -> "Undefined"
@@ -495,7 +616,7 @@ module Value =
                 | '\t' -> sb.Append "\\t" |> ignore
                 | '\b' -> sb.Append "\\b" |> ignore
                 | '\f' -> sb.Append "\\f" |> ignore
-                | c when c < ' ' || (ensureAscii && c > '\u007f') -> sb.AppendFormat("\\u{0:x4}", int c) |> ignore
+                | c when c < ' ' || (ensureAscii && c >= '\u007f') -> sb.AppendFormat("\\u{0:x4}", int c) |> ignore
                 | c -> sb.Append c |> ignore
             sb.Append '"' |> ignore
         let itemSeparator, keySeparator =

@@ -165,6 +165,21 @@ module Lexer =
     let tokenize (source: string) : Piece[] =
         let src = normalize source
         let pieces = ResizeArray<Piece>()
+        /// The end of the 0x / 0o / 0b literal at <paramref name="at"/>: the digits of its base, each
+        /// after at most one underscore; <paramref name="at"/> itself when no digit follows.
+        let radixEnd (at: int) =
+            if at + 2 > src.Length || "xXoObB".IndexOf src.[at + 1] < 0 then at
+            else
+                let radix = match Char.ToLowerInvariant src.[at + 1] with 'x' -> 16 | 'o' -> 8 | _ -> 2
+                let inBase (c: char) = Uri.IsHexDigit c && Uri.FromHex c < radix
+                let mutable q = at + 2
+                let mutable go = true
+                while go do
+                    if q < src.Length && inBase src.[q] then q <- q + 1
+                    elif q + 1 < src.Length && src.[q] = '_' && inBase src.[q + 1] then q <- q + 2
+                    else go <- false
+                if q = at + 2 then at else q
+
         let lineAt (offset: int) =
             let mutable n = 1
             for i in 0 .. min offset src.Length - 1 do
@@ -230,6 +245,7 @@ module Lexer =
                         if p >= src.Length then fail next "unterminated tag"
                         let c = src.[p]
                         let at (s: string) = String.CompareOrdinal(src, p, s, 0, s.Length) = 0
+                        let radixStop = if c = '0' then radixEnd p else p
                         if depth = 0 && (at ("-" + closing) || at ("+" + closing) || at closing) then
                             let endModifier = if c = '-' || c = '+' then c else ' '
                             let endStart = if endModifier <> ' ' then p + 1 else p
@@ -248,26 +264,23 @@ module Lexer =
                             if q >= src.Length then fail p "unterminated string literal"
                             tokens.Add(Token.String(unescape (src.Substring(start, q - start)) (lineAt p)))
                             p <- q + 1
-                        elif c = '0' && p + 2 < src.Length && "xXoObB".IndexOf src.[p + 1] >= 0 then
-                            // 0x / 0o / 0b integer literals (digits may be separated by underscores).
-                            let radix = match Char.ToLowerInvariant src.[p + 1] with 'x' -> 16 | 'o' -> 8 | _ -> 2
-                            let start = p + 2
-                            p <- start
-                            while p < src.Length && (Uri.IsHexDigit src.[p] || src.[p] = '_') do p <- p + 1
-                            let digits = src.Substring(start, p - start).Replace("_", "")
-                            let value =
-                                try Some(Convert.ToInt64(digits, radix)) with _ -> None
-                            match value with
-                            | Some v when digits.Length > 0 -> tokens.Add(Token.Integer v)
-                            | _ -> fail start "invalid or too large integer literal"
-                        elif Char.IsDigit c then
+                        elif radixStop > p then
+                            // 0x / 0o / 0b integer literals: the digits of the base, each after at
+                            // most one underscore (jinja2's 0x(_?[0-9a-f])+); a prefix with no such
+                            // digit is the decimal 0 and a name.
+                            let start = p
+                            p <- radixStop
+                            match Value.pythonInt (src.Substring(start, p - start)) 0 with
+                            | ValueSome(Some v) -> tokens.Add(Token.Integer v)
+                            | _ -> fail start "integer literal too large"
+                        elif Char.IsAsciiDigit c then
                             let start = p
                             let digits () =
-                                while p < src.Length && (Char.IsDigit src.[p] || (src.[p] = '_' && p + 1 < src.Length && Char.IsDigit src.[p + 1])) do
+                                while p < src.Length && (Char.IsAsciiDigit src.[p] || (src.[p] = '_' && p + 1 < src.Length && Char.IsAsciiDigit src.[p + 1])) do
                                     p <- p + 1
                             digits ()
                             let mutable isFloat = false
-                            if p + 1 < src.Length && src.[p] = '.' && Char.IsDigit src.[p + 1] then
+                            if p + 1 < src.Length && src.[p] = '.' && Char.IsAsciiDigit src.[p + 1] then
                                 p <- p + 1
                                 digits ()
                                 isFloat <- true
@@ -275,16 +288,18 @@ module Lexer =
                                 let save = p
                                 p <- p + 1
                                 if p < src.Length && (src.[p] = '+' || src.[p] = '-') then p <- p + 1
-                                if p < src.Length && Char.IsDigit src.[p] then
+                                if p < src.Length && Char.IsAsciiDigit src.[p] then
                                     digits ()
                                     isFloat <- true
                                 else p <- save
-                            let text = src.Substring(start, p - start).Replace("_", "")
-                            if isFloat then tokens.Add(Token.Number(Double.Parse(text, CultureInfo.InvariantCulture)))
+                            let text = src.Substring(start, p - start)
+                            if isFloat then tokens.Add(Token.Number(Double.Parse(text.Replace("_", ""), CultureInfo.InvariantCulture)))
                             else
-                                match Int64.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture) with
-                                | true, v -> tokens.Add(Token.Integer v)
-                                | _ -> fail start "integer literal too large"
+                                // A decimal with a leading zero is zero or invalid, as in Python.
+                                match Value.pythonInt text 0 with
+                                | ValueSome(Some v) -> tokens.Add(Token.Integer v)
+                                | ValueSome None -> fail start "integer literal too large"
+                                | ValueNone -> fail start "invalid integer literal (a leading zero)"
                         elif isNameStart c then
                             let start = p
                             while p < src.Length && isNamePart src.[p] do p <- p + 1
