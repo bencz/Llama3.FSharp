@@ -542,16 +542,16 @@ episode's current passages (a passage left behind is not repaired), or, when the
 splits into the parts its run says, the episode is embedded again as new passages and the old one
 is no longer current.
 
-A cosine means different things to different embedders (unrelated messages sit at different
-levels), so similarities are compared to thresholds only after `EmbeddingCalibration` maps them:
-the mean cosine of random pairs of the view's episodes (a passage of each) to 0, their 90th
-percentile to 0.5, the mean cosine of a user message and the reply that follows it (their first
-passages) to 0.75 (when that lies between the 90th percentile and 1; otherwise the anchor is left
-out), and 1 to 1, linearly between anchors, the first segment going on below the mean down to -1.
-The calibrated values of the anchors are part of the definition; `EmbeddingCalibration.Create`
-refuses anchors that do not rise (-1 <= mean < 90th percentile < 1), so the map rises everywhere.
-`Calibrate` samples up to 2048 random pairs, each of two episodes with passages and a random
-passage of each (SplitMix64 from a fixed seed, so the same episodes give the same anchors; drawing
+A cosine means different things to different embedders (unrelated messages sit at different levels),
+so similarities are compared to thresholds only after `EmbeddingCalibration` maps them: the mean
+cosine of random pairs of the view's episodes (a passage of each) to 0, their 90th percentile to
+0.5, the mean cosine of a user message and the reply that follows it (their first passages) to 0.75
+(when that lies between the 90th percentile and 1; otherwise the anchor is left out), and 1 to 1,
+linearly between anchors, the first segment going on below the mean down to -1. The calibrated
+values of the anchors are part of the definition; `EmbeddingCalibration.Create` refuses anchors that
+do not rise (-1 <= mean < 90th percentile < 1), so the map rises everywhere. `Calibrate` samples up
+to 2048 random pairs, each of two episodes with passages and a random passage of each (`SplitMix64`
+from a fixed seed, drawn without modulo bias, so the same episodes give the same anchors; drawing
 the episode first keeps a long text from weighing as all its passages), and as many message-reply
 pairs (consecutive rows of the table, a user's then an assistant's, both with passages, their first
 passages; a fixed reservoir sample when there are more). Every episode counts, superseded and

@@ -429,14 +429,9 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
                         let mutable d = 0.0
                         for k in 0 .. dim - 1 do d <- d + float a.[k] * float b.[k]
                         d / (na * nb)
-            // SplitMix64 from a fixed seed: the same episodes give the same pairs.
-            let mutable state = 0x9E3779B97F4A7C15UL
-            let next (bound: int) =
-                state <- state + 0x9E3779B97F4A7C15UL
-                let mutable z = state
-                z <- (z ^^^ (z >>> 30)) * 0xBF58476D1CE4E5B9UL
-                z <- (z ^^^ (z >>> 27)) * 0x94D049BB133111EBUL
-                int ((z ^^^ (z >>> 31)) % uint64 bound)
+            // From a fixed seed: the same episodes give the same pairs, drawn without bias.
+            let rng = SplitMix64 0x9E3779B97F4A7C15UL
+            let next (bound: int) = rng.Below bound
             /// A random passage of a random episode with passages.
             let draw () =
                 let row = withPassages.[next withPassages.Length]

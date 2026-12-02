@@ -24,6 +24,48 @@ let quantCases () =
                 data.Add(sprintf "%A" k.Isa, t, cols)
     data
 
+/// SplitMix64 gives the reference sequence (seed 0), draws within their bounds and covers them,
+/// and refuses an empty bound.
+[<Fact>]
+let ``SplitMix64 gives the reference sequence and draws within bounds`` () =
+  // Bounded: a wrong rejection limit can reject every draw and never return.
+  Llama3.Tests.TestWaits.within "the draws" (fun () ->
+    let rng = SplitMix64 0UL
+    Assert.Equal<uint64[]>([| 0xE220A8397B1DCDAFUL; 0x6E789E6AA1B965F4UL; 0x06C45D188009454FUL |], Array.init 3 (fun _ -> rng.Next()))
+    let draws = SplitMix64 42UL
+    let seen = Array.zeroCreate<int> 7
+    for _ in 1 .. 7000 do
+        let v = draws.Between(3, 9)
+        Assert.InRange(v, 3, 9)
+        seen.[v - 3] <- seen.[v - 3] + 1
+    Assert.All(seen, fun n -> Assert.InRange(n, 800, 1200))
+    let items = [| 0 .. 9 |]
+    draws.Shuffle items
+    Assert.Equal<int[]>([| 0 .. 9 |], Array.sort items)
+    Assert.Equal(0, draws.Below 1)
+    Assert.InRange(draws.Below Int32.MaxValue, 0, Int32.MaxValue - 1)
+    for bad in [ 0; -1; Int32.MinValue ] do
+        Assert.Throws<ArgumentOutOfRangeException>(fun () -> draws.Below bad |> ignore) |> ignore
+    for lo, hi in [ 5, 4; 0, Int32.MaxValue; Int32.MinValue, 0 ] do
+        Assert.Throws<ArgumentOutOfRangeException>(fun () -> draws.Between(lo, hi) |> ignore) |> ignore
+    // The rejection: a seed whose first output is 2^64 - 1 (the output function inverted), a draw
+    // every bound rejects, so Below takes the second output.
+    let inverse (a: uint64) =
+        let mutable x = a
+        for _ in 1 .. 6 do x <- x * (2UL - a * x)
+        x
+    let unshift (y: uint64) (s: int) =
+        let mutable x = y
+        for _ in 1 .. 64 / s + 1 do x <- y ^^^ (x >>> s)
+        x
+    let z1 = unshift (unshift UInt64.MaxValue 31 * inverse 0x94D049BB133111EBUL) 27
+    let seed = unshift (z1 * inverse 0xBF58476D1CE4E5B9UL) 30 - 0x9E3779B97F4A7C15UL
+    Assert.Equal(UInt64.MaxValue, (SplitMix64 seed).Next())
+    for bound in [ 1; 3; 7; 1 <<< 20; Int32.MaxValue ] do
+        let reference = SplitMix64 seed
+        reference.Next() |> ignore
+        Assert.Equal(int (reference.Next() % uint64 bound), (SplitMix64 seed).Below bound))
+
 [<Fact>]
 let ``binary16 decoding is bit-exact for every encoding`` () =
     for bits in 0 .. 65535 do

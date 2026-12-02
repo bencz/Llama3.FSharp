@@ -10,6 +10,7 @@ open System.Globalization
 open System.IO.Hashing
 open System.Text
 open NodaTime
+open Llama3.Core
 open Llama3.Core.Text
 
 /// What an answer must contain: every group needs at least one of its alternatives, as whole
@@ -156,41 +157,15 @@ let private questionForms =
        "Tell me everything you know about {0}."
        "Give me a thorough explanation of {0}, step by step." |]
 
-/// SplitMix64: a generator whose sequence is fixed by its seed, whatever the runtime.
-type private Generator(seed: uint64) =
-    let mutable state = seed
-
-    member _.Next() =
-        state <- state + 0x9E3779B97F4A7C15UL
-        let mutable z = state
-        z <- (z ^^^ (z >>> 30)) * 0xBF58476D1CE4E5B9UL
-        z <- (z ^^^ (z >>> 27)) * 0x94D049BB133111EBUL
-        z ^^^ (z >>> 31)
-
-    /// Uniform in [lo, hi] (inclusive), by rejection: no modulo bias.
-    member this.Between(lo: int, hi: int) =
-        let range = uint64 (hi - lo + 1)
-        let limit = UInt64.MaxValue - UInt64.MaxValue % range
-        let mutable v = this.Next()
-        while v >= limit do v <- this.Next()
-        lo + int (v % range)
-
-    member this.Shuffle(items: 'T[]) =
-        for i in items.Length - 1 .. -1 .. 1 do
-            let j = this.Between(0, i)
-            let t = items.[i]
-            items.[i] <- items.[j]
-            items.[j] <- t
-
-    /// k distinct values of [lo, hi), increasing.
-    member this.Sample(lo: int, hi: int, k: int) =
-        let pool = [| lo .. hi - 1 |]
-        this.Shuffle pool
-        Array.sort pool.[.. k - 1]
+/// k distinct values of [lo, hi), increasing.
+let private sample (rng: SplitMix64) (lo: int) (hi: int) (k: int) =
+    let pool = [| lo .. hi - 1 |]
+    rng.Shuffle pool
+    Array.sort pool.[.. k - 1]
 
 /// Unrelated questions: every subject once per round, in a new order, each round with another
 /// question form, so a question repeats only after as many rounds as there are forms.
-type private Fillers(rng: Generator) =
+type private Fillers(rng: SplitMix64) =
     let forms =
         topics
         |> List.map (fun t ->
@@ -254,7 +229,7 @@ let BenchClient = "bench"
 /// Builds the reference conversation of <paramref name="turns"/> user messages from
 /// <paramref name="seed"/>. Raises ArgumentException when the story does not fit.
 let build (turns: int) (seed: uint64) : ScriptTurn[] =
-    let rng = Generator seed
+    let rng = SplitMix64 seed
     let fillers = Fillers rng
     let datedFacts = facts @ lateFacts |> List.filter (fun f -> f.Dated.IsSome)
     let keyOf (f: StoryFact) = List.findIndex ((=) f) datedFacts
@@ -282,7 +257,7 @@ let build (turns: int) (seed: uint64) : ScriptTurn[] =
     // between another late fact and its probe.
     let candidates = (second.Count - 5) / 7 + 1
     if candidates < lateFacts.Length then invalidOp "The second part is too short for the late facts"
-    let anchors = rng.Sample(0, candidates, lateFacts.Length) |> Array.map ((*) 7)
+    let anchors = sample rng 0 candidates lateFacts.Length |> Array.map ((*) 7)
     for at, late in Array.zip anchors (Array.ofList lateFacts) |> Array.sortByDescending fst do
         let gap = rng.Between(3, 5)
         let told, asked =
@@ -315,14 +290,14 @@ let build (turns: int) (seed: uint64) : ScriptTurn[] =
         raise (ArgumentException($"%d{turns} turns cannot hold the story; use at least %d{minimum}", nameof turns))
     let first = Array.create firstLength Blank
     let factsEnd = firstLength * 7 / 10
-    let slots = rng.Sample(0, factsEnd / 2, units.Length) |> Array.map ((*) 2)
+    let slots = sample rng 0 (factsEnd / 2) units.Length |> Array.map ((*) 2)
     for slot, unit in Array.zip slots (Array.ofList units) do
         unit |> List.iteri (fun offset f ->
             first.[slot + offset] <-
                 match f.Dated with
                 | Some(relative, _) -> SaidDated(Fact, f.Text, None, keyOf f, relative)
                 | None -> Plain(Fact, f.Text, None, []))
-    let updateSlots = rng.Sample(factsEnd, firstLength, updates.Length)
+    let updateSlots = sample rng factsEnd firstLength updates.Length
     for slot, u in Array.zip updateSlots (Array.ofList updates) do
         first.[slot] <-
             match u.MovesTo with

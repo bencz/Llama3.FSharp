@@ -163,6 +163,10 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   mapped file) is refused before allocating; host tensors refuse rows past an int32 and empty ones;
   a single sequence over a pool larger than its block table stops at the table's capacity, naming
   it.
+- **Seeded generator** (`KernelTests`): `SplitMix64` gives the reference sequence for seed 0, draws
+  stay in their range and cover it evenly, a shuffle is a permutation, empty and overflowing ranges
+  are refused, and a draw at the top of 2^64 (a seed found by inverting the output function) is
+  rejected for every bound, the next one taken.
 - **Sampler** (`RuntimeTests`): greedy ties go to the lowest index and NaN ranks below every
   number (an empty row refused); top-k 1 and top-p near 0 give the argmax; tied logits (300 of
   them, two values) give the lowest id under top-k 1, top-k with a tiny top-p, a tiny top-p alone

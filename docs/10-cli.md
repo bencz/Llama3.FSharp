@@ -82,10 +82,11 @@ is given, and each is bounded by `-n` (512 by default); the run stops when a tur
 a second one ends the process at once, as a crash would.
 
 The reference conversation (`ReferenceConversation.build turns seed`) is the same for a seed and a
-length, whatever the runtime (its generator is SplitMix64), and is identified by an XxHash64 of its
-turns. A fictional user tells facts about her life between unrelated questions whose answers are
-long, changes some facts, tells some with relative dates ("yesterday", "this morning"), moves from
-Curitiba (`America/Sao_Paulo`) to Lisbon (`Europe/Lisbon`), and is then asked about everything:
+length, whatever the runtime (its generator is `SplitMix64` of `Llama3.Core`, its draws in a range
+without modulo bias), and is identified by an XxHash64 of its turns. A fictional user tells facts
+about her life between unrelated questions whose answers are long, changes some facts, tells some
+with relative dates ("yesterday", "this morning"), moves from Curitiba (`America/Sao_Paulo`) to
+Lisbon (`Europe/Lisbon`), and is then asked about everything:
 
 | Kind | Turn |
 |---|---|
