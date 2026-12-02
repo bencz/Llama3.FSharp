@@ -5,7 +5,7 @@
 > client side of a generation shared by single prompts and chats, the transactional chat session
 > and its sessions in files, the thinking channel, stop conditions and the sampler.
 > Code: `src/Engine/Llama3.Runtime/Serving/`, `src/Engine/Llama3.Runtime/Generation/`,
-> `src/Engine/Llama3.Runtime/Llama3.fs`, `src/Engine/Llama3.Runtime/Sessions/KvSession.fs`,
+> `src/Engine/Llama3.Runtime/Llama3.fs`, `src/Engine/Llama3.Runtime/Sessions/`,
 > `src/Engine/Llama3.Runtime/Embedding/`, `src/Engine/Llama3.Core/Sampling/Sampler.fs`.
 
 ## 1. Settings
@@ -26,7 +26,7 @@
 model's recommended sampling (`general.sampling.*`, see [02](02-models-formats-and-loading.md)).
 `MaxNewTokens` and `MaxTotalTokens` must be positive.
 
-## 2. The sequence engine (`Serving/SequenceEngine.fs`, `Serving/Admission.fs`)
+## 2. The sequence engine (`Serving/SequenceEngine.fs`, `Serving/Admission.fs`, `Serving/Jobs.fs`, `Serving/SequenceRun.fs`)
 
 `SequenceEngine(execution, stopMask)` hosts every sequence of a model: it owns the bookkeeping of
 the execution engine's paged KV pool (`Llama3.Kv`, block 09: one block per `BlockSize` positions,
@@ -166,7 +166,7 @@ their own text. `EnableThinking` reaches the template as `enable_thinking`; what
 to the template (a hybrid reasoning model's template, for instance, pre-fills an empty reasoning
 block when it is off).
 
-## 4. Single prompts
+## 4. Single prompts (`Llama3.fs`, `Generation/Prompting.fs`)
 
 A `Llama3Model`'s generations, chats and embeddings may run from any number of threads at once:
 each is a sequence of its engine (`Engine`), at the CPU priority of the thread that starts it
@@ -214,7 +214,7 @@ reused; only a step's rows are read, so an embedding does not depend on earlier 
 thread count. Calls are serialized by a `PriorityLock` (block 05: a caller that waits lends its CPU
 priority to the running embedding); a disposed encoder raises `ObjectDisposedException`.
 
-## 5. Chat sessions (`ChatSession`)
+## 5. Chat sessions (`Sessions/ChatSession.fs`)
 
 `CreateChat(systemPrompt, enableThinking)` (models with a usable chat protocol only). The chat is a
 session of the model's engine (a name and a salt of its own, unique in the process): between turns

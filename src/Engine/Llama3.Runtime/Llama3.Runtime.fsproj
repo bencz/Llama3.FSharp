@@ -14,10 +14,14 @@
     <Compile Include="Execution/ExecutionEngine.fs" />
     <Compile Include="Generation/Generation.fs" />
     <Compile Include="Serving/Admission.fs" />
+    <Compile Include="Serving/Jobs.fs" />
+    <Compile Include="Serving/SequenceRun.fs" />
     <Compile Include="Serving/SequenceEngine.fs" />
     <Compile Include="Sessions/KvSession.fs" />
     <Compile Include="Generation/Decoding.fs" />
     <Compile Include="Embedding/Embedder.fs" />
+    <Compile Include="Generation/Prompting.fs" />
+    <Compile Include="Sessions/ChatSession.fs" />
     <Compile Include="Llama3.fs" />
     <Compile Include="Embedding/EncoderEmbedder.fs" />
   </ItemGroup>
