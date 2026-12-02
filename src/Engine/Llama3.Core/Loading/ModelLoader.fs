@@ -219,19 +219,26 @@ module ModelLoader =
         let nKvHeads = r.ReadInt32()
         let vocabRaw = r.ReadInt32()
         let seqLen = r.ReadInt32()
-        if dim <= 0 || hidden <= 0 || nLayers <= 0 || nHeads <= 0 || nKvHeads <= 0 || vocabRaw = 0 || seqLen <= 0 || dim % nHeads <> 0 then
+        if dim <= 0 || hidden <= 0 || nLayers <= 0 || nHeads <= 0 || nKvHeads <= 0 || vocabRaw = 0 || vocabRaw = Int32.MinValue || seqLen <= 0 || dim % nHeads <> 0
+           || nKvHeads > nHeads || nHeads % nKvHeads <> 0 then
             raise (InvalidDataException $"'%s{checkpointPath}' is not a llama2.c checkpoint (implausible header)")
         // Negative vocab size signals an untied classifier.
         let shared = vocabRaw > 0
         let vocab = abs vocabRaw
         let headDim = dim / nHeads
         let kvDim = nKvHeads * headDim
+        // In checked arithmetic: a header whose sizes overflow 64 bits is no checkpoint of a file.
         let floats =
-            int64 vocab * int64 dim
-            + int64 nLayers * (2L * int64 dim + 2L * int64 dim * int64 dim + 2L * int64 dim * int64 kvDim + 3L * int64 dim * int64 hidden)
-            + int64 dim
-            + int64 seqLen * int64 headDim
-            + (if shared then 0L else int64 vocab * int64 dim)
+            try
+                let mul (a: int64) (b: int64) = Checked.(*) a b
+                let add (a: int64) (b: int64) = Checked.(+) a b
+                let d = int64 dim
+                let perLayer = add (add (add (2L * d) (mul (2L * d) d)) (mul (2L * d) (int64 kvDim))) (mul (3L * d) (int64 hidden))
+                let classifier = if shared then 0L else mul (int64 vocab) d
+                let total = add (add (add (add (mul (int64 vocab) d) (mul (int64 nLayers) perLayer)) d) (mul (int64 seqLen) (int64 headDim))) classifier
+                add 28L (mul total 4L) |> ignore
+                total
+            with :? OverflowException -> raise (InvalidDataException $"'%s{checkpointPath}' is not a llama2.c checkpoint (sizes overflow)")
         if 28L + floats * 4L <> stream.Length then
             raise (InvalidDataException $"'%s{checkpointPath}' has %d{stream.Length} bytes; its header implies %d{28L + floats * 4L}")
         let config =

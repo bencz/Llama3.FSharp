@@ -334,9 +334,14 @@ tokens (1 = off), `Seed`. `Greedy` and `Default` (the model-independent default,
 temperature 0.8, top-k 40, top-p 0.95, min-p 0.05) are predefined; a model's own recommendation
 comes from its metadata.
 
-- Greedy ties resolve to the lowest index (same as `llama3.cu`).
+- Greedy ties resolve to the lowest index (same as `llama3.cu`); NaN ranks below every number and
+  -0 equals +0.
+- NaN logits are never drawn; infinite logits take the softmax's limit (they are equally likely,
+  the rest never); a row with no logit above -inf gives its argmax.
 - Plain temperature sampling makes two passes over the logits (normalizer, cumulative draw).
-- With truncation, top-k uses a bounded min-heap (O(n log k)); otherwise tokens that cannot reach
-  the nucleus are filtered first; candidates are sorted by key arrays, then min-p and top-p cut the
-  list before the draw.
+- With truncation each candidate is one unique 64-bit rank (the logit's order-preserving bits, then
+  the id), so ties go to the lower id on every path whatever the sort: top-k keeps the best ranks
+  in a bounded heap (O(n log k), NaN logits excluded); otherwise tokens that cannot reach the
+  nucleus are filtered first (the most likely always pass, so a top-p of 0 keeps them); the ranks
+  are sorted, then min-p and top-p cut the list before the draw.
 - Buffers are owned by the sampler and reused: steady-state sampling allocates nothing.

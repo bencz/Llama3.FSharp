@@ -147,9 +147,22 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   as single files and as three-way splits; mapped and buffered loading must give identical payloads
   and the reference logits. Malformed files (huge strings or arrays, a string inside a sparse 3 GiB
   file but longer than an array, bad alignment, unknown types, truncation, data past the end) must
-  be rejected. Per-layer counts (head counts, FFN and expert
-  sizes) stored as uniform arrays load as the scalars do, dense and MoE; arrays of another depth,
-  empty ones, layers that differ and values past 32 bits are refused.
+  be rejected. Per-layer counts (head counts, FFN and expert sizes) stored as uniform arrays load as
+  the scalars do, dense and MoE; arrays of another depth, empty ones, layers that differ and values
+  past 32 bits are refused. llama2.c headers with a vocabulary of `Int32.MinValue` or sizes past 64
+  bits (a layers' product that wraps to a small size included) or more key/value heads than heads
+  are refused as no checkpoint; a Q4_0 tensor whose Q8_0 form passes the 2 GiB limit (a sparse
+  mapped file) is refused before allocating; host tensors refuse rows past an int32 and empty ones;
+  a single sequence over a pool larger than its block table stops at the table's capacity, naming
+  it.
+- **Sampler** (`RuntimeTests`): greedy ties go to the lowest index and NaN ranks below every
+  number (an empty row refused); top-k 1 and top-p near 0 give the argmax; tied logits (300 of
+  them, two values) give the lowest id under top-k 1, top-k with a tiny top-p, a tiny top-p alone
+  and a top-k past the ties, for 20 seeds each (a lower admitted logit among them), a top-k boundary
+  among ties with a better logit last keeps the lowest tied ids, and -0 ties +0; NaN logits are
+  never drawn on any path (a row of them gives its argmax), infinite logits are drawn equally and
+  alone, and a top-p of 0 on a flat row keeps the most likely token; seeded runs repeat; the
+  repetition penalty demotes recent tokens.
 - **Tokenizer:** byte-level BPE ids identical to `llama-tokenize` (accents, CJK, emoji, digits,
   contractions, special tokens); special-token markup in user text is never a control token. The
   o200k pre-tokenizer (`inkling2`) gives the ids the model's own tokenizer (Hugging Face
@@ -232,7 +245,8 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   the scalar decoder for all 65536 halves; Hamming distances over transposed eight-row blocks exact
   on every ISA (one word to 40, across the byte sums' flush, zeros, ones and random bits) and wrong
   lengths refused before anything is written; BF16 rows, the
-  worker pool (thousands of back-to-back jobs, failure propagation), MoE routing with NaN logits.
+  worker pool (thousands of back-to-back jobs, failure propagation), MoE routing with NaN logits
+  and with infinite ones (shared probability, normalized or not).
 - **Host pool and admission:** callers of three priorities queued lowest first are admitted
   highest first; callers of one priority in arrival order, a caller that returns at once going
   behind them; a waiter whose priority is raised moves ahead, and an interrupted waiter leaves its
@@ -855,19 +869,23 @@ int64 bound of literals in every base, the underscores and the base's digits of 
 leading zero of decimal literals, the digits and spaces of other scripts, the ASCII strip, the
 characters of a float, the base-0 leading zero, the repetition of nothing, the bound of string
 repetition, a boolean indent and the 32-bit bound of indents; for GGUF token ids their 32-bit bound,
-the 0xFFFFFFFF sentinel and a BOS outside the vocabulary; the pinned definition covers the
-chat-template rule and the file framing of fingerprints. For Inkling 2 it covers the attention
-window, the relative extent, the sink logit, the steering's forget term, the convolution history,
-the SiTU cap, the selection bias and the weight scale of the experts, the blocks of the loop's bank,
-the log scale of full-attention layers, the logit cap and the rows of one sequence in a step; in the
-sequence engine the state copies, each row's slot, waiting and preempting for state slots and the
-checkpoints planned per chunk (and their rows in the step), the count of open runs that tells
-waiting from failing; for `Llama3.Kv` the retention rule (wider and narrower), the retention after a
-prefix match, the registration rule (every boundary, and without the shared end), the plan given
-back by a truncate, by a park and by a release, and the planned rows; in the decoder the
-checkpoint's positions, its reads of the old history, the position a checkpoint slot keeps,
-checkpoints into a slot the step computes in, the slot position check and the distinct experts of
-the routing. A test added for an invariant names it.
+the 0xFFFFFFFF sentinel and a BOS outside the vocabulary; for the sampler the id in its ranks, -0 as
++0, the heap's eviction of the worst rank, NaN in the argmax and in the weights, a row of NaN,
+infinite logits and the most likely tokens passing the pre-filter; for MoE routing the limit of
+infinite logits and its normalization; for loading the table capacity of a single sequence, the
+`Int32.MinValue` vocabulary, the key/value heads and the checked sizes of llama2.c headers and the
+row bound of host tensors; the pinned definition covers the chat-template rule and the file framing
+of fingerprints. For Inkling 2 it covers the attention window, the relative extent, the sink logit,
+the steering's forget term, the convolution history, the SiTU cap, the selection bias and the weight
+scale of the experts, the blocks of the loop's bank, the log scale of full-attention layers, the
+logit cap and the rows of one sequence in a step; in the sequence engine the state copies, each
+row's slot, waiting and preempting for state slots and the checkpoints planned per chunk (and their
+rows in the step), the count of open runs that tells waiting from failing; for `Llama3.Kv` the
+retention rule (wider and narrower), the retention after a prefix match, the registration rule
+(every boundary, and without the shared end), the plan given back by a truncate, by a park and by a
+release, and the planned rows; in the decoder the checkpoint's positions, its reads of the old
+history, the position a checkpoint slot keeps, checkpoints into a slot the step computes in, the
+slot position check and the distinct experts of the routing. A test added for an invariant names it.
 
 ## 6. ARM64
 

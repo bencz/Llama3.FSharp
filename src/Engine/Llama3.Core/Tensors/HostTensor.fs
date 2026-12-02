@@ -8,6 +8,9 @@ open System.Runtime.InteropServices
 /// so a weight matrix W(out, in) has Shape = [| in; out |] and each row is one output neuron.
 [<Sealed>]
 type HostTensor(name: string, dtype: GgmlType, shape: int64[], storage: TensorStorage) =
+    do
+        if shape.Length = 0 || shape.[0] < 1L || shape.[0] > int64 Int32.MaxValue then
+            invalidArg (nameof shape) $"Tensor '%s{name}' has rows of %A{Array.tryHead shape} elements (1 to %d{Int32.MaxValue})"
     let elements = shape |> Array.fold (*) 1L
     let sizeInBytes = GgmlTypes.rowBytes dtype elements
     let columns = int shape.[0]

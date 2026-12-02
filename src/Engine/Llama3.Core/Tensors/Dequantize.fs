@@ -143,6 +143,8 @@ module TensorConversion =
     let q4_0ToQ8_0 (tensor: HostTensor) : HostTensor =
         let source = tensor.Bytes
         let blocks = source.Length / 18
+        if int64 blocks * 34L > int64 Array.MaxLength then
+            raise (NotSupportedException $"Tensor '%s{tensor.Name}' (Q4_0) would need %d{int64 blocks * 34L} bytes as Q8_0, beyond the 2 GiB host tensor limit")
         let output = GC.AllocateUninitializedArray<byte>(blocks * 34)
         for b in 0 .. blocks - 1 do
             let s = b * 18

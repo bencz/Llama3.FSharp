@@ -33,6 +33,20 @@ module MoeRouting =
         if Single.IsNegativeInfinity maxLogit then
             // No usable logit at all: route uniformly instead of producing NaN weights.
             for i in 0 .. k - 1 do weights.[i] <- 1.0f / float32 k
+        elif Single.IsPositiveInfinity maxLogit then
+            // The softmax's limit: the infinite logits share the probability, the rest get none
+            // (inf - inf would make every weight NaN).
+            let mutable infinite = 0
+            for e in 0 .. logits.Length - 1 do
+                if Single.IsPositiveInfinity logits.[e] then infinite <- infinite + 1
+            let mutable selected = 0
+            for i in 0 .. k - 1 do
+                if Single.IsPositiveInfinity weights.[i] then selected <- selected + 1
+            for i in 0 .. k - 1 do
+                weights.[i] <-
+                    if not (Single.IsPositiveInfinity weights.[i]) then 0.0f
+                    elif normalize then 1.0f / float32 selected
+                    else 1.0f / float32 infinite
         else
             let mutable total = 0.0
             for e in 0 .. logits.Length - 1 do

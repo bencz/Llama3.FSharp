@@ -681,6 +681,19 @@ let ``MoE routing ignores NaN logits and never yields NaN weights`` () =
     MoeRouting.select (ReadOnlySpan<float32>([| nanf; nanf; nanf |])) true (Span experts) (Span weights)
     Assert.Equal<int[]>([| 0; 1 |], experts)
     Assert.True((weights = [| 0.5f; 0.5f |]), $"uniform weights expected, got %A{weights}")
+    // Infinite logits take the softmax's limit: they share the probability, the rest get none.
+    let infinite = [| infinityf; 0.0f; infinityf; 1.0f |]
+    let three = Array.zeroCreate<int> 3
+    let threeWeights = Array.zeroCreate<float32> 3
+    MoeRouting.select (ReadOnlySpan<float32> infinite) false (Span three) (Span threeWeights)
+    Assert.Equal<int[]>([| 0; 2; 3 |], three)
+    Assert.True((threeWeights = [| 0.5f; 0.5f; 0.0f |]), $"%A{threeWeights}")
+    let one = Array.zeroCreate<int> 1
+    let oneWeight = Array.zeroCreate<float32> 1
+    MoeRouting.select (ReadOnlySpan<float32> infinite) false (Span one) (Span oneWeight)
+    Assert.True((oneWeight = [| 0.5f |]), $"one of two infinite logits holds half: %A{oneWeight}")
+    MoeRouting.select (ReadOnlySpan<float32> infinite) true (Span one) (Span oneWeight)
+    Assert.True((oneWeight = [| 1.0f |]), $"normalized: %A{oneWeight}")
 
 
 /// Matrix products split over weight rows and, for narrow weights, over activation rows too: every

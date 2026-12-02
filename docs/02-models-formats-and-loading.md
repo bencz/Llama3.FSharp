@@ -151,20 +151,25 @@ template has no end of turn of its own. `AddBos` follows `tokenizer.ggml.add_bos
 ## 4. llama2.c checkpoints
 
 `loadLlama2C` reads the 7 int32 header (dim, hidden, layers, heads, kv heads, vocab, sequence
-length), rejects implausible values, and checks that the file size equals what the header implies
-before reading any weight (a negative vocab size means an untied classifier). The tokenizer is the
+length), rejects implausible values (a vocabulary of `Int32.MinValue`, key/value heads that do
+not divide the heads), and checks that
+the file size equals what the header implies, computed in checked 64-bit arithmetic (sizes that
+overflow are refused), before reading any weight (a negative vocab size means an untied
+classifier). The tokenizer is the
 separate `tokenizer.bin` next to the checkpoint (or the path given). Stop token: BOS (1), as in
 `llama3.cu`.
 
 ## 5. Host tensors and formats (`Tensors/`)
 
-- `HostTensor(name, type, shape, storage)`: GGUF shape order (`[columns; rows; ...]`), row access
-  as spans (`RowSpan`, `RowsSpan`), `Bytes` for tensors under 2 GiB, `AsSingles` for F32.
+- `HostTensor(name, type, shape, storage)`: GGUF shape order (`[columns; rows; ...]`; rows of 1 to
+  `Int32.MaxValue` columns and at most `Int32.MaxValue` rows), row access as spans (`RowSpan`,
+  `RowsSpan`), `Bytes` for tensors under 2 GiB, `AsSingles` for F32.
 - `GgmlType` covers every type GGUF defines; `isKnown` is what the parser accepts, `isDecodable`
   what can be converted to F32 (F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q6_K), `isNativeComputeType`
   what the backends consume directly (F32, F16, BF16, Q8_0, Q4_K, Q6_K).
 - `TensorConversion.toComputeFormat` keeps native types as they are, converts Q4_0 to Q8_0 exactly
-  (the values `(q - 8) * d` are representable with the same scale), decodes the other decodable
+  (the values `(q - 8) * d` are representable with the same scale; a result past the 2 GiB host
+  tensor limit is refused like a widening to F32), decodes the other decodable
   types to F32 and rejects the rest (`NotSupportedException`). Vectors consumed element-wise (norms,
   biases, RoPE factors) are always F32.
 - `Dequantize` decodes every supported block format to float32 (K-quant scales follow ggml's

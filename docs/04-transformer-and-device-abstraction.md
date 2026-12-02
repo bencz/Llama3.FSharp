@@ -83,8 +83,9 @@ slot written twice in the step), so a step can never touch another sequence's KV
    normalizes every row and downloads it (no gather, no classifier).
 
 `Forward(token, position, computeLogits)` and `Prefill(tokens, first, count, start, lastLogits)`
-run a single sequence over the identity block table (block i holds positions i * BlockSize ..), for
-a transformer no sequence engine (block 08) owns:
+run a single sequence over the identity block table (block i holds positions i * BlockSize ..; it
+covers min(Blocks, MaxTableEntries) blocks, `CacheCapacity` positions, and a position past it is
+refused at once), for a transformer no sequence engine (block 08) owns:
 `Prefill` feeds a token range in steps of up to `MaxRows` rows and returns the logits of the last
 token when asked. `Embed(tokens, pooling)` feeds a text from position 0 the same way, but the
 steps whose rows it pools give the final normalized hidden state of every row instead of logits
@@ -111,7 +112,8 @@ q, k and v rows to the pool's device and only the attention output back (`Attent
 On a `MoeBlock` stage: the router runs on the FFN device and its logits (one float per expert per
 row) are downloaded. `MoeRouting.select` picks the top-k of each row on the host (softmax over all
 experts, then top-k; renormalized when `NormalizeTopK`; ties go to the lower index; NaN logits rank
-below every number; with no usable logit the experts are weighted uniformly). The (row, rank)
+below every number; with no usable logit the experts are weighted uniformly; infinite logits take
+the softmax's limit, sharing the probability while the rest get none). The (row, rank)
 pairs are sorted by expert with a counting sort, and the active experts run in chunks of k slots:
 each slot gathers its rows, the chunk's gate and up products run as one job and the down products as
 another, and the outputs are scattered to their (row, rank) entries. Finally `AddWeightedRows` adds

@@ -28,6 +28,57 @@ let ``top-k 1 and top-p near 0 degenerate to argmax`` () =
         Assert.Equal(best, s1.Sample(Array.copy logits, empty))
         Assert.Equal(best, s2.Sample(Array.copy logits, empty))
 
+/// Tied logits, more of them than an insertion sort handles (the sort's stability must not
+/// matter), at the top and at the top-k boundary: every truncating path keeps the lower ids first.
+[<Fact>]
+let ``ties keep the lower id on every truncating path`` () =
+    let empty = List<int>() :> IReadOnlyList<int>
+    // Ties at the top after a lower logit the pre-filter admits too (so the sort has equal keys to
+    // move past a smaller one).
+    let tied = Array.init 300 (fun i -> match i % 3 with 0 -> 4.9f | 1 -> 5.0f | _ -> 0.0f)
+    for settings in
+        [ { SamplingSettings.Greedy with Temperature = 1.0f; TopK = 1 }
+          { SamplingSettings.Greedy with Temperature = 1.0f; TopK = 40; TopP = 1e-6f }
+          { SamplingSettings.Greedy with Temperature = 1.0f; TopP = 1e-6f }
+          { SamplingSettings.Greedy with Temperature = 1.0f; TopK = 250; TopP = 1e-6f } ] do
+        for seed in 1 .. 20 do
+            let s = Sampler({ settings with Seed = Some seed })
+            Assert.Equal(1, s.Sample(Array.copy tied, empty))
+    // The top-k boundary among ties when a better logit arrives last: TopK = 3 keeps ids 0 and 1 of
+    // the tied 2s and the 3, so the draws only ever give those (a heap evicting its arbitrary
+    // root would keep 1 and 2).
+    let draws =
+        let s = Sampler({ SamplingSettings.Greedy with Temperature = 1.0f; TopK = 3; Seed = Some 3 })
+        [ for _ in 1 .. 400 -> s.Sample([| 2.0f; 2.0f; 2.0f; 3.0f |], empty) ] |> List.distinct |> List.sort
+    Assert.Equal<int list>([ 0; 1; 3 ], draws)
+    // -0 is +0: the tie goes to the lower id, as in the argmax.
+    let zeros = Sampler({ SamplingSettings.Greedy with Temperature = 1.0f; TopK = 1 })
+    Assert.Equal(0, zeros.Sample([| -0.0f; 0.0f |], empty))
+    Assert.Equal(0, Sampler.Argmax(ReadOnlySpan [| -0.0f; 0.0f |]))
+    // NaN logits are never drawn, on every path; a row of NaN gives its argmax.
+    for settings in
+        [ { SamplingSettings.Greedy with Temperature = 1.0f }
+          { SamplingSettings.Greedy with Temperature = 1.0f; TopK = 2 }
+          { SamplingSettings.Greedy with Temperature = 1.0f; TopP = 0.9f }
+          { SamplingSettings.Greedy with Temperature = 1.0f; MinP = 0.01f } ] do
+        let s = Sampler({ settings with Seed = Some 5 })
+        for _ in 1 .. 200 do
+            let t = s.Sample([| Single.NaN; 1.0f; Single.NaN; 1.5f; 0.5f; Single.NaN |], empty)
+            Assert.True(t = 1 || t = 3 || t = 4, $"%A{settings}: drew %d{t}")
+        Assert.Equal(0, s.Sample(Array.create 4 Single.NaN, empty))
+    // Infinite logits are equally likely and the rest never drawn.
+    let s = Sampler({ SamplingSettings.Greedy with Temperature = 1.0f; TopK = 3; Seed = Some 6 })
+    let infinite = [ for _ in 1 .. 400 -> s.Sample([| 1.0f; infinityf; 2.0f; infinityf |], empty) ] |> List.countBy id |> Map.ofList
+    Assert.Equal<int list>([ 1; 3 ], Map.keys infinite |> List.ofSeq)
+    Assert.True(infinite.[1] > 120 && infinite.[3] > 120, $"%A{infinite}")
+    // A top-p of 0 on a flat row keeps the most likely token instead of nothing.
+    let flat = Sampler({ SamplingSettings.Greedy with Temperature = 1.0f; TopP = 0.0f; Seed = Some 7 })
+    Assert.Equal(2, flat.Sample(Array.init 1000 (fun i -> if i = 2 then 1.001f else 1.0f), empty))
+    // NaN ranks below every number in the argmax, and an empty row is refused.
+    Assert.Equal(2, Sampler.Argmax(ReadOnlySpan [| Single.NaN; 1.0f; 2.0f |]))
+    Assert.Equal(0, Sampler.Argmax(ReadOnlySpan [| Single.NaN; Single.NaN |]))
+    Assert.Throws<ArgumentException>(fun () -> Sampler.Argmax(ReadOnlySpan<float32>.Empty) |> ignore) |> ignore
+
 [<Fact>]
 let ``seeded sampling is reproducible`` () =
     let logits = Array.init 500 (fun i -> float32 (i % 17))

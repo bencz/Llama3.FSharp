@@ -36,28 +36,41 @@ type SamplingSettings =
             MinP = 0.05f }
 
 /// Stateful sampler (owns the RNG and scratch buffers; not thread-safe). Steady state allocates
-/// nothing per token: candidate buffers are reused and sorted by key arrays (no comparer closure).
+/// nothing per token: candidates are unique 64-bit ranks in a reused array, sorted as integers.
+/// NaN logits are never drawn; infinite ones take the softmax's limit (equally likely, the rest
+/// never); a row with no logit above -inf gives its argmax.
 [<Sealed>]
 type Sampler(settings: SamplingSettings) =
     let rng = match settings.Seed with Some s -> Random(s) | None -> Random()
     let seen = HashSet<int>()
-    let heap = PriorityQueue<int, float32>()
-    let mutable keys = Array.empty<float32>
-    let mutable ids = Array.empty<int>
+    let heap = PriorityQueue<int, uint64>()
+    /// Candidates as rank keys (rankOf): a plain ascending sort is descending logits, ties to the
+    /// lower id; the id is the low 32 bits.
+    let mutable order = Array.empty<uint64>
     let mutable probs = Array.empty<float>
 
     let ensure (n: int) =
-        if keys.Length < n then
-            keys <- Array.zeroCreate n
-            ids <- Array.zeroCreate n
+        if order.Length < n then
+            order <- Array.zeroCreate n
             probs <- Array.zeroCreate n
 
+    /// The rank of token <paramref name="id"/> with logit <paramref name="logit"/> (not NaN): the
+    /// logit's bits mapped to an order-preserving unsigned key and complemented (larger logits
+    /// first), then the id (lower ids first among equal logits). Keys are unique.
+    static let rankOf (logit: float32) (id: int) =
+        // -0 is +0 (as every comparison takes it), so their ties go to the lower id too.
+        let bits = match BitConverter.SingleToUInt32Bits logit with 0x80000000u -> 0u | b -> b
+        let ascending = if bits &&& 0x80000000u <> 0u then ~~~bits else bits ||| 0x80000000u
+        (uint64 (~~~ascending) <<< 32) ||| uint64 (uint32 id)
+
     /// Index of the largest value; ties resolve to the lowest index (same as sample_argmax in C).
+    /// NaN ranks below every number (index 0 when every value is NaN).
     static member Argmax(logits: ReadOnlySpan<float32>) =
+        if logits.IsEmpty then invalidArg (nameof logits) "No logits to choose from"
         let mutable best = 0
         let mutable bestValue = logits.[0]
         for i in 1 .. logits.Length - 1 do
-            if logits.[i] > bestValue then
+            if logits.[i] > bestValue || (Single.IsNaN bestValue && not (Single.IsNaN logits.[i])) then
                 best <- i
                 bestValue <- logits.[i]
         best
@@ -83,16 +96,30 @@ type Sampler(settings: SamplingSettings) =
             for l in logits do
                 if l > maxLogit then maxLogit <- l
             let truncates = (settings.TopK > 0 && settings.TopK < n) || settings.TopP < 1.0f || settings.MinP > 0.0f
-            if not truncates then
+            // A logit's unnormalized probability (NaN: none).
+            let inline weight (l: float32) = if Single.IsNaN l then 0.0 else exp (float ((l - maxLogit) * invT))
+            if Single.IsNegativeInfinity maxLogit then Sampler.Argmax(ReadOnlySpan logits)
+            elif Single.IsPositiveInfinity maxLogit then
+                // The softmax's limit: the infinite logits are equally likely, the rest never.
+                let mutable infinite = 0
+                for l in logits do
+                    if Single.IsPositiveInfinity l then infinite <- infinite + 1
+                let mutable pick = rng.Next infinite
+                let mutable chosen = 0
+                while pick >= 0 do
+                    if Single.IsPositiveInfinity logits.[chosen] then pick <- pick - 1
+                    if pick >= 0 then chosen <- chosen + 1
+                chosen
+            elif not truncates then
                 // Plain temperature sampling: one pass for Z, one cumulative pass to draw.
                 let mutable z = 0.0
-                for l in logits do z <- z + exp (float ((l - maxLogit) * invT))
+                for l in logits do z <- z + weight l
                 let r = rng.NextDouble() * z
                 let mutable acc = 0.0
                 let mutable chosen = n - 1
                 let mutable i = 0
                 while i < n do
-                    acc <- acc + exp (float ((logits.[i] - maxLogit) * invT))
+                    acc <- acc + weight logits.[i]
                     if r < acc then
                         chosen <- i
                         i <- n
@@ -102,35 +129,40 @@ type Sampler(settings: SamplingSettings) =
                 ensure (if settings.TopK > 0 && settings.TopK < n then settings.TopK else n)
                 let mutable count = 0
                 if settings.TopK > 0 && settings.TopK < n then
-                    // Bounded min-heap: O(n log k) instead of sorting the vocabulary.
+                    // Bounded heap of the best TopK ranks, the worst on top (priority: the rank
+                    // complemented): O(n log k) instead of sorting the vocabulary. NaN logits are
+                    // no candidates.
                     heap.Clear()
                     for i in 0 .. n - 1 do
-                        if heap.Count < settings.TopK then heap.Enqueue(i, logits.[i])
-                        else
-                            let mutable smallest = 0
-                            let mutable smallestLogit = 0.0f
-                            if heap.TryPeek(&smallest, &smallestLogit) && logits.[i] > smallestLogit then
-                                heap.DequeueEnqueue(i, logits.[i]) |> ignore
+                        if not (Single.IsNaN logits.[i]) then
+                            let rank = rankOf logits.[i] i
+                            if heap.Count < settings.TopK then heap.Enqueue(i, ~~~rank)
+                            else
+                                let mutable worst = 0
+                                let mutable worstPriority = 0UL
+                                if heap.TryPeek(&worst, &worstPriority) && rank < ~~~worstPriority then
+                                    heap.DequeueEnqueue(i, ~~~rank) |> ignore
                     while heap.Count > 0 do
                         let i = heap.Dequeue()
-                        ids.[count] <- i
-                        keys.[count] <- -logits.[i]
+                        order.[count] <- rankOf logits.[i] i
                         count <- count + 1
                 else
-                    // Pre-filter tokens that cannot reach the nucleus (llama2.c trick).
+                    // Pre-filter tokens that cannot reach the nucleus (llama2.c trick); the most
+                    // likely tokens always pass (a cutoff above them, from a top-p near 0, would
+                    // leave nothing).
                     let mutable z = 0.0
-                    for l in logits do z <- z + exp (float ((l - maxLogit) * invT))
+                    for l in logits do z <- z + weight l
                     let cutoff = if settings.TopP < 1.0f then (1.0 - float settings.TopP) / float (n - 1) else 0.0
                     for i in 0 .. n - 1 do
-                        if exp (float ((logits.[i] - maxLogit) * invT)) / z >= cutoff then
-                            ids.[count] <- i
-                            keys.[count] <- -logits.[i]
+                        if not (Single.IsNaN logits.[i]) && (logits.[i] = maxLogit || weight logits.[i] / z >= cutoff) then
+                            order.[count] <- rankOf logits.[i] i
                             count <- count + 1
-                // Descending logits (ascending negated keys); ties keep the lower id first.
-                Array.Sort(keys, ids, 0, count)
+                // Descending logits, ties to the lower id: the ranks are unique, so the order does
+                // not depend on the sort's stability.
+                Array.Sort(order, 0, count)
                 let mutable sum = 0.0
                 for c in 0 .. count - 1 do
-                    let p = exp (float ((-keys.[c] - maxLogit) * invT))
+                    let p = exp (float ((logits.[int (uint32 order.[c])] - maxLogit) * invT))
                     probs.[c] <- p
                     sum <- sum + p
                 let mutable keep = count
@@ -159,4 +191,4 @@ type Sampler(settings: SamplingSettings) =
                         chosen <- k
                         k <- keep
                     else k <- k + 1
-                ids.[chosen]
+                int (uint32 order.[chosen])

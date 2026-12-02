@@ -37,6 +37,78 @@ let private cpuLogits (model: HostModel) =
     use engine = ExecutionEngine.Create(model, plan, cpu, Array.empty)
     tokens |> Array.mapi (fun pos t -> Array.copy (engine.Forward(t, pos, true)).Value)
 
+/// A Q4_0 tensor whose Q8_0 form would pass the host tensor limit (a sparse mapped file of 1.15
+/// GB) is refused before anything is allocated.
+[<Fact>]
+let ``a Q4_0 tensor past the limit as Q8_0 is refused`` () =
+    inTempDirectory (fun dir ->
+        let path = Path.Combine(dir, "q4.bin")
+        let cols, rows = 4096, 500000
+        let bytes = int64 rows * int64 (cols / 32 * 18)
+        do
+            use f = File.Create path
+            f.SetLength bytes
+        use file = new MappedFile(path)
+        let tensor = HostTensor("big", GgmlType.Q4_0, [| int64 cols; int64 rows |], MappedStorage(file, 0L, bytes))
+        let e = Assert.Throws<NotSupportedException>(fun () -> TensorConversion.toComputeFormat tensor |> ignore)
+        Assert.Contains("2 GiB", e.Message))
+
+/// A single sequence reaches only the blocks its identity table covers: a pool larger than the
+/// table refuses positions past the table at once, naming the capacity.
+[<Fact>]
+let ``a single sequence stops at the blocks its table covers`` () =
+    let model = ReferenceModel.synthetic 3 GgmlType.Q8_0 false
+    let n = model.Config.NumLayers
+    let plan =
+        { Mode = CpuOnly
+          Gpus = []
+          Capacity = 32
+          PoolTokens = 128
+          Layers = Array.init n (fun i -> { Layer = i; Attention = OnCpu; Ffn = OnCpu; Weights = Resident; KvCache = OnCpu })
+          Output = OnCpu
+          GpuBudgets = Array.empty
+          GpuBytes = Array.empty
+          StagingBytes = 0L
+          Notes = [] }
+    use cpu = new CpuBackend({ CpuOptions.Default with Threads = 1; QuantizedActivations = false })
+    // Eight blocks of 16 tokens, a step's table of two.
+    let kv = { Blocks = 8; BlockSize = 16; KeySummaries = false }
+    use engine = ExecutionEngine.Create(model, plan, cpu, Array.empty, kv, { MaxRows = 4; MaxTableEntries = 2; MaxSamples = 4 })
+    let capacity = engine.Transformer.CacheCapacity
+    Assert.True(capacity < engine.Transformer.Blocks * engine.Transformer.BlockSize, "the pool must outgrow the table")
+    Assert.True(engine.Forward(1, capacity - 1, true).IsSome)
+    let e = Assert.Throws<ArgumentOutOfRangeException>(fun () -> engine.Forward(1, capacity, true) |> ignore)
+    Assert.Contains($"capacity %d{capacity}", e.Message)
+
+/// llama2.c headers that cannot describe a checkpoint are refused as such: a vocabulary of
+/// Int32.MinValue (whose size has no positive form) and sizes whose product overflows 64 bits.
+[<Fact>]
+let ``llama2.c headers past what a file can hold are refused`` () =
+    inTempDirectory (fun dir ->
+        let header (name: string) (values: int[]) =
+            let path = Path.Combine(dir, name + ".bin")
+            do
+                use w = new BinaryWriter(File.Create path)
+                for v in values do w.Write v
+                w.Write(Array.zeroCreate<byte> 64)
+            path
+        for name, values in
+            [ "min-vocab", [| 8; 16; 1; 2; 2; Int32.MinValue; 16 |]
+              "overflow", [| Int32.MaxValue - 1; Int32.MaxValue; Int32.MaxValue; 2; 2; Int32.MaxValue; Int32.MaxValue |]
+              // The layers' product wraps to a positive size while every sum stays in range.
+              "product-wraps", [| 1 <<< 20; 1 <<< 20; 1076138276; 2; 2; 1000; 16 |]
+              // More key/value heads than heads: a negative key/value width in 32 bits.
+              "kv-heads", [| 65536; 16; 1; 1; 65535; 1000; 16 |] ] do
+            let e = Assert.Throws<InvalidDataException>(fun () -> ModelLoader.load (header name values) (Some storiesTokenizer) LoadOptions.Default |> ignore)
+            Assert.Contains("is not a llama2.c checkpoint", e.Message))
+
+/// Host tensors refuse rows past an int32 or empty ones, before anything reads them.
+[<Fact>]
+let ``host tensors refuse rows they cannot index`` () =
+    let wide = Assert.Throws<ArgumentException>(fun () -> HostTensor("wide", GgmlType.F32, [| (1L <<< 31); 1L |], Array.empty<byte>) |> ignore)
+    Assert.Contains($"1 to %d{Int32.MaxValue}", wide.Message)
+    Assert.Throws<ArgumentException>(fun () -> HostTensor("empty", GgmlType.F32, [| 0L; 1L |], Array.empty<byte>) |> ignore) |> ignore
+
 let loadCases () =
     let data = TheoryData<bool, int, bool>()
     for moe in [ false; true ] do

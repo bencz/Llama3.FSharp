@@ -467,9 +467,13 @@ type Transformer
         samples
 
     /// Fills row <paramref name="row"/> of the single-sequence batch for <paramref name="position"/>.
+    /// Positions a single sequence over the identity block table reaches: the table covers
+    /// min(blocks, MaxTableEntries) blocks.
+    let capacity = min blocks limits.MaxTableEntries * blockSize
+
     let singleRow (row: int) (token: int) (position: int) =
-        if position < 0 || position >= blocks * blockSize then
-            raise (ArgumentOutOfRangeException(nameof position, $"Position %d{position} outside KV cache capacity %d{blocks * blockSize}"))
+        if position < 0 || position >= capacity then
+            raise (ArgumentOutOfRangeException(nameof position, $"Position %d{position} outside the single sequence's capacity %d{capacity}"))
         single.Tokens.[row] <- token
         single.Positions.[row] <- position
         single.Slots.[row] <- position
@@ -483,7 +487,7 @@ type Transformer
     member _.BlockSize = blockSize
     member _.Blocks = blocks
     /// Positions a single sequence over the identity block table can reach.
-    member _.CacheCapacity = min blocks limits.MaxTableEntries * blockSize
+    member _.CacheCapacity = capacity
 
     /// Enables (Some) or disables (None) per-phase profiling.
     member _.Profile
