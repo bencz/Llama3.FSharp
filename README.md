@@ -5,7 +5,7 @@ A single implementation of the transformer runs on **CPU**, **GPU (CUDA)** or **
 
 - **CPU:** kernels selected by ISA (x86-64 AVX2/AVX-512, ARM64 NEON/DotProd, portable `Vector<T>`), with int8 integer dot products for quantized weights.
 - **GPU:** kernels written in F# and compiled to PTX at runtime by [ILGPU](https://ilgpu.net). Only the **NVIDIA driver** is needed: no CUDA Toolkit, no nvcc, no cuBLAS.
-- **Formats:** llama2.c checkpoints (`stories15M.bin`, parity with the original) and **GGUF** (`llama`, `qwen2`, `qwen3`, `qwen3moe`) in F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q6_K.
+- **Formats:** llama2.c checkpoints (`stories15M.bin`, parity with the original) and **GGUF** (`llama`, `qwen2`, `qwen3`, `qwen3moe`, and `inkling2`/`inkling2_loop` on the CPU) in F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q6_K.
 - **Mixture of Experts** (Qwen3-30B-A3B): softmax -> top-k -> renormalised routing, expert views built once at load, batched expert matvecs.
 - **Op-level and multi-GPU placement:** attention and FFN of a layer are placed independently. Layers are pipelined across any number of GPUs plus the CPU.
 - **Loading (llama.cpp model):** GGUF files, including llama.cpp **splits** (`<prefix>-00001-of-0000N.gguf`), are **memory-mapped**. Tensors are zero-copy views with no 2 GiB limit, and the mapping is populated up front (`MADV_POPULATE_READ`, the equivalent of llama.cpp's `MAP_POPULATE`), so decoding never stalls on page faults. GPU uploads stream rows from the mapping through two pinned staging buffers. `--no-mmap` reads instead, with async positional I/O (`Task.parallelLimit`). Malformed files (counts, offsets, alignment, unknown types) are rejected before any allocation.
@@ -61,6 +61,7 @@ CPU numbers are with the default autotuned int8 kernels on the physical cores.
 | Llama 3.2 3B Q4_K_M | n/a | 25.7 | `llama` arch, `rope_freqs`, Llama 3 template |
 | Qwen2.5-3B Q4_K_M | n/a | 24.7 | `qwen2` arch (QKV bias) |
 | **Qwen3-30B-A3B MoE Q4_K_M** (18.5 GB) | n/a | **19.4** | hybrid: attention + KV + classifier + experts of 6 layers on the 4 GB GPU, other experts on the CPU. Loads in 2.3 s from a warm page cache (mmap); 18.2 with `--no-mmap` |
+| Inkling-2-Mini Q8_0 (27.8 GB) | 6.4 | n/a | `inkling2_loop`, CPU only; a 480-token prompt at 20 tokens/s |
 
 `--profile` breaks a forward pass down per phase and device. On the MoE above, per token: experts on the CPU 70.7 ms,
 attention on the GPU 24.3 ms, CPU<->GPU transfers 2 ms; the experts' memory reads dominate and the hybrid split costs little.

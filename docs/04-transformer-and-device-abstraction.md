@@ -1,8 +1,10 @@
 # Transformer and device abstraction
 
 > Block on the device-agnostic core: the backend interface every device implements, how the
-> transformer runs a pipeline of stages over heterogeneous devices, MoE routing, and the hooks for
-> introspection and profiling. Code: `src/Engine/Llama3.Core/{Compute,Inference}`.
+> transformer runs a pipeline of stages over heterogeneous devices, MoE routing, the hooks for
+> introspection and profiling, and the step-decoder interface with Inkling 2's decoder.
+> Code: `src/Engine/Llama3.Core/{Compute,Inference}`, `src/Engine/Llama3.Runtime/Execution/InklingDecoder.fs`,
+> `src/Backends/Llama3.Backend.CPU/InklingOperations.fs`.
 
 ## 1. The backend interface (`Compute/Backend.fs`)
 
@@ -59,7 +61,9 @@ backend. Every pool of a model has the same blocks and block size.
 
 `StepLimits` bounds a step (`MaxRows`, `MaxTableEntries`, `MaxSamples`). A `StepBatch` is the
 host description of one step, filled by the caller and reused (nothing is allocated per step): per
-row the token, position, slot, table offset and length; the block tables; and either the rows whose
+row the token, position, slot, table offset, length and recurrent state slot (`States`, read only
+by decoders with recurrent state, section 6); the recurrent checkpoints to write (section 6); the
+block tables; and either the rows whose
 logits are returned or, with `Hidden`, every row's final normalized hidden state
 (`Transformer.Hidden row`; such a step samples nothing). `Transformer.Step batch` validates the
 batch (every count within both limits, block ids in the pool, each row's length equal to its
@@ -131,3 +135,75 @@ single token adds its experts in.
 every step) by `PerToken`. While enabled, devices are synchronized at every phase boundary so
 asynchronous GPU work is charged to the right phase; this serializes the pipeline, so it locates
 bottlenecks rather than measuring peak speed.
+
+## 6. Step decoders (`Inference/StepDecoder.fs`) and Inkling 2
+
+`IStepDecoder` is the decoder the sequence engine (block 08) drives: `Config`, `Limits`,
+`BlockSize` and `Blocks` of its KV pool, `StateSlots` (recurrent state slots, 0 for a decoder
+without recurrent state), `CopyStates(sources, destinations, count)` (each destination slot takes
+the state of its source slot, in order; source -1 resets it to zeros), `Step batch` (returns the
+rows sampled), `Logits i` and `Hidden row`. The transformer is one (no state slots: a state copy
+raises, and so does a step that asks for checkpoints). A decoder with recurrent state reads each
+row's slot from `StepBatch.States`; the rows of one sequence in a step are consecutive, at
+consecutive positions, with one slot and one block table. `StepBatch.CheckpointRows` and
+`CheckpointSlots` (`CheckpointCount` of them, rows in increasing order) ask it to copy, while the
+step runs, the state of a row's sequence as it stands after that row into a slot no row of the step
+computes in.
+
+### Inkling 2 (`Execution/InklingDecoder.fs`, `InklingOperations.fs`)
+
+`InklingDecoder` runs `inkling2` and `inkling2_loop` (block 02) on the CPU backend; there are no
+CUDA kernels for it, so the runtime plans it CPU-only (block 07). It has no RoPE. A step:
+
+1. The embedding rows are decoded on the host and RMS-normalized (`token_embd_norm`).
+2. Each layer visit (the physical layers in order; in the loop variant the core layers
+   [Start, End) once per pass, `InklingConfig.Visits`) has its own KV layer and its own
+   convolution history. The attention input is the stream or its mixture over the depth
+   (`MixDepth`: one learned query per input, softmax over the normalized outputs of the earlier
+   residual blocks and the normalized current stream, scaled by 1 / sqrt Dim): one mixture for a
+   sliding-window layer, separate q, k and v inputs with their own norms on a full-attention layer.
+   Q, K, V, the output gate, the sink logits, the relative queries and, on full-attention layers,
+   the input-dependent convolution taps of K and V are one `MatMulBatch`.
+3. K and V go through causal short convolutions with a residual (`ShortConvolution`: taps
+   `ConvLength`, the current token's included: (u(t) + sum over lags l of w_l * u(t - l)) /
+   sqrt(m * taps + 1); on full-attention layers each head's taps also get input-dependent offsets
+   from the `attn_k/v_conv_proj` products and m = 2, else m = 1), q, k and the relative queries are
+   L2-clipped per head
+   (`ClipHeads`, q and the relative queries scaled per channel first), values RMS-normalized per
+   head without a weight, and on full-attention layers q and the relative queries scaled by
+   1 + alpha * ln(max(1, (p + 1) / LogScaleFloor)).
+4. `RelativeAttention`: logit(j) = q . k_j / sqrt headDim + bias(d) - sink, with d the distance to
+   key j, bias(d) the relative query dotted with row d of the layer's bias table below
+   `RelativeExtent` (a window layer's table spans its window) and 0 beyond; a window layer sees the
+   last `Window` positions; the softmax has one extra logit 0 (the sink). The output is gated by
+   sigmoid(gate), projected, and convolved (the attention output's history).
+5. The first layer of each residual block (`ResidualBlock` layers) restarts the stream from that
+   output and stores the block's previous stream, normalized, for the depth mixtures; the other
+   layers add it to the stream. The FFN input is the depth mixture of the FFN query, RMS-normalized.
+6. The mixture of experts: router logits on the CPU, then on the host sigmoid probabilities, top-k
+   by probability plus the selection bias (`exp_probs_b`; ties to the lower index), weights the
+   chosen probabilities normalized to sum 1 and multiplied by `ExpertWeightsScale`; the experts run
+   as in section 3 with fused gate/up products and the SiTU activation (`Situ`:
+   beta * tanh(g / beta) * sigmoid(g) * lb * tanh(up / lb)). The output is
+   convolved (the FFN output's history) and added to the stream.
+7. In the loop, each pass after the first starts again from the stream before the core; before
+   each core layer, four messages are mixed over the previous pass's blocks after its first and its
+   output (`loop_msg_query`), and each of the q, k, v and FFN inputs is steered by its controller:
+   gate = down([norm(input) | norm(message)]), cur = cur - tanh(forget(gate)) * cur +
+   tanh(gain(gate)) * message.
+8. The output stream is the depth mixture of `output_res_query`, RMS-normalized and multiplied by
+   the classifier without its padding rows; the logits are capped as cap * tanh(x / cap) on the
+   host. A `Hidden` step downloads the normalized output rows instead.
+
+The recurrent state of a slot is, per visit, the last `ConvLength - 1` inputs of its four
+convolutions (K, V, attention output, FFN output: 2 * kvDim + 2 * Dim channels) before a position
+the decoder keeps per slot (0 after a reset, copied with the slot); positions before 0 read 0, so a
+sequence that starts at position 0 does not depend on what its slot held. A step whose sequence
+starts at another position than its slot's is refused, so a state of another position never
+enters the model. After a step each sequence's slot holds its last inputs, and each checkpoint
+slot the inputs before the position after its row (taken from the step's rows and the slot's old
+history before that is overwritten). Each slot is one array of its own, allocated when first
+written. Every reduction of a row depends only on that row, its sequence's KV and its
+state, so a sequence computes the same bits alone, in any batch and in any split into steps. The
+decoder has no profile and takes no observers (the facade raises `NotSupportedException` for
+them, block 07). Not thread-safe: one caller (the engine thread) drives it.

@@ -71,8 +71,14 @@ def read_gguf(path):
     base = (pos + align - 1) // align * align
     mm = np.memmap(path, dtype=np.uint8, mode="r")
 
-    def tensor(name):
+    def tensor(name, index=None):
+        """The tensor in float64 (shape: ggml dims reversed); with index, only that slice of the
+        last dimension (one expert of a stacked expert tensor)."""
         dims, dtype, offset = tensors[name]
+        if index is not None:
+            per = int(np.prod(dims[:-1]))
+            size = {0: 4 * per, 1: 2 * per, 8: 34 * (per // 32)}[dtype]
+            dims, offset = dims[:-1], offset + index * size
         count = int(np.prod(dims))
         if dtype == 0:
             flat = np.asarray(mm[base + offset: base + offset + 4 * count].view(np.float32), dtype=np.float64)

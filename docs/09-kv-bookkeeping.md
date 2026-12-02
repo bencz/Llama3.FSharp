@@ -6,8 +6,9 @@
 > the copies it lists. It depends on nothing else in the solution and is tested on its own against
 > a simulated device. Its block tables and copies are what the paged pools of the backends consume
 > (see [04](04-transformer-and-device-abstraction.md)); the runtime's sequence engine keeps every
-> sequence of a model through it (see [08](08-generation-sessions-and-sampling.md)). No supported
-> architecture is recurrent. Code: `src/Engine/Llama3.Kv`.
+> sequence of a model through it (see [08](08-generation-sessions-and-sampling.md)). Inkling 2 is
+> the recurrent architecture supported (its convolution histories, block 04). Code:
+> `src/Engine/Llama3.Kv`.
 
 ## 1. Concepts
 
@@ -17,7 +18,7 @@
 | `BlockPool` | per-block metadata as struct-of-arrays: live and parked reference counts, registration (hash, parent registration, namespace, extra key, tokens), free lists |
 | `BlockIdentity` | one registration of a block: block id and registration generation, packed in 64 bits |
 | `StatePool` | recurrent state slots with reference counts and a checkpoint cache keyed by `BlockIdentity` |
-| `Sequence` | tokens and their `Provenance`, block table, chain of sealed blocks, `Computed`, state slot and checkpoints, owner (`Live`, `Parked session`, `Released`), priority |
+| `Sequence` | tokens and their `Provenance`, block table, chain of sealed blocks, `Computed`, state slot, checkpoints and the checkpoints planned for the step in flight, the prompt boundary, owner (`Live`, `Parked session`, `Released`), priority |
 | `KvManager` | the operations below; not thread-safe (one owner thread) |
 | `BlockCopy`, `StateCopy` | device copies to replay, in issue order, before the next step's writes |
 
@@ -76,13 +77,16 @@ its registration).
 | `Append` | tokens with their provenance (sampled, injected) |
 | `BlocksNeeded(s, count)` | blocks `Reserve` would take for the next `count` tokens (`count` within the uncomputed tokens; not for a released handle) |
 | `Reserve(s, count)` | make the next `count` tokens writable: allocate missing blocks; replace shared or registered blocks by private ones, listing a copy only for the block that already holds earlier tokens of this sequence. All or nothing |
-| `Commit(s, count)` | the KV of those tokens was written: seal full blocks, take recurrent checkpoints |
+| `PlanCheckpoints(s, count, rows, slots)` | recurrent models: the checkpoints the device writes while the next `count` reserved tokens are computed (section 6) |
+| `Commit(s, count)` | the KV of those tokens was written: seal full blocks, record the planned checkpoints |
 | `Fork s` | a live copy sharing every block that holds computed KV (copy-on-write); blocks reserved beyond `Computed` stay with `s`, and a reservation of `s` covering its shared partial block must be made again |
 | `Truncate(s, n)` | roll back to `n` tokens |
 | `Release s` | free everything |
 | `Park(s, session)` | hand the sequence to a session (below) |
 | `ReleaseSession` | drop what a session keeps |
 | `TakeBlockCopies`, `TakeStateCopies` | the pending device copies, in order |
+| `StateCopyCount`, `DrainStateCopies(sources, destinations)` | the pending state copies moved into caller buffers, in order (no allocation) |
+| `CanAllocateState priority` | whether a new sequence at that priority would get a state slot (one is free, or a session that may yield holds one), at a cost independent of the sessions held |
 
 Sequences belong to the manager that created them; using one with another manager, or a released
 handle, fails loudly. Counts and pool sizes are checked against overflow.
@@ -116,17 +120,38 @@ With another salt, offset or key the parked sequence is released and a fresh one
   blocks and with nothing in its write range to take back fails at once until something changes.
 - **State slots:** when `Open` or `Fork` of a recurrent model needs a live state slot, yielding
   sessions first give up checkpoints whose release makes a slot available (oldest first), then whole
-  sessions (their live slot is theirs alone). Checkpoints taken by `Commit` never trim sessions.
+  sessions (their live slot is theirs alone). Planned checkpoints never trim sessions.
 
 ## 6. Recurrent state
 
-Each sequence of a recurrent model (`StateSlots > 0`) owns one live state slot. When `Computed`
-lands on a block boundary, `Commit` copies the state into a checkpoint and, when that block was
-sealed and no checkpoint is registered for it yet, registers it under the block's registration. At
-most `CheckpointsPerSequence` are kept: a new slot is taken first and the oldest checkpoint then
-given back; when no slot is free, the oldest is given back first only if that makes a slot available
-(otherwise no checkpoint is taken). `Truncate` rolls `Computed` back to the newest checkpoint at or
-before the new length and lists the restoring copy (with no such checkpoint, `Computed` falls to 0
-and the state is reset to its initial value); a prefix hit stops at the deepest block with a
-registered checkpoint and starts from it. Registered checkpoints that only the cache references are
-reclaimable.
+Each sequence of a recurrent model (`StateSlots > 0`) owns one live state slot and keeps
+checkpoints: the state at block boundaries, as (boundary, slot), oldest first.
+
+- **Planned in the step:** after `Reserve`, `PlanCheckpoints(s, count, rows, slots)` takes a slot
+  for each block boundary b the next `count` tokens reach that the retention keeps once they are
+  computed, or that is registered for other sequences, and gives, in order, the row of the chunk
+  after which the state is the one at b (b - `Computed` - 1). The device writes those checkpoints
+  while it computes the chunk (a chunk need not end at a boundary), and `Commit` records them,
+  registering the registered ones when their block is sealed. With no slot available a checkpoint
+  is not taken, and a registered-only one is not planned when its block cannot be sealed (a broken
+  chain, spliced tokens); a plan holds at most `CheckpointsPerSequence`. A plan is replaced by the
+  next one and given back by `Truncate`, `Park`, `Release` and every other release of the sequence
+  (a failed step). The device runs every listed state copy before it writes the step's
+  checkpoints, so a slot given back and planned again in one step is never read after it is
+  overwritten.
+- **Retention:** with n whole blocks computed, the checkpoint at the end of block i is kept while
+  n - i < 2^(tz(i) + 1), tz the trailing zeros of i: one i per power of two qualifies, so a sequence
+  keeps at most log2 n + 1 of them (and at most `CheckpointsPerSequence`, the oldest going first).
+  As n grows the rule only turns false, so for a sequence computed forward since its last rollback
+  a rollback by d blocks restarts at most about 2d blocks back (the checkpoints dropped before a
+  rollback are not taken again). It is applied by `PlanCheckpoints`, `Commit` and a prefix match that extends a
+  resumed sequence.
+- **Registration:** only two checkpoints of a sequence are registered under their block's
+  registration: the one at the end of its last block of the shared namespace (a system prompt;
+  when the sequence has a salt) and the one at its prompt boundary (the last block boundary before
+  the last token of the request that opened or resumed it). A prefix hit stops at the deepest block
+  with a registered checkpoint and starts from it. Registered checkpoints that only the cache
+  references are reclaimable, least recently used first.
+- **Rollback:** `Truncate` rolls `Computed` back to the newest checkpoint at or before the new
+  length and lists the restoring copy (with no such checkpoint, `Computed` falls to 0 and the state
+  is reset to its initial value).

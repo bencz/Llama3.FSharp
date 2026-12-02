@@ -247,6 +247,11 @@ type SequenceRun internal (mode: RunMode, request: int[], shared: int, salt: uin
 ///   the blocks, the most recently admitted give way to the oldest of the most urgent; a sequence
 ///   that nothing can make room for fails with KvPoolExhaustedException. While a session restore
 ///   holds blocks, nothing gives way and nothing fails: the engine sleeps until its next call.
+/// - **Recurrent state:** on a decoder with state slots every open sequence holds one and the
+///   checkpoints of the geometric retention, which the decoder writes during the step that computes
+///   their boundary (planned per chunk after its reservation). A sequence short of a slot preempts a
+///   less urgent one, else waits while other sequences hold slots, else fails with
+///   KvPoolExhaustedException.
 /// - **The hook between two tokens** (ITokenHook) runs on this thread after each sampled token.
 ///
 /// A step that fails fails the runs in it (their sequences are released, sessions included); a
@@ -256,21 +261,25 @@ type SequenceRun internal (mode: RunMode, request: int[], shared: int, salt: uin
 [<Sealed>]
 type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
     let plan = execution.Plan
-    let transformer = execution.Transformer
-    let config = transformer.Config
-    let limits = transformer.Limits
-    let bs = transformer.BlockSize
+    let decoder = execution.Decoder
+    let config = decoder.Config
+    let limits = decoder.Limits
+    let bs = decoder.BlockSize
+    /// Recurrent state (Inkling 2's convolution histories): each sequence holds a slot, and its
+    /// checkpoints are written by the decoder during the steps that compute their boundaries.
+    let recurrent = decoder.StateSlots > 0
     do
         if limits.MaxSamples < limits.MaxRows then
             invalidArg (nameof execution) $"The engine samples up to every row of a step: MaxSamples (%d{limits.MaxSamples}) must be at least MaxRows (%d{limits.MaxRows})"
-    let capacity = min plan.Capacity (min (transformer.Blocks * bs) (limits.MaxTableEntries * bs))
+    let capacity = min plan.Capacity (min (decoder.Blocks * bs) (limits.MaxTableEntries * bs))
     let manager =
         KvManager
             { BlockSize = bs
-              Blocks = transformer.Blocks
-              SessionBudgetBlocks = transformer.Blocks
-              StateSlots = 0
-              CheckpointsPerSequence = 0 }
+              Blocks = decoder.Blocks
+              SessionBudgetBlocks = decoder.Blocks
+              StateSlots = decoder.StateSlots
+              // The geometric retention keeps at most log2 of a context's blocks + 1.
+              CheckpointsPerSequence = (if recurrent then Numerics.BitOperations.Log2(uint (max 1 (capacity / bs))) + 2 else 0) }
     /// Each pool once, with the backend that holds it.
     let pools =
         execution.KvLayers
@@ -283,6 +292,8 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
     /// One level per CpuPriority value (0 the most urgent).
     let levels = (Enum.GetValues<CpuPriority>() |> Array.map int |> Array.max) + 1
     let running = Array.init levels (fun _ -> List<SequenceRun>())
+    /// Runs holding a sequence (and, on a recurrent decoder, a state slot), per level.
+    let openAt = Array.zeroCreate<int> levels
     let cells = Array.init levels (fun l -> PriorityCell(enum<CpuPriority> l))
     let step = StepBatch(limits)
     let entryRun = Array.zeroCreate<SequenceRun> limits.MaxRows
@@ -292,6 +303,8 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
     let entrySample = Array.zeroCreate<int> limits.MaxRows
     let mutable copySources = Array.zeroCreate<int> 16
     let mutable copyDestinations = Array.zeroCreate<int> 16
+    let mutable stateSources = Array.zeroCreate<int> 16
+    let mutable stateDestinations = Array.zeroCreate<int> 16
     let one = Array.zeroCreate<int> 1
     let oneOrigin = Array.zeroCreate<Provenance> 1
     let wake = new ManualResetEventSlim(false)
@@ -334,6 +347,7 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
             | ValueSome name when keep -> manager.Park(s, name)
             | _ -> manager.Release s
             run.Sequence <- ValueNone
+            openAt.[run.Level] <- openAt.[run.Level] - 1
         | ValueNone ->
             match run.Parked, run.Session with
             | ValueSome name, ValueNone -> manager.ReleaseSession name
@@ -358,31 +372,6 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
 
     let stop (run: SequenceRun) (reason: StopReason) = if run.Stop.IsNone then run.Stop <- ValueSome reason
 
-    /// Opens the run's sequence when it has none (first admission, or after a preemption): the
-    /// session it continues, or the session it was parked under, is resumed.
-    let ensureOpen (run: SequenceRun) =
-        match run.Sequence with
-        | ValueSome _ -> true
-        | ValueNone ->
-            let resume = match run.Parked with ValueSome name -> ValueSome name | ValueNone -> run.Session
-            let request =
-                { Tokens = run.All.ToArray()
-                  Provenance = run.Origins.ToArray()
-                  Salt = run.Salt
-                  SaltOffset = run.Shared
-                  ExtraKey = 0UL
-                  Session = resume
-                  Priority = run.Level }
-            match manager.Open request with
-            | ValueSome s ->
-                run.Sequence <- ValueSome s
-                run.Parked <- ValueNone
-                if run.Cached < 0 then run.Cached <- min s.Computed run.Request.Length
-                true
-            | ValueNone ->
-                finish run (InvalidOperationException "The KV pool has no state slot for the sequence") true
-                false
-
     /// Parks an open run under its session (or one of its own) to give its blocks way; it continues
     /// from what is left of them when it is opened again.
     let preempt (run: SequenceRun) =
@@ -391,10 +380,71 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
             let name = match run.Session with ValueSome n -> n | ValueNone -> $"\u0001run %d{run.Order}"
             manager.Park(s, name)
             run.Sequence <- ValueNone
+            openAt.[run.Level] <- openAt.[run.Level] - 1
             run.Parked <- ValueSome name
             run.PreemptedAt <- composition
             Interlocked.Increment(&preemptions) |> ignore
         | ValueNone -> ()
+
+    /// An open run, not in the step being composed, less urgent than <paramref name="level"/>:
+    /// the least urgent, the most recently admitted there (null: none). Scans only the levels that
+    /// hold open runs, and only when a recurrent model runs out of state slots.
+    let stateVictim (level: int) =
+        let mutable found = null
+        let mutable l = levels - 1
+        while isNull found && l > level do
+          if openAt.[l] > 0 then
+            let list = running.[l]
+            let mutable i = list.Count - 1
+            while isNull found && i >= 0 do
+                let r = list.[i]
+                if r.Sequence.IsSome && not r.Included && r.Stop.IsNone then found <- r
+                i <- i - 1
+          l <- l - 1
+        found
+
+
+    /// Opens the run's sequence when it has none (first admission, or after a preemption): the
+    /// session it continues, or the session it was parked under, is resumed. A recurrent model
+    /// short of state slots preempts less urgent runs (their parked sessions then give their slots)
+    /// and otherwise leaves the run waiting while other runs hold slots; with none held anywhere
+    /// the run fails.
+    let ensureOpen (run: SequenceRun) =
+        match run.Sequence with
+        | ValueSome _ -> true
+        | ValueNone ->
+            let resume = match run.Parked with ValueSome name -> ValueSome name | ValueNone -> run.Session
+            // Whether a slot can be had is answered before the request is built: a waiting run
+            // costs a few comparisons per composition, whatever the conversation's length.
+            let resumes = match resume with ValueSome name -> manager.TryGetSession(name).IsSome | ValueNone -> false
+            let mutable available = not recurrent || resumes || manager.CanAllocateState run.Level
+            if not available then
+                let v = stateVictim run.Level
+                if not (isNull v) then
+                    preempt v
+                    available <- manager.CanAllocateState run.Level
+            let opened =
+                if not available then ValueNone
+                else
+                    manager.Open
+                        { Tokens = run.All.ToArray()
+                          Provenance = run.Origins.ToArray()
+                          Salt = run.Salt
+                          SaltOffset = run.Shared
+                          ExtraKey = 0UL
+                          Session = resume
+                          Priority = run.Level }
+            match opened with
+            | ValueSome s ->
+                run.Sequence <- ValueSome s
+                openAt.[run.Level] <- openAt.[run.Level] + 1
+                run.Parked <- ValueNone
+                if run.Cached < 0 then run.Cached <- min s.Computed run.Request.Length
+                true
+            | ValueNone when Array.sum openAt > 0 -> false
+            | ValueNone ->
+                finish run (KvPoolExhaustedException "The KV pool has no state slot for the sequence, and no sequence holds one") true
+                false
 
     let holdsBlocks (run: SequenceRun) =
         match run.Sequence with
@@ -452,7 +502,15 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
             step.Slots.[row] <- s.SlotOf position
             step.TableOffsets.[row] <- tableUsed
             step.Lengths.[row] <- position + 1
+            step.States.[row] <- s.StateSlot
         s.Blocks.Slice(0, table).CopyTo(Span(step.Tables, tableUsed, table))
+        if recurrent then
+            // The checkpoints the decoder writes while these rows run (rows of the step).
+            let k = step.CheckpointCount
+            let room = limits.MaxRows - k
+            let planned = manager.PlanCheckpoints(s, n, Span(step.CheckpointRows, k, room), Span(step.CheckpointSlots, k, room))
+            for i in k .. k + planned - 1 do step.CheckpointRows.[i] <- step.CheckpointRows.[i] + rows
+            step.CheckpointCount <- k + planned
         entryRun.[entries] <- run
         entryStart.[entries] <- first
         entryRows.[entries] <- n
@@ -477,6 +535,7 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
         composition <- composition + 1L
         victimLevel <- levels - 1
         victimIndex <- running.[levels - 1].Count - 1
+        step.CheckpointCount <- 0
         let mutable entries = 0
         let mutable rows = 0
         let mutable tableUsed = 0
@@ -510,7 +569,7 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
                         // A cancelled run stops whether or not the step has room for it.
                         if run.Stop.IsNone && not run.Included && (run.Cancellation.IsCancellationRequested || run.Abandoned) then
                             stop run Cancelled
-                        if rows < limits.MaxRows && run.Stop.IsNone && not run.Included && run.PreemptedAt <> composition
+                        if rows < limits.MaxRows && run.Stop.IsNone && not run.IsCompleted && not run.Included && run.PreemptedAt <> composition
                            && (match hidden with ValueSome h -> h = run.Pools | ValueNone -> true) then
                             if ensureOpen run then
                                 let s = run.Sequence.Value
@@ -556,6 +615,13 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
                 copySources.[i] <- copies.[i].Source
                 copyDestinations.[i] <- copies.[i].Destination
             for struct (backend, pool) in pools do backend.CopyBlocks(pool, copySources, copyDestinations, copies.Length)
+        if recurrent && manager.StateCopyCount > 0 then
+            let needed = manager.StateCopyCount
+            if stateSources.Length < needed then
+                stateSources <- Array.zeroCreate (max needed (2 * stateSources.Length))
+                stateDestinations <- Array.zeroCreate stateSources.Length
+            let n = manager.DrainStateCopies(stateSources, stateDestinations)
+            decoder.CopyStates(stateSources, stateDestinations, n)
 
     let append (s: Sequence) (run: SequenceRun) (token: int) (origin: Provenance) =
         one.[0] <- token
@@ -607,7 +673,7 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
                     for r in 0 .. n - 1 do
                         let position = first + r
                         if position >= run.PooledUpTo && (pooling = MeanPooling || position = s.Length - 1) then
-                            let h = transformer.Hidden(entryRow.[e] + r)
+                            let h = decoder.Hidden(entryRow.[e] + r)
                             if pooling = MeanPooling then
                                 for d in 0 .. dim - 1 do run.Pooled.[d] <- run.Pooled.[d] + float h.[d]
                             else
@@ -623,12 +689,12 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
                         stop run EndOfTurn
                 | Scoring ->
                     if isNull run.Scores then run.Scores <- Array.zeroCreate s.Length
-                    for r in 0 .. n - 1 do run.Scores.[first + r] <- Array.copy (transformer.Logits(entrySample.[e] + r))
+                    for r in 0 .. n - 1 do run.Scores.[first + r] <- Array.copy (decoder.Logits(entrySample.[e] + r))
                     if first + n = s.Length then
                         run.FirstSample <- Stopwatch.GetTimestamp()
                         stop run EndOfTurn
                 | Generating ->
-                    if entrySample.[e] >= 0 then sampleNext run s (transformer.Logits entrySample.[e])
+                    if entrySample.[e] >= 0 then sampleNext run s (decoder.Logits entrySample.[e])
             with ex ->
                 run.Included <- false
                 finish run ex true
@@ -679,7 +745,7 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
             try
                 replayCopies ()
                 use _ = CpuPriorityScope.Enter cells.[urgent]
-                transformer.Step step |> ignore
+                decoder.Step step |> ignore
                 true
             with ex ->
                 // What the step wrote is unknown: its sequences are released, sessions included.
@@ -722,7 +788,9 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
                     // until the restore's next call (which ends it in the end).
                     if restoring > 0 then sleepUntilAdmission ()
                     else
-                        let s = blocked.Sequence.Value
+                      match blocked.Sequence with
+                      | ValueNone -> ()
+                      | ValueSome s ->
                         let rows = min (s.Length - s.Computed) (bs - (s.Computed &&& (bs - 1)))
                         let mutable reserved = manager.Reserve(s, rows)
                         let mutable v = if reserved then null else victim blocked.Level true blocked
@@ -731,7 +799,7 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
                             reserved <- manager.Reserve(s, rows)
                             if not reserved then v <- victim blocked.Level true blocked
                         if not reserved then
-                            finish blocked (KvPoolExhaustedException $"The KV pool (%d{transformer.Blocks * bs} tokens) cannot make room for a sequence of %d{s.Length} tokens at priority %A{enum<CpuPriority> blocked.Level}") true
+                            finish blocked (KvPoolExhaustedException $"The KV pool (%d{decoder.Blocks * bs} tokens) cannot make room for a sequence of %d{s.Length} tokens at priority %A{enum<CpuPriority> blocked.Level}") true
                 if entries = 0 && isNull blocked && not (anyRunning ()) then sleepUntilAdmission ()
             failAll (ObjectDisposedException "SequenceEngine")
         with ex ->
@@ -823,7 +891,7 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
     /// Positions one sequence may reach.
     member _.Capacity = capacity
     /// Tokens the KV pool holds for every sequence together.
-    member _.PoolTokens = transformer.Blocks * bs
+    member _.PoolTokens = decoder.Blocks * bs
     /// The identity of the values the engine computes (ExecutionEngine.Numerics).
     member _.Numerics = execution.Numerics
 

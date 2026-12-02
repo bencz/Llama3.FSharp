@@ -6,10 +6,11 @@
 
 ## 1. What it is
 
-An inference engine for decoder-only transformer models (Llama 2/3, Qwen2, Qwen3, Qwen3-MoE)
-written in F# 11 on .NET 11. One device-agnostic implementation of the transformer runs on the
-CPU, on NVIDIA GPUs through CUDA, or on both at once (hybrid), with memory planning, op-level and
-multi-GPU placement, and weight streaming from pinned host memory. It started from
+An inference engine for decoder-only transformer models (Llama 2/3, Qwen2, Qwen3, Qwen3-MoE, and
+Inkling 2 on the CPU) written in F# 11 on .NET 11. One device-agnostic implementation of the
+transformer runs on the CPU, on NVIDIA GPUs through CUDA, or on both at once (hybrid), with memory
+planning, op-level and multi-GPU placement, and weight streaming from pinned host memory; Inkling 2
+has a decoder of its own on the CPU, under the same sequence engine. It started from
 `llama3.cu` (likejazz/llama3.cuda) and still reproduces its output byte for byte on the llama2.c
 `stories15M` checkpoint.
 
@@ -62,17 +63,17 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 
 | Path | Content | Doc |
 |---|---|---|
-| `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, encoder model, GGUF, fingerprints, tokenizers (BPE, SentencePiece, unigram), text by Unicode data, Jinja interpreter and chat protocol, loading (decoders, encoders), sampler, device abstraction, transformer | 02, 03, 04, 08 |
+| `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, encoder model, GGUF, fingerprints, tokenizers (BPE, SentencePiece, unigram), text by Unicode data, Jinja interpreter and chat protocol, loading (decoders, encoders), sampler, device abstraction, the step-decoder interface, transformer | 02, 03, 04, 08 |
 | `src/Engine/Llama3.Kv` | block pool, chained hashing, sequences, sessions, recurrent state slots | 09 |
-| `src/Engine/Llama3.Runtime` | options, device manager, memory estimate and scheduler, execution engine, the sequence engine (admission, batching, the KV pool), generation, sessions in files, public facade, embedders (`IEmbedder`, `EncoderEmbedder`) | 07, 08 |
+| `src/Engine/Llama3.Runtime` | options, device manager, memory estimate and scheduler, execution engine, Inkling 2's decoder, the sequence engine (admission, batching, the KV pool, recurrent state), generation, sessions in files, public facade, embedders (`IEmbedder`, `EncoderEmbedder`) | 04, 07, 08 |
 | `src/Engine/Llama3.Simd` | ISA families and detection, lanes, span kernels and weight-format kernels per family (portable, x86, ARM), dispatch | 05 |
 | `src/Engine/Llama3.Storage` | journal (segments, records, commit file, group commit, recovery), directory claims, atomic file replacement | 12 |
 | `src/Mind/Llama3.Mind` | user and chat names, the mind's directory, claim and format marker, episodes, decisions and Shown records and their formats, the episode table, its snapshot and recall, model fingerprints, views (token, embedding by passages, the signature index), events, the conversation | 13 |
-| `src/Backends/Llama3.Backend.CPU` | CPU topology and worker pool, row dots by tensor format, autotune, CPU backend, encoder kernels | 05 |
+| `src/Backends/Llama3.Backend.CPU` | CPU topology and worker pool, row dots by tensor format, autotune, CPU backend, encoder kernels, Inkling 2's operations | 04, 05 |
 | `src/Backends/Llama3.Backend.CUDA` | ILGPU kernels, device layouts, uploads and streaming, CUDA backend and platform | 06 |
 | `src/Hosts/Llama3.CLI` | command line; the cost ruler (`bench conversation`) | 10 |
 | `tests/` | CpuTests, CudaTests, KvTests, NumericalParityTests, StorageTests, MindTests, Shared | 11 |
-| `tools/` | NumPy float64 references for Qwen3 and for bidirectional encoders (bert), ARM64 test script, the Unicode data generator | 03, 11 |
+| `tools/` | NumPy float64 references for Qwen3, Inkling 2 and bidirectional encoders (bert), ARM64 test script, the Unicode data generator | 03, 11 |
 | `models/` | the llama2.c golden checkpoint and its tokenizer (GGUF models live outside the repository) | 02, 11 |
 
 ## 5. Documentation blocks
@@ -82,7 +83,7 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 | [01 Conventions and build](01-conventions-and-build.md) | build policy, coding rules, organization, test tiers |
 | [02 Models, formats and loading](02-models-formats-and-loading.md) | GGUF, llama2.c, memory mapping, splits, validation, tensor formats |
 | [03 Tokenization and chat protocol](03-tokenization-and-chat.md) | byte-level BPE, SentencePiece, Jinja interpreter and chat protocol, UTF-8 streaming, text by Unicode data |
-| [04 Transformer and device abstraction](04-transformer-and-device-abstraction.md) | `IComputeBackend` over the rows of a step, paged KV pools, steps and stages, batched MoE, observers, profiler |
+| [04 Transformer and device abstraction](04-transformer-and-device-abstraction.md) | `IComputeBackend` over the rows of a step, paged KV pools, steps and stages, batched MoE, observers, profiler, step decoders and Inkling 2 |
 | [05 CPU backend](05-cpu-backend.md) | the instruction-set layer (`Llama3.Simd`: families, span and weight kernels, int8 activations), autotune, worker pool, topology, encoder kernels |
 | [06 CUDA backend](06-cuda-backend.md) | ILGPU kernels, device layouts, uploads, weight streaming |
 | [07 Runtime planning and execution](07-runtime-planning-and-execution.md) | options, devices, memory estimate, placement plans, execution engine, facade |

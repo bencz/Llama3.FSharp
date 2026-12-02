@@ -210,6 +210,45 @@ let ``Qwen3-30B-A3B MoE answers a factual question with op-level hybrid placemen
         Assert.All(model.Plan.Layers, fun l -> Assert.NotEqual(Llama3.Runtime.OnCpu, l.Attention))
 
 // ------------------------------------------------------------------------------------------------
+// Inkling-2-Mini against the NumPy float64 reference (tools/reference/inkling2_reference.py)
+// ------------------------------------------------------------------------------------------------
+
+let private inklingReference =
+    lazy
+        (let path = Path.Combine(repoRoot, "tests", "NumericalParityTests", "data", "inkling2-mini-reference.json")
+         use doc = JsonDocument.Parse(File.ReadAllText path)
+         let root = doc.RootElement
+         let positions = [| for p in root.GetProperty("positions").EnumerateArray() -> p |]
+         { Tokens = [| for t in root.GetProperty("tokens").EnumerateArray() -> t.GetInt32() |]
+           TopIds = positions |> Array.map (fun p -> [| for i in p.GetProperty("top_ids").EnumerateArray() -> i.GetInt32() |])
+           TopLogits = positions |> Array.map (fun p -> [| for v in p.GetProperty("top_logits").EnumerateArray() -> v.GetDouble() |]) })
+
+/// The exact CPU path matches the reference to float32 rounding; the int8-activation path keeps
+/// the top token and stays within its quantization error. Opt-in: 28 GB of weights.
+[<Theory; InlineData(false); InlineData(true)>]
+let ``Inkling-2-Mini matches the NumPy float64 reference`` (quantized: bool) =
+    if Environment.GetEnvironmentVariable "LLAMA3_SLOW_TESTS" <> "1" then Assert.Skip "Set LLAMA3_SLOW_TESTS=1 to run"
+    let path = requireModel (inkling2Mini ())
+    use model = Llama3.load { ModelOptions.Default with ExecutionMode = CpuOnly; QuantizedCpuActivations = quantized; ContextLength = Some 1024 } path
+    let r = inklingReference.Value
+    let all = model.Logits r.Tokens
+    let tolerance = if quantized then 0.1 else 5e-3
+    for pos in 0 .. r.Tokens.Length - 1 do
+        let logits = all.[pos]
+        Assert.Equal(r.TopIds.[pos].[0], argmax logits)
+        for k in 0 .. r.TopIds.[pos].Length - 1 do
+            let expected = r.TopLogits.[pos].[k]
+            let actual = float logits.[r.TopIds.[pos].[k]]
+            Assert.True(abs (actual - expected) < tolerance, $"pos %d{pos} top%d{k}: %g{actual} vs %g{expected}")
+    // The chat end to end (the int8 path only: the exact one decodes at a fraction of its speed):
+    // reasoning, then the answer, then its own end of turn.
+    if quantized then
+        let settings = { GenerationSettings.Default with Sampling = SamplingSettings.Greedy; MaxNewTokens = 1000 }
+        let result = model.GenerateStream("What is the capital of France? Answer in one word.", settings, ignore)
+        Assert.Equal(EndOfTurn, result.StopReason)
+        Assert.Contains("Paris", result.Text)
+
+// ------------------------------------------------------------------------------------------------
 // Qwen3-Embedding against the NumPy float64 reference (qwen3_reference.py --embed)
 // ------------------------------------------------------------------------------------------------
 

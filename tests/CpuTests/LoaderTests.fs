@@ -159,3 +159,34 @@ let ``files are stamped before they are read, and a change after that is refused
             use s = new FileStream(paths.[2], FileMode.Append)
             s.WriteByte 0uy
         Assert.Throws<IOException>(fun () -> ModelLoader.ensureUnchanged paths restamped) |> ignore)
+
+/// Per-layer integer keys may be one value or one per layer (as llama.cpp's get_key_or_arr reads
+/// them), for every architecture: uniform arrays load as the scalar would, arrays of another depth,
+/// layers that differ and values past 32 bits are refused.
+[<Theory; InlineData(false); InlineData(true)>]
+let ``per-layer counts load as arrays of the layers' depth`` (moe: bool) =
+    inTempDirectory (fun dir ->
+        let model = ReferenceModel.synthetic 12 GgmlType.Q8_0 moe
+        let c = model.Config
+        let arch = if moe then "qwen3moe" else "qwen3"
+        let k (s: string) = $"%s{arch}.%s{s}"
+        let load (stem: string) (extra: (string * MetaValue) list) =
+            let loaded = ModelLoader.load (writeModelWith dir stem model 1 extra) None LoadOptions.Default
+            for r in loaded.Resources do r.Dispose()
+            loaded.Model.Config
+        let arrays =
+            [ k "attention.head_count", I32s(Array.create c.NumLayers c.NumHeads)
+              k "attention.head_count_kv", I32s(Array.create c.NumLayers c.NumKvHeads)
+              k "feed_forward_length", I32s(Array.create c.NumLayers c.HiddenDim) ]
+            @ (match c.Moe with
+               | Some m -> [ k "expert_used_count", I32s(Array.create c.NumLayers m.ExpertsPerToken) ]
+               | None -> [])
+        Assert.Equal(load "scalars" [], load "arrays" arrays)
+        let refused (stem: string) (extra: (string * MetaValue) list) (fragment: string) =
+            let e = Assert.ThrowsAny<exn>(fun () -> load stem extra |> ignore)
+            Assert.True((e :? InvalidDataException || e :? NotSupportedException), e.ToString())
+            Assert.Contains(fragment, e.Message)
+        refused "short" [ k "attention.head_count_kv", I32s(Array.create (c.NumLayers - 1) c.NumKvHeads) ] "values for"
+        refused "empty" [ k "attention.head_count_kv", I32s [||] ] "values for"
+        refused "uneven" [ k "attention.head_count_kv", I32s(Array.init c.NumLayers (fun i -> if i = 0 then 1 else c.NumKvHeads)) ] "differs between layers"
+        refused "wide" [ k "attention.head_count", U64((1UL <<< 32) + uint64 c.NumHeads) ] "does not fit")

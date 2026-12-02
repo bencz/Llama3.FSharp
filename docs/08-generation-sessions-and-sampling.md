@@ -30,8 +30,10 @@ model's recommended sampling (`general.sampling.*`, see [02](02-models-formats-a
 
 `SequenceEngine(execution, stopMask)` hosts every sequence of a model: it owns the bookkeeping of
 the execution engine's paged KV pool (`Llama3.Kv`, block 09: one block per `BlockSize` positions,
-the pool's blocks, every block a session may pin) and runs the sequences on a thread of its own, in
-steps of the transformer (block 04) that batch them. Only it steps that execution engine.
+the pool's blocks, every block a session may pin, and the decoder's recurrent state slots) and runs
+the sequences on a thread of its own, in steps of the execution engine's decoder (`IStepDecoder`,
+block 04: the transformer, or Inkling 2's decoder) that batch them. Only it steps that execution
+engine.
 `Capacity` is the positions one sequence may reach (the plan's context), `PoolTokens` what the
 pool holds for every sequence together.
 
@@ -47,7 +49,18 @@ pool holds for every sequence together.
   returns logits or gives hidden states (embeddings): the most urgent level with work decides, and
   when it holds both kinds they take turns. The step's CPU kernels run at the priority of its most
   urgent sequence. The copies the bookkeeping lists (copy-on-write) are replayed on every pool
-  before the step.
+  before the step, and so are its recurrent state copies (resets, checkpoints, restores) on the
+  decoder.
+- **Recurrent state:** with a decoder that has state slots, every sequence holds one (each row of
+  the step carries its slot) and the checkpoints of the geometric retention (block 09; at most
+  log2 of a context's blocks + 2). For each chunk of the step the engine plans, after reserving it,
+  the checkpoints the decoder writes while computing it (`StepBatch.CheckpointRows`,
+  `CheckpointSlots`, rows of the step), so chunks are cut only by the step's rows and a prompt
+  leaves checkpoints at the end of its shared prefix and at its last boundary before its last token
+  in the same step that feeds it. A sequence that would find no slot (asked of the bookkeeping
+  before anything is built) preempts a running sequence less urgent than it (its parked session
+  then gives its slot, block 09); with none, it waits while other runs hold sequences, and fails
+  with `KvPoolExhaustedException` only when none does.
 - **The pool:** a sequence reuses the registered blocks of its prefix (blocks wholly within its
   `SharedTokens` are shared with every sequence holding the same tokens; the later ones only within
   its `Salt`) and continues its session's parked sequence (the longest common prefix keeps its keys
@@ -261,7 +274,9 @@ Everything is verified before the engine is touched, so a refusal changes nothin
 conversation's session nor any other. A conversation loaded with its messages and clock and
 restored continues exactly as if it had never stopped on the same ISA family and devices
 (elsewhere within the rounding differences block 07 leaves unkeyed), feeding only what the restore
-did not put back. The chat keeps the file's log open between saves.
+did not put back. The chat keeps the file's log open between saves. A file holds keys and values
+only, so a model with recurrent state (Inkling 2) has no session files: `SaveSession` and
+`RestoreSession` raise `NotSupportedException`.
 
 Every device access of a log (`KvSessionLog`, `KvSessionTarget` names the session restored to, its
 salt, how many of the file's tokens are shared, and the priority that makes room) runs on the

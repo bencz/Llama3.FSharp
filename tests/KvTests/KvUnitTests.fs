@@ -416,8 +416,9 @@ let ``parking drops blocks reserved beyond what was computed`` () =
     let d = SimulatedDevice m
     let s = openSeq m (request [| 1 .. 12 |])
     Assert.True(m.Reserve(s, 12))
+    let plan = d.Plan(s, 4)
     d.ApplyCopies()
-    d.Write(s, 4)
+    d.Write(s, 4, plan)
     m.Commit(s, 4)
     m.Park(s, "chat")
     Assert.Equal(1, (m.TryGetSession "chat").Value.BlockCount)
@@ -569,7 +570,7 @@ let ``a reservation takes back a yielding session's share of the block it writes
     Assert.True(m.Reserve(child, 1))
     Assert.Empty(m.TakeBlockCopies())
     Assert.Equal(1, (m.TryGetSession "P").Value.BlockCount)
-    d.Write(child, 1)
+    d.Write(child, 1, d.Plan(child, 1))
     m.Commit(child, 1)
     d.Verify child
     d.Verify((m.TryGetSession "P").Value)
@@ -709,3 +710,113 @@ let ``a fork shares only computed blocks and the partial one needs a new reserva
     Assert.True(d.Compute(child, 4))
     d.Verify s
     d.Verify child
+
+// ------------------------------------------------------------------------------------------------
+// Planned checkpoints, geometric retention, registration
+// ------------------------------------------------------------------------------------------------
+
+[<Fact>]
+let ``one chunk over many blocks leaves the checkpoints the retention keeps, written during the step`` () =
+    let m = KvManager { recurrent 64 with CheckpointsPerSequence = 64 }
+    let d = SimulatedDevice m
+    let s = openSeq m (request [| 1 .. 101 |])
+    d.ApplyCopies()
+    // 100 tokens in one chunk: 25 blocks; kept: 16, 20, 22, 24, 25 (n - i < 2^(tz(i) + 1)).
+    Assert.True(d.Compute(s, 100))
+    Assert.Equal<int[]>([| 64; 80; 88; 96; 100 |], s.Checkpoints.ToArray() |> Array.map (fun (struct (b, _)) -> b))
+    d.Verify s
+    // A rollback anywhere restarts from the newest checkpoint at or before it.
+    m.Truncate(s, 90)
+    Assert.Equal(88, s.Computed)
+    d.ApplyCopies()
+    d.Verify s
+    computeAll d s
+    d.Verify s
+
+[<Fact>]
+let ``the retention keeps one checkpoint per power of two and a rollback recomputes at most twice its distance`` () =
+    let m = KvManager { recurrent 64 with Blocks = 300; CheckpointsPerSequence = 64 }
+    let d = SimulatedDevice m
+    let s = openSeq m (request (Array.init 1025 id))
+    d.ApplyCopies()
+    let rng = Random 3
+    while s.Computed < 1024 do
+        Assert.True(d.Compute(s, min (1024 - s.Computed) (rng.Next(1, 40))))
+        let n = s.Computed / 4
+        let bound = if n = 0 then 0 else Numerics.BitOperations.Log2(uint n) + 1
+        Assert.InRange(s.Checkpoints.Length, 0, bound)
+        // For every rollback target, the newest checkpoint at or before it is at most
+        // 2 * (distance + 1) blocks behind the target.
+        for target in 0 .. n do
+            let newest = s.Checkpoints.ToArray() |> Array.map (fun (struct (b, _)) -> b / 4) |> Array.filter (fun b -> b <= target) |> Array.fold max 0
+            Assert.True(target - newest <= 2 * (n - target + 1), $"n %d{n}, target %d{target}, checkpoint %d{newest}")
+    d.Verify s
+
+[<Fact>]
+let ``only the end of the shared namespace and the prompt boundary are registered`` () =
+    let m = KvManager { recurrent 64 with CheckpointsPerSequence = 64 }
+    let d = SimulatedDevice m
+    // 12 shared tokens (a system prompt), then this sequence's own: 30 tokens in one chunk.
+    let tokens = Array.init 31 (fun i -> 1 + i)
+    let a = openSeq m { request tokens with Salt = 9UL; SaltOffset = 12 }
+    d.ApplyCopies()
+    Assert.True(d.Compute(a, 30))
+    // Registered: 12 (the shared namespace's end) and 28 (the prompt boundary); not 16, 20, 24.
+    Assert.Equal(2, m.States.CachedCount)
+    // Another salt shares the system prompt: it starts from 12, state included.
+    let b = openSeq m { request (Array.append tokens.[0..11] [| 500 .. 520 |]) with Salt = 10UL; SaltOffset = 12 }
+    Assert.Equal(12, b.Computed)
+    d.ApplyCopies()
+    d.Verify b
+    // The same salt and tokens start from the prompt boundary.
+    let c = openSeq m { request tokens with Salt = 9UL; SaltOffset = 12 }
+    Assert.Equal(28, c.Computed)
+    d.ApplyCopies()
+    d.Verify c
+
+[<Fact>]
+let ``planned checkpoints not committed give their slots back`` () =
+    let m = KvManager { recurrent 6 with CheckpointsPerSequence = 8 }
+    let d = SimulatedDevice m
+    let s = openSeq m (request [| 1 .. 41 |])
+    d.ApplyCopies()
+    let available = m.States.AvailableCount
+    let rows = Array.zeroCreate<int> 11
+    let slots = Array.zeroCreate<int> 11
+    // Blocks are reserved first, and a count is within the uncomputed tokens.
+    Assert.Throws<InvalidOperationException>(fun () -> m.PlanCheckpoints(s, 40, Span rows, Span slots) |> ignore) |> ignore
+    Assert.Throws<ArgumentOutOfRangeException>(fun () -> m.PlanCheckpoints(s, 42, Span rows, Span slots) |> ignore) |> ignore
+    Assert.True(m.Reserve(s, 40))
+    // Room for the plan is checked.
+    Assert.ThrowsAny<ArgumentException>(fun () -> m.PlanCheckpoints(s, 40, Span(rows, 0, 3), Span(slots, 0, 3)) |> ignore) |> ignore
+    let planned = m.PlanCheckpoints(s, 40, Span rows, Span slots)
+    Assert.True(planned > 0)
+    Assert.Equal(available - planned, m.States.AvailableCount)
+    // Planning again replaces the plan; a truncate (a cancelled step) drops it.
+    m.PlanCheckpoints(s, 40, Span rows, Span slots) |> ignore
+    Assert.Equal(available - planned, m.States.AvailableCount)
+    m.Truncate(s, s.Length)
+    Assert.Equal(0, s.Planned.Length)
+    Assert.Equal(available, m.States.AvailableCount)
+    // Planned, then parked before committing (a run failed after its step was composed): the plan
+    // goes back, the session keeps the live slot, and resuming it moves no plan along.
+    Assert.True(m.Reserve(s, 40))
+    m.PlanCheckpoints(s, 40, Span rows, Span slots) |> ignore
+    m.Park(s, "kept")
+    Assert.Equal(available, m.States.AvailableCount)
+    let s = openSeq m { request [| 1 .. 41 |] with Session = ValueSome "kept" }
+    Assert.Equal(0, s.Planned.Length)
+    // Planned, then released (a failed step): every slot is back.
+    Assert.True(m.Reserve(s, 40))
+    m.PlanCheckpoints(s, 40, Span rows, Span slots) |> ignore
+    m.Release s
+    Assert.Equal(6, m.States.AvailableCount)
+    // With no slot left, a checkpoint is not taken and the sequence still computes exactly.
+    let t = openSeq m (request [| 1 .. 41 |])
+    let others = [ for _ in 1 .. 5 -> openSeq m (request [| 900 .. 905 |]) ]
+    Assert.Equal(0, m.States.AvailableCount)
+    d.ApplyCopies()
+    Assert.True(d.Compute(t, 40))
+    Assert.Equal(0, t.Checkpoints.Length)
+    d.Verify t
+    for o in others do m.Release o

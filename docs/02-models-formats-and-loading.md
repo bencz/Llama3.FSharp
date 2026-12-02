@@ -70,15 +70,37 @@ file declares `split.count > 1`. Opening any other part, or missing a part, is a
 
 | `ModelConfig` field | GGUF key (prefixed by `general.architecture`) |
 |---|---|
-| `Architecture` | `general.architecture`: `llama`, `qwen2`, `qwen3`, `qwen3moe` |
+| `Architecture` | `general.architecture`: `llama`, `qwen2`, `qwen3`, `qwen3moe`, `inkling2` and `inkling2_loop` (both `Inkling2`) |
 | `Dim`, `HiddenDim`, `NumLayers` | `embedding_length`, `feed_forward_length`, `block_count` |
 | `NumHeads`, `NumKvHeads`, `HeadDim` | `attention.head_count`, `attention.head_count_kv`, `attention.key_length` (defaults: heads, dim / heads) |
-| `VocabSize` | second dimension of `token_embd.weight` |
+| `VocabSize` | second dimension of `token_embd.weight`; for Inkling 2 `vocab_size_unpadded` (its embedding and classifier have padding rows past the vocabulary, and its tokenizer must have exactly that many tokens) |
 | `ContextLength`, `RopeTheta`, `NormEps` | `context_length` (4096), `rope.freq_base` (10000), `attention.layer_norm_rms_epsilon` (1e-5) |
-| `RopeMode` | `Interleaved` for llama and llama2.c, `NeoX` for the Qwen families |
-| `Moe` | `expert_count`, `expert_used_count`, `expert_feed_forward_length` (else the dense size), `expert_weights_norm` (default true) |
+| `RopeMode` | `Interleaved` for llama and llama2.c, `NeoX` for the Qwen families (and Inkling 2, which has no RoPE and never reads it) |
+| `Moe` | `expert_count`, `expert_used_count`, `expert_feed_forward_length` (else the dense size), `expert_weights_norm` (default true; Inkling 2 always normalizes) |
+| `Inkling` (Inkling 2 only, `InklingConfig`) | `attention.sliding_window_pattern` (one flag per layer, as booleans or integers) and `attention.sliding_window`, `attention.relative_length`, `attention.relative_extent`, `attention.qk_clip`, `attention.relative_clip`, `attention.log_scale_floor`, `attention.log_scale_alpha`, `shortconv.l_cache`, `attn_res.block_size`, `activation.situ_beta`, `activation.situ_linear_beta`, optional `final_logit_softcapping` and `expert_weights_scale`; for `inkling2_loop` the loop `loop.start`, `loop.end`, `loop.count`, `loop.gate_rank` and optional `loop.varying` (trained for a varying number of passes: one pass is then allowed; `loop.count` passes always run) |
 
-`ModelConfig.Validate` rejects non-positive or inconsistent dimensions.
+Every integer key read through the per-layer reader (the head counts, `attention.key_length`,
+`context_length`, `expert_count`, `expert_used_count`, `expert_feed_forward_length`,
+`feed_forward_length`) may be one value or one value per layer: an array of another length than
+`block_count` or a value that is not an integer is `InvalidDataException`, per-layer values that
+differ are refused (`NotSupportedException`), and an integer that does not fit 32 bits is
+`InvalidDataException` (so are the Inkling 2 keys). For Inkling 2, a missing Inkling key, a missing
+`vocab_size_unpadded`, `vocab_size`, `expert_used_count`, `expert_feed_forward_length` or
+`attention.layer_norm_rms_epsilon` (keys llama.cpp requires of it), a `vocab_size` other than the
+embedding's rows or below the unpadded size, or a window pattern of another length than the layers
+is `InvalidDataException`; window layers of another head size
+(`attention.key_length_swa`, `attention.value_length_swa`, or `attention.value_length` different
+from the head size) and multi-token-prediction layers (`nextn_predict_layers` above 0) are
+`NotSupportedException`; `feed_forward_length` is optional (it has no dense FFN).
+
+`ModelConfig.Validate` rejects non-positive or inconsistent dimensions and an odd head size (RoPE;
+not for Inkling 2). For Inkling 2 it also rejects any of: a non-positive window, relative length,
+extent, log-scale floor or block size; clips, norm epsilon and SiTU betas that are not finite and
+positive; a negative or non-finite log-scale alpha, expert weight scale or logit cap; convolutions
+of fewer than 2 or more than 64 taps; no expert configuration; and a loop of fewer passes than two
+(one when trained for a varying number), a gate rank that is not positive, or a core that does not
+start after the first layer, is empty, ends past the layers or does not lie on residual-block
+boundaries. These are `InvalidOperationException`.
 
 ### Tensors
 
@@ -88,9 +110,21 @@ the classifier is tied to the embedding), `rope_freqs.weight`, and per layer `bl
 then either `ffn_gate/up/down` or the MoE set `ffn_gate_inp` (router) and
 `ffn_gate_exps/ffn_up_exps/ffn_down_exps` (three-dimensional, one slice per expert).
 
+Inkling 2 adds `token_embd_norm` and `output_res_query`, and per layer: `attn_norm` (window
+layers) or `attn_q/k/v_inp_norm` (full-attention layers), `attn_q/k/v/output`, `attn_gate`,
+`attn_q_clip`, `attn_sink_proj`, `attn_rel`, `attn_rel_bias` (distances by relative length: the
+window on window layers, the extent on full-attention layers), `attn_rel_clip`,
+`attn_k/v_conv`, `attn_post_conv`, `ffn_post_conv`, `attn_k/v_conv_proj` (full-attention layers),
+`attn_res_query` (every layer but the first: one query on window layers, three on full-attention
+layers), `ffn_res_query`, `ffn_norm`, `ffn_gate_inp`, optional `exp_probs_b`, the fused
+`ffn_gate_up_exps` and `ffn_down_exps`, and in the loop's core `loop_msg_query` and the
+controllers `loop_{q,k,v,ffn}_ctrl_{down,gain,forget}`.
+
 Each tensor is taken out of the loaded set as it is converted, so converted originals become
 garbage immediately. `ModelValidation.model` checks every tensor's shape against the
-configuration and fails at load time instead of later on a device.
+configuration (for Inkling 2, `ModelValidation.inkling`: also that each layer has the norms and
+taps of its kind and the loop's gates exactly in its core) and fails at load time instead of later
+on a device.
 
 ### Stop tokens, BOS
 
@@ -134,7 +168,10 @@ separate `tokenizer.bin` next to the checkpoint (or the path given). Stop token:
 `HostModel` holds the config, the token embedding (looked up on the host every token), the layers
 (`HostAttention` with optional biases and QK norms; `HostFfn` with a `Dense` or `Moe` block), the
 final norm, the classifier (`TiedEmbeddings` when it is the embedding object) and optional RoPE
-frequency factors. A MoE expert is a row range of the stacked tensor viewed as 2-D.
+frequency factors. A MoE expert is a row range of the stacked tensor viewed as 2-D. An Inkling 2
+model has no `Layers`; its `Inkling` (`HostInkling`) holds the embedding norm, the output query
+and one `HostInklingLayer` per physical layer (`Tensors` lists its tensors), with
+`HostInklingLoop` in the loop's core layers.
 
 ### Encoders (`Model/EncoderModel.fs`, `Loading/EncoderLoader.fs`)
 

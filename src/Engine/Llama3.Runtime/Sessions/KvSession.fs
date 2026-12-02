@@ -117,6 +117,9 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
 
     /// The geometry every layer shares.
     static let geometry (engine: SequenceEngine) =
+        // A file holds keys and values only: a model with recurrent state could not resume from it.
+        if engine.Execution.Decoder.StateSlots > 0 then
+            raise (NotSupportedException $"%A{engine.Execution.Decoder.Config.Architecture} keeps recurrent state, which session files do not hold")
         let struct (_, pool, _) = engine.Execution.KvLayers.[0]
         struct (engine.Execution.KvLayers.Length, pool.KvHeads, pool.HeadDim, pool.BlockSize)
 
@@ -413,8 +416,9 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
     /// so the next save starts from that cut. Segments this log knows of other numerics than the
     /// engine's are not kept: the file starts again from its header.
     member _.Sync(engine: SequenceEngine, session: string) : KvSaved =
-        ensureOpen ()
+        // Refused (a recurrent model) before the file is created.
         let struct (layers, kvHeads, headDim, blockSize) = geometry engine
+        ensureOpen ()
         let runs = layers * 2 * kvHeads
         let manager () = engine.Manager
         let struct (sequence, current) =

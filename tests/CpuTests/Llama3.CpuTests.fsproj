@@ -13,6 +13,7 @@
     <Compile Include="../Shared/ReferenceModel.fs" Link="ReferenceModel.fs" />
     <Compile Include="../Shared/GgufWriter.fs" Link="GgufWriter.fs" />
     <Compile Include="../Shared/SyntheticEncoder.fs" Link="SyntheticEncoder.fs" />
+    <Compile Include="../Shared/SyntheticInkling.fs" Link="SyntheticInkling.fs" />
     <Compile Include="KernelTests.fs" />
     <Compile Include="SimdTests.fs" />
     <Compile Include="EncoderTests.fs" />
@@ -26,6 +27,7 @@
     <Compile Include="SessionTests.fs" />
     <Compile Include="KvSessionTests.fs" />
     <Compile Include="ProtocolTests.fs" />
+    <Compile Include="InklingTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

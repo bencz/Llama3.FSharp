@@ -43,6 +43,7 @@ let qwen3F32 () = tryModel [ "matrix/Qwen3-0.6B-F32.gguf"; "Qwen3-0.6B-F32.gguf"
 let qwen3Q8 () = tryModel [ "Qwen3-0.6B-Q8_0.gguf"; "matrix/Qwen3-0.6B-Q8_0.gguf" ]
 let qwen3Embedding () = tryModel [ "Qwen3-Embedding-0.6B-Q8_0.gguf"; "matrix/Qwen3-Embedding-0.6B-Q8_0.gguf" ]
 let bgeM3 () = tryModel [ "bge-m3-Q8_0.gguf"; "matrix/bge-m3-Q8_0.gguf" ]
+let inkling2Mini () = tryModel [ "Inkling-2-Mini-Q8_0.gguf"; "matrix/Inkling-2-Mini-Q8_0.gguf" ]
 
 let private half (v: float32) = Numerics.singleToHalfBits v
 

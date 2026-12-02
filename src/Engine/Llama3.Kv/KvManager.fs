@@ -15,7 +15,9 @@ type KvConfig =
       SessionBudgetBlocks: int
       /// Recurrent state slots (0 for attention-only models).
       StateSlots: int
-      /// Checkpoints a sequence keeps of its recurrent state; the newest are kept.
+      /// The most checkpoints a sequence keeps (and plans in one step) of its recurrent state. Below
+      /// it the retention keeps one per power of two of distance (at most log2 of the computed
+      /// blocks + 1); at it the oldest go first.
       CheckpointsPerSequence: int }
 
     member c.Validate() =
@@ -87,6 +89,8 @@ type internal TrimGoal =
 ///   key after the identical registered parent (content and identity verified at every depth);
 ///   registered or shared blocks are copied before any write;
 /// - Open never leaves the last prompt token computed (its logits are needed);
+/// - a recurrent sequence keeps the checkpoints of the geometric retention (at most log2 of its
+///   blocks + 1), written by the device during the step that computes their boundary;
 /// - sessions give blocks and state slots to work at least as urgent as the work that parked them,
 ///   least recently used first, trimmed from their end, and only when that covers the shortfall;
 /// - the blocks pinned by sessions never exceed the session budget;
@@ -106,6 +110,9 @@ type KvManager(config: KvConfig) =
     let sessions = Dictionary<string, SessionEntry>(StringComparer.Ordinal)
     /// Session names, least recently parked first.
     let sessionOrder = LinkedList<string>()
+    /// Parked sessions per priority (few distinct levels): whether some session may yield a state
+    /// slot to a request is answered without scanning the sessions.
+    let sessionsAt = Dictionary<int, int>()
     let mutable nextId = 0L
     /// Bumped by every change that can alter what reclaiming could free.
     let mutable version = 0L
@@ -148,11 +155,49 @@ type KvManager(config: KvConfig) =
     let hasSpliced (s: Sequence) (first: int) (count: int) =
         s.Provenance.Slice(first, count).IndexOf Provenance.Spliced >= 0
 
+    /// Gives back the slots of the checkpoints planned for a step that did not commit them.
+    let releasePlanned (s: Sequence) =
+        for struct (_, slot) in s.Planned do states.Release slot
+        s.ClearPlanned()
+
+    /// The geometric retention: with <paramref name="computed"/> tokens computed (n whole blocks),
+    /// the checkpoint at the end of block i is kept while n - i < 2^(tz(i) + 1), tz the trailing
+    /// zeros of i. One i per power of two qualifies (at most log2 n + 1 kept), and as n grows the
+    /// rule only ever turns false, so for a sequence computed forward since its last rollback a
+    /// rollback by d blocks restarts at most about 2d blocks back (after a rollback the checkpoints
+    /// dropped before it are gone).
+    let keeps (boundary: int) (computed: int) =
+        let i = boundary / bs
+        i > 0 && boundary <= computed
+        && int64 (computed / bs - i) < (2L <<< Numerics.BitOperations.TrailingZeroCount i)
+
+    /// The checkpoints registered for other sequences: the one at the end of the last block of the
+    /// shared namespace (a system prompt) and the one at the request's prompt boundary.
+    let registers (s: Sequence) (boundary: int) =
+        boundary > 0
+        && (boundary = s.PromptBoundary
+            || (s.Salt <> 0UL && boundary = min s.PromptBoundary ((s.SaltOffset / bs) * bs)))
+
+    /// Applies the retention to the checkpoints of <paramref name="s"/> with
+    /// <paramref name="computed"/> tokens computed, then the cap (oldest first).
+    let retain (s: Sequence) (computed: int) =
+        let mutable i = 0
+        while i < s.Checkpoints.Length do
+            let struct (boundary, slot) = s.Checkpoints.[i]
+            if keeps boundary computed then i <- i + 1
+            else
+                s.RemoveCheckpointAt i |> ignore
+                states.Release slot
+        while s.Checkpoints.Length > config.CheckpointsPerSequence do
+            let struct (_, oldest) = s.ShiftCheckpoint()
+            states.Release oldest
+
     /// Rolls <paramref name="s"/> back to its first <paramref name="n"/> tokens. Recurrent state is
     /// only valid where it was computed or checkpointed, so Computed may fall to the newest
     /// checkpoint at or before it (the tokens after it are recomputed).
     let truncate (s: Sequence) (n: int) =
         if n < 0 || n > s.Length then raise (ArgumentOutOfRangeException(nameof n, n, $"Sequence %d{s.Id} has %d{s.Length} tokens"))
+        if recurrent then releasePlanned s
         let mutable computed = min s.Computed n
         if recurrent && computed < s.Computed then
             while s.Checkpoints.Length > 0 && (let struct (boundary, _) = s.Checkpoints.[s.Checkpoints.Length - 1] in boundary > computed) do
@@ -171,6 +216,7 @@ type KvManager(config: KvConfig) =
         dropBlocks s (blocksFor computed)
 
     let releaseState (s: Sequence) =
+        releasePlanned s
         while s.Checkpoints.Length > 0 do
             let struct (_, slot) = s.PopCheckpoint()
             states.Release slot
@@ -189,6 +235,8 @@ type KvManager(config: KvConfig) =
         | true, entry ->
             sessions.Remove name |> ignore
             sessionOrder.Remove entry.Node
+            let p = entry.Sequence.Priority
+            if sessionsAt.[p] = 1 then sessionsAt.Remove p |> ignore else sessionsAt.[p] <- sessionsAt.[p] - 1
             entry
         | _ -> invalidOp $"No session named '%s{name}'"
 
@@ -442,6 +490,8 @@ type KvManager(config: KvConfig) =
                         states.Release oldest
                     stateCopies.Add { Source = checkpoint; Destination = s.StateSlot }
             s.SetComputed(s.BlockCount * bs)
+            // The checkpoints a resumed sequence kept, under its new length.
+            if recurrent then retain s s.Computed
 
     let validate (request: OpenRequest) =
         if isNull request.Tokens || request.Tokens.Length = 0 then invalidArg (nameof request) "A request needs at least one token"
@@ -507,6 +557,7 @@ type KvManager(config: KvConfig) =
             truncate s (min kept (request.Tokens.Length - 1))
             let from = s.Length
             s.AppendTokens(ReadOnlySpan(request.Tokens, from, request.Tokens.Length - from), ReadOnlySpan(request.Provenance, from, request.Tokens.Length - from))
+            s.SetPromptBoundary(((request.Tokens.Length - 1) / bs) * bs)
             matchPrefix s
             ValueSome s
         | ValueNone ->
@@ -517,6 +568,7 @@ type KvManager(config: KvConfig) =
                 s.SetState slot
                 if recurrent then stateCopies.Add { Source = -1; Destination = slot }
                 s.AppendTokens(ReadOnlySpan request.Tokens, ReadOnlySpan request.Provenance)
+                s.SetPromptBoundary(((request.Tokens.Length - 1) / bs) * bs)
                 matchPrefix s
                 ValueSome s
 
@@ -569,8 +621,10 @@ type KvManager(config: KvConfig) =
     /// Records that the KV of the next <paramref name="count"/> tokens was written. Full blocks of
     /// exact KV are sealed (registered for prefix sharing, or matched to an identical registered
     /// block); a block holding Spliced tokens, or a hash already used by other content, stops
-    /// sealing for the rest of the sequence. Recurrent models checkpoint their state when Computed
-    /// lands on a block boundary (chunked prefill aligns its chunks to blocks).
+    /// sealing for the rest of the sequence. Recurrent models record the checkpoints PlanCheckpoints
+    /// planned for these tokens (the device wrote them during the step), register the ones other
+    /// sequences start from (the end of the shared namespace, the prompt boundary) when their block
+    /// is sealed, and apply the geometric retention.
     member _.Commit(s: Sequence, count: int) =
         requireLive s
         if count < 0 || count > s.Length - s.Computed then
@@ -592,24 +646,53 @@ type KvManager(config: KvConfig) =
                         let h = BlockHashing.compute parentHash ns s.ExtraKey span
                         let canonical = pool.Seal(s.Blocks.[index], h, parentOf s index, ns, s.ExtraKey, span)
                         if canonical.IsNone then s.BreakChain() else s.PushSealed(h, canonical)
-            if recurrent && computed % bs = 0 then
-                // A new slot is taken first; at the cap the oldest checkpoint goes, and when no slot
-                // is free it is given back first only if that makes one available.
-                let atCap = s.Checkpoints.Length >= config.CheckpointsPerSequence
-                let mutable slot = states.TryAllocate()
-                if slot < 0 && atCap then
-                    let struct (_, oldest) = s.Checkpoints.[0]
-                    if states.FreesOnRelease oldest then
-                        s.ShiftCheckpoint() |> ignore
-                        states.Release oldest
-                        slot <- states.TryAllocate()
-                elif atCap then
-                    let struct (_, oldest) = s.ShiftCheckpoint()
-                    states.Release oldest
-                if slot >= 0 then
-                    stateCopies.Add { Source = s.StateSlot; Destination = slot }
-                    s.PushCheckpoint(computed, slot)
-                    if s.SealedBlocks >= computed / bs then states.Register(s.Chain.[computed / bs - 1], slot)
+            if recurrent then
+                // The device wrote the planned checkpoints during the step.
+                for struct (boundary, slot) in s.Planned do
+                    if boundary <= computed then
+                        s.PushCheckpoint(boundary, slot)
+                        if registers s boundary && s.SealedBlocks >= boundary / bs then states.Register(s.Chain.[boundary / bs - 1], slot)
+                    else states.Release slot
+                s.ClearPlanned()
+                retain s computed
+
+    /// Plans the recurrent-state checkpoints of the next <paramref name="count"/> tokens of
+    /// <paramref name="s"/> (reserved, not yet computed): for each block boundary b they reach that
+    /// the retention keeps once they are computed, or that is registered for other sequences, a slot
+    /// is taken (none when no slot is available: that checkpoint is not taken). Writes, in order,
+    /// the row of the chunk after which the state is the one at b (b - Computed - 1) into
+    /// <paramref name="rows"/> and the slot into <paramref name="slots"/>; returns how many (at most
+    /// min(count, count / BlockSize + 1), the room both spans need). The device writes each checkpoint during the step; Commit records
+    /// them. Checkpoints the retention will drop at that point are given back first. Without
+    /// recurrent state: 0.
+    member _.PlanCheckpoints(s: Sequence, count: int, rows: Span<int>, slots: Span<int>) : int =
+        requireLive s
+        if count < 0 || count > s.Length - s.Computed then
+            raise (ArgumentOutOfRangeException(nameof count, count, $"Sequence %d{s.Id}: %d{s.Computed} computed of %d{s.Length}"))
+        if count > s.BlockCount * bs - s.Computed then invalidOp $"Sequence %d{s.Id}: reserve blocks before planning"
+        if not recurrent || count = 0 then 0
+        else
+            releasePlanned s
+            let first = s.Computed
+            let last = first + count
+            // The boundaries in (first, last]: at most min(count, count / bs + 1).
+            let room = min count (count / bs + 1)
+            if rows.Length < room || slots.Length < room then invalidArg (nameof rows) $"Room for %d{room} checkpoints is needed"
+            retain s last
+            let mutable n = 0
+            let mutable boundary = (first / bs + 1) * bs
+            while boundary <= last && n < config.CheckpointsPerSequence do
+                // A registered-only checkpoint is planned only when its block can be sealed.
+                if keeps boundary last
+                   || (registers s boundary && not s.ChainBroken && not (hasSpliced s first (boundary - first))) then
+                    let slot = states.TryAllocate()
+                    if slot >= 0 then
+                        s.PushPlanned(boundary, slot)
+                        rows.[n] <- boundary - first - 1
+                        slots.[n] <- slot
+                        n <- n + 1
+                boundary <- boundary + bs
+            n
 
     /// Rolls a live sequence back to its first <paramref name="length"/> tokens (a cancelled turn,
     /// dropped thinking). Computed may fall further on recurrent models (to the newest checkpoint).
@@ -656,6 +739,8 @@ type KvManager(config: KvConfig) =
         requireLive s
         if String.IsNullOrEmpty name then invalidArg (nameof name) "A session needs a name"
         changed ()
+        // A plan never outlives its step: a sequence parked before committing gives it back.
+        if recurrent then releasePlanned s
         if sessions.ContainsKey name then
             let previous = removeSession name
             releaseAll previous.Sequence
@@ -666,6 +751,7 @@ type KvManager(config: KvConfig) =
             pool.RemoveLive b
         s.SetOwner(Parked name)
         sessions.[name] <- SessionEntry(s, sessionOrder.AddLast name)
+        sessionsAt.[s.Priority] <- (match sessionsAt.TryGetValue s.Priority with | true, n -> n + 1 | _ -> 1)
         enforceBudget s name s.Priority
 
     /// Drops what a session keeps (an idle conversation, a closed chat).
@@ -680,6 +766,32 @@ type KvManager(config: KvConfig) =
         let copies = blockCopies.ToArray()
         blockCopies.Clear()
         copies
+
+    /// Whether a new sequence at <paramref name="priority"/> would get a state slot (one is free,
+    /// or a parked session that may yield to it holds one); always true without recurrent state.
+    /// Cost independent of the sessions held.
+    member _.CanAllocateState(priority: int) =
+        if not recurrent || states.AvailableCount > 0 then true
+        else
+            let mutable any = false
+            for KeyValue(p, _) in sessionsAt do
+                if p >= priority then any <- true
+            any
+
+    /// State copies listed and not yet taken.
+    member _.StateCopyCount = stateCopies.Count
+
+    /// Moves the listed state copies, in order, into the first StateCopyCount entries of
+    /// <paramref name="sources"/> and <paramref name="destinations"/> (allocates nothing); returns
+    /// how many.
+    member _.DrainStateCopies(sources: int[], destinations: int[]) =
+        let n = stateCopies.Count
+        if sources.Length < n || destinations.Length < n then invalidArg (nameof sources) $"%d{n} state copies do not fit"
+        for i in 0 .. n - 1 do
+            sources.[i] <- stateCopies.[i].Source
+            destinations.[i] <- stateCopies.[i].Destination
+        stateCopies.Clear()
+        n
 
     member _.TakeStateCopies() : StateCopy[] =
         let copies = stateCopies.ToArray()

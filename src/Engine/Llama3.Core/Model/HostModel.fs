@@ -71,6 +71,90 @@ type HostLayer =
 
     member l.SizeInBytes = l.Tensors |> List.sumBy (fun t -> t.SizeInBytes)
 
+/// The loop gates of an Inkling 2 core layer (passes after the first): four controllers (the
+/// q, k and v inputs, then the FFN input), each a rank-r gate.
+type HostInklingLoop =
+    { /// The four message queries [4 x Dim].
+      MessageQuery: HostTensor
+      /// Per controller: down [rank x 2 Dim], gain and forget [Dim x rank].
+      Down: HostTensor[]
+      Gain: HostTensor[]
+      Forget: HostTensor[] }
+
+/// The weights of one physical Inkling 2 layer, in host memory, already in a compute format.
+type HostInklingLayer =
+    { /// Sliding-window layers: the one norm of the attention input.
+      Norm: HostTensor option
+      /// Full-attention layers: the norms of the q, k and v inputs.
+      QNorm: HostTensor option
+      KNorm: HostTensor option
+      VNorm: HostTensor option
+      Wq: HostTensor
+      Wk: HostTensor
+      Wv: HostTensor
+      Wo: HostTensor
+      /// The sigmoid gate of the attention output.
+      Gate: HostTensor
+      /// Per-channel scale of each query head before its clip [heads x head dim].
+      QClip: HostTensor
+      /// The projection of the attention input to one sink logit per head [heads x Dim].
+      Sink: HostTensor
+      /// The relative queries [heads * relative length x Dim].
+      Relative: HostTensor
+      /// The bias table: one row of relative-length weights per distance [extent x relative length].
+      RelativeBias: HostTensor
+      /// Per-channel scale of each relative query head before its clip [heads x relative length].
+      RelativeClip: HostTensor
+      /// Short convolutions [channels x taps] of K, V, the attention output and the FFN output.
+      KConv: HostTensor
+      VConv: HostTensor
+      AttentionConv: HostTensor
+      FfnConv: HostTensor
+      /// Full-attention layers: input-dependent taps of the K and V convolutions [kv heads * taps x Dim].
+      KTaps: HostTensor option
+      VTaps: HostTensor option
+      /// Queries over the depth for the attention input (none on the first layer; one on a
+      /// sliding-window layer, three on a full-attention layer) [queries x Dim].
+      AttentionQuery: HostTensor option
+      FfnQuery: HostTensor
+      FfnNorm: HostTensor
+      /// The router [experts x Dim] and its selection bias.
+      Router: HostTensor
+      RouterBias: HostTensor option
+      /// Stacked experts: gate and up in one [Dim; 2 * hidden; experts], down [hidden; Dim; experts].
+      GateUp: HostTensor
+      Down: HostTensor
+      Loop: HostInklingLoop option }
+
+    member l.Tensors: HostTensor list =
+        [ yield! Option.toList l.Norm
+          yield! Option.toList l.QNorm
+          yield! Option.toList l.KNorm
+          yield! Option.toList l.VNorm
+          yield! [ l.Wq; l.Wk; l.Wv; l.Wo; l.Gate; l.QClip; l.Sink; l.Relative; l.RelativeBias; l.RelativeClip ]
+          yield! [ l.KConv; l.VConv; l.AttentionConv; l.FfnConv ]
+          yield! Option.toList l.KTaps
+          yield! Option.toList l.VTaps
+          yield! Option.toList l.AttentionQuery
+          yield! [ l.FfnQuery; l.FfnNorm; l.Router ]
+          yield! Option.toList l.RouterBias
+          yield! [ l.GateUp; l.Down ]
+          match l.Loop with
+          | Some loop ->
+              yield loop.MessageQuery
+              yield! loop.Down
+              yield! loop.Gain
+              yield! loop.Forget
+          | None -> () ]
+
+/// The Inkling 2 part of a model: its layers and the tensors around them.
+type HostInkling =
+    { /// The norm of the embedding rows.
+      TokenNorm: HostTensor
+      /// The query over the depth that forms the output stream.
+      OutputQuery: HostTensor
+      Layers: HostInklingLayer[] }
+
 /// A complete model in host memory.
 type HostModel =
     { Config: ModelConfig
@@ -81,6 +165,8 @@ type HostModel =
       /// Classifier; the same object as <c>TokenEmbedding</c> when embeddings are tied.
       Output: HostTensor
       /// Llama 3.1+ RoPE frequency correction factors (length head_dim/2).
-      RopeFreqFactors: HostTensor option }
+      RopeFreqFactors: HostTensor option
+      /// Inkling 2's layers (Layers is then empty).
+      Inkling: HostInkling option }
 
     member m.TiedEmbeddings = obj.ReferenceEquals(m.TokenEmbedding, m.Output)

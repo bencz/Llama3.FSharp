@@ -62,6 +62,23 @@ let private checkInvariants (m: KvManager) (d: SimulatedDevice) (live: List<Sequ
             sealedContent.[b] <- struct (pool.Hash b, Array.sub d.Kv (b * bs) bs)
     for s in live do d.Verify s
     for s in parked do d.Verify s
+    // Checkpoints follow the geometric retention: in order, each one's block i kept while
+    // n - i < 2^(tz(i) + 1) for the n computed blocks, so at most log2 n + 1 of them and never more
+    // than the cap; none is left planned between two operations.
+    for s in Seq.append live parked do
+        if s.Planned.Length <> 0 then failwith $"Sequence %d{s.Id}: %d{s.Planned.Length} checkpoints left planned"
+        let n = s.Computed / bs
+        let mutable previous = 0
+        for struct (boundary, _) in s.Checkpoints do
+            let i = boundary / bs
+            if boundary % bs <> 0 || boundary <= previous || boundary > s.Computed then
+                failwith $"Sequence %d{s.Id}: checkpoint at %d{boundary} out of order or place"
+            let tz = Numerics.BitOperations.TrailingZeroCount i
+            if int64 (n - i) >= (2L <<< tz) then failwith $"Sequence %d{s.Id}: checkpoint at %d{boundary} kept %d{n - i} blocks back"
+            previous <- boundary
+        let bound = if n = 0 then 0 else Numerics.BitOperations.Log2(uint n) + 1
+        if s.Checkpoints.Length > min bound m.Config.CheckpointsPerSequence then
+            failwith $"Sequence %d{s.Id}: %d{s.Checkpoints.Length} checkpoints for %d{n} blocks"
 
 /// Session lengths and priorities, to check what a Reserve may and may not touch.
 let private snapshot (m: KvManager) =
@@ -175,8 +192,9 @@ let private run (seed: int) (config: KvConfig) (operations: int) =
             if s.Computed < s.Length then
                 let chunk = rng.Next(1, s.Length - s.Computed + 1)
                 if reserve s chunk then
+                    let plan = d.Plan(s, chunk)
                     d.ApplyCopies()
-                    d.Write(s, chunk)
+                    d.Write(s, chunk, plan)
                     m.Commit(s, chunk)
         | 4 when live.Count > 0 ->
             // A batched step: several sequences reserve, the copies are replayed once, then every
@@ -188,8 +206,10 @@ let private run (seed: int) (config: KvConfig) (operations: int) =
                 |> Array.choose (fun s ->
                     let chunk = rng.Next(1, s.Length - s.Computed + 1)
                     if reserve s chunk then Some(s, chunk) else None)
+            // Every sequence of the step plans after its reservation, before the copies run.
+            let plans = planned |> Array.map (fun (s, chunk) -> d.Plan(s, chunk))
             d.ApplyCopies()
-            for s, chunk in planned do d.Write(s, chunk)
+            planned |> Array.iteri (fun i (s, chunk) -> d.Write(s, chunk, plans.[i]))
             for s, chunk in planned do m.Commit(s, chunk)
         | 5 when live.Count > 0 ->
             let s = pick ()

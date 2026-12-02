@@ -347,6 +347,8 @@ type Transformer
     let validate (batch: StepBatch) =
         let own = batch.Limits
         let rows = batch.Rows
+        if batch.CheckpointCount <> 0 then
+            raise (ArgumentOutOfRangeException("CheckpointCount", batch.CheckpointCount, "This decoder has no recurrent state to checkpoint"))
         if rows <= 0 || rows > limits.MaxRows || rows > own.MaxRows then
             raise (ArgumentOutOfRangeException("Rows", rows, $"A step carries 1 to %d{min limits.MaxRows own.MaxRows} rows"))
         let tableLength = batch.TableLength
@@ -577,6 +579,17 @@ type Transformer
         for d in 0 .. config.Dim - 1 do norm <- norm + sum.[d] * sum.[d]
         let scale = if norm > 0.0 then 1.0 / sqrt norm else 0.0
         Array.init config.Dim (fun d -> float32 (sum.[d] * scale))
+
+    interface IStepDecoder with
+        member _.Config = config
+        member _.Limits = limits
+        member _.BlockSize = blockSize
+        member _.Blocks = blocks
+        member _.StateSlots = 0
+        member _.CopyStates(_, _, count) = if count > 0 then invalidOp "This decoder has no recurrent state"
+        member this.Step batch = this.Step batch
+        member this.Logits sample = this.Logits sample
+        member this.Hidden row = this.Hidden row
 
     interface IDisposable with
         member _.Dispose() = release ()

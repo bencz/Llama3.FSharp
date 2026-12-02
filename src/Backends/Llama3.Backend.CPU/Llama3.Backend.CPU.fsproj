@@ -12,6 +12,7 @@
     <Compile Include="Kernels/CpuKernels.fs" />
     <Compile Include="Kernels/Autotune.fs" />
     <Compile Include="CpuOperations.fs" />
+    <Compile Include="InklingOperations.fs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -33,6 +33,7 @@
     <Compile Include="Compute/Backend.fs" />
     <Compile Include="Inference/MoeRouting.fs" />
     <Compile Include="Inference/Attention.fs" />
+    <Compile Include="Inference/StepDecoder.fs" />
     <Compile Include="Inference/Transformer.fs" />
   </ItemGroup>
 

@@ -4,11 +4,16 @@ open System
 open Llama3.Core
 
 /// Materialises an <see cref="ExecutionPlan"/>: uploads weights, creates one paged KV pool per
-/// device that hosts the attention of some layers, and builds the transformer pipeline. Owns
-/// every device resource except the backends themselves.
+/// device that hosts the attention of some layers, and builds the model's decoder (the transformer
+/// pipeline, or Inkling 2's decoder on the CPU). Owns every device resource except the backends
+/// themselves.
 [<Sealed>]
-type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, resources: IDisposable list, backends: IComputeBackend list, kvLayers: struct (IComputeBackend * IKvPool * int)[], numerics: uint64) =
+type ExecutionEngine private (plan: ExecutionPlan, decoder: IStepDecoder, transformer: Transformer option, resources: IDisposable list, backends: IComputeBackend list, kvLayers: struct (IComputeBackend * IKvPool * int)[], numerics: uint64) =
     let mutable disposed = false
+    let pipeline () =
+        match transformer with
+        | Some t -> t
+        | None -> raise (NotSupportedException $"%A{decoder.Config.Architecture} runs on a decoder of its own: single-sequence passes, observers and the profile are the transformer's")
 
     /// The identity of the values this engine computes (EngineNumerics.key): the CPU's activation
     /// mode counts when the plan computes on the CPU a layer part with a weight that takes int8
@@ -17,18 +22,21 @@ type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, res
     member _.Numerics = numerics
 
     member _.Plan = plan
-    member _.Transformer = transformer
+    /// What runs the steps of the model's sequences.
+    member _.Decoder = decoder
+    /// The transformer pipeline (NotSupportedException for a model with a decoder of its own).
+    member _.Transformer = pipeline ()
     member _.Backends = backends
     /// Where the keys and values of each model layer live: the backend, its pool and the layer's
     /// index inside the pool.
     member _.KvLayers = kvLayers
 
-    member _.Forward(token: int, position: int, computeLogits: bool) = transformer.Forward(token, position, computeLogits)
+    member _.Forward(token: int, position: int, computeLogits: bool) = (pipeline ()).Forward(token, position, computeLogits)
 
     member _.Prefill(tokens: int[], first: int, count: int, startPosition: int, lastLogits: bool) =
-        transformer.Prefill(tokens, first, count, startPosition, lastLogits)
+        (pipeline ()).Prefill(tokens, first, count, startPosition, lastLogits)
 
-    member _.Step(batch: StepBatch) = transformer.Step batch
+    member _.Step(batch: StepBatch) = decoder.Step batch
 
     /// <paramref name="gpus"/> is aligned with <c>plan.Gpus</c>; entries the plan does not use may
     /// be None. Every pool has <c>kv.Blocks</c> blocks; steps are bounded by <paramref name="limits"/>.
@@ -125,9 +133,28 @@ type ExecutionEngine private (plan: ExecutionPlan, transformer: Transformer, res
                 match cpu with
                 | :? Llama3.Backend.Cpu.CpuBackend as c when cpuInt8 -> Llama3.EngineNumerics.key c.Options.QuantizedActivations c.Options.Outliers
                 | _ -> Llama3.EngineNumerics.key false Llama3.Simd.OutlierPolicy.Off
-            new ExecutionEngine(plan, transformer, List.ofSeq resources, backends, kvLayers, numerics)
+            new ExecutionEngine(plan, transformer, Some transformer, List.ofSeq resources, backends, kvLayers, numerics)
         with _ ->
             for r in Seq.rev resources do r.Dispose()
+            reraise ()
+
+    /// Inkling 2 on the CPU: its decoder with one KV pool layer per layer visit and
+    /// <paramref name="stateSlots"/> recurrent state slots. The numerics count the CPU's activation
+    /// mode when a weight takes int8 activations.
+    static member CreateInkling(model: HostModel, plan: ExecutionPlan, cpu: Llama3.Backend.Cpu.CpuBackend, kv: KvLayout, limits: StepLimits, stateSlots: int) =
+        if model.Inkling.IsNone then invalidArg (nameof model) "Not an Inkling 2 model"
+        let decoder = new InklingDecoder(model, cpu, kv, limits, stateSlots)
+        try
+            let takesInt8 =
+                model.Inkling.Value.Layers
+                |> Array.exists (fun l -> l.Tensors |> List.exists (fun t -> Llama3.Backend.Cpu.CpuKernels.usesQuantizedActivations t.Type))
+            let numerics =
+                if takesInt8 then Llama3.EngineNumerics.key cpu.Options.QuantizedActivations cpu.Options.Outliers
+                else Llama3.EngineNumerics.key false Llama3.Simd.OutlierPolicy.Off
+            let kvLayers = Array.init decoder.Visits (fun v -> struct (cpu :> IComputeBackend, decoder.Pool, v))
+            new ExecutionEngine(plan, decoder, None, [ decoder :> IDisposable ], [ cpu ], kvLayers, numerics)
+        with _ ->
+            (decoder :> IDisposable).Dispose()
             reraise ()
 
     interface IDisposable with

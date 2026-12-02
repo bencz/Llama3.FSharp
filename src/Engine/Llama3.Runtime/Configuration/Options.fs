@@ -87,6 +87,10 @@ type ModelOptions =
       /// derived from memory: what the budget of the GPUs that hold keys and values leaves after
       /// the plan, at least one context; one context when some layer keeps them in host memory).
       KvPoolTokens: int option
+      /// Recurrent state slots of a model with recurrent state (Inkling 2's convolution histories):
+      /// each sequence holds one for its live state and one per checkpoint it keeps (None = one per
+      /// block of the KV pool; a slot's memory is taken when it is first written).
+      StateSlots: int option
       /// Tokens per KV block (a power of two).
       KvBlockSize: int
       /// Rows of a forward step, shared by the sequences decoding (one each) and chunks of prompts;
@@ -119,6 +123,7 @@ type ModelOptions =
           KvCache = WithCompute
           ContextLength = None
           KvPoolTokens = None
+          StateSlots = None
           KvBlockSize = 16
           StepTokens = 128
           QuantizedCpuActivations = true

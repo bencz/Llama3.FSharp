@@ -10,6 +10,7 @@
     <Compile Include="Devices/DeviceManager.fs" />
     <Compile Include="Planning/MemoryManager.fs" />
     <Compile Include="Planning/Scheduler.fs" />
+    <Compile Include="Execution/InklingDecoder.fs" />
     <Compile Include="Execution/ExecutionEngine.fs" />
     <Compile Include="Generation/Generation.fs" />
     <Compile Include="Serving/Admission.fs" />

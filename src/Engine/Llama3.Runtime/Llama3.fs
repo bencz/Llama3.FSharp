@@ -56,13 +56,22 @@ type Llama3Model internal
 
     /// Per-phase timing of the engine's steps (None = disabled). Enabling it synchronises devices
     /// at every phase boundary; with several sequences in a step, a token's time is the step's
-    /// over its rows.
+    /// over its rows. A model with a decoder of its own (Inkling 2) has none, and enabling it raises
+    /// NotSupportedException.
     member _.Profile
-        with get () = engine.Invoke(fun () -> execution.Transformer.Profile)
-        and set (value: ForwardProfile option) = engine.Invoke(fun () -> execution.Transformer.Profile <- value)
+        with get () =
+            match execution.Decoder with
+            | :? Transformer as t -> engine.Invoke(fun () -> t.Profile)
+            | _ -> None
+        and set (value: ForwardProfile option) =
+            match execution.Decoder, value with
+            | :? Transformer as t, _ -> engine.Invoke(fun () -> t.Profile <- value)
+            | _, None -> ()
+            | decoder, Some _ -> raise (NotSupportedException $"%A{decoder.Config.Architecture} runs on a decoder of its own, which has no profile")
 
     /// Adds an introspection observer (hidden states / routing / logits) of every row of every
-    /// step, whichever sequence it belongs to.
+    /// step, whichever sequence it belongs to (NotSupportedException for a model with a decoder of
+    /// its own).
     member _.AddObserver(observer: IForwardObserver) = engine.Invoke(fun () -> execution.Transformer.AddObserver observer)
     member _.RemoveObserver(observer: IForwardObserver) = engine.Invoke(fun () -> execution.Transformer.RemoveObserver observer)
 
@@ -482,6 +491,36 @@ module Llama3 =
             for (_, b) in opened do b.Dispose()
             reraise ()
 
+    /// Inkling 2's plan: everything on the CPU (its decoder has no device kernels), with the KV
+    /// pool of KvPoolTokens or one context.
+    let private inklingPlan (options: ModelOptions) (model: HostModel) : ExecutionPlan =
+        if options.KvBlockSize <= 0 || options.KvBlockSize &&& (options.KvBlockSize - 1) <> 0 then
+            raise (ArgumentOutOfRangeException("KvBlockSize", options.KvBlockSize, "must be a positive power of two"))
+        if options.StepTokens <= 0 then raise (ArgumentOutOfRangeException("StepTokens", options.StepTokens, "must be positive"))
+        let capacity = Scheduler.capacityFor options model.Config.ContextLength
+        let notes =
+            match options.ExecutionMode with
+            | CpuOnly -> []
+            | _ -> [ "Inkling 2 runs on the CPU (its decoder has no GPU kernels)" ]
+        { Mode = CpuOnly
+          Gpus = []
+          Capacity = capacity
+          PoolTokens = Scheduler.plannedPoolTokens options capacity
+          Layers = Array.empty
+          Output = OnCpu
+          GpuBudgets = Array.empty
+          GpuBytes = Array.empty
+          StagingBytes = 0L
+          Notes = notes }
+
+    /// Recurrent state slots: StateSlots, else one per block of the pool (a slot holds about the
+    /// keys and values of a block); allocated when first written.
+    let private stateSlotsFor (options: ModelOptions) (plan: ExecutionPlan) =
+        match options.StateSlots with
+        | Some s when s > 0 -> s
+        | Some s -> raise (ArgumentOutOfRangeException("StateSlots", s, "must be positive"))
+        | None -> max 2 (plan.PoolTokens / options.KvBlockSize)
+
     /// Plans and uploads an already loaded model (custom loaders, synthetic models in tests).
     /// Takes ownership of <c>loaded.Resources</c>: they are released with the model, or right
     /// away if this call fails.
@@ -491,24 +530,33 @@ module Llama3 =
         let devices = new DeviceManager()
         let mutable owned: IComputeBackend list = []
         try
-            let prepared = prepare options model devices
-            let plan = prepared.Plan
-            // Release GPUs the plan does not use; keep indices aligned with plan.Gpus.
-            let used = plan.UsedGpus
-            let gpus =
-                prepared.Opened
-                |> List.mapi (fun i b ->
-                    if List.contains i used then
-                        owned <- b :: owned
-                        Some b
-                    else
-                        b.Dispose()
-                        None)
-                |> Array.ofList
-            let cpu = devices.OpenCpu options :> IComputeBackend
-            owned <- cpu :: owned
-            let kv = { Blocks = plan.PoolTokens / options.KvBlockSize; BlockSize = options.KvBlockSize; KeySummaries = false }
-            let execution = ExecutionEngine.Create(model, plan, cpu, gpus, kv, Scheduler.stepLimits options plan.Capacity)
+            let struct (_, gpus, cpu, execution) =
+                if model.Inkling.IsSome then
+                    let plan = inklingPlan options model
+                    let cpu = devices.OpenCpu options
+                    owned <- (cpu :> IComputeBackend) :: owned
+                    let kv = { Blocks = plan.PoolTokens / options.KvBlockSize; BlockSize = options.KvBlockSize; KeySummaries = false }
+                    let execution = ExecutionEngine.CreateInkling(model, plan, cpu, kv, Scheduler.stepLimits options plan.Capacity, stateSlotsFor options plan)
+                    struct (plan, Array.empty<IComputeBackend option>, cpu :> IComputeBackend, execution)
+                else
+                let prepared = prepare options model devices
+                let plan = prepared.Plan
+                // Release GPUs the plan does not use; keep indices aligned with plan.Gpus.
+                let used = plan.UsedGpus
+                let gpus =
+                    prepared.Opened
+                    |> List.mapi (fun i b ->
+                        if List.contains i used then
+                            owned <- b :: owned
+                            Some b
+                        else
+                            b.Dispose()
+                            None)
+                    |> Array.ofList
+                let cpu = devices.OpenCpu options :> IComputeBackend
+                owned <- cpu :: owned
+                let kv = { Blocks = plan.PoolTokens / options.KvBlockSize; BlockSize = options.KvBlockSize; KeySummaries = false }
+                struct (plan, gpus, cpu, ExecutionEngine.Create(model, plan, cpu, gpus, kv, Scheduler.stepLimits options plan.Capacity))
             // Upload staging is only needed while loading.
             for g in gpus do
                 match g with
@@ -561,9 +609,11 @@ module Llama3 =
         let loaded = ModelLoader.load path options.TokenizerPath { loadOptions options with UseMmap = true; Populate = false }
         try
             use devices = new DeviceManager()
-            let prepared = prepare options loaded.Model devices
-            for b in prepared.Opened do b.Dispose()
-            prepared.Plan
+            if loaded.Model.Inkling.IsSome then inklingPlan options loaded.Model
+            else
+                let prepared = prepare options loaded.Model devices
+                for b in prepared.Opened do b.Dispose()
+                prepared.Plan
         finally
             for r in loaded.Resources do r.Dispose()
 

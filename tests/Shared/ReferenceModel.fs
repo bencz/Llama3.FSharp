@@ -56,7 +56,8 @@ let syntheticWith (spec: SyntheticSpec) : HostModel =
           RopeTheta = 10000.0f
           RopeMode = spec.RopeMode
           NormEps = 1e-5f
-          Moe = moeConfig }.Validate()
+          Moe = moeConfig
+          Inkling = None }.Validate()
     let vector (n: int) (center: float) =
         HostTensor.OfSingles("v", [| int64 n |], ReadOnlySpan(Array.init n (fun _ -> float32 (center + (rng.NextDouble() - 0.5) * 0.2))))
     let matrix rows cols = randomTensor rng dtype rows cols
@@ -98,7 +99,8 @@ let syntheticWith (spec: SyntheticSpec) : HostModel =
         if spec.FreqFactors then
             // Factors in [1, 8], growing with the pair index like Llama 3.1's low-frequency scaling.
             Some(HostTensor.OfSingles("rope_freqs", [| int64 (headDim / 2) |], ReadOnlySpan(Array.init (headDim / 2) (fun j -> 1.0f + 7.0f * float32 j / float32 (headDim / 2 - 1)))))
-        else None }
+        else None
+      Inkling = None }
 
 let synthetic (seed: int) (dtype: GgmlType) (moe: bool) : HostModel = syntheticWith (SyntheticSpec.Create(seed, dtype, moe))
 

@@ -53,7 +53,8 @@ type StepLimits =
 /// and V into slot <c>Slots[t]</c> and attends over the first <c>Lengths[t]</c> positions of the
 /// block table starting at <c>TableOffsets[t]</c> in <c>Tables</c>. The logits of the rows listed
 /// in <c>SampleRows</c> are returned in that order, or, with <c>Hidden</c>, every row's final
-/// normalized hidden state.
+/// normalized hidden state. A decoder with recurrent state reads and updates the state slot of each
+/// row's sequence (<c>States</c>).
 [<Sealed>]
 type StepBatch(limits: StepLimits) =
     let limits = limits.Validate()
@@ -65,6 +66,15 @@ type StepBatch(limits: StepLimits) =
     member val Lengths = Array.zeroCreate<int> limits.MaxRows
     member val Tables = Array.zeroCreate<int> limits.MaxTableEntries
     member val SampleRows = Array.zeroCreate<int> limits.MaxSamples
+    /// The recurrent state slot of each row's sequence (-1: none; decoders without recurrent state
+    /// ignore it). The rows of one sequence are consecutive, at consecutive positions.
+    member val States = Array.create<int> limits.MaxRows -1
+    /// Recurrent checkpoints written during the step: after row CheckpointRows[i] (in increasing
+    /// order) the state of its sequence is copied into slot CheckpointSlots[i]. Decoders without
+    /// recurrent state refuse any.
+    member val CheckpointRows = Array.zeroCreate<int> limits.MaxRows
+    member val CheckpointSlots = Array.zeroCreate<int> limits.MaxRows
+    member val CheckpointCount = 0 with get, set
     member val Rows = 0 with get, set
     member val TableLength = 0 with get, set
     member val SampleCount = 0 with get, set

@@ -82,7 +82,79 @@ module ModelValidation =
         if t.Shape.Length <> 3 || t.Shape.[0] <> int64 cols || t.Shape.[1] <> int64 rows || t.Shape.[2] <> int64 count then
             fail t $"[%d{cols}; %d{rows}; %d{count}]"
 
+    /// Inkling 2's tensors: shapes from the configuration, as llama.cpp creates them.
+    let private inkling (m: HostModel) (i: HostInkling) =
+        let c = m.Config
+        let ic = c.Inkling.Value
+        let mc = c.Moe.Value
+        // Embedding and classifier rows past the vocabulary are padding.
+        if m.TokenEmbedding.Columns <> c.Dim || m.TokenEmbedding.Rows < c.VocabSize then fail m.TokenEmbedding $"at least %d{c.VocabSize}x%d{c.Dim}"
+        if m.Output.Columns <> c.Dim || m.Output.Rows < c.VocabSize then fail m.Output $"at least %d{c.VocabSize}x%d{c.Dim}"
+        if not (GgmlTypes.isDecodable m.TokenEmbedding.Type) then
+            raise (NotSupportedException $"Token embedding uses %A{m.TokenEmbedding.Type}, which cannot be decoded")
+        vector m.OutputNorm c.Dim
+        vector i.TokenNorm c.Dim
+        vector i.OutputQuery c.Dim
+        if i.Layers.Length <> c.NumLayers then raise (InvalidDataException $"Model has %d{i.Layers.Length} layers, metadata says %d{c.NumLayers}")
+        let kv = c.KvDim
+        let taps = ic.ConvLength
+        let conv (t: HostTensor) (channels: int) = matrix t channels taps
+        i.Layers
+        |> Array.iteri (fun index l ->
+            let swa = ic.SlidingWindow.[index]
+            let extent = if swa then ic.Window else ic.RelativeExtent
+            match swa, l.Norm, l.QNorm, l.KNorm, l.VNorm, l.KTaps, l.VTaps with
+            | true, Some n, None, None, None, None, None -> vector n c.Dim
+            | false, None, Some q, Some k, Some v, Some kt, Some vt ->
+                for n in [ q; k; v ] do vector n c.Dim
+                matrix kt (c.NumKvHeads * taps) c.Dim
+                matrix vt (c.NumKvHeads * taps) c.Dim
+            | _ ->
+                let kind = if swa then "sliding-window" else "full-attention"
+                raise (InvalidDataException $"Layer %d{index}: its norms and taps do not match a %s{kind} layer")
+            matrix l.Wq c.QDim c.Dim
+            matrix l.Wk kv c.Dim
+            matrix l.Wv kv c.Dim
+            matrix l.Wo c.Dim c.QDim
+            matrix l.Gate c.QDim c.Dim
+            matrix l.QClip c.NumHeads c.HeadDim
+            matrix l.Sink c.NumHeads c.Dim
+            matrix l.Relative (c.NumHeads * ic.RelativeLength) c.Dim
+            matrix l.RelativeBias extent ic.RelativeLength
+            matrix l.RelativeClip c.NumHeads ic.RelativeLength
+            conv l.KConv kv
+            conv l.VConv kv
+            conv l.AttentionConv c.Dim
+            conv l.FfnConv c.Dim
+            match index, l.AttentionQuery with
+            | 0, None -> ()
+            | i, Some q when i > 0 -> matrix q (if swa then 1 else 3) c.Dim
+            | _ -> raise (InvalidDataException $"Layer %d{index}: the attention input's depth queries do not match its place")
+            vector l.FfnQuery c.Dim
+            vector l.FfnNorm c.Dim
+            matrix l.Router mc.ExpertCount c.Dim
+            l.RouterBias |> Option.iter (fun b -> vector b mc.ExpertCount)
+            experts l.GateUp (2 * mc.ExpertHiddenDim) c.Dim mc.ExpertCount
+            experts l.Down c.Dim mc.ExpertHiddenDim mc.ExpertCount
+            let inCore = match ic.Loop with Some lp -> index >= lp.Start && index < lp.End | None -> false
+            match l.Loop, ic.Loop with
+            | Some g, Some lp when inCore ->
+                matrix g.MessageQuery 4 c.Dim
+                if g.Down.Length <> 4 || g.Gain.Length <> 4 || g.Forget.Length <> 4 then raise (InvalidDataException $"Layer %d{index}: four loop controllers expected")
+                for k in 0 .. 3 do
+                    matrix g.Down.[k] lp.GateRank (2 * c.Dim)
+                    matrix g.Gain.[k] c.Dim lp.GateRank
+                    matrix g.Forget.[k] c.Dim lp.GateRank
+            | None, _ when not inCore -> ()
+            | _ ->
+                let problem = if inCore then "missing" else "outside the loop's core"
+                raise (InvalidDataException $"Layer %d{index}: loop gates %s{problem}"))
+        m
+
     let model (m: HostModel) =
+        match m.Inkling with
+        | Some i -> inkling m i
+        | None ->
         let c = m.Config
         matrix m.TokenEmbedding c.VocabSize c.Dim
         if not (GgmlTypes.isDecodable m.TokenEmbedding.Type) then
@@ -175,7 +247,8 @@ module ModelLoader =
               RopeTheta = 10000.0f
               RopeMode = Interleaved
               NormEps = 1e-5f
-              Moe = None }.Validate()
+              Moe = None
+              Inkling = None }.Validate()
 
         let read (name: string) (cols: int) (rows: int) =
             let bytes = int64 cols * int64 rows * 4L
@@ -225,7 +298,8 @@ module ModelLoader =
                   Layers = layers
                   OutputNorm = outputNorm
                   Output = output
-                  RopeFreqFactors = None }
+                  RopeFreqFactors = None
+                  Inkling = None }
         { Name = Path.GetFileNameWithoutExtension checkpointPath
           SourcePath = checkpointPath
           SourceFiles = [| Path.GetFullPath checkpointPath; Path.GetFullPath tokenizerPath |]
@@ -253,7 +327,78 @@ module ModelLoader =
         | "qwen2" -> Qwen2
         | "qwen3" -> Qwen3
         | "qwen3moe" -> Qwen3Moe
-        | other -> raise (NotSupportedException $"GGUF architecture '%s{other}' is not supported (llama, qwen2, qwen3, qwen3moe)")
+        | "inkling2" | "inkling2_loop" -> Inkling2
+        | other -> raise (NotSupportedException $"GGUF architecture '%s{other}' is not supported (llama, qwen2, qwen3, qwen3moe, inkling2, inkling2_loop)")
+
+    /// An integer metadata value as an int32; one that does not fit is damage, not a value.
+    let private narrow (key: string) (value: GgufValue) : int =
+        match value with
+        | GInt v when v >= int64 Int32.MinValue && v <= int64 Int32.MaxValue -> int v
+        | GUInt v when v <= uint64 Int32.MaxValue -> int v
+        | GInt _ | GUInt _ -> raise (InvalidDataException $"'%s{key}' does not fit a 32-bit integer")
+        | _ -> raise (InvalidDataException $"'%s{key}' is not an integer")
+
+    /// Inkling 2's hyper-parameters beyond the common ones, validated as llama.cpp does.
+    let private inklingOf (gguf: GgufFile) (archName: string) (layers: int) (headDim: int) : InklingConfig =
+        let key (k: string) = $"%s{archName}.%s{k}"
+        let need (k: string) = gguf.TryGet(key k) |> Option.defaultWith (fun () -> raise (InvalidDataException $"'%s{key k}' missing"))
+        let int' k = narrow (key k) (need k)
+        let float' k =
+            match need k with
+            | GFloat v -> float32 v
+            | GInt v -> float32 v
+            | _ -> raise (InvalidDataException $"'%s{key k}' is not a number")
+        let optFloat k = gguf.TryGetFloat(key k) |> Option.map float32
+        let pattern =
+            match need "attention.sliding_window_pattern" with
+            | GBoolArray b -> b
+            | GIntArray b -> b |> Array.map (fun v -> v <> 0L)
+            | _ -> raise (InvalidDataException "the sliding-window pattern is not a list of flags")
+        // Head sizes of the window layers other than the full-attention layers', and the
+        // multi-token-prediction layers past the decoder, are not implemented.
+        for k in [ "attention.key_length_swa"; "attention.value_length_swa"; "attention.value_length" ] do
+            match gguf.TryGet(key k) with
+            | Some v when narrow (key k) v <> headDim -> raise (NotSupportedException $"'%s{key k}' differs from the head size %d{headDim}")
+            | _ -> ()
+        match gguf.TryGet(key "nextn_predict_layers") with
+        | Some v when narrow (key "nextn_predict_layers") v > 0 -> raise (NotSupportedException "Inkling 2 multi-token-prediction layers are not supported")
+        | _ -> ()
+        let loop =
+            if archName <> "inkling2_loop" then None
+            else
+                Some
+                    { Start = int' "loop.start"
+                      End = int' "loop.end"
+                      Passes = int' "loop.count"
+                      GateRank = int' "loop.gate_rank"
+                      Varying = gguf.TryGetBool(key "loop.varying") |> Option.defaultValue false }
+        if pattern.Length <> layers then raise (InvalidDataException $"sliding-window pattern of %d{pattern.Length} layers for %d{layers}")
+        { SlidingWindow = pattern
+          Window = int' "attention.sliding_window"
+          RelativeLength = int' "attention.relative_length"
+          RelativeExtent = int' "attention.relative_extent"
+          QkClip = float' "attention.qk_clip"
+          RelativeClip = float' "attention.relative_clip"
+          LogScaleFloor = int' "attention.log_scale_floor"
+          LogScaleAlpha = float' "attention.log_scale_alpha"
+          ConvLength = int' "shortconv.l_cache"
+          ResidualBlock = int' "attn_res.block_size"
+          LogitSoftcap = optFloat "final_logit_softcapping" |> Option.defaultValue 0.0f
+          SituBeta = float' "activation.situ_beta"
+          SituLinearBeta = float' "activation.situ_linear_beta"
+          ExpertWeightsScale = optFloat "expert_weights_scale" |> Option.defaultValue 0.0f
+          Loop = loop }
+
+    /// A per-layer count stored as one value or one per layer (<paramref name="layers"/> values);
+    /// this runtime takes every layer alike.
+    let private uniform (gguf: GgufFile) (key: string) (layers: int) : int option =
+        match gguf.TryGet key with
+        | Some(GIntArray a) ->
+            if a.Length = 0 || a.Length <> layers then raise (InvalidDataException $"'%s{key}' has %d{a.Length} values for %d{layers} layers")
+            if a |> Array.exists ((<>) a.[0]) then raise (NotSupportedException $"'%s{key}' differs between layers: %A{a}")
+            Some(narrow key (GInt a.[0]))
+        | Some v -> Some(narrow key v)
+        | None -> None
 
     /// Hyper-parameters from GGUF metadata (no tensor payload is read).
     let configOf (gguf: GgufFile) : ModelConfig =
@@ -261,42 +406,81 @@ module ModelLoader =
         let arch = architectureOf archName
         let key (k: string) = $"%s{archName}.%s{k}"
         let getInt k = gguf.GetInt(key k) |> int
-        let tryInt k = gguf.TryGetInt(key k) |> Option.map int
+        let layers = getInt "block_count"
+        let tryInt k = uniform gguf (key k) layers
+        let required k = tryInt k |> Option.defaultWith (fun () -> raise (InvalidDataException $"'%s{key k}' missing"))
         let dim = getInt "embedding_length"
-        let nHeads = getInt "attention.head_count"
+        let nHeads = tryInt "attention.head_count" |> Option.defaultValue 0
         if dim <= 0 || nHeads <= 0 then raise (InvalidDataException $"Invalid dimensions in '%s{gguf.Path}'")
         let nKvHeads = tryInt "attention.head_count_kv" |> Option.defaultValue nHeads
         let headDim = tryInt "attention.key_length" |> Option.defaultValue (dim / nHeads)
-        let hidden = getInt "feed_forward_length"
+        // Inkling 2 has no dense FFN: the key is optional there (llama.cpp does not read it).
+        let hidden =
+            match tryInt "feed_forward_length" with
+            | Some h -> h
+            | None when arch = Inkling2 -> required "expert_feed_forward_length"
+            | None -> getInt "feed_forward_length"
         let embeddingInfo =
             gguf.TryFindTensor "token_embd.weight" |> Option.defaultWith (fun () -> raise (InvalidDataException "token_embd.weight missing"))
         if embeddingInfo.Shape.Length <> 2 then raise (InvalidDataException "token_embd.weight must be 2-D")
+        let inkling = if arch = Inkling2 then Some(inklingOf gguf archName layers headDim) else None
+        // Keys llama.cpp requires of Inkling 2 that other families may leave to their defaults;
+        // its padded vocabulary is the embedding's rows.
+        if arch = Inkling2 then
+            for k in [ "attention.layer_norm_rms_epsilon"; "expert_feed_forward_length" ] do
+                if (gguf.TryGet(key k)).IsNone then raise (InvalidDataException $"'%s{key k}' missing")
+            let padded = required "vocab_size"
+            if int64 padded <> embeddingInfo.Shape.[1] || padded < required "vocab_size_unpadded" then
+                let name = key "vocab_size"
+                raise (InvalidDataException $"'%s{name}' = %d{padded} for an embedding of %d{embeddingInfo.Shape.[1]} rows")
         { Architecture = arch
           Dim = dim
           HiddenDim = hidden
-          NumLayers = getInt "block_count"
+          NumLayers = layers
           NumHeads = nHeads
           NumKvHeads = nKvHeads
           HeadDim = headDim
-          VocabSize = int embeddingInfo.Shape.[1]
+          // Inkling pads its embedding and classifier past the vocabulary: the logits it emits
+          // stop at the unpadded size.
+          VocabSize = (if arch = Inkling2 then required "vocab_size_unpadded" else int embeddingInfo.Shape.[1])
           ContextLength = tryInt "context_length" |> Option.defaultValue 4096
           RopeTheta = gguf.TryGetFloat(key "rope.freq_base") |> Option.map float32 |> Option.defaultValue 10000.0f
-          RopeMode = (match arch with Llama | Llama2C -> Interleaved | Qwen2 | Qwen3 | Qwen3Moe -> NeoX)
+          RopeMode = (match arch with Llama | Llama2C -> Interleaved | Qwen2 | Qwen3 | Qwen3Moe | Inkling2 -> NeoX)
           NormEps = gguf.TryGetFloat(key "attention.layer_norm_rms_epsilon") |> Option.map float32 |> Option.defaultValue 1e-5f
           Moe =
             tryInt "expert_count"
             |> Option.filter (fun n -> n > 0)
             |> Option.map (fun experts ->
                 { ExpertCount = experts
-                  ExpertsPerToken = getInt "expert_used_count"
+                  ExpertsPerToken = required "expert_used_count"
                   // Mixtral-style GGUFs omit it: experts then use the dense FFN size.
                   ExpertHiddenDim = tryInt "expert_feed_forward_length" |> Option.defaultValue hidden
                   // Qwen3-MoE / Mixtral renormalise the top-k weights; GGUF exposes it when it differs.
-                  NormalizeTopK = gguf.TryGetBool(key "expert_weights_norm") |> Option.defaultValue true }) }
+                  NormalizeTopK = gguf.TryGetBool(key "expert_weights_norm") |> Option.defaultValue true })
+          Inkling = inkling }
             .Validate()
 
     /// Names of every tensor a model of this configuration may use, in load order.
     let private tensorNames (config: ModelConfig) =
+        if config.Architecture = Inkling2 then
+            [| yield "token_embd.weight"
+               yield "token_embd_norm.weight"
+               yield "output_norm.weight"
+               yield "output_res_query.weight"
+               yield "output.weight"
+               for l in 0 .. config.NumLayers - 1 do
+                   for t in [ "attn_norm.weight"; "attn_q_inp_norm.weight"; "attn_k_inp_norm.weight"; "attn_v_inp_norm.weight"
+                              "attn_q.weight"; "attn_k.weight"; "attn_v.weight"; "attn_output.weight"; "attn_gate.weight"
+                              "attn_q_clip.weight"; "attn_sink_proj.weight"; "attn_rel.weight"; "attn_rel_bias.weight"; "attn_rel_clip.weight"
+                              "attn_k_conv.weight"; "attn_v_conv.weight"; "attn_post_conv.weight"; "ffn_post_conv.weight"
+                              "attn_k_conv_proj.weight"; "attn_v_conv_proj.weight"; "attn_res_query.weight"; "ffn_res_query.weight"
+                              "ffn_norm.weight"; "ffn_gate_inp.weight"; "exp_probs_b.bias"; "ffn_gate_up_exps.weight"; "ffn_down_exps.weight"
+                              "loop_msg_query.weight" ] do
+                       yield $"blk.%d{l}.%s{t}"
+                   for c in [ "q"; "k"; "v"; "ffn" ] do
+                       for g in [ "down"; "gain"; "forget" ] do
+                           yield $"blk.%d{l}.loop_%s{c}_ctrl_%s{g}.weight" |]
+        else
         [| yield "token_embd.weight"
            yield "output_norm.weight"
            yield "output.weight"
@@ -418,6 +602,9 @@ module ModelLoader =
         let itok = tokenizer :> ITokenizer
         if itok.VocabSize < config.VocabSize then
             raise (InvalidDataException $"Tokenizer has %d{itok.VocabSize} tokens but the model emits %d{config.VocabSize} logits")
+        // Inkling's logits are its unpadded vocabulary: a tokenizer of another size is not its own.
+        if config.Architecture = Inkling2 && itok.VocabSize <> config.VocabSize then
+            raise (InvalidDataException $"Tokenizer has %d{itok.VocabSize} tokens for an unpadded vocabulary of %d{config.VocabSize}")
         let directory = tensorDirectory files config
         let resources = List<IDisposable>()
         try
@@ -461,7 +648,57 @@ module ModelLoader =
             let vector name = TensorConversion.toSingleVector (tensor name)
             let optVector name = take name |> Option.map TensorConversion.toSingleVector
 
+            let inkling =
+                if config.Architecture <> Inkling2 then None
+                else
+                    let opt name = take name |> Option.map TensorConversion.toSingleVector
+                    Some
+                        { TokenNorm = vector "token_embd_norm.weight"
+                          OutputQuery = vector "output_res_query.weight"
+                          Layers =
+                            Array.init config.NumLayers (fun l ->
+                                let n (s: string) = $"blk.%d{l}.%s{s}"
+                                let loop =
+                                    match take (n "loop_msg_query.weight") with
+                                    | None -> None
+                                    | Some q ->
+                                        let gates (g: string) = [| for c in [ "q"; "k"; "v"; "ffn" ] -> matrix (n $"loop_%s{c}_ctrl_%s{g}.weight") |]
+                                        Some
+                                            { MessageQuery = TensorConversion.toSingleVector q
+                                              Down = gates "down"
+                                              Gain = gates "gain"
+                                              Forget = gates "forget" }
+                                { Norm = opt (n "attn_norm.weight")
+                                  QNorm = opt (n "attn_q_inp_norm.weight")
+                                  KNorm = opt (n "attn_k_inp_norm.weight")
+                                  VNorm = opt (n "attn_v_inp_norm.weight")
+                                  Wq = matrix (n "attn_q.weight")
+                                  Wk = matrix (n "attn_k.weight")
+                                  Wv = matrix (n "attn_v.weight")
+                                  Wo = matrix (n "attn_output.weight")
+                                  Gate = matrix (n "attn_gate.weight")
+                                  QClip = vector (n "attn_q_clip.weight")
+                                  Sink = matrix (n "attn_sink_proj.weight")
+                                  Relative = matrix (n "attn_rel.weight")
+                                  RelativeBias = vector (n "attn_rel_bias.weight")
+                                  RelativeClip = vector (n "attn_rel_clip.weight")
+                                  KConv = vector (n "attn_k_conv.weight")
+                                  VConv = vector (n "attn_v_conv.weight")
+                                  AttentionConv = vector (n "attn_post_conv.weight")
+                                  FfnConv = vector (n "ffn_post_conv.weight")
+                                  KTaps = take (n "attn_k_conv_proj.weight") |> Option.map TensorConversion.toComputeFormat
+                                  VTaps = take (n "attn_v_conv_proj.weight") |> Option.map TensorConversion.toComputeFormat
+                                  AttentionQuery = opt (n "attn_res_query.weight")
+                                  FfnQuery = vector (n "ffn_res_query.weight")
+                                  FfnNorm = vector (n "ffn_norm.weight")
+                                  Router = matrix (n "ffn_gate_inp.weight")
+                                  RouterBias = opt (n "exp_probs_b.bias")
+                                  GateUp = matrix (n "ffn_gate_up_exps.weight")
+                                  Down = matrix (n "ffn_down_exps.weight")
+                                  Loop = loop }) }
             let layers =
+                if inkling.IsSome then Array.empty
+                else
                 Array.init config.NumLayers (fun l ->
                     let n (s: string) = $"blk.%d{l}.%s{s}"
                     let block =
@@ -505,7 +742,8 @@ module ModelLoader =
                       Layers = layers
                       OutputNorm = vector "output_norm.weight"
                       Output = output
-                      RopeFreqFactors = optVector "rope_freqs.weight" }
+                      RopeFreqFactors = optVector "rope_freqs.weight"
+                      Inkling = inkling }
 
             let protocol, protocolError = chatProtocol gguf itok
             let stopTokens = stopTokens itok (StopMetadata.Of gguf) protocol |> Set.filter (fun t -> t < config.VocabSize)

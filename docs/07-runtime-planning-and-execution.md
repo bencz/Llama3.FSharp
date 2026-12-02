@@ -22,6 +22,7 @@
 | `KvCache` (WithCompute) | `WithCompute`, or `HostMemory` (attention of GPU layers runs on the CPU next to the cache) |
 | `ContextLength` (None) | positions one sequence may reach; None means min(model context, 4096) |
 | `KvPoolTokens` (None) | tokens the KV pool holds for every sequence together, at least one context; None derives it from memory (section 4) |
+| `StateSlots` (None) | recurrent state slots of a model with recurrent state (Inkling 2): each sequence holds one for its live state and one per checkpoint it keeps; None means one per block of the KV pool (at least two); a slot's memory is taken when it is first written |
 | `KvBlockSize` (16) | tokens per KV block (a power of two) |
 | `StepTokens` (128) | rows of a forward step: decoding sequences and chunks of prompts share them, and each may be sampled |
 | `QuantizedCpuActivations` (true) | integer dot products on the CPU |
@@ -59,6 +60,9 @@ consecutive identical layers.
 Policies:
 
 - **CpuOnly**, or no usable GPU with fallback: everything on the CPU.
+- **Inkling 2** (`inklingPlan` in `Llama3.fs`): CPU-only whatever the mode (its decoder has no GPU
+  kernels; any other mode adds a note), no per-layer placements, the context and pool as below
+  (`KvPoolTokens`, else one context); no GPU is opened.
 - **Hybrid, CpuCompute**: the classifier goes to the last GPU when it fits; GPUs take the longest
   suffix of whole layers that fits (`fillBackward`: the last GPU fills first), so the activation
   crosses PCIe once per step; the CPU runs the prefix.
@@ -104,9 +108,15 @@ and the block tables of as many sequences of a whole context.
    uploads; the KV slot it writes, in block 0, is written again by the first sequence that holds
    that slot, before anything attends to it).
 
+`ExecutionEngine.CreateInkling(model, plan, cpu, kv, limits, stateSlots)` builds Inkling 2's
+engine instead: its decoder (block 04) with one KV pool layer per layer visit on the CPU and
+`stateSlots` recurrent state slots, no warm-up (the CPU compiles nothing).
+
 Anything allocated is released in reverse order if a step fails, and on `Dispose`. The engine
-exposes the transformer's `Step` (any batch within its limits), and `Forward` and `Prefill` (one
-sequence over the identity block table, for an engine no sequence engine owns). `Numerics` is the
+exposes its `Decoder` (`IStepDecoder`: what the sequence engine drives), the transformer when it
+runs one (`Transformer` raises `NotSupportedException` for Inkling 2), its `Step` (any batch
+within its limits), and `Forward` and `Prefill` (one sequence over the identity block table, for an
+engine no sequence engine owns; transformer only). `Numerics` is the
 identity of the values the engine computes beyond the model's content (`EngineNumerics.key` in
 `Configuration/Options.fs`): `EngineNumerics.Version`, raised by every change that alters a value
 the engine computes for the same model, input, ISA family and device (a kernel, RoPE, attention, a
@@ -128,13 +138,16 @@ Caches of computed values are keyed by it: session files (block 08) and stored e
   (a missing GPU with fallback, a GPU that would not open) become plan notes. Failure releases
   backends, devices and mappings.
 - `Llama3.fromLoaded options loadedModel`: the same from an already loaded model (custom loaders,
-  synthetic models); it takes ownership of the model's mappings.
+  synthetic models); it takes ownership of the model's mappings. An Inkling 2 model gets its
+  CPU-only plan, the CPU backend and `CreateInkling` with `StateSlots` slots.
 - `Llama3.plan options path`: the plan only. The file is mapped without populating, so even a very
   large model is planned without reading its weights.
 - `Llama3.devices ()`: the visible GPUs.
 
 `Llama3Model` exposes `Info`, `Config`, `Tokenizer`, `Plan`, `Backends`, `DefaultSettings`, the
-profiler and observers (of every row of every step, set on the engine's thread), `Engine` (its
+profiler and observers (of every row of every step, set on the engine's thread; a model with a
+decoder of its own has no profile, and enabling one or adding an observer raises
+`NotSupportedException`), `Engine` (its
 sequence engine), `GenerateStream`, `Generate`, `Logits` (raw logits of every position),
 `BuildPrompt`, `Embed` and `CreateChat` (see [08](08-generation-sessions-and-sampling.md)). Dispose
 is idempotent and frees the sequence engine's thread, the execution engine, the backends, the

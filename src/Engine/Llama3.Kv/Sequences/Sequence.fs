@@ -36,8 +36,9 @@ module internal Growth =
 
 /// A token stream and the KV it owns: tokens with their provenance, the block table, the chain of
 /// its sealed blocks (hash and the registration standing for each), and the number of tokens
-/// whose KV is written (Computed). Recurrent models add a live state slot and checkpoints taken at
-/// block boundaries.
+/// whose KV is written (Computed). Recurrent models add a live state slot, checkpoints taken at
+/// block boundaries, and the checkpoints planned for the step in flight (written by the device
+/// during the step, recorded by Commit).
 ///
 /// Created and mutated only by the <see cref="KvManager"/> that owns it; everything public is a
 /// read-only view, valid until the next manager call on this sequence. A handle is dead once
@@ -57,6 +58,9 @@ type Sequence internal (manager: obj, id: int64, blockSize: int, salt: uint64, s
     let mutable state = -1
     let mutable checkpoints = Array.zeroCreate<struct (int * int)> 4
     let mutable checkpointCount = 0
+    let mutable planned = Array.zeroCreate<struct (int * int)> 4
+    let mutable plannedCount = 0
+    let mutable promptBoundary = 0
     let mutable owner = Live
     let mutable priority = 0
 
@@ -88,6 +92,11 @@ type Sequence internal (manager: obj, id: int64, blockSize: int, salt: uint64, s
     member _.StateSlot = state
     /// Checkpoints as (token boundary, state slot), oldest first.
     member _.Checkpoints = ReadOnlySpan<struct (int * int)>(checkpoints, 0, checkpointCount)
+    /// Checkpoints planned for the step in flight as (token boundary, state slot), in order.
+    member _.Planned = ReadOnlySpan<struct (int * int)>(planned, 0, plannedCount)
+    /// The last block boundary before the last token of the request that opened or resumed this
+    /// sequence (0: none): where a request with the same tokens starts.
+    member _.PromptBoundary = promptBoundary
     member _.Owner = owner
     /// Urgency of the work using this sequence (lower is more urgent).
     member _.Priority = priority
@@ -147,6 +156,14 @@ type Sequence internal (manager: obj, id: int64, blockSize: int, salt: uint64, s
         chainBroken <- false
 
     member internal _.SetState(s: int) = state <- s
+    member internal _.SetPromptBoundary(b: int) = promptBoundary <- b
+
+    member internal _.PushPlanned(boundary: int, slot: int) =
+        planned <- Growth.ensure planned (plannedCount + 1)
+        planned.[plannedCount] <- struct (boundary, slot)
+        plannedCount <- plannedCount + 1
+
+    member internal _.ClearPlanned() = plannedCount <- 0
 
     member internal _.PushCheckpoint(boundary: int, slot: int) =
         checkpoints <- Growth.ensure checkpoints (checkpointCount + 1)
@@ -192,6 +209,7 @@ type Sequence internal (manager: obj, id: int64, blockSize: int, salt: uint64, s
     /// Moves everything this sequence holds into <paramref name="target"/> (references included,
     /// no reference count changes) and leaves this handle empty and Released.
     member internal _.MoveInto(target: Sequence) =
+        if plannedCount <> 0 then invalidOp $"Sequence %d{id} moves with %d{plannedCount} checkpoints planned"
         target.Adopt(tokens, provenance, length, blocks, blockCount, hashes, chain, sealedCount, chainBroken, computed, state, checkpoints, checkpointCount)
         tokens <- Array.empty
         provenance <- Array.empty

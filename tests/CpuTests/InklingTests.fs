@@ -1,0 +1,786 @@
+/// Inkling 2 on the CPU: the loader reads llama.cpp's keys and tensors and refuses what it cannot
+/// run; the decoder matches the float64 reference (tools/reference/inkling2_reference.py) on
+/// synthetic models with and without the loop, whose sequences cross the sliding window, the
+/// relative extent and the log-scale floor; rows compute bit for bit the same however they are
+/// split into steps and whichever sequences share a step; recurrent state moves exactly through
+/// resets and checkpoint copies; the sequence engine serves many conversations at once, shares
+/// prefixes and preempts with exact recomputation; session files are refused.
+module Llama3.Tests.InklingTests
+
+open System
+open System.IO
+open System.Security.Cryptography
+open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
+open Xunit
+open Llama3
+open Llama3.Backend.Cpu
+open Llama3.Core
+open Llama3.Runtime
+open Llama3.Tests.TestSupport
+open Llama3.Tests.GgufWriter
+
+let private specOf looped : SyntheticInkling.InklingSpec = { Seed = 2026; Looped = looped; DType = GgmlType.Q8_0 }
+let private stemOf looped = if looped then "looped" else "plain"
+
+type private Golden = { Sha256: string; Tokens: int[]; Logits: float[][] }
+
+/// tests/CpuTests/data/inkling2-synthetic.json: the reference's logits of every position.
+let private goldens =
+    lazy
+        (let path = Path.Combine(repoRoot, "tests", "CpuTests", "data", "inkling2-synthetic.json")
+         use doc = JsonDocument.Parse(File.ReadAllText path)
+         let models = doc.RootElement.GetProperty "models"
+         [ for looped in [ false; true ] ->
+               let m = models.GetProperty(stemOf looped)
+               looped,
+               { Sha256 = m.GetProperty("sha256").GetString()
+                 Tokens = [| for t in m.GetProperty("tokens").EnumerateArray() -> t.GetInt32() |]
+                 Logits = [| for row in m.GetProperty("logits").EnumerateArray() -> [| for v in row.EnumerateArray() -> v.GetDouble() |] |] } ]
+         |> Map.ofList)
+
+let private inTemp (f: string -> 'T) =
+    let dir = Directory.CreateTempSubdirectory("llama3-inkling-").FullName
+    try f dir
+    finally Directory.Delete(dir, true)
+
+/// The synthetic file of the golden: the same bytes the reference read.
+let private written (dir: string) (looped: bool) =
+    let path = SyntheticInkling.write dir (stemOf looped) (specOf looped)
+    Assert.Equal(goldens.Value.[looped].Sha256, Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes path)))
+    path
+
+let private loadedOf (dir: string) (looped: bool) = ModelLoader.load (written dir looped) None LoadOptions.Default
+
+/// A decoder over the synthetic model: blocks of <paramref name="blockSize"/> tokens, steps of
+/// up to 64 rows, <paramref name="slots"/> state slots.
+let private decoderOf (model: HostModel) (cpu: CpuBackend) (blockSize: int) (blocks: int) (slots: int) =
+    let limits = { MaxRows = 64; MaxTableEntries = 256; MaxSamples = 64 }
+    new InklingDecoder(model, cpu, { Blocks = blocks; BlockSize = blockSize; KeySummaries = false }, limits, slots) :> IStepDecoder
+
+/// One sequence's part of a step: positions [first, first + count) of <paramref name="tokens"/>,
+/// its KV in <paramref name="table"/> (blocks of <paramref name="blockSize"/>), its state in
+/// <paramref name="slot"/>.
+type private Part = { Tokens: int[]; First: int; Count: int; Table: int[]; Slot: int }
+
+/// Runs one step of <paramref name="parts"/> (every row sampled); the logits of each part's rows.
+let private step (decoder: IStepDecoder) (blockSize: int) (parts: Part list) : float32[][][] =
+    let batch = StepBatch(decoder.Limits)
+    let mutable row = 0
+    let mutable tableAt = 0
+    for p in parts do
+        Array.blit p.Table 0 batch.Tables tableAt p.Table.Length
+        for i in 0 .. p.Count - 1 do
+            let position = p.First + i
+            batch.Tokens.[row] <- p.Tokens.[position]
+            batch.Positions.[row] <- position
+            batch.Slots.[row] <- p.Table.[position / blockSize] * blockSize + position % blockSize
+            batch.TableOffsets.[row] <- tableAt
+            batch.Lengths.[row] <- position + 1
+            batch.States.[row] <- p.Slot
+            batch.SampleRows.[row] <- row
+            row <- row + 1
+        tableAt <- tableAt + p.Table.Length
+    batch.Rows <- row
+    batch.TableLength <- tableAt
+    batch.SampleCount <- row
+    decoder.Step batch |> ignore
+    let mutable at = 0
+    [| for p in parts ->
+           let rows = Array.init p.Count (fun i -> Array.copy (decoder.Logits(at + i)))
+           at <- at + p.Count
+           rows |]
+
+/// The logits of every position of <paramref name="tokens"/> fed in chunks of the given sizes
+/// (a fresh state in <paramref name="slot"/>).
+let private chunked (decoder: IStepDecoder) (blockSize: int) (table: int[]) (slot: int) (tokens: int[]) (chunks: int seq) =
+    decoder.CopyStates([| -1 |], [| slot |], 1)
+    let all = Collections.Generic.List<float32[]>()
+    let mutable first = 0
+    for c in chunks do
+        let c = min c (tokens.Length - first)
+        if c > 0 then
+            all.AddRange((step decoder blockSize [ { Tokens = tokens; First = first; Count = c; Table = table; Slot = slot } ]).[0])
+            first <- first + c
+    Assert.Equal(tokens.Length, first)
+    all.ToArray()
+
+let private assertSame (expected: float32[][]) (actual: float32[][]) (what: string) =
+    Assert.Equal(expected.Length, actual.Length)
+    for i in 0 .. expected.Length - 1 do
+        if expected.[i] <> actual.[i] then
+            let d = Array.map2 (fun (a: float32) b -> abs (a - b)) expected.[i] actual.[i] |> Array.max
+            Assert.Fail $"%s{what}: position %d{i} differs by up to %g{d}"
+
+let private exactCpu () = new CpuBackend({ CpuOptions.Default with Threads = 3; QuantizedActivations = false })
+
+let private randomTokens (seed: int) (n: int) =
+    let rng = Random seed
+    Array.init n (fun _ -> rng.Next(0, SyntheticInkling.vocab))
+
+let loopVariants () =
+    let data = TheoryData<bool>()
+    data.Add false
+    data.Add true
+    data
+
+let pathVariants () =
+    let data = TheoryData<bool, bool>()
+    for looped in [ false; true ] do
+        for quantized in [ false; true ] do data.Add(looped, quantized)
+    data
+
+// ------------------------------------------------------------------------------------------------
+// Loading
+// ------------------------------------------------------------------------------------------------
+
+[<Theory; MemberData(nameof loopVariants)>]
+let ``the loader reads every hyper-parameter and tensor of the file`` (looped: bool) =
+    inTemp (fun dir ->
+        let loaded = loadedOf dir looped
+        try
+            let expected = SyntheticInkling.model (specOf looped)
+            let c = loaded.Model.Config
+            Assert.Equal(expected.Config, c)
+            Assert.Equal(Inkling2, c.Architecture)
+            // The logits stop at the unpadded vocabulary; the classifier keeps its padding rows.
+            Assert.Equal(SyntheticInkling.vocab, c.VocabSize)
+            Assert.Equal(SyntheticInkling.paddedVocab, loaded.Model.Output.Rows)
+            // Layers 2 and 3 run three passes in the looped model.
+            let visits = c.Inkling.Value.Visits SyntheticInkling.layers
+            Assert.Equal<int[]>((if looped then [| 0; 1; 2; 3; 2; 3; 2; 3; 4; 5 |] else [| 0 .. 5 |]), visits)
+            let actualLayers = loaded.Model.Inkling.Value.Layers
+            for l in 0 .. SyntheticInkling.layers - 1 do
+                let a = actualLayers.[l].Tensors |> List.map (fun t -> t.Name, t.Shape, t.Bytes.ToArray())
+                let e = expected.Inkling.Value.Layers.[l].Tensors |> List.map (fun t -> t.Name, t.Shape, t.Bytes.ToArray())
+                Assert.Equal<(string * int64[] * byte[]) list>(e, a)
+            Assert.Empty loaded.Model.Layers
+            // The tensors outside the layers, byte for byte.
+            let bytesOf (t: HostTensor) = t.Name, t.Shape, t.Bytes.ToArray()
+            let outer (m: HostModel) =
+                [ bytesOf m.TokenEmbedding; bytesOf m.OutputNorm; bytesOf m.Output
+                  bytesOf m.Inkling.Value.TokenNorm; bytesOf m.Inkling.Value.OutputQuery ]
+            Assert.Equal<(string * int64[] * byte[]) list>(outer expected, outer loaded.Model)
+        finally
+            for r in loaded.Resources do r.Dispose())
+
+let private refusalOf (looped: bool) edit : exn =
+    inTemp (fun dir ->
+        let path = SyntheticInkling.writeEdited dir "damaged" (specOf looped) edit
+        Assert.ThrowsAny<exn>(fun () ->
+            let loaded = ModelLoader.load path None LoadOptions.Default
+            for r in loaded.Resources do r.Dispose()))
+
+/// The key set to <paramref name="value"/> (replaced, or added when absent).
+let private setKey (key: string) (value: MetaValue) (metadata: (string * MetaValue) list, tensors) =
+    (if List.exists (fun (k, _) -> k = key) metadata then metadata |> List.map (fun (k, v) -> if k = key then k, value else k, v)
+     else metadata @ [ key, value ]),
+    tensors
+
+let private dropKey (key: string) (metadata: (string * MetaValue) list, tensors) =
+    metadata |> List.filter (fun (k, _) -> k <> key), tensors
+
+let private dropTensor (name: string) (metadata, tensors: (string * HostTensor) list) =
+    metadata, tensors |> List.filter (fun (n, _) -> n <> name)
+
+/// Replaces a tensor by zeros of another shape.
+let private reshapeTensor (name: string) (shape: int64[]) (metadata, tensors: (string * HostTensor) list) =
+    let zeros = Array.zeroCreate<float32> (shape |> Array.fold (fun a d -> a * int d) 1)
+    metadata,
+    tensors |> List.map (fun (n, t) -> if n = name then n, HostTensor.OfSingles(t.Name, shape, ReadOnlySpan zeros) else n, t)
+
+[<Fact>]
+let ``the loader refuses what it cannot run exactly`` () =
+    let refuses (looped: bool) (expectedType: Type) (fragment: string) edit =
+        let e = refusalOf looped edit
+        Assert.True(expectedType.IsInstanceOfType e, $"%s{fragment}: %s{e.GetType().Name}: %s{e.Message}")
+        Assert.Contains(fragment, e.Message)
+    // A single pass of a loop not trained for a varying number of passes.
+    refuses true typeof<InvalidOperationException> "invalid loop core" (setKey "inkling2_loop.loop.count" (U32 1u))
+    // Layers of different head counts, and a per-layer count of another depth.
+    refuses false typeof<NotSupportedException> "differs between layers" (setKey "inkling2.attention.head_count_kv" (I32s [| 2; 2; 2; 1; 2; 2 |]))
+    refuses false typeof<InvalidDataException> "5 values for 6 layers" (setKey "inkling2.attention.head_count_kv" (I32s [| 2; 2; 2; 2; 2 |]))
+    // A count past 32 bits is damage, not a window.
+    refuses false typeof<InvalidDataException> "does not fit" (setKey "inkling2.attention.sliding_window" (U64((1UL <<< 32) + 6UL)))
+    // Window layers of another head size, and multi-token-prediction layers.
+    refuses false typeof<NotSupportedException> "key_length_swa" (setKey "inkling2.attention.key_length_swa" (U32 8u))
+    refuses false typeof<NotSupportedException> "multi-token" (setKey "inkling2.nextn_predict_layers" (U32 1u))
+    // A SiTU whose linear cap divides by zero.
+    refuses false typeof<InvalidOperationException> "SiTU" (setKey "inkling2.activation.situ_linear_beta" (F32 0.0f))
+    // A tokenizer past the unpadded vocabulary.
+    refuses false typeof<InvalidDataException> "unpadded vocabulary" (setKey "inkling2.vocab_size_unpadded" (U32(uint32 (SyntheticInkling.vocab - 1))))
+    // A sliding-window pattern of another depth.
+    refuses false typeof<InvalidDataException> "sliding-window pattern" (setKey "inkling2.attention.sliding_window_pattern" (Bools [| true; false |]))
+    // A key llama.cpp requires.
+    refuses false typeof<InvalidDataException> "relative_extent" (dropKey "inkling2.attention.relative_extent")
+    refuses false typeof<InvalidDataException> "expert_used_count" (dropKey "inkling2.expert_used_count")
+    // Keys llama.cpp requires of Inkling 2, and a padded vocabulary other than the embedding's rows.
+    refuses false typeof<InvalidDataException> "layer_norm_rms_epsilon" (dropKey "inkling2.attention.layer_norm_rms_epsilon")
+    refuses false typeof<InvalidDataException> "expert_feed_forward_length" (dropKey "inkling2.expert_feed_forward_length")
+    refuses false typeof<InvalidDataException> "vocab_size" (setKey "inkling2.vocab_size" (U32(uint32 (SyntheticInkling.paddedVocab + 1))))
+    // A full-attention layer's relative bias sized by the window instead of the extent.
+    refuses false typeof<InvalidDataException> "blk.2.attn_rel_bias.weight"
+        (reshapeTensor "blk.2.attn_rel_bias.weight" [| int64 SyntheticInkling.relative; int64 SyntheticInkling.window |])
+    // A missing tensor of the loop's gates.
+    refuses true typeof<Exception> "blk.3.loop_v_ctrl_gain.weight" (dropTensor "blk.3.loop_v_ctrl_gain.weight")
+    // A full-attention layer without its per-input norms.
+    refuses false typeof<InvalidDataException> "Layer 5: its norms and taps" (dropTensor "blk.5.attn_k_inp_norm.weight")
+    // Convolutions of one tap, a negative log-scale alpha.
+    refuses false typeof<InvalidOperationException> "convolution of 1 taps" (setKey "inkling2.shortconv.l_cache" (U32 1u))
+    refuses false typeof<InvalidOperationException> "logarithmic scale" (setKey "inkling2.attention.log_scale_alpha" (F32 -0.5f))
+    // A loop core off the residual blocks, or past the layers.
+    refuses true typeof<InvalidOperationException> "invalid loop core" (setKey "inkling2_loop.loop.start" (U32 3u))
+    refuses true typeof<InvalidOperationException> "invalid loop core" (setKey "inkling2_loop.loop.end" (U32 8u))
+    // A full-attention layer with one depth query instead of three, and a loop gate of another rank.
+    refuses false typeof<InvalidDataException> "blk.2.attn_res_query.weight" (reshapeTensor "blk.2.attn_res_query.weight" [| int64 SyntheticInkling.dim; 1L |])
+    refuses true typeof<InvalidDataException> "blk.2.loop_q_ctrl_down.weight"
+        (reshapeTensor "blk.2.loop_q_ctrl_down.weight" [| int64 (2 * SyntheticInkling.dim); int64 (SyntheticInkling.gateRank + 1) |])
+
+/// Loads a damaged-but-valid variant of the synthetic file and returns its model (resources released).
+let private loadEdited (looped: bool) edit (check: HostModel -> unit) =
+    inTemp (fun dir ->
+        let loaded = ModelLoader.load (SyntheticInkling.writeEdited dir "variant" (specOf looped) edit) None LoadOptions.Default
+        try check loaded.Model
+        finally
+            for r in loaded.Resources do r.Dispose())
+
+[<Fact>]
+let ``the loader takes every encoding llama.cpp takes`` () =
+    let expected = (SyntheticInkling.model (specOf false)).Config
+    // The window pattern as 0/1 integers, per-layer head counts as uniform arrays, no dense FFN size.
+    loadEdited false
+        (setKey "inkling2.attention.sliding_window_pattern" (I32s(SyntheticInkling.pattern |> Array.map (fun b -> if b then 1 else 0)))
+         >> setKey "inkling2.attention.head_count" (I32s(Array.create SyntheticInkling.layers SyntheticInkling.heads))
+         >> setKey "inkling2.expert_used_count" (I32s(Array.create SyntheticInkling.layers SyntheticInkling.used))
+         >> dropKey "inkling2.feed_forward_length"
+         >> setKey "inkling2.attention.key_length_swa" (U32(uint32 SyntheticInkling.headDim)))
+        (fun m -> Assert.Equal(expected, m.Config))
+    // A loop trained for a varying number of passes may run one: every layer is then visited once,
+    // and the decoder computes the same bits in one step and one token per step.
+    loadEdited true
+        (setKey "inkling2_loop.loop.varying" (Bool true) >> setKey "inkling2_loop.loop.count" (U32 1u))
+        (fun m ->
+            let loop = m.Config.Inkling.Value.Loop.Value
+            Assert.True(loop.Varying)
+            Assert.Equal(1, loop.Passes)
+            Assert.Equal<int[]>([| 0 .. 5 |], m.Config.Inkling.Value.Visits SyntheticInkling.layers)
+            use cpu = exactCpu ()
+            use decoder = decoderOf m cpu 4 16 2
+            let tokens = randomTokens 41 19
+            let whole = chunked decoder 4 [| 0 .. 7 |] 0 tokens [ tokens.Length ]
+            Assert.All(whole, fun row -> Assert.All(row, fun v -> Assert.True(Single.IsFinite v)))
+            assertSame whole (chunked decoder 4 [| 0 .. 7 |] 1 tokens (Seq.replicate tokens.Length 1)) "one token per step"
+            // The same tensors without the loop's gates, as a plain inkling2 file, compute the same bits.
+            let plainOf (metadata: (string * MetaValue) list, tensors: (string * HostTensor) list) =
+                [ for (k, v) in metadata do
+                      if k = "general.architecture" then yield k, Str "inkling2"
+                      elif k.StartsWith "inkling2_loop.loop." then ()
+                      elif k.StartsWith "inkling2_loop." then yield "inkling2." + k.Substring "inkling2_loop.".Length, v
+                      else yield k, v ],
+                tensors |> List.filter (fun (n, _) -> not (n.Contains ".loop_"))
+            loadEdited true plainOf (fun plain ->
+                Assert.True(plain.Config.Inkling.Value.Loop.IsNone)
+                use cpu2 = exactCpu ()
+                use other = decoderOf plain cpu2 4 16 2
+                assertSame whole (chunked other 4 [| 0 .. 7 |] 0 tokens [ tokens.Length ]) "the plain model"))
+
+// ------------------------------------------------------------------------------------------------
+// The forward against the float64 reference
+// ------------------------------------------------------------------------------------------------
+
+[<Theory; MemberData(nameof loopVariants)>]
+let ``the decoder matches the float64 reference at every position`` (looped: bool) =
+    inTemp (fun dir ->
+        let loaded = loadedOf dir looped
+        try
+            use cpu = exactCpu ()
+            use decoder = decoderOf loaded.Model cpu 4 16 2
+            let g = goldens.Value.[looped]
+            // The sequence crosses the window (6), the relative extent (5) and the log floor (4).
+            Assert.True(g.Tokens.Length > SyntheticInkling.window + 4)
+            let logits = chunked decoder 4 [| 0 .. 15 |] 0 g.Tokens [ g.Tokens.Length ]
+            for p in 0 .. g.Tokens.Length - 1 do
+                let expected = g.Logits.[p]
+                Assert.Equal(expected.Length, logits.[p].Length)
+                let worst = Array.map2 (fun (a: float32) b -> abs (float a - b)) logits.[p] expected |> Array.max
+                Assert.True(worst < 1e-3, $"position %d{p}: %g{worst}")
+                Assert.Equal(argmax (Array.map float32 expected), argmax logits.[p])
+        finally
+            for r in loaded.Resources do r.Dispose())
+
+// ------------------------------------------------------------------------------------------------
+// Steps, rows and recurrent state
+
+[<Theory; MemberData(nameof pathVariants)>]
+let ``steps allocate nothing in steady state`` (looped: bool, quantized: bool) =
+    inTemp (fun dir ->
+        let loaded = loadedOf dir looped
+        try
+            // One thread: every chunk runs on the calling thread, whose allocations are counted.
+            use cpu = new CpuBackend({ CpuOptions.Default with Threads = 1; QuantizedActivations = quantized })
+            use decoder = decoderOf loaded.Model cpu 4 64 8
+            let batch = StepBatch(decoder.Limits)
+            let tokens = randomTokens 51 200
+            // Four sequences in slots 0..3 over blocks [16 s, 16 s + 16), decoded one row each per
+            // step after a prompt of eight tokens, every row sampled.
+            decoder.CopyStates([| -1; -1; -1; -1 |], [| 0; 1; 2; 3 |], 4)
+            let fill (first: int) (count: int) =
+                let mutable row = 0
+                for sq in 0 .. 3 do
+                    for b in 0 .. 15 do batch.Tables.[16 * sq + b] <- 16 * sq + b
+                    for i in 0 .. count - 1 do
+                        let position = first + i
+                        batch.Tokens.[row] <- tokens.[(position + 37 * sq) % tokens.Length]
+                        batch.Positions.[row] <- position
+                        batch.Slots.[row] <- (16 * sq + (position >>> 2)) * 4 + (position &&& 3)
+                        batch.TableOffsets.[row] <- 16 * sq
+                        batch.Lengths.[row] <- position + 1
+                        batch.States.[row] <- sq
+                        batch.SampleRows.[row] <- row
+                        row <- row + 1
+                batch.Rows <- row
+                batch.TableLength <- 64
+                batch.SampleCount <- row
+                decoder.Step batch |> ignore
+            fill 0 8
+            for position in 8 .. 23 do fill position 1
+            let windows =
+                [| for window in 0 .. 2 ->
+                       let before = GC.GetAllocatedBytesForCurrentThread()
+                       for position in 24 + 8 * window .. 31 + 8 * window do fill position 1
+                       GC.GetAllocatedBytesForCurrentThread() - before |]
+            Assert.True(Array.forall ((=) 0L) windows, $"bytes allocated per window of 8 steps: %A{windows}")
+        finally
+            for r in loaded.Resources do r.Dispose())
+// ------------------------------------------------------------------------------------------------
+
+[<Theory; MemberData(nameof loopVariants)>]
+let ``rows compute bit for bit the same however the sequence is split into steps`` (looped: bool) =
+    inTemp (fun dir ->
+        let loaded = loadedOf dir looped
+        try
+            for quantized in [ false; true ] do
+                use cpu = new CpuBackend({ CpuOptions.Default with Threads = 3; QuantizedActivations = quantized })
+                use decoder = decoderOf loaded.Model cpu 4 32 4
+                let tokens = randomTokens 7 61
+                let table = [| 0 .. 15 |]
+                let whole = chunked decoder 4 table 0 tokens [ tokens.Length ]
+                assertSame whole (chunked decoder 4 table 1 tokens (Seq.replicate tokens.Length 1)) "one token per step"
+                let rng = Random 11
+                for trial in 1 .. 4 do
+                    let sizes = Seq.initInfinite (fun _ -> rng.Next(1, 12)) |> Seq.truncate tokens.Length |> Array.ofSeq
+                    assertSame whole (chunked decoder 4 table (trial % 4) tokens sizes) $"chunks %A{sizes}"
+        finally
+            for r in loaded.Resources do r.Dispose())
+
+[<Theory; MemberData(nameof loopVariants)>]
+let ``sequences sharing a step compute what each computes alone`` (looped: bool) =
+    inTemp (fun dir ->
+        let loaded = loadedOf dir looped
+        try
+            use cpu = exactCpu ()
+            use decoder = decoderOf loaded.Model cpu 4 48 4
+            let seqs = [| randomTokens 1 23; randomTokens 2 9; randomTokens 3 40 |]
+            let tables = [| [| 0 .. 9 |]; [| 10 .. 19 |]; [| 20 .. 31 |] |]
+            let alone = seqs |> Array.mapi (fun i t -> chunked decoder 4 tables.[i] i t [ t.Length ])
+            // Together, in steps of uneven chunks: a decoding row next to prompt chunks.
+            for i in 0 .. 2 do decoder.CopyStates([| -1 |], [| i |], 1)
+            let together = Array.init 3 (fun _ -> Collections.Generic.List<float32[]>())
+            let at = Array.zeroCreate<int> 3
+            let rng = Random 5
+            while Array.exists2 (fun (t: int[]) a -> a < t.Length) seqs at do
+                let parts =
+                    [ for i in 0 .. 2 do
+                          if at.[i] < seqs.[i].Length then
+                              let count = min (seqs.[i].Length - at.[i]) (if i = 1 then 1 else rng.Next(1, 9))
+                              yield i, { Tokens = seqs.[i]; First = at.[i]; Count = count; Table = tables.[i]; Slot = i } ]
+                let out = step decoder 4 (List.map snd parts)
+                parts |> List.iteri (fun k (i, p) ->
+                    together.[i].AddRange out.[k]
+                    at.[i] <- at.[i] + p.Count)
+            for i in 0 .. 2 do assertSame alone.[i] (together.[i].ToArray()) $"sequence %d{i}"
+        finally
+            for r in loaded.Resources do r.Dispose())
+
+[<Theory; MemberData(nameof loopVariants)>]
+let ``a checkpointed state continues exactly and a reset state forgets everything`` (looped: bool) =
+    inTemp (fun dir ->
+        let loaded = loadedOf dir looped
+        try
+            use cpu = exactCpu ()
+            use decoder = decoderOf loaded.Model cpu 4 32 4
+            let tokens = randomTokens 9 37
+            let table = [| 0 .. 9 |]
+            let whole = chunked decoder 4 table 0 tokens [ tokens.Length ]
+            // Slot 0 runs to position 20, its state is checkpointed into slot 2, then runs on.
+            decoder.CopyStates([| -1 |], [| 0 |], 1)
+            let head = (step decoder 4 [ { Tokens = tokens; First = 0; Count = 20; Table = table; Slot = 0 } ]).[0]
+            decoder.CopyStates([| 0 |], [| 2 |], 1)
+            let tail = (step decoder 4 [ { Tokens = tokens; First = 20; Count = 17; Table = table; Slot = 0 } ]).[0]
+            assertSame whole (Array.append head tail) "the original"
+            // A fork: another sequence shares the first five blocks and resumes from the checkpoint
+            // (slot 2 copied into slot 1, after slot 1 was filled with another sequence's state).
+            chunked decoder 4 [| 20 .. 29 |] 1 (randomTokens 10 30) [ 30 ] |> ignore
+            decoder.CopyStates([| 2 |], [| 1 |], 1)
+            let forked = Array.append table.[0..4] [| 10 .. 14 |]
+            let resumed = (step decoder 4 [ { Tokens = tokens; First = 20; Count = 17; Table = forked; Slot = 1 } ]).[0]
+            assertSame whole.[20..] resumed "the fork"
+            // A reset slot after another sequence ran in it computes what a fresh one does.
+            assertSame whole (chunked decoder 4 [| 20 .. 29 |] 1 tokens [ 5; 32 ]) "after a reset"
+            // Deliberate bug: resuming at position 20 from another sequence's state (no checkpoint
+            // copy) changes what the next rows compute; the state is what carries the past.
+            chunked decoder 4 [| 20 .. 29 |] 1 (randomTokens 12 20) [ 20 ] |> ignore
+            let wrong = (step decoder 4 [ { Tokens = tokens; First = 20; Count = 17; Table = forked; Slot = 1 } ]).[0]
+            Assert.NotEqual<float32[]>(whole.[20], wrong.[0])
+            // A slot whose history ends at another position is refused before anything runs.
+            let e = Assert.Throws<ArgumentOutOfRangeException>(fun () ->
+                step decoder 4 [ { Tokens = tokens; First = 20; Count = 3; Table = forked; Slot = 1 } ] |> ignore)
+            Assert.Contains("holds the history before position 37", e.Message)
+            // Copies run in order in one call: 0 -> 3 then 3 -> 1 gives slot 1 the checkpoint of
+            // slot 0's position (37), and 2 -> 3 then -1 -> 2 leaves 3 at 20 and 2 reset.
+            decoder.CopyStates([| 0; 3; 2; -1 |], [| 3; 1; 3; 2 |], 4)
+            let longer = Array.append tokens [| 5 |]
+            let fromOriginal = (step decoder 4 [ { Tokens = longer; First = 37; Count = 1; Table = table; Slot = 0 } ]).[0]
+            let fromCopy = (step decoder 4 [ { Tokens = longer; First = 37; Count = 1; Table = table; Slot = 1 } ]).[0]
+            assertSame fromOriginal fromCopy "the live state copied through a chain"
+            let resumedAt20 = (step decoder 4 [ { Tokens = tokens; First = 20; Count = 17; Table = forked; Slot = 3 } ]).[0]
+            assertSame whole.[20..] resumedAt20 "the checkpoint copied through a chain"
+            assertSame whole (chunked decoder 4 [| 20 .. 29 |] 2 tokens [ 37 ]) "the slot reset in the chain"
+        finally
+            for r in loaded.Resources do r.Dispose())
+
+[<Fact>]
+let ``state copies and slots out of range are refused`` () =
+    inTemp (fun dir ->
+        let loaded = loadedOf dir false
+        try
+            use cpu = exactCpu ()
+            use decoder = decoderOf loaded.Model cpu 4 8 2
+            let d = decoder
+            Assert.Equal(2, d.StateSlots)
+            Assert.ThrowsAny<ArgumentException>(fun () -> d.CopyStates([| 0 |], [| 2 |], 1)) |> ignore
+            Assert.ThrowsAny<ArgumentException>(fun () -> d.CopyStates([| -2 |], [| 0 |], 1)) |> ignore
+            Assert.ThrowsAny<ArgumentException>(fun () -> d.CopyStates([| 0 |], [| -1 |], 1)) |> ignore
+            let tokens = randomTokens 1 4
+            Assert.ThrowsAny<ArgumentException>(fun () ->
+                step d 4 [ { Tokens = tokens; First = 0; Count = 4; Table = [| 0 |]; Slot = 2 } ] |> ignore) |> ignore
+            Assert.ThrowsAny<ArgumentException>(fun () ->
+                step d 4 [ { Tokens = tokens; First = 0; Count = 4; Table = [| 0 |]; Slot = -1 } ] |> ignore) |> ignore
+            // Rows of one slot that switch block tables: two sequences sharing one history.
+            let batch = StepBatch(d.Limits)
+            for t in 0 .. 1 do
+                batch.Tokens.[t] <- tokens.[t]
+                batch.Positions.[t] <- t
+                batch.Lengths.[t] <- t + 1
+                batch.States.[t] <- 0
+            batch.Tables.[0] <- 0
+            batch.Tables.[1] <- 1
+            batch.TableOffsets.[0] <- 0
+            batch.TableOffsets.[1] <- 1
+            batch.Slots.[0] <- 0
+            batch.Slots.[1] <- 4 + 1
+            batch.Rows <- 2
+            batch.TableLength <- 2
+            d.CopyStates([| -1 |], [| 0 |], 1)
+            Assert.ThrowsAny<ArgumentException>(fun () -> d.Step batch |> ignore) |> ignore
+            // Checkpoints: into the slot the step computes in, into one slot twice, after rows out of
+            // order or outside the step, more than the rows.
+            batch.TableOffsets.[1] <- 0
+            batch.Slots.[1] <- 1
+            batch.TableLength <- 1
+            let refusesCheckpoints (rows: int[]) (slots: int[]) =
+                Array.blit rows 0 batch.CheckpointRows 0 rows.Length
+                Array.blit slots 0 batch.CheckpointSlots 0 slots.Length
+                batch.CheckpointCount <- rows.Length
+                Assert.ThrowsAny<ArgumentException>(fun () -> d.Step batch |> ignore) |> ignore
+            refusesCheckpoints [| 1 |] [| 0 |]
+            refusesCheckpoints [| 0; 1 |] [| 1; 1 |]
+            refusesCheckpoints [| 1; 0 |] [| 1; 1 |]
+            refusesCheckpoints [| 2 |] [| 1 |]
+            refusesCheckpoints [| 0; 1; 1 |] [| 1; 1; 1 |]
+            // A valid one runs: the checkpoint after row 0 holds the state before position 1, so
+            // position 1 fed again from it gives the logits the step gave.
+            batch.CheckpointRows.[0] <- 0
+            batch.CheckpointSlots.[0] <- 1
+            batch.CheckpointCount <- 1
+            batch.SampleRows.[0] <- 0
+            batch.SampleRows.[1] <- 1
+            batch.SampleCount <- 2
+            d.Step batch |> ignore
+            let expected = Array.copy (d.Logits 1)
+            let resumed = (step d 4 [ { Tokens = tokens; First = 1; Count = 1; Table = [| 0 |]; Slot = 1 } ]).[0]
+            assertSame [| expected |] resumed "resumed from a checkpoint written in a step"
+        finally
+            for r in loaded.Resources do r.Dispose())
+
+// ------------------------------------------------------------------------------------------------
+// The engine
+// ------------------------------------------------------------------------------------------------
+
+let private modelOptions (steps: int) (pool: int option) =
+    { ModelOptions.Default with
+        ExecutionMode = CpuOnly
+        ContextLength = Some 256
+        KvPoolTokens = pool
+        QuantizedCpuActivations = false
+        CpuThreads = 2
+        KvBlockSize = 4
+        StepTokens = steps }
+
+let private loadModel (dir: string) (looped: bool) (options: ModelOptions) =
+    let path = Path.Combine(dir, stemOf looped + ".gguf")
+    let path = if File.Exists path then path else written dir looped
+    Llama3.fromLoaded options (ModelLoader.load path None LoadOptions.Default)
+
+let private greedy n = { GenerationSettings.Default with MaxNewTokens = n; Sampling = SamplingSettings.Greedy }
+
+[<Theory; MemberData(nameof pathVariants)>]
+let ``the engine's chunks and checkpoints keep the logits and hidden states of one step`` (looped: bool, quantized: bool) =
+    inTemp (fun dir ->
+        let g = goldens.Value.[looped]
+        let tokens = Array.append g.Tokens (randomTokens 3 30)
+        let options steps = { modelOptions steps None with QuantizedCpuActivations = quantized }
+        let wide, wideHidden =
+            use model = loadModel dir looped (options 64)
+            Assert.Equal(CpuOnly, model.Plan.Mode)
+            Assert.Empty model.Plan.Layers
+            model.Logits tokens, model.Engine.Embed(tokens, LastPooling, CpuPriority.Normal)
+        // Steps of three rows: the checkpoints of each chunk are written in the middle of the step.
+        use model = loadModel dir looped (options 3)
+        let narrow = model.Logits tokens
+        assertSame wide narrow "steps of three rows"
+        let hidden = model.Engine.Embed(tokens, LastPooling, CpuPriority.Normal)
+        Assert.True((wideHidden = hidden), "hidden states differ between splits")
+        Assert.Equal(1.0, Math.Sqrt(hidden |> Array.sumBy (fun v -> float v * float v)), 5)
+        // The exact path is the reference's; the integer path (6 to 10 logits away on these
+        // random weights) only has to be the same bits in every split.
+        if not quantized then
+            for p in 0 .. g.Tokens.Length - 1 do
+                let worst = Array.map2 (fun (a: float32) b -> abs (float a - b)) narrow.[p] g.Logits.[p] |> Array.max
+                Assert.True(worst < 1e-3, $"position %d{p}: %g{worst}"))
+
+let private conversations =
+    [| for c in 0 .. 4 -> [ $"hello %d{c}"; String.replicate (c + 1) "more words "; $"the end of %d{c}" ] |]
+
+let private alone (model: Llama3Model) (turns: string list) =
+    use chat = model.CreateChat(systemPrompt = "a shared system prompt")
+    turns |> List.map (fun t -> let r = chat.Send(t, greedy 5) in r.Text, r.PromptTokensFed, r.PromptTokens)
+
+[<Theory; MemberData(nameof loopVariants)>]
+let ``conversations at once compute what each computes alone, through prefixes and preemption`` (looped: bool) =
+    inTemp (fun dir ->
+        let expected =
+            use model = loadModel dir looped (modelOptions 3 (Some 4096))
+            alone model conversations.[0] |> ignore
+            conversations |> Array.map (alone model)
+        let texts (turns: (string * int * int) list) = turns |> List.map (fun (t, _, _) -> t)
+        let firstFed (turns: (string * int * int) list) = let _, fed, prompt = List.head turns in fed, prompt
+        // Steps wider than every prompt (the shared prefix's checkpoint is written in the middle of
+        // a chunk) with room for all, and steps of three rows with one context.
+        for steps, pool in [ 64, Some 4096; 3, None ] do
+            use model = loadModel dir looped (modelOptions steps pool)
+            // One conversation's first turn registers the system prompt's blocks and a state
+            // checkpoint with them before the others start.
+            alone model [ "a first word" ] |> ignore
+            use together = new Barrier(conversations.Length)
+            let actual =
+                conversations
+                |> Array.mapi (fun i turns ->
+                    Task.Factory.StartNew((fun () ->
+                        // Half of them background work: the live ones preempt them for blocks and slots.
+                        use _ = CpuPriorityScope.Enter(if i % 2 = 0 then CpuPriority.Interactive else CpuPriority.Background)
+                        together.SignalAndWait()
+                        alone model turns), TaskCreationOptions.LongRunning))
+                |> Array.map _.Result
+            for i in 0 .. conversations.Length - 1 do
+                Assert.Equal<string list>(texts expected.[i], texts actual.[i])
+            Assert.Equal(0, model.Engine.Stats.Sessions)
+            match pool with
+            | Some _ ->
+                // Room for all: every first turn resumes from the shared checkpoint.
+                for turns in actual do
+                    let fed, prompt = firstFed turns
+                    Assert.True(fed < prompt, $"%d{fed} of %d{prompt} prompt tokens fed: %A{actual}")
+            | None ->
+                // One context for five: background conversations gave way and recomputed.
+                Assert.True(model.Engine.Preemptions > 0, "no preemption"))
+
+[<Fact>]
+let ``session files, profiles and observers are refused for a recurrent decoder`` () =
+    inTemp (fun dir ->
+        use model = loadModel dir false (modelOptions 8 None)
+        use chat = model.CreateChat()
+        chat.Send("hello", greedy 2) |> ignore
+        let fp = Fingerprint.ofBytes "inkling-test" (ReadOnlySpan "synthetic"B)
+        let e = Assert.Throws<NotSupportedException>(fun () -> chat.SaveSession(Path.Combine(dir, "s.kv"), fp) |> ignore)
+        Assert.Contains("recurrent state", e.Message)
+        Assert.Throws<NotSupportedException>(fun () -> chat.RestoreSession(Path.Combine(dir, "s.kv"), fp) |> ignore) |> ignore
+        Assert.Equal(None, model.Profile)
+        model.Profile <- None
+        Assert.Throws<NotSupportedException>(fun () -> model.Profile <- Some(ForwardProfile())) |> ignore
+        Assert.Throws<NotSupportedException>(fun () -> model.AddObserver(Unchecked.defaultof<IForwardObserver>)) |> ignore
+        // The model still serves after the refusals.
+        Assert.InRange((chat.Send("again", greedy 2)).GeneratedTokens, 1, 2))
+
+let private job (tokens: int[]) (n: int) (priority: CpuPriority) =
+    { Tokens = tokens
+      SharedTokens = 0
+      Salt = SequenceEngine.NewSalt()
+      Session = ValueNone
+      Settings = { greedy n with MaxTotalTokens = None }
+      Priority = priority
+      Hook = ValueNone
+      Cancellation = CancellationToken.None }
+
+let private tokensOf (run: SequenceRun) =
+    run.WaitBeyond(Int32.MaxValue, Int32.MaxValue)
+    run.Outcome |> ignore
+    Array.init run.Published run.Token
+
+/// A sequence engine without stop tokens over the synthetic model on the exact CPU path: a
+/// context of <paramref name="capacity"/> positions, a pool of <paramref name="blocks"/> blocks of
+/// four, steps of <paramref name="steps"/> rows, <paramref name="slots"/> state slots.
+type private Served(dir: string, looped: bool, capacity: int, blocks: int, steps: int, slots: int) =
+    let loaded = loadedOf dir looped
+    let cpu = new CpuBackend({ CpuOptions.Default with Threads = 2; QuantizedActivations = false })
+    let plan =
+        { Mode = CpuOnly
+          Gpus = []
+          Capacity = capacity
+          PoolTokens = blocks * 4
+          Layers = Array.empty
+          Output = OnCpu
+          GpuBudgets = Array.empty
+          GpuBytes = Array.empty
+          StagingBytes = 0L
+          Notes = [] }
+    let execution =
+        ExecutionEngine.CreateInkling(loaded.Model, plan, cpu, { Blocks = blocks; BlockSize = 4; KeySummaries = false },
+                                      { MaxRows = steps; MaxTableEntries = steps * (capacity / 4); MaxSamples = steps }, slots)
+    let engine = new SequenceEngine(execution, Array.empty)
+    member _.Engine = engine
+    interface IDisposable with
+        member _.Dispose() =
+            (engine :> IDisposable).Dispose()
+            (execution :> IDisposable).Dispose()
+            (cpu :> IDisposable).Dispose()
+            for r in loaded.Resources do r.Dispose()
+
+/// Records how many tokens <paramref name="other"/> had published each time this run samples.
+type private Watch(other: SequenceRun) =
+    member val Seen = -1 with get, set
+    interface ITokenHook with
+        member this.After(_, _) =
+            this.Seen <- other.Published
+            Proceed
+
+let slotVariants () =
+    let data = TheoryData<int>()
+    data.Add 1
+    data.Add 2
+    data
+
+/// The background sequence is held by its hook at its third token while the urgent one is
+/// admitted, so the engine composes with both at once whatever the machine's speed.
+[<Theory; MemberData(nameof slotVariants)>]
+let ``an urgent sequence takes the state slot of a background one, which continues exactly`` (slots: int) =
+    inTemp (fun dir ->
+        let background = randomTokens 21 30
+        let urgent = randomTokens 22 17
+        let serve () = new Served(dir, true, 256, 1024, 8, slots)
+        let expectedBackground, expectedUrgent =
+            use model = serve ()
+            tokensOf (model.Engine.Submit(job background 200 CpuPriority.Background)),
+            tokensOf (model.Engine.Submit(job urgent 5 CpuPriority.Interactive))
+        Assert.Equal(200, expectedBackground.Length)
+        use model = serve ()
+        let hold = SequenceEngineTests.HoldAt 3
+        let slow = model.Engine.Submit { job background 200 CpuPriority.Background with Hook = ValueSome hold }
+        let fast, watch =
+            hold.While(fun () ->
+                let placeholder = Watch slow
+                model.Engine.Submit { job urgent 5 CpuPriority.Interactive with Hook = ValueSome placeholder }, placeholder)
+        Assert.Equal<int[]>(expectedUrgent, tokensOf fast)
+        // The urgent one ran while the background one was parked (it had published 3 tokens, and
+        // with one slot it cannot resume before the urgent one ends).
+        Assert.InRange(watch.Seen, 3, (if slots = 1 then 3 else 3 + expectedUrgent.Length))
+        Assert.Equal<int[]>(expectedBackground, tokensOf slow)
+        Assert.True(model.Engine.Preemptions > 0)
+        // Two slots: the background run gave its checkpoint's slot and kept its live state, so it
+        // fed its prompt once. One slot: its parked session gave the slot, and it fed its prompt
+        // again from position 0.
+        Assert.Equal((if slots = 1 then 2 else 1) * background.Length, slow.Outcome.Fed))
+
+[<Fact>]
+let ``a sequence that loses blocks to an urgent one continues exactly from its checkpoint`` () =
+    inTemp (fun dir ->
+        // One context (256 tokens, 64 blocks): the background sequence holds 58 of them when the
+        // urgent one, which needs 12, arrives; the background one gives its tail and recomputes it
+        // from its newest checkpoint before the cut.
+        let background = randomTokens 23 30
+        let urgent = randomTokens 24 40
+        let serve () = new Served(dir, true, 256, 64, 8, 4)
+        let expectedBackground, expectedUrgent =
+            use model = serve ()
+            tokensOf (model.Engine.Submit(job background 400 CpuPriority.Background)),
+            tokensOf (model.Engine.Submit(job urgent 5 CpuPriority.Interactive))
+        // The context ends it: it publishes up to position 255.
+        Assert.Equal(256 - background.Length, expectedBackground.Length)
+        use model = serve ()
+        let hold = SequenceEngineTests.HoldAt 200
+        let slow = model.Engine.Submit { job background 400 CpuPriority.Background with Hook = ValueSome hold }
+        let fast = hold.While(fun () -> model.Engine.Submit(job urgent 5 CpuPriority.Interactive))
+        Assert.Equal<int[]>(expectedUrgent, tokensOf fast)
+        Assert.Equal<int[]>(expectedBackground, tokensOf slow)
+        Assert.True(model.Engine.Preemptions > 0))
+
+[<Fact>]
+let ``a prompt leaves a checkpoint at its last block boundary wherever its chunks end`` () =
+    inTemp (fun dir ->
+        let resumesAt (steps: int) (length: int) (expectedBoundary: int) =
+            use model = loadModel dir false (modelOptions steps (Some 4096))
+            let tokens = randomTokens (31 + length) length
+            let shared = { job tokens 16 CpuPriority.Normal with SharedTokens = tokens.Length }
+            let first = model.Engine.Submit shared
+            let firstTokens = tokensOf first
+            Assert.Equal(tokens.Length, first.Outcome.Fed)
+            let second = model.Engine.Submit { shared with Salt = SequenceEngine.NewSalt() }
+            // Sixteen tokens from the resumed state: a state restored wrongly would show in them.
+            Assert.Equal<int[]>(firstTokens, tokensOf second)
+            Assert.Equal(tokens.Length - expectedBoundary, second.Outcome.Fed)
+        // Steps of six rows over blocks of four: the chunks end at 6, 12, 18, 24 and 30, and the
+        // checkpoint at 28 (the prompt boundary) is written during the last one.
+        resumesAt 6 30 28
+        // One step for the whole prompt: the checkpoint at 28 is written in the middle of it, also
+        // when the prompt ends on a boundary (32: the prompt boundary is 28, before the last token).
+        resumesAt 64 30 28
+        resumesAt 64 32 28)
+
+[<Fact>]
+let ``the plan and the options of a recurrent model are checked`` () =
+    inTemp (fun dir ->
+        Assert.Throws<ArgumentOutOfRangeException>(fun () -> loadModel dir false { modelOptions 8 None with StateSlots = Some 0 } |> ignore) |> ignore
+        Assert.Throws<ArgumentOutOfRangeException>(fun () -> loadModel dir false { modelOptions 8 None with KvBlockSize = 6 } |> ignore) |> ignore
+        Assert.Throws<ArgumentOutOfRangeException>(fun () -> loadModel dir false { modelOptions 8 None with StepTokens = 0 } |> ignore) |> ignore
+        use model = loadModel dir false { modelOptions 8 None with ExecutionMode = Hybrid }
+        Assert.Equal(CpuOnly, model.Plan.Mode)
+        Assert.Contains(model.Plan.Notes, fun n -> n.Contains "runs on the CPU")
+        Assert.Equal(256, model.Plan.PoolTokens))
+
+[<Fact>]
+let ``a sequence no slot can be found for fails instead of waiting forever`` () =
+    inTemp (fun dir ->
+        // One slot, held by a more urgent session that does not yield to background work, and no
+        // sequence running that would give one back.
+        use model = new Served(dir, false, 256, 64, 8, 1)
+        let kept = model.Engine.Submit { job (randomTokens 61 9) 3 CpuPriority.Interactive with Session = ValueSome "kept" }
+        Assert.Equal(3, (tokensOf kept).Length)
+        let waiting = Task.Run(fun () -> tokensOf (model.Engine.Submit(job (randomTokens 62 9) 3 CpuPriority.Background)))
+        let finished = try waiting.Wait(TimeSpan.FromSeconds 60.0) with :? AggregateException -> true
+        Assert.True(finished, "the run is still waiting for a slot nothing can give back")
+        let e = Assert.Throws<AggregateException>(fun () -> waiting.Result |> ignore)
+        Assert.IsType<KvPoolExhaustedException>(e.InnerException) |> ignore
+        // The session that holds the slot is untouched and continues.
+        let again = model.Engine.Submit { job (randomTokens 61 9) 2 CpuPriority.Interactive with Session = ValueSome "kept" }
+        Assert.Equal(2, (tokensOf again).Length))

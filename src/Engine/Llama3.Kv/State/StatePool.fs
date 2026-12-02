@@ -3,7 +3,7 @@ namespace Llama3.Kv
 open System
 open System.Collections.Generic
 
-/// Slots of recurrent-layer state (Gated DeltaNet, Mamba) for hybrid models. Unlike attention KV a
+/// Slots of recurrent state (a convolution history, a linear-attention or SSM state). Unlike attention KV a
 /// state is overwritten in place by every token, so a sequence owns one live slot and keeps copies
 /// (checkpoints) taken at block boundaries; continuing or forking from a boundary restores a copy.
 ///

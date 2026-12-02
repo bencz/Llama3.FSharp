@@ -46,20 +46,35 @@ type SimulatedDevice(manager: KvManager) =
         for c in manager.TakeStateCopies() do
             states.[c.Destination] <- if c.Source < 0 then 0UL else states.[c.Source]
 
-    /// What the backend does for <paramref name="count"/> reserved tokens of <paramref name="s"/>:
-    /// write their KV and the recurrent state after them.
-    member _.Write(s: Sequence, count: int) =
+    /// The checkpoints of <paramref name="count"/> reserved tokens of <paramref name="s"/>, planned
+    /// as the engine plans them: after the reservation, before the copies are replayed.
+    member _.Plan(s: Sequence, count: int) =
+        let rows = Array.zeroCreate<int> (count / bs + 1)
+        let slots = Array.zeroCreate<int> (count / bs + 1)
+        let planned = manager.PlanCheckpoints(s, count, Span rows, Span slots)
+        struct (rows, slots, planned)
+
+    /// What the backend does for <paramref name="count"/> reserved tokens of <paramref name="s"/>
+    /// after the copies: write their KV, the state at each planned row into its checkpoint slot,
+    /// and the recurrent state after them.
+    member _.Write(s: Sequence, count: int, plan: struct (int[] * int[] * int)) =
+        let struct (rows, slots, planned) = plan
         let start = s.Computed
         for p in start .. start + count - 1 do
             kv.[s.SlotOf p] <- kvIdentity s p
+        for i in 0 .. planned - 1 do
+            if rows.[i] < 0 || rows.[i] >= count || (start + rows.[i] + 1) % bs <> 0 then
+                failwith $"Sequence %d{s.Id}: checkpoint planned after row %d{rows.[i]} of %d{count} from %d{start}"
+            states.[slots.[i]] <- stateIdentity s (start + rows.[i] + 1)
         if s.StateSlot >= 0 then states.[s.StateSlot] <- stateIdentity s (start + count)
 
-    /// One single-sequence step: reserve, replay copies, write, commit, replay checkpoint copies.
+    /// One single-sequence step: reserve, plan, replay copies, write, commit, replay copies.
     member this.Compute(s: Sequence, count: int) : bool =
         if not (manager.Reserve(s, count)) then false
         else
+            let plan = this.Plan(s, count)
             this.ApplyCopies()
-            this.Write(s, count)
+            this.Write(s, count, plan)
             manager.Commit(s, count)
             this.ApplyCopies()
             true
