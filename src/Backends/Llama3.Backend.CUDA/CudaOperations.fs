@@ -416,7 +416,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             let p = kvPool pool
             let floats = p.BlockFloats
             let summary = if pool.HasKeySummaries then int64 p.SummaryFloats else 0L
-            OperationChecks.blockTransfer "ReadBlocks" pool blocks count "destination" destination.Length (floats + summary)
+            OperationChecks.blockTransfer "ReadBlocks" pool blocks count "destination" destination.Length
             for i in 0 .. count - 1 do
                 let span = Span<float32>(destination, int (int64 i * floats), int floats)
                 p.Data.SubView(int64 blocks.[i] * floats, floats).CopyToCPU(stream, &span)
@@ -430,7 +430,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             let p = kvPool pool
             let floats = p.BlockFloats
             let summary = if pool.HasKeySummaries then int64 p.SummaryFloats else 0L
-            OperationChecks.blockTransfer "WriteBlocks" pool blocks count "source" source.Length (floats + summary)
+            OperationChecks.blockTransfer "WriteBlocks" pool blocks count "source" source.Length
             for i in 0 .. count - 1 do
                 let span = ReadOnlySpan<float32>(source, int (int64 i * floats), int floats)
                 p.Data.SubView(int64 blocks.[i] * floats, floats).CopyFromCPU(stream, &span)

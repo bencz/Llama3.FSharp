@@ -380,7 +380,7 @@ type CpuBackend(options: CpuOptions) =
             let p = CpuArgs.kvPool pool
             let blockFloats = p.Data.[0].Length
             let summaryFloats = if pool.HasKeySummaries then p.Summaries.[0].Length else 0
-            OperationChecks.blockTransfer "ReadBlocks" pool blocks count "destination" destination.Length (int64 (blockFloats + summaryFloats))
+            OperationChecks.blockTransfer "ReadBlocks" pool blocks count "destination" destination.Length
             for i in 0 .. count - 1 do
                 Array.Copy(p.Data.[blocks.[i]], 0, destination, i * blockFloats, blockFloats)
                 if summaryFloats > 0 then
@@ -390,7 +390,7 @@ type CpuBackend(options: CpuOptions) =
             let p = CpuArgs.kvPool pool
             let blockFloats = p.Data.[0].Length
             let summaryFloats = if pool.HasKeySummaries then p.Summaries.[0].Length else 0
-            OperationChecks.blockTransfer "WriteBlocks" pool blocks count "source" source.Length (int64 (blockFloats + summaryFloats))
+            OperationChecks.blockTransfer "WriteBlocks" pool blocks count "source" source.Length
             for i in 0 .. count - 1 do
                 Array.Copy(source, i * blockFloats, p.Data.[blocks.[i]], 0, blockFloats)
                 if summaryFloats > 0 then

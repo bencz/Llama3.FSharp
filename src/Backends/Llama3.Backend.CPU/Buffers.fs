@@ -48,22 +48,19 @@ type CpuWeight(tensor: HostTensor, firstRow: int, rowCount: int) =
 /// summaries are one array per block, [layer][kv head][min|max][head dim].
 [<Sealed>]
 type CpuKvPool(blocks: int, blockSize: int, layers: int, kvHeads: int, headDim: int, keySummaries: bool) =
-    do
-        if blocks <= 0 || layers <= 0 || kvHeads <= 0 || headDim <= 0 then invalidArg (nameof blocks) "A KV pool needs positive sizes"
-        if blockSize <= 0 || blockSize &&& (blockSize - 1) <> 0 then invalidArg (nameof blockSize) "Block size must be a positive power of two"
-        if int64 layers * 2L * int64 kvHeads * int64 blockSize * int64 headDim > int64 Array.MaxLength then
-            invalidArg (nameof blockSize) "One block exceeds the largest array"
-    let tile = blockSize * headDim
-    let blockFloats = layers * 2 * kvHeads * tile
-    let summaryFloats = layers * kvHeads * 2 * headDim
+    do if blocks <= 0 then invalidArg (nameof blocks) "A KV pool needs positive sizes"
+    let layout = KvBlockLayout.Create(blockSize, layers, kvHeads, headDim)
+    do if layout.BlockFloats > int64 Array.MaxLength then invalidArg (nameof blockSize) "One block exceeds the largest array"
+    let blockFloats = int layout.BlockFloats
+    let summaryFloats = int layout.SummaryFloats
     let data = Array.init blocks (fun _ -> Array.zeroCreate<float32> blockFloats)
     let summaries = if keySummaries then Array.init blocks (fun _ -> Array.zeroCreate<float32> summaryFloats) else Array.empty
     member _.Data = data
     member _.Summaries = summaries
     /// Offset in a block's array of the [token][head dim] tile of (layer, K or V, kv head).
-    member _.Tile(layer: int, kind: int, head: int) = ((layer * 2 + kind) * kvHeads + head) * tile
+    member _.Tile(layer: int, kind: int, head: int) = int (layout.Tile(layer, kind, head))
     /// Offset in a block's summary array of the [min|max][head dim] pair of (layer, kv head).
-    member _.Summary(layer: int, head: int) = (layer * kvHeads + head) * 2 * headDim
+    member _.Summary(layer: int, head: int) = int (layout.Summary(layer, head))
     interface IKvPool with
         member _.Blocks = blocks
         member _.BlockSize = blockSize
@@ -71,7 +68,7 @@ type CpuKvPool(blocks: int, blockSize: int, layers: int, kvHeads: int, headDim: 
         member _.KvHeads = kvHeads
         member _.HeadDim = headDim
         member _.HasKeySummaries = keySummaries
-        member _.SizeInBytes = int64 blocks * int64 (blockFloats + (if keySummaries then summaryFloats else 0)) * 4L
+        member _.SizeInBytes = int64 blocks * layout.HostFloats keySummaries * 4L
         member _.Dispose() = ()
 
 /// The CPU types behind the backend interfaces, taken from the arguments every CPU operation

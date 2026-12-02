@@ -66,8 +66,9 @@ module OperationChecks =
 
     /// ReadBlocks and WriteBlocks (<paramref name="what"/>): the count is within the blocks listed,
     /// each a block of the pool, and the host array (<paramref name="side"/>, of
-    /// <paramref name="length"/> floats) holds <paramref name="floatsPerBlock"/> floats per block.
-    let blockTransfer (what: string) (pool: IKvPool) (blocks: int[]) (count: int) (side: string) (length: int) (floatsPerBlock: int64) =
+    /// <paramref name="length"/> floats) holds the blocks in the host layout (KvBlockLayout).
+    let blockTransfer (what: string) (pool: IKvPool) (blocks: int[]) (count: int) (side: string) (length: int) =
+        let floatsPerBlock = (KvBlockLayout.Of pool).HostFloats pool.HasKeySummaries
         if count < 0 || count > blocks.Length then outOfRange "count" count $"%s{what}: more blocks than listed"
         if int64 length < int64 count * floatsPerBlock then invalid side $"%s{what}: the %s{side} is shorter than the blocks"
         for i in 0 .. count - 1 do

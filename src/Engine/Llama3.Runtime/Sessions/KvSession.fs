@@ -108,8 +108,9 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
 
     /// Blocks per group, and the floats of a block with its summaries, for a pool.
     static let grouping (pool: IKvPool) =
-        let blockFloats = int64 pool.Layers * 2L * int64 pool.KvHeads * int64 pool.BlockSize * int64 pool.HeadDim
-        let summaryFloats = if pool.HasKeySummaries then int64 pool.Layers * int64 pool.KvHeads * 2L * int64 pool.HeadDim else 0L
+        let layout = KvBlockLayout.Of pool
+        let blockFloats = layout.BlockFloats
+        let summaryFloats = if pool.HasKeySummaries then layout.SummaryFloats else 0L
         let blocks = int (max 1L (GroupBytes / (4L * (blockFloats + summaryFloats))))
         if int64 blocks * (blockFloats + summaryFloats) > int64 Array.MaxLength then
             invalidOp "One KV block is larger than an array can hold"
@@ -346,6 +347,7 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                             let restoredEnd = start + count
                             for struct (backend, pool, members) in poolsOf engine do
                                 let struct (groupBlocks, blockFloats, summaryFloats) = grouping pool
+                                let layout = KvBlockLayout.Of pool
                                 let group = Array.zeroCreate<int> groupBlocks
                                 let buffer = ArrayPool<float32>.Shared.Rent(groupBlocks * (blockFloats + summaryFloats))
                                 try
@@ -360,15 +362,15 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                                             for struct (layer, poolLayer) in members do
                                                 for kind in 0 .. 1 do
                                                     for head in 0 .. kvHeads - 1 do
-                                                        let at = i * blockFloats + ((poolLayer * 2 + kind) * kvHeads + head) * blockSize * headDim
+                                                        let at = i * blockFloats + int (layout.Tile(poolLayer, kind, head))
                                                         copyRows (runIndex kvHeads layer kind head) blockStart rows buffer at
                                             // Key summaries (min and max of each dimension over the block's
                                             // rows), derived from the keys just read, as SummarizeKeys does.
                                             if summaryFloats > 0 then
                                                 for poolLayer in 0 .. pool.Layers - 1 do
                                                     for head in 0 .. kvHeads - 1 do
-                                                        let keys = i * blockFloats + ((poolLayer * 2) * kvHeads + head) * blockSize * headDim
-                                                        let summary = blocks * blockFloats + i * summaryFloats + (poolLayer * kvHeads + head) * 2 * headDim
+                                                        let keys = i * blockFloats + int (layout.Tile(poolLayer, 0, head))
+                                                        let summary = blocks * blockFloats + i * summaryFloats + int (layout.Summary(poolLayer, head))
                                                         for d in 0 .. headDim - 1 do
                                                             let mutable lo = buffer.[keys + d]
                                                             let mutable hi = lo
@@ -479,10 +481,11 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                     poolsOf engine
                     |> Array.map (fun (struct (backend, pool, members)) ->
                         let struct (groupBlocks, blockFloats, summaryFloats) = grouping pool
+                        let layout = KvBlockLayout.Of pool
                         let touched = int64 (min perSegment (n - tokens.Count)) / int64 blockSize + 2L
                         let blocks = int (min (int64 groupBlocks) touched)
-                        struct (backend, pool, members, blocks, blockFloats, ArrayPool<float32>.Shared.Rent(blocks * (blockFloats + summaryFloats))))
-                let ids = Array.zeroCreate<int> (pools |> Array.fold (fun m (struct (_, _, _, b, _, _)) -> max m b) 1)
+                        struct (backend, pool, members, blocks, blockFloats, layout, ArrayPool<float32>.Shared.Rent(blocks * (blockFloats + summaryFloats))))
+                let ids = Array.zeroCreate<int> (pools |> Array.fold (fun m (struct (_, _, _, b, _, _, _)) -> max m b) 1)
                 /// Reads blocks [b0, b0 + group) of the session's sequence on the engine's thread,
                 /// while the session still parks that sequence with positions to end computed.
                 let read (backend: IComputeBackend) (pool: IKvPool) (b0: int) (group: int) (buffer: float32[]) (finish: int) =
@@ -508,7 +511,7 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                         for p in 0 .. count - 1 do BinaryPrimitives.WriteInt32LittleEndian(body.Slice(4 * p), current.[first + p])
                         let firstBlock = first / blockSize
                         let lastBlock = (first + count - 1) / blockSize
-                        for struct (backend, pool, members, groupBlocks, blockFloats, buffer) in pools do
+                        for struct (backend, pool, members, groupBlocks, blockFloats, layout, buffer) in pools do
                                 let mutable b0 = firstBlock
                                 while reading && b0 <= lastBlock do
                                     let group = min groupBlocks (lastBlock - b0 + 1)
@@ -523,7 +526,7 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                                             for struct (layer, poolLayer) in members do
                                                 for kind in 0 .. 1 do
                                                     for head in 0 .. kvHeads - 1 do
-                                                        let source = i * blockFloats + ((poolLayer * 2 + kind) * kvHeads + head) * blockSize * headDim + (rowStart - block * blockSize) * headDim
+                                                        let source = i * blockFloats + int (layout.Tile(poolLayer, kind, head)) + (rowStart - block * blockSize) * headDim
                                                         let target = int (rowOffset count headDim (runIndex kvHeads layer kind head) (rowStart - first) / 4L)
                                                         ReadOnlySpan(buffer, source, rows * headDim).CopyTo(floats.Slice(target, rows * headDim))
                                         b0 <- b0 + group
@@ -546,7 +549,7 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                         intactEnd <- intactEnd + size
                         first <- first + count
                 finally
-                    for struct (_, _, _, _, _, buffer) in pools do ArrayPool<float32>.Shared.Return buffer
+                    for struct (_, _, _, _, _, _, buffer) in pools do ArrayPool<float32>.Shared.Return buffer
                 RandomAccess.FlushToDisk handle
                 { Tokens = tokens.Count; Written = tokens.Count - keptPositions }
             with _ ->

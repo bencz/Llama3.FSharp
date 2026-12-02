@@ -6,7 +6,7 @@
 > Code: `src/Engine/Llama3.Core/{Compute,Inference}`, `src/Engine/Llama3.Runtime/Execution/InklingDecoder.fs`,
 > `src/Backends/Llama3.Backend.CPU/InklingOperations.fs`.
 
-## 1. The backend interface (`Compute/Backend.fs`, `Compute/OperationChecks.fs`)
+## 1. The backend interface (`Compute/Backend.fs`, `Compute/KvBlockLayout.fs`, `Compute/OperationChecks.fs`)
 
 `IComputeBackend` is all the transformer knows about a device. Every operation acts on the first
 `rows` rows of its buffers: the tokens of the current step. A single token is the case rows = 1
@@ -25,13 +25,14 @@ bits alone or in any batch.
 ### Paged KV pool
 
 An `IKvPool` holds the keys and values of the layers whose attention reads them on one device, in
-blocks of `BlockSize` positions (a power of two). A block is laid out as
-[layer][K|V][kv head][token][head dim], so one block is one contiguous copy. Block ids are global
-to a model: the same id names the same token range on every device. A row writes into slot
-`block * BlockSize + offset` and attends through `AttentionRows`: row t reads the first
-`Lengths[t]` positions of the block table that starts at `TableOffsets[t]` in `Tables` (position p
-lives in block `Tables[offset + p / BlockSize]`). A row's length is its position + 1, which makes
-prefill causal.
+blocks of `BlockSize` positions (a power of two). A block is laid out as [layer][K|V][kv
+head][token][head dim], so one block is one contiguous copy, and its key summaries as [layer][kv
+head][min|max][head dim]; `KvBlockLayout` (`Compute/KvBlockLayout.fs`) gives these sizes and offsets
+to every backend, to the host copies and to saving and restoring sessions. Block ids are global to a
+model: the same id names the same token range on every device. A row writes into slot
+`block * BlockSize + offset` and attends through `AttentionRows`: row t reads the first `Lengths[t]`
+positions of the block table that starts at `TableOffsets[t]` in `Tables` (position p lives in block
+`Tables[offset + p / BlockSize]`). A row's length is its position + 1, which makes prefill causal.
 
 With key summaries, each block also keeps, per layer, KV head and dimension, the minimum and
 maximum of its keys. `SummarizeKeys` recomputes them over offsets 0 .. o of the block of each listed

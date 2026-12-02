@@ -54,14 +54,12 @@ type CudaWeight(name: string, dtype: GgmlType, rows: int, cols: int, bytes: Arra
 /// of [block][layer][kv head][min|max][head dim].
 [<Sealed>]
 type CudaKvPool(accelerator: Accelerator, blocks: int, blockSize: int, layers: int, kvHeads: int, headDim: int, keySummaries: bool) =
-    do
-        if blocks <= 0 || layers <= 0 || kvHeads <= 0 || headDim <= 0 then invalidArg (nameof blocks) "A KV pool needs positive sizes"
-        if blockSize <= 0 || blockSize &&& (blockSize - 1) <> 0 then invalidArg (nameof blockSize) "Block size must be a positive power of two"
-        // Offsets inside a block (and inside a block's summaries) are 32-bit in the kernels.
-        if int64 layers * 2L * int64 kvHeads * int64 blockSize * int64 headDim > int64 Int32.MaxValue then
-            invalidArg (nameof blockSize) "One block exceeds 32-bit offsets"
-    let blockFloats = int64 layers * 2L * int64 kvHeads * int64 blockSize * int64 headDim
-    let summaryFloats = layers * kvHeads * 2 * headDim
+    do if blocks <= 0 then invalidArg (nameof blocks) "A KV pool needs positive sizes"
+    let layout = KvBlockLayout.Create(blockSize, layers, kvHeads, headDim)
+    // Offsets inside a block (and inside a block's summaries) are 32-bit in the kernels.
+    do if layout.BlockFloats > int64 Int32.MaxValue then invalidArg (nameof blockSize) "One block exceeds 32-bit offsets"
+    let blockFloats = layout.BlockFloats
+    let summaryFloats = int layout.SummaryFloats
     let data = accelerator.Allocate1D<float32>(int64 blocks * blockFloats)
     let summaries =
         try accelerator.Allocate1D<float32>(if keySummaries then int64 blocks * int64 summaryFloats else 1L)
@@ -78,13 +76,13 @@ type CudaKvPool(accelerator: Accelerator, blocks: int, blockSize: int, layers: i
     member _.Args(layer: int) =
         PoolArgs(
             blockFloats,
-            layer * 2 * kvHeads * blockSize * headDim,
+            int (layout.Tile(layer, 0, 0)),
             kvHeads,
             headDim,
             System.Numerics.BitOperations.Log2(uint blockSize),
             blockSize - 1,
             summaryFloats,
-            layer * kvHeads * 2 * headDim)
+            int (layout.Summary(layer, 0)))
 
     interface IKvPool with
         member _.Blocks = blocks

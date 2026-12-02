@@ -48,7 +48,8 @@ and private build (b: IComputeBackend) (resources: ResizeArray<IDisposable>) : C
     let rows = { TableOffsets = indices [| 0; 0 |]; Lengths = indices [| 1; 2 |]; Tables = indices [| blocks - 1 |] }
     let spec = { NumHeads = heads; NumKvHeads = kvHeads; HeadDim = headDim }
     let rope = { Mode = Interleaved; Theta = 10000.0f; HeadDim = headDim; NumHeads = heads; NumKvHeads = kvHeads; FreqFactors = None }
-    let floats = 2 * layers * kvHeads * blockSize * headDim + layers * kvHeads * 2 * headDim
+    // Written out (not KvBlockLayout's), so the contract checks the layout: the block, then its summaries.
+    let floats = layers * 2 * kvHeads * blockSize * headDim + layers * kvHeads * 2 * headDim
     let ranked, weights = buffer 4 width, buffer 2 2
     let outOfRange = typeof<ArgumentOutOfRangeException>
     let invalid = typeof<ArgumentException>

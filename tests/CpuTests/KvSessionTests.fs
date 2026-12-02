@@ -302,6 +302,43 @@ let ``saving after every turn writes only what the turn changed`` (positions: in
         | Ok r -> Assert.Equal({ Tokens = chat.Position; Dropped = 0L }, r)
         | Error e -> failwith $"%A{e}")
 
+/// A KV block's layout: the tiles [layer][K|V][kv head] tile the block in that order with no gap or
+/// overlap, the summary pairs [layer][kv head] tile the summaries, a host copy is the block plus,
+/// when kept, its summaries, and sizes that are not positive or a block size that is no power of
+/// two are refused.
+[<Fact>]
+let ``a KV block's layout tiles the block and its summaries in order`` () =
+    for blockSize, layers, kvHeads, headDim in [ 1, 1, 1, 1; 4, 2, 2, 8; 16, 3, 5, 64; 256, 1, 8, 128 ] do
+        let l = KvBlockLayout.Create(blockSize, layers, kvHeads, headDim)
+        let mutable next = 0L
+        for layer in 0 .. layers - 1 do
+            for kind in 0 .. 1 do
+                for head in 0 .. kvHeads - 1 do
+                    Assert.Equal(next, l.Tile(layer, kind, head))
+                    next <- next + l.TileFloats
+        Assert.Equal(l.BlockFloats, next)
+        let mutable summary = 0L
+        for layer in 0 .. layers - 1 do
+            for head in 0 .. kvHeads - 1 do
+                Assert.Equal(summary, l.Summary(layer, head))
+                summary <- summary + 2L * int64 headDim
+        Assert.Equal(l.SummaryFloats, summary)
+        Assert.Equal(l.BlockFloats + l.SummaryFloats, l.HostFloats true)
+        Assert.Equal(l.BlockFloats, l.HostFloats false)
+    for blockSize, layers, kvHeads, headDim in
+        [ 0, 1, 1, 1; 3, 1, 1, 1; -4, 1, 1, 1; 4, 0, 1, 1; 4, 1, 0, 1; 4, 1, 1, -1
+          // More floats than an int64 counts.
+          1 <<< 30, 1 <<< 30, 1 <<< 30, 8 ] do
+        Assert.Throws<ArgumentException>(fun () -> KvBlockLayout.Create(blockSize, layers, kvHeads, headDim) |> ignore) |> ignore
+    // The largest offsets are counted in 64 bits, past any int32.
+    let wide = KvBlockLayout.Create(1 <<< 20, 64, 64, 128)
+    Assert.Equal(wide.BlockFloats - wide.TileFloats, wide.Tile(63, 1, 63))
+    // A pool's layout is the one its sizes create, and its size the host floats of its blocks.
+    use backend = new Llama3.Backend.Cpu.CpuBackend({ Llama3.Backend.Cpu.CpuOptions.Default with Threads = 1; QuantizedActivations = false })
+    use pool = (backend :> IComputeBackend).CreateKvPool(3, 8, 2, 2, 16, true)
+    Assert.Equal(KvBlockLayout.Create(8, 2, 2, 16), KvBlockLayout.Of pool)
+    Assert.Equal(3L * (KvBlockLayout.Of pool).HostFloats true * 4L, pool.SizeInBytes)
+
 /// The CPU backend refuses every invalid call of the shared contract with the exception it names,
 /// and accepts every call at the limits.
 [<Fact>]

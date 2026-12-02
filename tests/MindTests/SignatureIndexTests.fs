@@ -188,15 +188,21 @@ let ``row longs hold whole values across chunks`` () =
     for row in [ 1; 16385; 99999; 500000; -2 ] do Assert.Equal(0L, values.Get row)
     Assert.Throws<ArgumentOutOfRangeException>(fun () -> values.Set(-1, 3L)) |> ignore
     let packed (row: int) (k: int) = (int64 (row + k) <<< 32) ||| int64 (uint32 (~~~(row + k)))
+    // A column of its own: every value a reader can see is 0 or a packed one.
+    let values = RowLongs()
     let rows = 3 * 16384
     let mutable stop = 0
     let mutable torn = 0
+    use reading = new Threading.ManualResetEventSlim(false)
     let reader =
         Threading.Tasks.Task.Run(fun () ->
+            reading.Set()
             while Threading.Volatile.Read(&stop) = 0 do
                 for row in 0 .. 997 .. rows - 1 do
                     let v = values.Get row
                     if v <> 0L && int (v >>> 32) <> ~~~(int (uint32 v)) then Threading.Interlocked.Increment(&torn) |> ignore)
+    // The writer starts once the reader runs, so they overlap.
+    Assert.True(reading.Wait Llama3.Tests.TestWaits.Patience)
     for k in 1 .. 20 do
         for row in 0 .. rows - 1 do values.Set(row, packed row k)
     Threading.Volatile.Write(&stop, 1)

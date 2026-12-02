@@ -38,6 +38,7 @@
     <Compile Include="Loading/ModelLoader.fs" />
     <Compile Include="Loading/EncoderLoader.fs" />
     <Compile Include="Compute/Backend.fs" />
+    <Compile Include="Compute/KvBlockLayout.fs" />
     <Compile Include="Compute/OperationChecks.fs" />
     <Compile Include="Inference/MoeRouting.fs" />
     <Compile Include="Inference/ExpertDispatch.fs" />

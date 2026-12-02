@@ -561,12 +561,13 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   (pool layers that are not the model's layers) and a CPU-only plan of another block size save the
   same bytes, and the split plan restored holds the uninterrupted session's rows and summaries and
   continues with its logits. Blocks written and read back through the host keep data and key
-  summaries bit for bit on the CPU, and on the GPU in any order and in the CPU's layout. The CPU and
-  the GPU refuse every invalid call of `BackendContracts` (KV writes and summaries, attention, RoPE,
-  row gathers, scatters and weighted rows, block copies and transfers) with the same exception and
-  the message of the shared check (a later failure of the unchecked call does not count), and accept
-  every call at a limit (the last layer or block, a count equal to what is listed, a host array of
-  exactly the size needed).
+  summaries bit for bit on the CPU, and on the GPU in any order and in the CPU's layout. A KV
+  block's layout tiles the block and its summaries in order with no gap or overlap, and bad sizes
+  are refused. The CPU and the GPU refuse every invalid call of `BackendContracts` (KV writes and
+  summaries, attention, RoPE, row gathers, scatters and weighted rows, block copies and transfers)
+  with the same exception and the message of the shared check (a later failure of the unchecked call
+  does not count), and accept every call at a limit (the last layer or block, a count equal to what
+  is listed, a host array of exactly the size needed).
 - **Fingerprints:** the definition is pinned (fixed inputs give fixed values). File fingerprints
   depend on contents and order only: equal under other names, equal at every parallelism, different
   for another order, a concatenation, an empty file added, every single flipped byte of a file of
