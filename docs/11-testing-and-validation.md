@@ -351,31 +351,35 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   with exactly the committed records, continues and reopens, and refuses (as corruption) exactly
   when a committed record is not whole. Damaged committed data found at opening (a flipped bit in
   the last segment or in a sealed segment without index, a damaged header, a missing middle or last
-  segment, a missing commit file, both slots damaged, a committed segment cut short, also behind its
-  index) is refused with every file byte for byte as it was, a flipped bit in an indexed sealed
-  segment is found by `Verify` at its file and offset and by reads of that record while its
-  neighbours still read, and a damaged length is refused without allocating for it; records larger
-  than the 4 MiB recovery block reopen and a cut one is refused; a journal whose every segment lies
-  past the commit starts over cleanly. Damage made on disk after opening, including a record forged
-  with a valid checksum whose length overlaps the next record, runs past the committed end, or falls
-  short of the end of its closed segment, is reported by reads and scans, never returned. A torn
-  newest commit slot falls back to the older one (and its later records are cut); zeros and garbage
-  after the last commit are discarded; every single-bit change of a record and every cut is
-  detected. Eight threads appending and committing share flushes and every record survives in each
-  thread's order; readers beside a writer always see whole committed records; disposing during
-  commits loses no returned commit; sessions separated by crashes between a commit's records and its
-  commit slot keep exactly what was committed. A journal of 60000 records in more than 40 segments
-  opens through the indexes of every sealed segment, reading only the last segment; indexes deleted,
-  damaged in the header or in the offsets, or describing another length are walked or rebuilt (and
-  used again on the next opening), an index forged with valid checksums and shifted offsets is
-  healed by the first read or scan that meets it (the segment walked, the table replaced, every
-  record read right), and one whose offsets are no valid chain is refused and the segment walked; an
-  index left from an earlier content of the same length (a segment cut by recovery, refilled and
-  sealed again) is not trusted. Damage a scan's visitor meets elsewhere, while the scanned segment's
-  index is a lie, reaches the caller with every record visited once and the segment unhealed.
-  Indexes that cannot be written (a directory in their place) never fail a commit, and leftover
-  temporary files are removed when the journal opens. Claims refuse a second holder, in this process
-  and in another one (`flock(1)`), until released; file replacement leaves no temporary file.
+  segment, every segment missing behind a commit file that vouches for records, a missing commit
+  file, both slots damaged, a committed segment cut short, also behind its index) is refused with
+  every file byte for byte as it was, a flipped bit in an indexed sealed segment is found by
+  `Verify` at its file and offset and by reads of that record while its neighbours still read, and a
+  damaged length is refused without allocating for it; records larger than the 4 MiB recovery block
+  reopen and a cut one is refused; a journal whose every segment lies past the commit starts over
+  cleanly. Damage made on disk after opening, including a record forged with a valid checksum whose
+  length overlaps the next record, runs past the committed end, or falls short of the end of its
+  closed segment, is reported by reads and scans, never returned. A torn newest commit slot falls
+  back to the older one (and its later records are cut); zeros and garbage after the last commit are
+  discarded; every single-bit change of a record and every cut is detected. Eight threads appending
+  and committing share flushes and every record survives in each thread's order; readers beside a
+  writer always see whole committed records; disposing during commits loses no returned commit;
+  sessions separated by crashes between a commit's records and its commit slot keep exactly what was
+  committed. A journal of 60000 records in more than 40 segments opens through the indexes of every
+  sealed segment, reading only the last segment; indexes deleted, damaged in the header or in the
+  offsets, describing another length, or stating a count that does not chain to the next segment are
+  walked or rebuilt (and used again on the next opening), an index forged with valid checksums and
+  shifted offsets is healed by the first read or scan that meets it (the segment walked, the table
+  replaced, every record read right), and one whose offsets are no valid chain is refused and the
+  segment walked; an index left from an earlier content of the same length (a segment cut by
+  recovery, refilled and sealed again) is not trusted, and a segment that is the last one again
+  after recovery (the segments after it and its own last records past the commit) is cut, loses its
+  index and keeps what is appended to it. Damage a scan's visitor meets elsewhere, while the scanned
+  segment's index is a lie, reaches the caller with every record visited once and the segment
+  unhealed. Indexes that cannot be written (a directory in their place) never fail a commit, and
+  leftover temporary files are removed when the journal opens. Claims refuse a second holder, in
+  this process and in another one (`flock(1)`), until released; file replacement leaves no temporary
+  file.
 - **Mind:** plain names are kept and every other one (uppercase, dots, separators, device names,
   NUL, every script) is hashed to `%` and 64 hex digits; empty names and lone surrogates are
   refused; case and Unicode form make different names; 50000 random names of thirteen scripts map

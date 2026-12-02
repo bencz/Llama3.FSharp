@@ -10,6 +10,10 @@
     <Compile Include="Files/Durable.fs" />
     <Compile Include="Files/DirectoryClaim.fs" />
     <Compile Include="Journal/JournalFormat.fs" />
+    <Compile Include="Journal/JournalTypes.fs" />
+    <Compile Include="Journal/Segment.fs" />
+    <Compile Include="Journal/SegmentFiles.fs" />
+    <Compile Include="Journal/Recovery.fs" />
     <Compile Include="Journal/Journal.fs" />
   </ItemGroup>
 

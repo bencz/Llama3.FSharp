@@ -299,6 +299,10 @@ let ``damaged committed data is refused and nothing on disk is changed`` () =
         damage "missing middle segment" (fun w -> File.Delete(Path.Combine(w, Path.GetFileName files.[2])))
         damage "missing last segment" (fun w -> File.Delete(Path.Combine(w, Path.GetFileName files.[files.Length - 1])))
         damage "missing commit file" (fun w -> File.Delete(Path.Combine(w, "commit")))
+        // The commit file vouches for records no segment holds any more.
+        damage "every segment missing" (fun w ->
+            for f in Directory.GetFiles w do
+                if Path.GetFileName f <> "commit" then File.Delete f)
         damage "both commit slots" (fun w ->
             let path = Path.Combine(w, "commit")
             let bytes = File.ReadAllBytes path
@@ -768,16 +772,25 @@ let ``opening reads only indexes and the last segment, and bad indexes are rebui
             let struct (first, n, covered, bodyCrc, lastOffset, lastHead) = (JournalFormat.tryReadIndexHeader (ReadOnlySpan b)).Value
             JournalFormat.writeIndexHeader (Span b) first n (covered + 8L) bodyCrc lastOffset lastHead
             File.WriteAllBytes(indexOf 9, b)
-        // Deleted, header-damaged and other-length indexes are walked at opening (3 segments) and
-        // rewritten; the body-damaged one is rebuilt when first read; the one whose chain is no
-        // valid chain is refused when loaded; the well-formed lie passes its checks, so the first
-        // read through it finds damage, walks the segment, finds other offsets and heals: every
-        // record still reads right.
+        // Forged with valid checksums for one record less (its last offset and head still the
+        // segment's): its count does not chain to the next segment, so the segment is walked.
+        do
+            let b = File.ReadAllBytes(indexOf 13)
+            let struct (first, n, covered, _, lastOffset, lastHead) = (JournalFormat.tryReadIndexHeader (ReadOnlySpan b)).Value
+            let cut = b.[.. b.Length - 5]
+            let bodyCrc = System.IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(cut, JournalFormat.IndexHeaderSize, cut.Length - JournalFormat.IndexHeaderSize))
+            JournalFormat.writeIndexHeader (Span cut) first (n - 1UL) covered bodyCrc lastOffset lastHead
+            File.WriteAllBytes(indexOf 13, cut)
+        // Deleted, header-damaged, other-length and unchained indexes are walked at opening (4
+        // segments) and rewritten; the body-damaged one is rebuilt when first read; the one whose
+        // chain is no valid chain is refused when loaded; the well-formed lie passes its checks, so
+        // the first read through it finds damage, walks the segment, finds other offsets and heals:
+        // every record still reads right.
         do
             let j = openOk dir options
             try
-                Assert.Equal(files.Length - 4, j.Recovery.IndexedSegments)
-                Assert.True(j.Recovery.WalkedBytes <= 4L * options.SegmentBytes)
+                Assert.Equal(files.Length - 5, j.Recovery.IndexedSegments)
+                Assert.True(j.Recovery.WalkedBytes <= 5L * options.SegmentBytes)
                 let firstOf7 = Convert.ToUInt64(Path.GetFileNameWithoutExtension files.[7], 16)
                 for lsn in [ firstOf7 + 1UL; firstOf7 ] do
                     let struct (_, p) = j.Read lsn
@@ -804,6 +817,54 @@ let ``opening reads only indexes and the last segment, and bad indexes are rebui
             finally
                 close j
         check (files.Length - 1) options.SegmentBytes)
+
+/// A segment that is the last one again at opening (the segments after it, and its own last
+/// records, hold only records of commits that never returned) is cut and loses its index: it is
+/// active again, and what is appended to it later reads back after another opening.
+[<Fact>]
+let ``a segment active again after recovery keeps no index`` () =
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
+        let options = { SegmentBytes = 512L }
+        do
+            let j = openOk dir options
+            for i in 1 .. 40 do j.Append(1u, ReadOnlySpan(payloadFor i 40)) |> ignore
+            j.Commit() |> ignore
+            close j
+        let files = segmentFiles dir
+        Assert.True(files.Length >= 3, $"%d{files.Length} segments")
+        let index0 = Path.ChangeExtension(files.[0], ".idx")
+        Assert.True(File.Exists index0)
+        // A newer commit generation vouching only for the first segment's records but its last two.
+        let committed = Convert.ToUInt64(Path.GetFileNameWithoutExtension files.[1], 16) - 3UL
+        let later = files.[1 ..] |> Array.sumBy (fun f -> FileInfo(f).Length)
+        do
+            let commit = Path.Combine(dir, JournalFormat.CommitFileName)
+            let b = File.ReadAllBytes commit
+            JournalFormat.writeCommitSlot (Span(b, 0, JournalFormat.CommitSlotSize)) 1000UL committed
+            JournalFormat.writeCommitSlot (Span(b, JournalFormat.CommitSlotStride, JournalFormat.CommitSlotSize)) 1001UL committed
+            File.WriteAllBytes(commit, b)
+        do
+            let j = openOk dir options
+            Assert.Equal(committed, j.DurableLsn)
+            Assert.Equal(1, j.Recovery.Segments)
+            Assert.Equal(files.Length - 1, j.Recovery.DiscardedSegments)
+            // Two records of 24 + 40 bytes cut from the first segment, and every later segment.
+            Assert.Equal(2L * 64L + later, j.Recovery.DiscardedBytes)
+            Assert.False(File.Exists index0, "the active segment kept its index")
+            for i in int committed + 1 .. 60 do j.Append(2u, ReadOnlySpan(payloadFor (1000 + i) 40)) |> ignore
+            j.Commit() |> ignore
+            close j
+        let j = openOk dir options
+        try
+            Assert.Equal(60UL, j.DurableLsn)
+            for lsn in 1UL .. 60UL do
+                let struct (kind, p) = j.Read lsn
+                let expected = if lsn <= committed then payloadFor (int lsn) 40 else payloadFor (1000 + int lsn) 40
+                Assert.Equal((if lsn <= committed then 1u else 2u), kind)
+                Assert.Equal<byte[]>(expected, p)
+            Assert.Equal(Ok(), j.Verify())
+        finally
+            close j)
 
 [<Fact>]
 let ``an index left from an earlier content of the same length is not trusted`` () =

@@ -1,10 +1,16 @@
 # Durable storage
 
 > Block on state that must survive crashes and power cuts: the append-only journal (segments,
-> records, the commit file, group commit, recovery), sealed 64-byte headers, directory claims and atomic file replacement.
+> records, the commit file, group commit, recovery), sealed 64-byte headers, directory claims and
+> atomic file replacement.
 > Code: `src/Engine/Llama3.Storage`.
 
-## 1. The journal (`Journal/Journal.fs`, `Journal/JournalFormat.fs`)
+## 1. The journal (`Journal/`)
+
+`Journal/Journal.fs` holds the journal itself, `Journal/JournalTypes.fs` its public options, errors,
+report and visitor, `Journal/JournalFormat.fs` the on-disk format, `Journal/Segment.fs` a segment's
+in-memory state (its offset table, healed once, and its pending writes), `Journal/SegmentFiles.fs`
+walking and indexing segment files, and `Journal/Recovery.fs` opening (below).
 
 A `Journal` is an append-only log of typed records in one directory, numbered by LSN from 1. It
 is a source of truth: anything else a store keeps is rebuilt from it.
@@ -78,7 +84,7 @@ takes every pending buffer, and the others wait for it. The leader writes the bu
 offsets, flushes every segment touched (in order), flushes the directory when a segment was created,
 and last writes and flushes the commit slot. Appends go on meanwhile into fresh buffers.
 
-### Recovery
+### Recovery (`Journal/Recovery.fs`)
 
 Opening reads the commit file, flushes it (the slot it trusts may have reached only the page cache
 before a crash), and keeps exactly the records it vouches for. Its cost grows with the number of
