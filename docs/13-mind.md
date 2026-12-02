@@ -64,19 +64,19 @@ cost grows with its number of segments, not with their bytes, block 12) and buil
 table: from the snapshot when it can be used, applying only the records after it, else from every
 record once. A marker above this build's version is `NewerFormat`, one below it `OlderFormat`; a
 damaged marker, one naming version 0, or a missing one next to a journal, is `Corrupt`. Either way
-the mind is not opened, nothing is changed and the claim is released. Records are verified when
-they are read: a damaged episode, or a record of no kind of the format, raises
-`InvalidDataException` from `Episode` and `Episodes` and is never returned. A record after the
-snapshot that the table cannot apply at opening (not a valid record of the format, a decision
-naming no earlier episode, a second replacement of an episode, a replacement closing a loop, a
-Shown record whose turn, reply or episodes are not earlier episodes of the right speakers) is left
-out of it and listed in `Skipped`. `Verify` reads everything, also checking that each decision and
-Shown record names earlier episodes that no episode is replaced twice and that no replacement
-closes a loop; it is a maintenance tool (conversations run `VerifyTail`, section 2). A turn is
-durable whole or not at all: the episodes of a turn whose commit did not return are cut on the next
-open (block 12). Closing writes the table's snapshot when nothing is pending, and never commits.
-`Say` and `Decide` append and apply under one lock, so the table's rows follow the journal; every
-member may be called from any thread.
+the mind is not opened, nothing is changed and the claim is released. Records are verified when they
+are read: a damaged episode, or a record of no kind of the format, raises `InvalidDataException`
+from `Episode` and `Episodes` and is never returned. A record after the snapshot that the table
+cannot apply at opening (not a valid record of the format, a decision `Decide` would refuse by the
+same rules (`RecordRules.decisionProblem`: naming no earlier episode, a second replacement of an
+episode, a replacement closing a loop), a Shown record whose turn, reply or episodes are not earlier
+episodes of the right speakers) is left out of it and listed in `Skipped`. `Verify` reads
+everything, also checking that each decision and Shown record names earlier episodes that no episode
+is replaced twice and that no replacement closes a loop; it is a maintenance tool (conversations run
+`VerifyTail`, section 2). A turn is durable whole or not at all: the episodes of a turn whose commit
+did not return are cut on the next open (block 12). Closing writes the table's snapshot when nothing
+is pending, and never commits. `Say` and `Decide` append and apply under one lock, so the table's
+rows follow the journal; every member may be called from any thread.
 
 ## 3. Episodes (`Episodes/Episode.fs`)
 
@@ -178,7 +178,7 @@ other files is recomputed; one that cannot be written is not an error. It is wri
 temporary files a crash left for that cache file are removed before each write. Nothing is cached
 when the files change while they are read.
 
-## 6. Decisions, the episode table and recall (`Episodes/Decision.fs`, `Episodes/EpisodeTable.fs`, `Episodes/Recall.fs`)
+## 6. Decisions, the episode table and recall (`Episodes/Decision.fs`, `Episodes/EpisodeTable.fs`, `Episodes/RecordRules.fs`, `Episodes/Recall.fs`)
 
 A decision is something the mind decides about an episode after it was said; episodes are never
 rewritten. Each is a journal record, dated when it was made:
@@ -187,7 +187,7 @@ rewritten. Each is a journal record, dated when it was made:
 |---|---|
 | `Touch(target, amount)` | the model attended to the episode (what its attention read of it, not that the episode was shown or reached a turn): deposits `amount` of salience |
 | `Suppress target` | the episode must not enter the model's state any more |
-| `Supersede(target, by)` | the episode is replaced by `by`: it becomes history, with `by` as its parent. An episode is replaced once: a later value replaces its current value, so a chain only grows at its end |
+| `Supersede(target, by)` | the episode is replaced by `by`: it becomes history, with `by` as its parent. An episode is replaced once: a later value replaces its current value, so a chain only grows at its end. `Decide` refuses and the opening skips a decision that breaks these rules (`RecordRules.decisionProblem`, one definition for both) |
 
 Record format (40 bytes, little endian; the record kind says which decision): version (1), 7 zero
 bytes, target LSN at 8, Unix seconds of the instant at 16, nanoseconds at 24, the Touch amount (a

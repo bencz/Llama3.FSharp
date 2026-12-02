@@ -28,6 +28,12 @@ type MindError =
     /// older build wrote it. Opening refuses instead of misreading it.
     | OlderFormat of path: string * version: uint32
 
+    /// The mind's error for an error of its journal.
+    static member internal OfJournal(e: JournalError) =
+        match e with
+        | JournalError.Corrupt(file, offset, reason) -> Corrupt(file, offset, reason)
+        | JournalError.Unreadable(path, reason) -> Unavailable(path, reason)
+
 /// How a mind is opened.
 type MindOptions =
     { Journal: JournalOptions
@@ -193,9 +199,6 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
             | Some e -> ValueSome $"LSN %d{e} is no episode"
             | None -> ValueNone
 
-    /// Why <paramref name="payload"/> is not an episode a mind holds.
-    static member internal EpisodeProblem(payload: ReadOnlySpan<byte>) = EpisodeCodec.problem payload
-
     /// Records <paramref name="decision"/>, made at <paramref name="at"/>, and applies it to the
     /// episode table; returns its LSN. Not durable until a Commit covers it. Raises
     /// ArgumentException, appending nothing, when it names no episode of the mind, when an episode
@@ -209,16 +212,9 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
         try
           DecisionCodec.encode (Span(payload, 0, DecisionCodec.Size)) decision at
           lock writeLock (fun () ->
-            if table.RowOf decision.Target < 0 then
-                raise (ArgumentException($"LSN %d{decision.Target} is no episode of the mind", nameof decision))
-            match decision with
-            | Decision.Supersede(target, by) ->
-                if table.RowOf by < 0 then raise (ArgumentException($"LSN %d{by} is no episode of the mind", nameof decision))
-                if table.IsReplaced target then
-                    raise (ArgumentException($"Episode %d{target} is already replaced: replace its current value, %d{table.Current target}", nameof decision))
-                if table.WouldLoop(target, by) then
-                    raise (ArgumentException($"Replacing %d{target} by %d{by} would close a loop of replacements", nameof decision))
-            | _ -> ()
+            match RecordRules.decisionProblem table decision with
+            | ValueSome reason -> raise (ArgumentException(reason, nameof decision))
+            | ValueNone -> ()
             let lsn = journal.Append(DecisionCodec.kindOf decision, ReadOnlySpan(payload, 0, DecisionCodec.Size))
             table.Apply(decision, at)
             lsn)
@@ -334,8 +330,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                 failure.IsNone }
                 let result =
                     match journal.Verify(from, check), failure with
-                    | Error(JournalError.Corrupt(file, offset, reason)), _ -> Error(Corrupt(file, offset, reason))
-                    | Error(JournalError.Unreadable(p, reason)), _ -> Error(Unavailable(p, reason))
+                    | Error e, _ -> Error(MindError.OfJournal e)
                     | Ok(), Some e -> Error e
                     | Ok(), None -> Ok()
                 let firstProblem = match result with Error(InvalidRecord(lsn, _)) -> int64 lsn | _ -> 0L
@@ -358,7 +353,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
             raise (InvalidDataException $"Record %d{lsn} of '%s{path}' is of no known kind (%d{kind})")
         if kind <> MindRecord.Episode then
             raise (ArgumentException($"Record %d{lsn} is not an episode", nameof lsn))
-        match Mind.EpisodeProblem payload with
+        match EpisodeCodec.problem payload with
         | ValueSome reason -> raise (InvalidDataException $"Episode %d{lsn} of '%s{path}' is damaged: %s{reason}")
         | ValueNone -> EpisodeCodec.decode lsn payload
 
@@ -391,7 +386,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                           raise (InvalidDataException $"Record %d{lsn} of '%s{path}' is of no known kind (%d{kind})")
                                       elif kind <> MindRecord.Episode then true
                                       else
-                                          match Mind.EpisodeProblem payload with
+                                          match EpisodeCodec.problem payload with
                                           | ValueSome reason -> raise (InvalidDataException $"Episode %d{lsn} of '%s{path}' is damaged: %s{reason}")
                                           | ValueNone -> visitor.Visit(EpisodeCodec.decode lsn payload) })
 
@@ -401,7 +396,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
     static member internal RecordProblem(version: uint32, lsn: uint64, kind: uint32, payload: ReadOnlySpan<byte>, episode: uint64 -> Speaker voption) =
         let episodes (e: uint64) = (episode e).IsSome
         if not (MindRecord.isKnown version kind) then ValueSome $"no record kind %d{kind} in format %d{version}"
-        elif kind = MindRecord.Episode then Mind.EpisodeProblem payload
+        elif kind = MindRecord.Episode then EpisodeCodec.problem payload
         elif kind = MindRecord.Shown then
             match ShownCodec.decode payload with
             | Error reason -> ValueSome reason
@@ -465,8 +460,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                     failure.IsNone && not cancellation.IsCancellationRequested }
         let result =
             match journal.Verify check, failure with
-            | Error(JournalError.Corrupt(file, offset, reason)), _ -> Error(Corrupt(file, offset, reason))
-            | Error(JournalError.Unreadable(p, reason)), _ -> Error(Unavailable(p, reason))
+            | Error e, _ -> Error(MindError.OfJournal e)
             | Ok(), Some e -> Error e
             | Ok(), None -> Ok()
         cancellation.ThrowIfCancellationRequested()
@@ -509,7 +503,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                          replayed <- replayed + 1UL
                                          if not (MindRecord.isKnown version kind) then skipped.Add lsn
                                          elif kind = MindRecord.Episode then
-                                             if (Mind.EpisodeProblem payload).IsSome then skipped.Add lsn
+                                             if (EpisodeCodec.problem payload).IsSome then skipped.Add lsn
                                              else
                                                  let struct (said, speaker) = EpisodeCodec.decodeHeader payload
                                                  table.Add(lsn, said, speaker) |> ignore
@@ -523,16 +517,11 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                                                  skipped.Add lsn
                                                  table.BreakShown()
                                          else
-                                             // Decisions name earlier episodes: rows already added.
-                                             let named (e: uint64) = e < lsn && table.RowOf e >= 0
+                                             // A decision the writer would refuse is skipped.
                                              match DecisionCodec.decode kind payload with
-                                             | Ok(struct (Decision.Supersede(target, by), at)) ->
-                                                 if named target && named by && not (table.IsReplaced target) && not (table.WouldLoop(target, by)) then
-                                                     table.Apply(Decision.Supersede(target, by), at)
-                                                 else skipped.Add lsn
-                                             | Ok(struct (decision, at)) ->
-                                                 if named decision.Target then table.Apply(decision, at) else skipped.Add lsn
-                                             | Error _ -> skipped.Add lsn
+                                             | Ok(struct (decision, at)) when (RecordRules.decisionProblem table decision).IsNone ->
+                                                 table.Apply(decision, at)
+                                             | _ -> skipped.Add lsn
                                          true })
         struct (table, from, verified, replayed, skipped.ToArray())
 
@@ -579,8 +568,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                         | Error e -> Error e
                         | Ok version ->
                             match Journal.Open(journalPath, options.Journal) with
-                            | Error(JournalError.Corrupt(file, offset, reason)) -> Error(Corrupt(file, offset, reason))
-                            | Error(JournalError.Unreadable(p, reason)) -> Error(Unavailable(p, reason))
+                            | Error e -> Error(MindError.OfJournal e)
                             | Ok journal ->
                                 let built =
                                     try Ok(Mind.BuildTable(path, journal, version, options.HalfLife))

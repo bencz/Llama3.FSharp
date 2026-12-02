@@ -13,6 +13,7 @@
     <Compile Include="Episodes/Decision.fs" />
     <Compile Include="Episodes/Shown.fs" />
     <Compile Include="Episodes/EpisodeTable.fs" />
+    <Compile Include="Episodes/RecordRules.fs" />
     <Compile Include="Episodes/Recall.fs" />
     <Compile Include="Events/EventLog.fs" />
     <Compile Include="Mind.fs" />

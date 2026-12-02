@@ -328,6 +328,8 @@ let ``a mind decides about its episodes, refuses what is not valid and keeps it 
             // Not valid: nothing is appended.
             for bad in [ Decision.Touch(999UL, 1.0f); Decision.Touch(lsns.[0], Single.NaN); Decision.Touch(lsns.[0], 0.0f); Decision.Touch(lsns.[0], -1.0f)
                          Decision.Supersede(lsns.[3], lsns.[3]); Decision.Supersede(lsns.[7], lsns.[1]); Decision.Suppress 0UL
+                         // The new value is no episode.
+                         Decision.Supersede(lsns.[0], 999UL)
                          // Replaced already: its current value (7) is what a new value replaces.
                          Decision.Supersede(lsns.[1], lsns.[9])
                          Decision.Touch(lsns.[0] + 10UL, 1.0f) ] do
