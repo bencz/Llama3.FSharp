@@ -398,7 +398,7 @@ let ``concurrent speakers keep their own order and large conversations reopen wh
                                    m.Say((if i % 2 = 0 then EpisodeTests.person else EpisodeTests.model), $"%d{t}:%d{i}:" + String('\u00e7', i % 40), when') |> ignore
                                    if i % 5 = 0 then m.Commit() |> ignore
                                m.Commit() |> ignore) |]
-                Task.WaitAll tasks
+                Llama3.Tests.TestWaits.forTasks "the tasks" tasks
                 // One huge episode at the end: a 2 MB paste in four scripts.
                 m.Say(EpisodeTests.person, String.replicate 200000 "a\u00e9\u4e2d\ud83d\ude00", at "UTC" 2026 1 1 0 0) |> ignore
                 m.Commit() |> ignore

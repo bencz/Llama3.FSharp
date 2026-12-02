@@ -68,7 +68,7 @@ let ``GGUF metadata and tensors round-trip`` () =
         let t = g.ReadTensor(handle, info)
         Assert.Equal(2, t.Rows)
         Assert.Equal(4, t.Columns)
-        Assert.True((values = t.AsSingles().ToArray()), "tensor payload differs")
+        TestSupport.assertSameBits "tensor payload" values (t.AsSingles().ToArray())
     finally
         File.Delete path
 

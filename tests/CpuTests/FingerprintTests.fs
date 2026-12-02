@@ -192,4 +192,4 @@ let ``a file that shrinks while it is fingerprinted raises IOException, never a 
             with
             | :? IOException -> ()
             | ex -> failwith $"round %d{round}: %s{ex.GetType().Name}"
-            cut.Wait())
+            Llama3.Tests.TestWaits.forTask "the cut" cut)

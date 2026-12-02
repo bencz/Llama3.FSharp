@@ -10,6 +10,7 @@
 
   <ItemGroup>
     <Compile Include="../Shared/TestFiles.fs" Link="TestFiles.fs" />
+    <Compile Include="../Shared/TestWaits.fs" Link="TestWaits.fs" />
     <Compile Include="JournalTests.fs" />
     <Compile Include="FileTests.fs" />
   </ItemGroup>

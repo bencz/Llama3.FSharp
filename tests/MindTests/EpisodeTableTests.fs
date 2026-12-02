@@ -173,8 +173,8 @@ let ``readers beside a writer always see consistent rows`` () =
                            if table.RowOf s.Lsn <> row then failwith "RowOf disagrees"
                            for found in table.Strongest(8, EpisodeFlags.Superseded, Int64.MinValue, Int64.MaxValue) do
                                if found >= table.Count then failwith "a row past the count") |]
-    writer.Wait()
-    Task.WaitAll readers
+    Llama3.Tests.TestWaits.forTask "the writer" writer
+    Llama3.Tests.TestWaits.forTasks "the readers" readers
 
 [<Fact>]
 let ``snapshots round-trip, and damaged, foreign or forged ones are refused`` () =
@@ -850,7 +850,7 @@ let ``readers follow replacement chains beside the writer that builds them`` () 
     for i in 1 .. n / 2 - 1 do table.Apply(Decision.Supersede(uint64 i, uint64 (i + 1)), t0)
     for i in n - 1 .. -1 .. n / 2 + 1 do table.Apply(Decision.Supersede(uint64 i, uint64 (i + 1)), t0)
     Threading.Volatile.Write(&writing, false)
-    Threading.Tasks.Task.WaitAll readers
+    Llama3.Tests.TestWaits.forTasks "the readers" readers
     Assert.Empty failures
     for i in 1 .. n / 2 do Assert.Equal(uint64 (n / 2), table.Current(uint64 i))
     for i in n / 2 + 1 .. n do Assert.Equal(uint64 n, table.Current(uint64 i))

@@ -327,7 +327,7 @@ let ``a turn records its events in order, and closing records the saved session`
     let turn =
         use model = f.Load 16
         use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
-        c.Background.Wait()
+        Llama3.Tests.TestWaits.forTask "the upkeep" c.Background
         c.Turn(request 0 texts.[0])
     let events = mind.Events.Recent 64
     // Opening's own events and the background verification's come at their own times.
@@ -481,7 +481,7 @@ let ``a broken chain of Shown records is rebased by the next turn`` () =
         use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
         // The upkeep started at opening verifies what was committed since, finds both invalid
         // records, records each, and goes on past them.
-        c.Background.Wait()
+        Llama3.Tests.TestWaits.forTask "the upkeep" c.Background
         let problems = mind.Events.Recent 1024 |> Array.filter (fun e -> e.Kind = EventKind.Verified && e.A = 0L)
         Assert.Equal(2, problems.Length)
         Assert.True(problems.[0].B > int64 outcomes.[1].Shown)
@@ -654,14 +654,14 @@ let ``a conversation verifies what is committed and writes the table's snapshot 
     use model = f.Load 16
     use c = Conversation.Open(mind, model, f.Fingerprint, f.Options)
     let first = c.Turn(request 0 texts.[0])
-    c.Background.Wait()
+    Llama3.Tests.TestWaits.forTask "the upkeep" c.Background
     Assert.Equal(mind.DurableLsn, mind.VerifiedLsn)
     // As many records as make a snapshot due.
     for i in 1 .. 70000 do mind.Decide(Decision.Touch(first.Turn, 1.0f), t0 + Duration.FromSeconds(float i)) |> ignore
     mind.Commit() |> ignore
     Assert.True mind.SnapshotDue
     let second = c.Turn(request 1 texts.[1])
-    c.Background.Wait()
+    Llama3.Tests.TestWaits.forTask "the upkeep" c.Background
     Assert.Equal(mind.DurableLsn, mind.VerifiedLsn)
     Assert.False mind.SnapshotDue
     let snapshot = mind.Events.Recent 1024 |> Array.findBack (fun e -> e.Kind = EventKind.Snapshot)

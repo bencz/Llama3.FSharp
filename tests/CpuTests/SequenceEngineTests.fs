@@ -148,7 +148,7 @@ type HoldAt(at: int) =
 
 /// Waits for a run and returns its outcome and the tokens it published.
 let finish (run: SequenceRun) =
-    run.WaitBeyond(Int32.MaxValue, Int32.MaxValue)
+    Llama3.Tests.TestWaits.within "the run" (fun () -> run.WaitBeyond(Int32.MaxValue, Int32.MaxValue))
     let outcome = run.Outcome
     outcome, Array.init run.Published run.Token
 
@@ -212,7 +212,7 @@ let ``conversations from many threads compute what each computes alone`` () =
                     Task.Run(fun () ->
                         use _ = CpuPriorityScope.Enter(if i % 2 = 0 then CpuPriority.Interactive else CpuPriority.Background)
                         alone model turns))
-                |> Array.map _.Result
+                |> Llama3.Tests.TestWaits.results "the conversations"
             for i in 0 .. conversations.Length - 1 do
                 Assert.Equal<(string * int) list>(expected.[i], actual.[i]))
 
@@ -232,7 +232,7 @@ let ``a pool smaller than every conversation together preempts and recomputes ex
             conversations
             |> Array.map (fun turns ->
                 Task.Factory.StartNew((fun () -> together.SignalAndWait(); alone model turns), TaskCreationOptions.LongRunning))
-            |> Array.map _.Result
+            |> Llama3.Tests.TestWaits.results "the conversations"
         for i in 0 .. conversations.Length - 1 do
             Assert.Equal<string list>(List.map fst expected.[i], List.map fst actual.[i])
         let fed (all: (string * int) list[]) = all |> Array.sumBy (List.sumBy snd)
@@ -288,7 +288,7 @@ let ``a sequence nothing can make room for fails alone, and more urgent sessions
     Assert.Equal(40, engine.SessionLength "a")
     Assert.Equal(20, engine.SessionLength "b")
     let failed = engine.Submit(jobOf (tokens 30) ValueNone (greedyOf 2) CpuPriority.Background)
-    failed.WaitBeyond(Int32.MaxValue, Int32.MaxValue)
+    Llama3.Tests.TestWaits.within "the run" (fun () -> failed.WaitBeyond(Int32.MaxValue, Int32.MaxValue))
     Assert.Throws<KvPoolExhaustedException>(fun () -> failed.Outcome |> ignore) |> ignore
     Assert.Equal(40, engine.SessionLength "a")
     Assert.Equal(20, engine.SessionLength "b")
@@ -297,7 +297,7 @@ let ``a sequence nothing can make room for fails alone, and more urgent sessions
     finish (engine.Submit(jobOf c (ValueSome "c") (greedyOf 1) CpuPriority.Background)) |> ignore
     Assert.Equal(4, engine.SessionLength "c")
     let grow = engine.Submit(jobOf (Array.append c (tokens 30)) (ValueSome "c") (greedyOf 2) CpuPriority.Background)
-    grow.WaitBeyond(Int32.MaxValue, Int32.MaxValue)
+    Llama3.Tests.TestWaits.within "the run" (fun () -> grow.WaitBeyond(Int32.MaxValue, Int32.MaxValue))
     Assert.Throws<KvPoolExhaustedException>(fun () -> grow.Outcome |> ignore) |> ignore
     Assert.Equal(4, engine.SessionLength "c")
     // Work as urgent as the sessions takes their blocks, least recently used first.
@@ -437,7 +437,7 @@ let ``the hook between two tokens injects tokens the sequence then continues fro
     // A token outside the vocabulary fails that run only, and none of the injection is published
     // (the valid token before it included).
     let bad = engine.Submit { jobOf prompt ValueNone (greedyOf 50) CpuPriority.Normal with Hook = ValueSome(Scripted [| 5; model.Config.VocabSize |] :> ITokenHook) }
-    bad.WaitBeyond(Int32.MaxValue, Int32.MaxValue)
+    Llama3.Tests.TestWaits.within "the run" (fun () -> bad.WaitBeyond(Int32.MaxValue, Int32.MaxValue))
     Assert.Throws<ArgumentOutOfRangeException>(fun () -> bad.Outcome |> ignore) |> ignore
     Assert.Equal(2, bad.Published)
     let again, tokens = finish (engine.Submit(jobOf prompt ValueNone (greedyOf 2) CpuPriority.Normal))
@@ -509,7 +509,7 @@ let ``a step that fails fails its sequences, drops their sessions, and the engin
     feed engine "kept" prompt |> ignore
     flaky.FailProducts <- true
     let failed = engine.Submit(jobOf (Array.append prompt [| 9 |]) (ValueSome "kept") (greedyOf 6) CpuPriority.Normal)
-    failed.WaitBeyond(Int32.MaxValue, Int32.MaxValue)
+    Llama3.Tests.TestWaits.within "the run" (fun () -> failed.WaitBeyond(Int32.MaxValue, Int32.MaxValue))
     Assert.Throws<IOException>(fun () -> failed.Outcome |> ignore) |> ignore
     flaky.FailProducts <- false
     Assert.Equal(0, engine.SessionLength "kept")
@@ -526,9 +526,10 @@ let ``embeddings and generations on one model batch without changing a bit`` () 
         let reply = (model.GenerateStream("hello there", greedyOf 8, ignore)).Text
         let embeddings = texts |> Array.map (fun t -> Task.Run(fun () -> model.Embed t))
         let replies = [| for _ in 1 .. 3 -> Task.Run(fun () -> (model.GenerateStream("hello there", greedyOf 8, ignore)).Text) |]
+        let embedded = Llama3.Tests.TestWaits.results "the embeddings" embeddings
         for i in 0 .. texts.Length - 1 do
-            Assert.True(ReadOnlySpan(expected.[i]).SequenceEqual(ReadOnlySpan embeddings.[i].Result), texts.[i])
-        for r in replies do Assert.Equal(reply, r.Result))
+            TestSupport.assertSameBits texts.[i] expected.[i] embedded.[i]
+        for r in Llama3.Tests.TestWaits.results "the replies" replies do Assert.Equal(reply, r))
 
 [<Fact>]
 let ``an embedding preempted and recomputed pools every row once`` () =
@@ -553,7 +554,7 @@ let ``an embedding preempted and recomputed pools every row once`` () =
     let pooled = engine.Embed(text, MeanPooling, CpuPriority.Background)
     Assert.True admitted
     Assert.True(engine.Preemptions > 0L)
-    Assert.True(ReadOnlySpan(alone).SequenceEqual(ReadOnlySpan pooled))
+    TestSupport.assertSameBits "pooled" alone pooled
 
 /// Reads the engine thread's allocation counter at two sampled tokens.
 type private AllocationProbe(first: int, last: int) =
@@ -593,10 +594,10 @@ let ``an embedding does not wait for the generations of its level to end`` () =
     let generation = engine.Submit { jobOf [| 5; 6 |] ValueNone (greedyOf 400) CpuPriority.Normal with Hook = ValueSome(hold :> ITokenHook) }
     // Admitted while the engine is held.
     let embedding = hold.While(fun () -> engine.SubmitEmbedding(text, MeanPooling, CpuPriority.Normal))
-    embedding.WaitBeyond(Int32.MaxValue, Int32.MaxValue)
+    Llama3.Tests.TestWaits.within "the run" (fun () -> embedding.WaitBeyond(Int32.MaxValue, Int32.MaxValue))
     embedding.Outcome |> ignore
     Assert.False(generation.IsCompleted)
-    Assert.True(ReadOnlySpan(alone).SequenceEqual(ReadOnlySpan embedding.Vector))
+    TestSupport.assertSameBits "embedding" alone embedding.Vector
     finish generation |> ignore
 
 [<Fact>]
@@ -610,7 +611,7 @@ let ``the logits of a sequence are the forward pass's at every position`` () =
     use served = new Served(model, backend, 4, 64, 256, 8)
     let logits = served.Engine.Logits(tokens, CpuPriority.Normal)
     for p in 0 .. tokens.Length - 1 do
-        Assert.True(ReadOnlySpan(forward.[p]).SequenceEqual(ReadOnlySpan logits.[p]), $"position %d{p}")
+        TestSupport.assertSameBits $"position %d{p}" forward.[p] logits.[p]
 
 [<Fact>]
 let ``a disposed engine fails what it has not completed and admits nothing`` () =
@@ -633,9 +634,9 @@ let ``a disposed engine fails what it has not completed and admits nothing`` () 
                 with :? ObjectDisposedException -> true
             Assert.True(SpinWait.SpinUntil((fun () -> refused ()), TimeSpan.FromMinutes 2.0))
             runs, disposing)
-    disposing.Wait()
+    Llama3.Tests.TestWaits.forTask "the disposal" disposing
     for run in Array.append [| held |] runs do
-        run.WaitBeyond(Int32.MaxValue, Int32.MaxValue)
+        Llama3.Tests.TestWaits.within "the run" (fun () -> run.WaitBeyond(Int32.MaxValue, Int32.MaxValue))
         Assert.Throws<ObjectDisposedException>(fun () -> run.Outcome |> ignore) |> ignore
     Assert.Throws<ObjectDisposedException>(fun () -> engine.Submit(jobOf [| 1 |] ValueNone (greedyOf 1) CpuPriority.Normal) |> ignore) |> ignore
 

@@ -164,11 +164,8 @@ type private HeldJob(name: string, order: Collections.Concurrent.ConcurrentQueue
             if Threading.Interlocked.Exchange(&started, 1) = 0 then order.Enqueue name
             release.Wait()
 
-/// Runs <paramref name="body"/> on another thread and fails if it has not finished within a
-/// minute: a broken admission or pool protocol deadlocks, and the test must fail, not hang.
-let private within (what: string) (body: unit -> unit) =
-    let task = Threading.Tasks.Task.Run body
-    if not (task.Wait(TimeSpan.FromSeconds 60.0)) then Assert.Fail $"%s{what} did not finish within a minute (deadlock)"
+/// A broken admission or pool protocol deadlocks: each of these tests runs within a bounded wait.
+let private within = Llama3.Tests.TestWaits.within
 
 let private waitUntil (what: string) (condition: unit -> bool) =
     let sw = Diagnostics.Stopwatch.StartNew()
@@ -199,7 +196,8 @@ let ``callers sharing a pool are admitted one job at a time, the highest priorit
     let i = run interactive CpuPriority.Interactive
     waitUntil "the interactive waiter" (fun () -> pool.Waiting CpuPriority.Interactive = 1)
     for job in [ holder; interactive; normal; background ] do job.Release()
-    Threading.Tasks.Task.WaitAll([| h; b; n; i |], TimeSpan.FromSeconds 30.0) |> ignore
+    // Within the test's own bound, so that this wait names what hung.
+    Llama3.Tests.TestWaits.forTasksWithin (TimeSpan.FromSeconds 30.0) "the queued jobs" [| h; b; n; i |]
     Assert.Equal<string[]>([| "holder"; "interactive"; "normal"; "background" |], order.ToArray())
     for p in [ CpuPriority.Interactive; CpuPriority.Normal; CpuPriority.Background ] do Assert.Equal(0, pool.Waiting p))
 
@@ -557,7 +555,7 @@ let ``chunk claims split by node, prefer the node's own range, steal the rest, e
                     while c >= 0 do
                         Threading.Interlocked.Increment(&hits.[c]) |> ignore
                         c <- racing.Claim(t % 4)) |]
-        Threading.Tasks.Task.WaitAll workers
+        Llama3.Tests.TestWaits.forTasks "the racing claims" workers
         Assert.All(hits, fun h -> Assert.Equal(1, h))
 
 [<Fact>]
@@ -650,8 +648,9 @@ let ``an affinity mask selects one CPU, and pinning moves the thread there`` () 
                     if pinned then
                         Threading.Thread.Sleep 5
                         landed <- Threading.Thread.GetCurrentProcessorId())
+            t.IsBackground <- true
             t.Start()
-            t.Join()
+            Llama3.Tests.TestWaits.forThread "the pinned thread" t
             // Where the system refuses pinning (a seccomp profile), there is nothing to check.
             if pinned then Assert.Equal(cpu, landed)
         | None -> ()
@@ -680,20 +679,20 @@ let ``MoE routing ignores NaN logits and never yields NaN weights`` () =
     Assert.Equal(1.0f, Array.sum weights, 5)
     MoeRouting.select (ReadOnlySpan<float32>([| nanf; nanf; nanf |])) true (Span experts) (Span weights)
     Assert.Equal<int[]>([| 0; 1 |], experts)
-    Assert.True((weights = [| 0.5f; 0.5f |]), $"uniform weights expected, got %A{weights}")
+    TestSupport.assertSameBits "uniform weights" [| 0.5f; 0.5f |] weights
     // Infinite logits take the softmax's limit: they share the probability, the rest get none.
     let infinite = [| infinityf; 0.0f; infinityf; 1.0f |]
     let three = Array.zeroCreate<int> 3
     let threeWeights = Array.zeroCreate<float32> 3
     MoeRouting.select (ReadOnlySpan<float32> infinite) false (Span three) (Span threeWeights)
     Assert.Equal<int[]>([| 0; 2; 3 |], three)
-    Assert.True((threeWeights = [| 0.5f; 0.5f; 0.0f |]), $"%A{threeWeights}")
+    TestSupport.assertSameBits "infinite logits" [| 0.5f; 0.5f; 0.0f |] threeWeights
     let one = Array.zeroCreate<int> 1
     let oneWeight = Array.zeroCreate<float32> 1
     MoeRouting.select (ReadOnlySpan<float32> infinite) false (Span one) (Span oneWeight)
-    Assert.True((oneWeight = [| 0.5f |]), $"one of two infinite logits holds half: %A{oneWeight}")
+    TestSupport.assertSameBits "one of two infinite logits holds half" [| 0.5f |] oneWeight
     MoeRouting.select (ReadOnlySpan<float32> infinite) true (Span one) (Span oneWeight)
-    Assert.True((oneWeight = [| 1.0f |]), $"normalized: %A{oneWeight}")
+    TestSupport.assertSameBits "normalized" [| 1.0f |] oneWeight
 
 
 /// Records, in order, what a dispatch hands to the device: each slot's expert with its gather and
@@ -759,7 +758,7 @@ let ``biased sigmoid routing chooses by probability plus bias and weighs by prob
     let p x = 1.0f / (1.0f + MathF.Exp(-x))
     Assert.Equal(p 2.0f, logits.[1])
     let sum = p 0.0f + p 2.0f + p 2.0f
-    Assert.True((weights = [| p 0.0f / (sum + 1e-20f) * 2.0f; p 2.0f / (sum + 1e-20f) * 2.0f; p 2.0f / (sum + 1e-20f) * 2.0f |]), $"%A{weights}")
+    TestSupport.assertSameBits "routing weights" [| p 0.0f / (sum + 1e-20f) * 2.0f; p 2.0f / (sum + 1e-20f) * 2.0f; p 2.0f / (sum + 1e-20f) * 2.0f |] weights
 
 /// Matrix products split over weight rows and, for narrow weights, over activation rows too: every
 /// output equals the single-row dot product, alone and next to a wide weight in one batch, with
@@ -804,7 +803,7 @@ let ``matrix products split over activation rows equal the single-row dots`` (qu
     b.MatMul(alone, xb, rows, narrowW)
     let aloneOut = Array.zeroCreate<float32> (rows * 8)
     b.Download(alone, aloneOut, rows)
-    Assert.True((expected narrow = aloneOut), "narrow product alone")
+    TestSupport.assertSameBits "narrow product alone" (expected narrow) aloneOut
     use n2 = b.Allocate(rows, 8)
     use w2 = b.Allocate(rows, 256)
     b.MatMulBatch([| xb; xb |], [| n2; w2 |], [| rows; rows |], [| narrowW; wideW |])
@@ -812,8 +811,8 @@ let ``matrix products split over activation rows equal the single-row dots`` (qu
     let wideOut = Array.zeroCreate<float32> (rows * 256)
     b.Download(n2, narrowOut, rows)
     b.Download(w2, wideOut, rows)
-    Assert.True((expected narrow = narrowOut), "narrow product in a batch")
-    Assert.True((expected wide = wideOut), "wide product in a batch")
+    TestSupport.assertSameBits "narrow product in a batch" (expected narrow) narrowOut
+    TestSupport.assertSameBits "wide product in a batch" (expected wide) wideOut
 
 /// One batch of products over distinct inputs (two quantized formats and a float one), above the
 /// parallel threshold so the rows are quantized on the pool, then a larger batch that grows the
@@ -887,7 +886,7 @@ let ``multi-row integer dots equal the single-row dots on every ISA`` () =
                         match dtype with
                         | GgmlType.Q4_K -> k.DotQ4_KRows(row, cols / 256, xs, first, count, Span results)
                         | _ -> k.DotQ6_KRows(row, cols / 256, xs, first, count, Span results)
-                        Assert.True((results = expected.[first .. first + count - 1]), $"%A{k.Isa} %A{dtype} row %d{r}: %d{count} rows from %d{first}")
+                        TestSupport.assertSameBits $"%A{k.Isa} %A{dtype} row %d{r}: %d{count} rows from %d{first}" expected.[first .. first + count - 1] results
 
 /// The Q8_0 panel's definition, computed here from the bytes: from 0, for every block in order,
 /// fma(float(the exact integer sum of the block's 32 products), d_w * d_x, acc).
@@ -1089,7 +1088,7 @@ let ``the exact path gives the single-row dots for every decoded format`` (threa
         for t in 0 .. rows - 1 do
             for r in 0 .. 23 do
                 let expected = CpuKernels.dotRow backend.Kernels w r (ReadOnlySpan<float32>(x, t * cols, cols)) ValueNone (Span scratch)
-                Assert.True((expected = got.[t * 24 + r]), $"%A{dtype} row %d{t}, output %d{r}: %g{got.[t * 24 + r]} vs %g{expected}")
+                Assert.True(BitConverter.SingleToUInt32Bits expected = BitConverter.SingleToUInt32Bits got.[t * 24 + r], $"%A{dtype} row %d{t}, output %d{r}: %g{got.[t * 24 + r]} vs %g{expected}")
 
 [<Fact>]
 let ``CPU lists and cache sizes from sysfs parse, and the machine reports usable sizes`` () =

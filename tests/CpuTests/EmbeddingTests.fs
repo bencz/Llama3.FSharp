@@ -68,7 +68,7 @@ let ``an embedding does not depend on the steps it is fed in`` () =
                 texts |> List.map model.Embed
             let one = embedAll 1
             for steps in [ 3; 8; 64 ] do
-                List.iter2 (fun (a: float32[]) (b: float32[]) -> Assert.True(ReadOnlySpan(a).SequenceEqual(ReadOnlySpan b), $"steps %d{steps}")) one (embedAll steps))
+                List.iter2 (fun (a: float32[]) (b: float32[]) -> TestSupport.assertSameBits $"steps %d{steps}" a b) one (embedAll steps))
 
 [<Fact>]
 let ``models that cannot embed refuse, and a conversation stays exact after an embedding`` () =
@@ -98,8 +98,8 @@ let ``models that cannot embed refuse, and a conversation stays exact after an e
         let actual = model.Embed(long, truncate = true)
         Assert.True(Array.forall2 (fun (a: float32) e -> abs (float a - e) < 2e-5) actual expected)
         // Embeddings from several threads, batched by the engine.
-        let parallel' = Array.init 8 (fun i -> Threading.Tasks.Task.Run(fun () -> model.Embed(texts.[i % texts.Length]))) |> Array.map _.Result
-        for i in 0 .. 7 do Assert.True(ReadOnlySpan(parallel'.[i]).SequenceEqual(ReadOnlySpan(model.Embed texts.[i % texts.Length])))
+        let parallel' = Array.init 8 (fun i -> Threading.Tasks.Task.Run(fun () -> model.Embed(texts.[i % texts.Length]))) |> Llama3.Tests.TestWaits.results "the parallel embeddings"
+        for i in 0 .. 7 do TestSupport.assertSameBits $"text %d{i}" (model.Embed texts.[i % texts.Length]) parallel'.[i]
         // The empty text is its EOS alone.
         Assert.Equal<int[]>([| model.Info.Tokenizer.EosId.Value |], model.EmbeddingTokens "")
         Assert.Equal(model.Config.Dim, (model.Embed "").Length)

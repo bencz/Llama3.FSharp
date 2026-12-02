@@ -323,12 +323,12 @@ let ``blocks moved through the host keep their data and the summaries the kernel
         for layer in 0 .. 1 do cpu.SummarizeKeys(pool, layer, slots, rows, 3)
         let kernel = Array.zeroCreate<float32> data.Length
         cpu.ReadBlocks(pool, [| 0; 1; 2 |], 3, kernel)
-        Assert.True(ReadOnlySpan(data, 0, 3 * blockFloats).SequenceEqual(ReadOnlySpan(kernel, 0, 3 * blockFloats)))
+        TestSupport.assertSameBits "summarized blocks" data.[.. 3 * blockFloats - 1] kernel.[.. 3 * blockFloats - 1]
         // Moving blocks through ReadBlocks/WriteBlocks keeps data and summaries exactly.
         cpu.WriteBlocks(pool, [| 5; 4; 3 |], 3, kernel)
         let moved = Array.zeroCreate<float32> data.Length
         cpu.ReadBlocks(pool, [| 5; 4; 3 |], 3, moved)
-        Assert.True(ReadOnlySpan(kernel).SequenceEqual(ReadOnlySpan moved))
+        TestSupport.assertSameBits "moved blocks" kernel moved
         Assert.Throws<ArgumentOutOfRangeException>(fun () -> cpu.ReadBlocks(pool, [| 6 |], 1, moved)) |> ignore
         Assert.Throws<ArgumentException>(fun () -> cpu.ReadBlocks(pool, [| 0; 1 |], 2, Array.zeroCreate 10)) |> ignore
 
@@ -398,13 +398,13 @@ let ``a restored session holds the keys, values and key summaries of the uninter
             let actual = SequenceEngineTests.sessionBlocks restored.Engine "s"
             Assert.Equal(expected.Length, actual.Length)
             for p in 0 .. expected.Length - 1 do
-                Assert.True(ReadOnlySpan(expected.[p]).SequenceEqual(ReadOnlySpan actual.[p]), $"saved %d{savedBlock}, restored %d{restoredBlock}")
+                TestSupport.assertSameBits $"saved %d{savedBlock}, restored %d{restoredBlock}, position %d{p}" expected.[p] actual.[p]
             // And the continuation computes the same logits.
             let a = continuation uninterrupted
             let b = continuation restored
             Assert.Equal(a.Length, b.Length)
             for p in 0 .. a.Length - 1 do
-                Assert.True(ReadOnlySpan(a.[p]).SequenceEqual(ReadOnlySpan b.[p]), $"step %d{p}"))
+                TestSupport.assertSameBits $"step %d{p}" a.[p] b.[p])
 
 [<Fact>]
 let ``a refused or missing session changes nothing, and an empty one round-trips`` () =
@@ -564,8 +564,9 @@ let ``a save ends where the session gave its blocks back, and never shortens the
         Assert.Equal<int[]>(tokens.[.. 11], back.Engine.SessionTokens "s")
         let expected = SequenceEngineTests.sessionBlocks fresh.Engine "s"
         let actual = SequenceEngineTests.sessionBlocks back.Engine "s"
+        Assert.Equal(expected.Length, actual.Length)
         for p in 0 .. expected.Length - 1 do
-            Assert.True(ReadOnlySpan(expected.[p]).SequenceEqual(ReadOnlySpan actual.[p])))
+            TestSupport.assertSameBits $"position %d{p}" expected.[p] actual.[p])
 
 /// A save while another sequence resumes the session and parks it again with other tokens ends
 /// where the session stopped being the sequence it began reading: the file never pairs the first
@@ -610,8 +611,9 @@ let ``a save ends where its session was resumed by another sequence`` () =
         | Error e -> failwith $"%A{e}"
         let expected = SequenceEngineTests.sessionBlocks fresh.Engine "s"
         let actual = SequenceEngineTests.sessionBlocks back.Engine "s"
+        Assert.Equal(expected.Length, actual.Length)
         for p in 0 .. expected.Length - 1 do
-            Assert.True(ReadOnlySpan(expected.[p]).SequenceEqual(ReadOnlySpan actual.[p])))
+            TestSupport.assertSameBits $"position %d{p}" expected.[p] actual.[p])
 
 /// A restore the pool cannot hold whole puts back the whole blocks it makes room for (and the file
 /// keeps the rest); one whose device writes fail gives back every block it took; a file restored
@@ -646,8 +648,9 @@ let ``restores the pool cannot hold, that fail while they write, and that share 
         SequenceEngineTests.feed fresh.Engine "s" tokens.[.. 31] |> ignore
         let expected = SequenceEngineTests.sessionBlocks fresh.Engine "s"
         let actual = SequenceEngineTests.sessionBlocks engine "s"
+        Assert.Equal(expected.Length, actual.Length)
         for p in 0 .. expected.Length - 1 do
-            Assert.True(ReadOnlySpan(expected.[p]).SequenceEqual(ReadOnlySpan actual.[p]))
+            TestSupport.assertSameBits $"position %d{p}" expected.[p] actual.[p]
         // The file keeps what the pool could not hold.
         Assert.Equal({ Tokens = 60; Written = 0 }, log.Sync(engine, "s"))
         // Device writes that fail (with room for the rest of the file): the restore raises and

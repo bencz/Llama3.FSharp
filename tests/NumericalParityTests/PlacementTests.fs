@@ -288,9 +288,9 @@ let ``a sequence computes the same logits alone and in a batch`` (placement: str
                 batched.[s].[promptLengths.[s] + step] <- Array.copy (engine.Transformer.Logits s)
         for s in 0 .. 2 do
             for position in 0 .. batchSequences.[s].Length - 1 do
-                Assert.True(
-                    (alone.[s].[position] = batched.[s].[position]),
-                    $"%s{placement} moe=%b{moe} quantized=%b{quantized} seq %d{s} @%d{position}: batch differs from alone")
+                assertSameBits
+                    $"%s{placement} moe=%b{moe} quantized=%b{quantized} seq %d{s} @%d{position}: batch against alone"
+                    alone.[s].[position] batched.[s].[position]
         // Key summaries of every block the batched run wrote: a recount over the block's filled
         // offsets, from the pool's own keys, in every pool and layer.
         let config = model.Config

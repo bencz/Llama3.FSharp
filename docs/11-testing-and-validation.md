@@ -14,7 +14,7 @@
 | `tests/StorageTests` | `Llama3.Storage`: the journal (round trips, crashes, corruption, concurrency), sealed headers (their on-disk layout; recognized only whole: every byte flipped, another magic, a short span), files written through a temporary one (whole or untouched, no temporary left by a failure or by a replacement, crash leftovers swept, one file's leftovers alone) and the file helpers |
 | `tests/MindTests` | `Llama3.Mind`: names, the episode and Shown codecs, minds on disk, decisions, the episode table and recall, model fingerprints, token views, events, the conversation; the cost ruler of the CLI |
 | `tests/NumericalParityTests` | end to end against `llama3.cu`'s golden output, the NumPy reference and the float64 reference model; every placement (models load with a KV pool of one context, so test processes share the GPU) |
-| `tests/Shared` | linked into the projects (not referenced): `TestFiles` (temporary directories; depends on nothing of the engine, so the storage tests link it with the CPU and mind tests), `TestSupport`, `ReferenceModel`, `GgufWriter`, `SyntheticEncoder`, `SyntheticInkling` |
+| `tests/Shared` | linked into the projects (not referenced): `TestFiles` (temporary directories) and `TestWaits` (bounded waits), which depend on nothing of the engine (the storage tests link them too); `TestSupport`, `ReferenceModel`, `GgufWriter`, `SyntheticEncoder`, `SyntheticInkling` |
 
 All use xUnit v3 on Microsoft.Testing.Platform (`dotnet test --solution Llama3.FSharp.slnx -c
 Release`). `NumericalParityTests` disables test parallelization (large models, one GPU).
@@ -28,6 +28,14 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
 - A missing GPU or model skips the test (`skipUnavailable`); with `LLAMA3_REQUIRE_ALL=1` it fails.
 - `LLAMA3_SLOW_TESTS=1` enables the end-to-end MoE test and the Inkling-2-Mini test
   (`Inkling-2-Mini-Q8_0.gguf`, 28 GB).
+- "Bit for bit" below means float values compared by their bits (`TestSupport.assertSameBits` for
+  arrays, `TestSupport.sameBits` where a thread cannot assert): -0 and +0 differ and NaNs match
+  only with the same payload, where float equality (`=`, `SequenceEqual`, `Assert.Equal`) treats
+  -0 and +0 as equal and NaN by its own rule. `SimdTests` checks the helper and its message.
+- Every wait on a thread or task a test starts is bounded, through `TestWaits` (at most
+  `Patience`, two minutes) or inside a body run by `TestWaits.within`: a hang fails the test,
+  naming what never finished, instead of stopping the run; `FileTests` checks that a hang fails
+  and that a failure inside a task propagates.
 
 ## 3. Independent references
 
@@ -250,27 +258,26 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   full step, steps one after another; an expert outside the count, too many rows and too few chosen
   experts refused) and the biased sigmoid routing (the bias ordering, ties, NaN, normalized and
   scaled weights, over scratch a previous row left).
-- **Host pool and admission:** callers of three priorities queued lowest first are admitted
-  highest first; callers of one priority in arrival order, a caller that returns at once going
-  behind them; a waiter whose priority is raised moves ahead, and an interrupted waiter leaves its
-  queue and lets the next go; after an interactive job a background waiter waits out the
-  reservation unless the turn comes back first; callers of three priorities alternating across
-  reservations of 30 us finish thousands of jobs without a stall; loans are counted and a loan
-  never made is refused; a loan to a thread waiting for a lock passes on to the lock's holder; a
-  `PriorityLock` refuses reentry, and a holder that leaves and comes back while a turn waits gets
-  the turn's loan again; chunk claims split by node in proportion to the weights, take a node's
-  own range first, steal the rest in node order and give each chunk once, also to eight
-  concurrent claimers; workers spread over nodes in proportion to their cores (16 cores and one
-  core: 32 and 2 workers); pools of two and three simulated nodes run every chunk of thousands of
-  jobs once; NUMA nodes are read from a built sysfs as their allowed CPUs and one per allowed physical
-  core (the lowest allowed sibling, also when only second siblings are allowed); an affinity mask
-  selects exactly its CPUs and restricting a thread to one CPU moves it there; a job uses at most its participants;
-  six callers
-  of mixed priorities sharing a pool never run two jobs at once, survive failing jobs, and a chunk
-  that runs a job on its own pool is refused; a turn waiting for a `PriorityLock` that background
-  work holds lends it its priority until the holder leaves; scopes nest and restore and invalid
-  priorities are refused. Every test that could block fails within a minute instead of hanging when
-  the protocol deadlocks.
+- **Host pool and admission:** callers of three priorities queued lowest first are admitted highest
+  first; callers of one priority in arrival order, a caller that returns at once going behind them;
+  a waiter whose priority is raised moves ahead, and an interrupted waiter leaves its queue and lets
+  the next go; after an interactive job a background waiter waits out the reservation unless the
+  turn comes back first; callers of three priorities alternating across reservations of 30 us finish
+  thousands of jobs without a stall; loans are counted and a loan never made is refused; a loan to a
+  thread waiting for a lock passes on to the lock's holder; a `PriorityLock` refuses reentry, and a
+  holder that leaves and comes back while a turn waits gets the turn's loan again; chunk claims
+  split by node in proportion to the weights, take a node's own range first, steal the rest in node
+  order and give each chunk once, also to eight concurrent claimers; workers spread over nodes in
+  proportion to their cores (16 cores and one core: 32 and 2 workers); pools of two and three
+  simulated nodes run every chunk of thousands of jobs once; NUMA nodes are read from a built sysfs
+  as their allowed CPUs and one per allowed physical core (the lowest allowed sibling, also when
+  only second siblings are allowed); an affinity mask selects exactly its CPUs and restricting a
+  thread to one CPU moves it there; a job uses at most its participants; six callers of mixed
+  priorities sharing a pool never run two jobs at once, survive failing jobs, and a chunk that runs
+  a job on its own pool is refused; a turn waiting for a `PriorityLock` that background work holds
+  lends it its priority until the holder leaves; scopes nest and restore and invalid priorities are
+  refused. Every test that could block fails within `TestWaits.Patience` instead of hanging when the
+  protocol deadlocks.
 - **CPU paths against each other** (NumericalParityTests): on Qwen3-0.6B Q8_0 the GPU matches the
   exact CPU path within 1e-3 relative error at every position, and the integer path stays within the
   bound of section 7.

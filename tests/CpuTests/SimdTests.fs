@@ -28,11 +28,33 @@ let private portable = SimdKernels.forIsa Portable
 /// Empty, one, every width (4, 8, 16, 32, 64 lanes) and its neighbors, long rows.
 let private lengths = [ 0; 1; 3; 4; 5; 7; 8; 9; 15; 16; 17; 31; 32; 33; 63; 64; 65; 130; 1024; 1031 ]
 
-let private sameBits (expected: float32[]) (actual: float32[]) (what: string) =
-    Assert.Equal(expected.Length, actual.Length)
-    for i in 0 .. expected.Length - 1 do
-        if BitConverter.SingleToUInt32Bits expected.[i] <> BitConverter.SingleToUInt32Bits actual.[i] then
-            Assert.Fail($"%s{what} [%d{i}]: %g{actual.[i]}, expected %g{expected.[i]}")
+/// The exactness check every test uses compares bits: -0 and +0 differ and NaNs match only with the
+/// same payload (what float equality does not tell apart), as do values one unit in the last place
+/// apart and lengths; its message names the first difference with its bits and the largest one.
+[<Fact>]
+let ``bit-for-bit comparison tells apart what float equality does not`` () =
+    let bits (u: uint32) = BitConverter.UInt32BitsToSingle u
+    TestSupport.assertSameBits "same" [| 1.0f; -0.0f; Single.NaN; bits 0x7fc00001u |] [| 1.0f; -0.0f; Single.NaN; bits 0x7fc00001u |]
+    TestSupport.assertSameBits "empty" Array.empty Array.empty
+    let fails (expected: float32[]) (actual: float32[]) =
+        Assert.ThrowsAny<Exception>(fun () -> TestSupport.assertSameBits "x" expected actual) |> ignore
+    fails [| 0.0f |] [| -0.0f |]
+    fails [| bits 0x7fc00000u |] [| bits 0x7fc00001u |]
+    fails [| 1.0f |] [| bits (BitConverter.SingleToUInt32Bits 1.0f + 1u) |]
+    fails [| 1.0f |] [| 1.0f; 2.0f |]
+    fails [| 1.0f; 2.0f |] [| 1.0f |]
+    Assert.False(TestSupport.sameBits [| 0.0f |] [| -0.0f |])
+    Assert.True(TestSupport.sameBits [| Single.NaN; -0.0f |] [| Single.NaN; -0.0f |])
+    Assert.False(TestSupport.sameBits [| 1.0f |] [| 1.0f; 1.0f |])
+    // The message: the first difference (index 1, past an equal value) with its bits, and the
+    // largest difference, NaN when a NaN came before a finite one.
+    let message (expected: float32[]) (actual: float32[]) =
+        (Assert.ThrowsAny<Exception>(fun () -> TestSupport.assertSameBits "m" expected actual)).Message
+    let m = message [| 5.0f; Single.NaN; 1.0f |] [| 5.0f; 1.0f; 1.5f |]
+    Assert.Contains("m [1]", m)
+    Assert.Contains(sprintf "%08x" (BitConverter.SingleToUInt32Bits Single.NaN), m)
+    Assert.Contains("largest difference NaN", m)
+    Assert.Contains("largest difference 2", message [| 0.0f; 0.0f |] [| 1.0f; 2.0f |])
 
 [<Theory; MemberData(nameof isas)>]
 let ``every half decodes exactly, in the vector body and in the tail`` (isa: string) =
@@ -87,7 +109,7 @@ let ``int8 components are the single-precision product with the scale`` (isa: st
             let values = Array.init n (fun i -> if n = 256 then sbyte (i - 128) else sbyte (rng.Next(-128, 128)))
             let decoded = Array.create n nanf
             k.DecodeInt8(ReadOnlySpan values, scale, Span decoded)
-            sameBits (Array.map (fun (v: sbyte) -> float32 v * scale) values) decoded $"%A{isa} scale %g{scale} n %d{n}"
+            TestSupport.assertSameBits $"%A{isa} scale %g{scale} n %d{n}" (Array.map (fun (v: sbyte) -> float32 v * scale) values) decoded
 
 [<Theory; MemberData(nameof isas)>]
 let ``sources shorter than their destination are refused`` (isa: string) =
@@ -214,7 +236,7 @@ let ``LayerNorm matches the float64 formula, offsets and constant rows included`
         let c = Array.create n 3.25f
         let bias = Array.init n float32
         k.LayerNorm(Span c, ReadOnlySpan(Array.copy c), ReadOnlySpan(Array.create n 2.0f), ReadOnlySpan bias, 1e-5f)
-        sameBits bias c $"%s{isa} constant row"
+        TestSupport.assertSameBits $"%s{isa} constant row" bias c
 
 [<Theory; MemberData(nameof isas)>]
 let ``the float dot and Axpy match float64`` (isa: string) =
@@ -241,11 +263,11 @@ let ``decoders and sign bits give the portable bits, and Add, Softmax and SwiGlu
         let mine, theirs = Array.zeroCreate<float32> n, Array.zeroCreate<float32> n
         k.DecodeHalves(ReadOnlySpan halves, Span mine)
         portable.DecodeHalves(ReadOnlySpan halves, Span theirs)
-        sameBits theirs mine "halves"
+        TestSupport.assertSameBits "halves" theirs mine
         let values = Array.init n (fun _ -> sbyte (rng.Next(-128, 128)))
         k.DecodeInt8(ReadOnlySpan values, 0.013f, Span mine)
         portable.DecodeInt8(ReadOnlySpan values, 0.013f, Span theirs)
-        sameBits theirs mine "int8"
+        TestSupport.assertSameBits "int8" theirs mine
         let floats = Array.init n (fun _ -> float32 (rng.NextDouble() - 0.5))
         let bitsMine, bitsTheirs = Array.zeroCreate<uint64> 17, Array.zeroCreate<uint64> 17
         k.PositiveBits(ReadOnlySpan floats, Span bitsMine)
@@ -262,9 +284,9 @@ let ``decoders and sign bits give the portable bits, and Add, Softmax and SwiGlu
                 t, s, g
             let t1, s1, g1 = run k
             let t2, s2, g2 = run portable
-            sameBits t2 t1 "add"
-            sameBits s2 s1 "softmax"
-            sameBits g2 g1 "swiglu"
+            TestSupport.assertSameBits "add" t2 t1
+            TestSupport.assertSameBits "softmax" s2 s1
+            TestSupport.assertSameBits "swiglu" g2 g1
 
 [<Fact>]
 let ``the detected family is the widest this CPU runs, and others are refused`` () =
@@ -329,7 +351,7 @@ let ``RMSNorm matches float64, and RoPE and the bf16 dot are the portable code``
         let mine, theirs = Array.copy v, Array.copy v
         k.Rope(Span mine, 3, 32, neox, ReadOnlySpan cos, ReadOnlySpan sin)
         portable.Rope(Span theirs, 3, 32, neox, ReadOnlySpan cos, ReadOnlySpan sin)
-        sameBits theirs mine "rope"
+        TestSupport.assertSameBits "rope" theirs mine
 
 [<Theory; MemberData(nameof isas)>]
 let ``Gemm is the float64 product to FMA rounding and gives the portable bits`` (isa: string) =
@@ -346,7 +368,7 @@ let ``Gemm is the float64 product to FMA rounding and gives the portable bits`` 
                 k.Gemm(ReadOnlySpan a, aStride, ReadOnlySpan b, bStride, Span c, cStride, rows, cols, depth)
                 let p = Array.create (rows * cStride) 9.0f
                 portable.Gemm(ReadOnlySpan a, aStride, ReadOnlySpan b, bStride, Span p, cStride, rows, cols, depth)
-                sameBits p c $"%s{isa} gemm %d{rows}x%d{cols}x%d{depth}"
+                TestSupport.assertSameBits $"%s{isa} gemm %d{rows}x%d{cols}x%d{depth}" p c
                 for r in 0 .. rows - 1 do
                     for j in 0 .. cStride - 1 do
                         if j >= cols then Assert.Equal(9.0f, c.[r * cStride + j])

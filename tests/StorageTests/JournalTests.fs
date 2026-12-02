@@ -389,7 +389,7 @@ let ``concurrent writers share flushes and every record survives in order`` () =
                                j.Append(uint32 t, ReadOnlySpan payload) |> ignore
                                if i % 3 = 0 then j.Commit() |> ignore
                            j.Commit() |> ignore) |]
-            Task.WaitAll tasks
+            Llama3.Tests.TestWaits.forTasks "the tasks" tasks
             let result = j.Flushes, j.Commits
             close j
             result
@@ -443,8 +443,10 @@ let ``readers running beside writers always see whole committed records`` () =
                                                         expect - from < 500UL })
                                    checks <- checks + 1
                            checks) |]
-            writer.Wait()
-            for n in Task.WhenAll(readers).Result do
+            Llama3.Tests.TestWaits.forTask "the writer" writer
+            let all = Task.WhenAll readers
+            Llama3.Tests.TestWaits.forTask "the readers" all
+            for n in all.Result do
                 Assert.True(n >= 50)
         finally
             close j)
@@ -467,7 +469,7 @@ let ``disposing during commits leaves a journal that reopens consistent`` () =
                        with :? ObjectDisposedException -> ()) |]
         Thread.Sleep 50
         close j
-        Task.WaitAll tasks
+        Llama3.Tests.TestWaits.forTasks "the tasks" tasks
         let again = openOk dir { SegmentBytes = 1L <<< 12 }
         try
             Assert.True(again.DurableLsn >= best.Value, $"a returned commit (%d{best.Value}) was lost (%d{again.DurableLsn})")

@@ -105,10 +105,7 @@ let private chunked (decoder: IStepDecoder) (blockSize: int) (table: int[]) (slo
 
 let private assertSame (expected: float32[][]) (actual: float32[][]) (what: string) =
     Assert.Equal(expected.Length, actual.Length)
-    for i in 0 .. expected.Length - 1 do
-        if expected.[i] <> actual.[i] then
-            let d = Array.map2 (fun (a: float32) b -> abs (a - b)) expected.[i] actual.[i] |> Array.max
-            Assert.Fail $"%s{what}: position %d{i} differs by up to %g{d}"
+    for i in 0 .. expected.Length - 1 do assertSameBits $"%s{what}: position %d{i}" expected.[i] actual.[i]
 
 let private exactCpu () = new CpuBackend({ CpuOptions.Default with Threads = 3; QuantizedActivations = false })
 
@@ -579,7 +576,7 @@ let ``the engine's chunks and checkpoints keep the logits and hidden states of o
         let narrow = model.Logits tokens
         assertSame wide narrow "steps of three rows"
         let hidden = model.Engine.Embed(tokens, LastPooling, CpuPriority.Normal)
-        Assert.True((wideHidden = hidden), "hidden states differ between splits")
+        assertSameBits "hidden states between splits" wideHidden hidden
         Assert.Equal(1.0, Math.Sqrt(hidden |> Array.sumBy (fun v -> float v * float v)), 5)
         // The exact path is the reference's; the integer path (6 to 10 logits away on these
         // random weights) only has to be the same bits in every split.
@@ -620,7 +617,7 @@ let ``conversations at once compute what each computes alone, through prefixes a
                         use _ = CpuPriorityScope.Enter(if i % 2 = 0 then CpuPriority.Interactive else CpuPriority.Background)
                         together.SignalAndWait()
                         alone model turns), TaskCreationOptions.LongRunning))
-                |> Array.map _.Result
+                |> Llama3.Tests.TestWaits.results "the conversations"
             for i in 0 .. conversations.Length - 1 do
                 Assert.Equal<string list>(texts expected.[i], texts actual.[i])
             Assert.Equal(0, model.Engine.Stats.Sessions)
@@ -662,7 +659,7 @@ let private job (tokens: int[]) (n: int) (priority: CpuPriority) =
       Cancellation = CancellationToken.None }
 
 let private tokensOf (run: SequenceRun) =
-    run.WaitBeyond(Int32.MaxValue, Int32.MaxValue)
+    Llama3.Tests.TestWaits.within "the run" (fun () -> run.WaitBeyond(Int32.MaxValue, Int32.MaxValue))
     run.Outcome |> ignore
     Array.init run.Published run.Token
 

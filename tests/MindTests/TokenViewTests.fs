@@ -281,8 +281,8 @@ let ``views refuse work after their mind closes, read beside a catch-up, and are
                            let lsn = uint64 (rng.Next(1, 401))
                            let expected = sentencePiece.Value.Encode (m.Episode lsn).Text
                            if v.Tokens lsn <> expected then failwith $"record %d{lsn}") |]
-        Assert.Equal(400UL, catchUp.Result)
-        Threading.Tasks.Task.WaitAll readers
+        Assert.Equal(400UL, Llama3.Tests.TestWaits.result "the catch-up" catchUp)
+        Llama3.Tests.TestWaits.forTasks "the readers" readers
         close m
         // Closed with the mind: no catch-up, and nothing left open on its files.
         Assert.Throws<ObjectDisposedException>(fun () -> v.CatchUp() |> ignore) |> ignore
@@ -363,7 +363,7 @@ let ``closing a mind stops a running catch-up at its next record`` () =
         Threading.Thread.Sleep 20
         close m
         // It ends without error, having committed what it did (all of it, if it was quick).
-        let covered = running.Result
+        let covered = Llama3.Tests.TestWaits.result "the catch-up" running
         Assert.True(covered <= uint64 total)
         let m = openMind root "long"
         try

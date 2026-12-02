@@ -217,15 +217,17 @@ type CudaKernelTests(fixture: GpuFixture) =
         let err = relativeError gpuOut cpuOut
         Assert.True(err < 1e-5f, $"attention @%d{position} head %d{headDim}: %g{err}")
         // A row computes the same bits alone or in a batch, and over a copied block.
-        Assert.Equal<float32[]>(cpuOut.[2 * width .. 3 * width - 1], cpuAlone)
-        Assert.Equal<float32[]>(gpuOut.[2 * width .. 3 * width - 1], gpuAlone)
-        Assert.Equal<float32[]>(cpuOut.[width .. 2 * width - 1], cpuCopy)
-        Assert.Equal<float32[]>(gpuOut.[width .. 2 * width - 1], gpuCopy)
-        // Key summaries of the two listed blocks, and of the copy, against a host recount.
+        TestSupport.assertSameBits "CPU: B alone" (cpuOut.[2 * width .. 3 * width - 1]) cpuAlone
+        TestSupport.assertSameBits "GPU: B alone" (gpuOut.[2 * width .. 3 * width - 1]) gpuAlone
+        TestSupport.assertSameBits "CPU: through the copied block" (cpuOut.[width .. 2 * width - 1]) cpuCopy
+        TestSupport.assertSameBits "GPU: through the copied block" (gpuOut.[width .. 2 * width - 1]) gpuCopy
+        // Key summaries of the two listed blocks, and of the copy, against a host recount. A
+        // summary promises the minimum and maximum values, not which zero or NaN they are:
+        // compared by value (the copy, a pure move, by bits).
         for (summaries: float32[]) in [ cpuSummaries; gpuSummaries ] do
             Assert.Equal<float32[]>(expectedSummary 0 (position + 1), layerSummary summaries tableA.[(position + 1) / blockSize])
             Assert.Equal<float32[]>(expectedSummary 1 position, layerSummary summaries tableB.[position / blockSize])
-            Assert.Equal<float32[]>(layerSummary summaries tableA.[used - 1], layerSummary summaries (blocks - 1))
+            TestSupport.assertSameBits "summary of the copied block" (layerSummary summaries tableA.[used - 1]) (layerSummary summaries (blocks - 1))
 
     [<Fact>]
     member _.``gather, scatter and rank-ordered weighted rows match the CPU backend`` () =
@@ -251,10 +253,10 @@ type CudaKernelTests(fixture: GpuFixture) =
             download b gathered, restored, download b scattered
         let gg, gr, gs = run gpu
         let cg, cr, cs = run cpu
-        Assert.Equal<float32[]>(cg, gg)
+        TestSupport.assertSameBits "gathered rows" cg gg
         // Scattering by the same order undoes the gather.
-        Assert.Equal<float32[]>(x, cr)
-        Assert.Equal<float32[]>(x, gr)
+        TestSupport.assertSameBits "CPU: scattered back" x cr
+        TestSupport.assertSameBits "GPU: scattered back" x gr
         Assert.True(relativeError gs cs < 1e-6f, $"weighted rows: %g{relativeError gs cs}")
 
     [<Fact>]
@@ -277,11 +279,11 @@ type CudaKernelTests(fixture: GpuFixture) =
                 let out = Array.zeroCreate<float32> (order.Length * per)
                 b.ReadBlocks(pool, order, order.Length, out)
                 out
-            Assert.Equal<float32[]>(data, readBack gpu gpuPool ids)
-            Assert.Equal<float32[]>(readBack cpu cpuPool [| 0; 5; 2; 7 |], readBack gpu gpuPool [| 0; 5; 2; 7 |])
+            TestSupport.assertSameBits "written and read in one order" data (readBack gpu gpuPool ids)
+            TestSupport.assertSameBits "read in another order" (readBack cpu cpuPool [| 0; 5; 2; 7 |]) (readBack gpu gpuPool [| 0; 5; 2; 7 |])
             // A block copy on the device is seen by the next read.
             gpu.CopyBlocks(gpuPool, [| 7 |], [| 8 |], 1)
-            Assert.Equal<float32[]>(readBack gpu gpuPool [| 7 |], readBack gpu gpuPool [| 8 |])
+            TestSupport.assertSameBits "copied block" (readBack gpu gpuPool [| 7 |]) (readBack gpu gpuPool [| 8 |])
 
     /// A session saved from a plan whose KV is split between the GPU and the CPU (model layers 0
     /// and 2 on the GPU as its pool layers 0 and 1, layer 1 on the CPU) restores into a CPU-only plan
@@ -341,7 +343,7 @@ type CudaKernelTests(fixture: GpuFixture) =
               Priority = CpuPriority.Normal; Hook = ValueNone; Cancellation = Threading.CancellationToken.None }
         let run (engine: SequenceEngine) (prompt: int[]) k =
             let r = engine.Submit(job prompt k)
-            r.WaitBeyond(Int32.MaxValue, Int32.MaxValue)
+            Llama3.Tests.TestWaits.within "the run" (fun () -> r.WaitBeyond(Int32.MaxValue, Int32.MaxValue))
             r.Outcome |> ignore
         /// The logits of every step continuing session "s" with all the tokens.
         let continuation (struct (execution: ExecutionEngine, engine: SequenceEngine)) =
@@ -389,12 +391,12 @@ type CudaKernelTests(fixture: GpuFixture) =
                     let actual = blocksOf back n
                     Assert.Equal(2, expected.Length)
                     for p in 0 .. expected.Length - 1 do
-                        Assert.True(ReadOnlySpan(expected.[p]).SequenceEqual(ReadOnlySpan actual.[p]), $"pool %d{p}")
+                        TestSupport.assertSameBits $"pool %d{p}" expected.[p] actual.[p]
                     let a = continuation uninterrupted
                     let b = continuation restored
                     Assert.Equal(a.Length, b.Length)
                     for p in 0 .. a.Length - 1 do
-                        Assert.True(ReadOnlySpan(a.[p]).SequenceEqual(ReadOnlySpan b.[p]), $"step %d{p}")
+                        TestSupport.assertSameBits $"step %d{p}" a.[p] b.[p]
                 finally close restored
             finally close uninterrupted
         finally

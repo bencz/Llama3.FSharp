@@ -627,8 +627,9 @@ let ``hostile templates fail cleanly`` () =
                     | ex -> smallStack <- ex),
             256 * 1024
         )
+    thread.IsBackground <- true
     thread.Start()
-    thread.Join()
+    Llama3.Tests.TestWaits.forThread "the render on a small stack" thread
     Assert.True(isNull smallStack, $"%A{smallStack}")
     // Linear work: a large string and its slices and replacements finish quickly.
     let sw = Diagnostics.Stopwatch.StartNew()

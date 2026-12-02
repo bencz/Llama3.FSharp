@@ -143,8 +143,8 @@ let ``readers beside one writer see whole rows across chunks`` () =
                 let expected = Array.fold2 (fun acc (a: uint64) b -> acc + BitOperations.PopCount(a ^^^ b)) 0 (signatureOf m.Row) query
                 if m.Distance <> expected then failures.Enqueue $"row %d{m.Row}: distance %d{m.Distance}, words give %d{expected}"
     let readers = [| for i in 1 .. 3 -> Threading.Tasks.Task.Run(reader i) |]
-    writer.Wait()
-    Threading.Tasks.Task.WaitAll readers
+    Llama3.Tests.TestWaits.forTask "the writer" writer
+    Llama3.Tests.TestWaits.forTasks "the readers" readers
     Assert.Empty(failures)
     Assert.Equal(rows, index.Held)
     for row in [ 0; 16383; 16384; rows - 1 ] do Assert.True(bits.Get row && index.Holds row)
@@ -200,6 +200,6 @@ let ``row longs hold whole values across chunks`` () =
     for k in 1 .. 20 do
         for row in 0 .. rows - 1 do values.Set(row, packed row k)
     Threading.Volatile.Write(&stop, 1)
-    reader.Wait()
+    Llama3.Tests.TestWaits.forTask "the reader" reader
     Assert.Equal(0, torn)
     for row in 0 .. 997 .. rows - 1 do Assert.Equal(packed row 20, values.Get row)

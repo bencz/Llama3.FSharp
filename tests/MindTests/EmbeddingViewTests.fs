@@ -218,7 +218,7 @@ let ``a conversation embeds each turn's message on the turn's path`` () =
         let e = mind.Events.Recent 128 |> Array.find (fun e -> e.Kind = EventKind.Embedded && e.Turn = o.Turn)
         Assert.Equal(1L, e.A)
     // The replies are embedded by the background catch-up started after each turn.
-    c.Background.Wait()
+    Llama3.Tests.TestWaits.forTask "the upkeep" c.Background
     Assert.Equal(0, view.CatchUp())
     Assert.Equal(4, view.Prefix)
     // A view of another mind is refused.
@@ -268,7 +268,7 @@ let ``views of one embedder embed side by side, and a closing mind stops a catch
            Tasks.Task.Run(fun () -> b.CatchUp() |> ignore)
            Tasks.Task.Run(fun () -> for row in [ 23; 11; 5 ] do a.EmbedEpisode((mind.Table.State row).Lsn) |> ignore)
            Tasks.Task.Run(fun () -> for p in 0 .. 23 do b.Vector p |> ignore) |]
-    Tasks.Task.WaitAll work
+    Llama3.Tests.TestWaits.forTasks "the work" work
     Assert.Equal(24, a.Prefix)
     Assert.Equal(24, b.Prefix)
     // No reader ever met a passage before its record and owner were in place.
@@ -294,7 +294,7 @@ let ``views of one embedder embed side by side, and a closing mind stops a catch
     let running = Tasks.Task.Run(fun () -> view.CatchUp())
     Thread.Sleep 20
     (other :> IDisposable).Dispose()
-    let done' = running.Result
+    let done' = Llama3.Tests.TestWaits.result "the catch-up" running
     Assert.InRange(done', 0, 24)
 
 [<Fact>]
@@ -446,7 +446,7 @@ let ``a view of an encoder embeds, scores and reopens like a view of a decoder``
         Assert.Equal(texts.Length, view.Prefix)
         Assert.Equal(0, view.CatchUp())
         for p in 0 .. stored.Length - 1 do
-            Assert.True(((view.Vector p).Value = stored.[p]), $"passage %d{p} after reopening")
+            Llama3.Tests.TestSupport.assertSameBits $"passage %d{p} after reopening" stored.[p] (view.Vector p).Value
     finally
         Directory.Delete(root, true)
 
@@ -784,7 +784,7 @@ let ``readers run beside the writers without a lock and see only whole rows`` ()
                     let row = rng.Next count
                     if view.Covers row then
                         match view.Vector(passageOf view row) with
-                        | ValueSome v when v = expected.[row] -> ()
+                        | ValueSome v when Llama3.Tests.TestSupport.sameBits v expected.[row] -> ()
                         | other -> failures.Enqueue $"row %d{row}: %A{other |> ValueOption.map (Array.truncate 3)}"
                     else Threading.Interlocked.Increment uncovered |> ignore
                     // A passage the count already shows reads back whole, as its episode's.
@@ -792,23 +792,23 @@ let ``readers run beside the writers without a lock and see only whole rows`` ()
                     if written > 0 then
                         let p = written - 1 - rng.Next(min written 4)
                         match view.Passage p, view.Vector p with
-                        | ValueSome info, ValueSome v when v = expected.[info.Row] -> ()
+                        | ValueSome info, ValueSome v when Llama3.Tests.TestSupport.sameBits v expected.[info.Row] -> ()
                         | info, v -> failures.Enqueue $"passage %d{p}: %A{info} %A{v |> ValueOption.map (Array.truncate 3)}"
                     let query = expected.[rng.Next count]
                     for n in view.Nearest(query, { RecallQuery.Any with Count = 8 }, 64) do
                         if not (view.Covers n.Row) then failures.Enqueue $"neighbor %d{n.Row} not covered"
                         elif n.Similarity <> (view.Similarity(query, n.Passage)).Value then failures.Enqueue $"neighbor %d{n.Passage}: similarity"
-                        elif expected.[n.Row] <> (view.Vector n.Passage).Value then failures.Enqueue $"neighbor %d{n.Passage}: another episode's vector"
+                        elif not (Llama3.Tests.TestSupport.sameBits expected.[n.Row] (view.Vector n.Passage).Value) then failures.Enqueue $"neighbor %d{n.Passage}: another episode's vector"
             with e -> failures.Enqueue(e.ToString())
         let readers = [| for i in 1 .. 3 -> Threading.Tasks.Task.Run(reader i) |]
-        Threading.Tasks.Task.WaitAll [| catchUp; ahead; calibrating |]
+        Llama3.Tests.TestWaits.forTasks "the catch-up, the turn and the calibration" [| catchUp; ahead; calibrating |]
         Threading.Volatile.Write(&writing, 0)
-        Threading.Tasks.Task.WaitAll readers
+        Llama3.Tests.TestWaits.forTasks "the readers" readers
         Assert.Empty(failures)
         Assert.True(uncovered.Value > 0 && reads.Value > uncovered.Value, $"%d{reads.Value} reads, %d{uncovered.Value} rows not yet covered")
         Assert.Equal(0, view.DamagedReads)
         Assert.Equal(count, view.Prefix)
-        for r in 0 .. count - 1 do Assert.Equal<float32[]>(expected.[r], (view.Vector(passageOf view r)).Value)
+        for r in 0 .. count - 1 do Llama3.Tests.TestSupport.assertSameBits $"passage of row %d{r}" expected.[r] (view.Vector(passageOf view r)).Value
         let query = expected.[17]
         Assert.Equal<int[]>(exactNearest view mind query { RecallQuery.Any with Count = 20 }, view.Nearest(query, { RecallQuery.Any with Count = 20 }, 1000) |> Array.map _.Passage)
         // Closing under running readers: they stop with ObjectDisposedException, nothing else.
@@ -827,7 +827,7 @@ let ``readers run beside the writers without a lock and see only whole rows`` ()
         Threading.Thread.Sleep 20
         (mind :> IDisposable).Dispose()
         Threading.Volatile.Write(&reading, 0)
-        Threading.Tasks.Task.WaitAll closing
+        Llama3.Tests.TestWaits.forTasks "the closing" closing
         Assert.Empty(failures)
     finally
         Directory.Delete(root, true)

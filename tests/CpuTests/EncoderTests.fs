@@ -23,13 +23,6 @@ let private inTemp f = Llama3.Tests.TestFiles.inTempDirectory "llama3-encoder-" 
 
 let private isa = CpuIsa.Portable
 
-/// Equal arrays, element by element (NaN equal to NaN of the same bits).
-let private sameValues (expected: float32[], actual: float32[]) =
-    Assert.Equal(expected.Length, actual.Length)
-    for i in 0 .. expected.Length - 1 do
-        if BitConverter.SingleToUInt32Bits expected.[i] <> BitConverter.SingleToUInt32Bits actual.[i] then
-            Assert.Fail($"[%d{i}]: %g{actual.[i]}, expected %g{expected.[i]}")
-
 // ------------------------------------------------------------------------------------------------
 // Backend kernels
 // ------------------------------------------------------------------------------------------------
@@ -69,17 +62,18 @@ let ``LayerNorm and GELU on the pool are the row kernels, for every thread count
                 normalized, download compute input (rows + 3) ]
         let normalized, activated = results.[0]
         for threads, (n, a) in List.zip [ 1; 4 ] results do
-            Assert.True((n = normalized && a = activated), $"%d{rows} rows: %d{threads} threads differ from one")
+            TestSupport.assertSameBits $"%d{rows} rows, layer norm: %d{threads} threads against one" normalized n
+            TestSupport.assertSameBits $"%d{rows} rows, gelu: %d{threads} threads against one" activated a
         for t in 0 .. rows - 1 do
             let expected = Array.zeroCreate<float32> cols
             (SimdKernels.forIsa isa).LayerNorm(Span expected, ReadOnlySpan(x, t * cols, cols), ReadOnlySpan w, ReadOnlySpan b, 1e-5f)
-            sameValues (expected, Array.sub normalized (t * cols) cols)
+            TestSupport.assertSameBits $"layer norm row %d{t}" expected (Array.sub normalized (t * cols) cols)
             let gelu = Array.sub x (t * cols) cols
             (SimdKernels.forIsa isa).Gelu(Span gelu)
-            sameValues (gelu, Array.sub activated (t * cols) cols)
+            TestSupport.assertSameBits $"gelu row %d{t}" gelu (Array.sub activated (t * cols) cols)
         for t in rows .. rows + 2 do
             Assert.True(Array.sub normalized (t * cols) cols |> Array.forall ((=) 7.0f))
-            sameValues (Array.sub x (t * cols) cols, Array.sub activated (t * cols) cols)
+            TestSupport.assertSameBits $"row %d{t} past the rows" (Array.sub x (t * cols) cols) (Array.sub activated (t * cols) cols)
 
 let private referenceAttention (q: float32[]) (k: float32[]) (v: float32[]) (cols: int) (rows: int) (heads: int) (headDim: int) =
     Array.init rows (fun t ->
@@ -156,12 +150,12 @@ let ``dense attention reuses its key buffer across longer and shorter steps`` ()
     let first = run 120 q1 k1 v1
     let short = run 5 q2 k2 v2
     let again = run 120 q1 k1 v1
-    sameValues (first, again)
+    TestSupport.assertSameBits "again" first again
     use fresh = cpu 3
     let freshCompute = fresh :> IComputeBackend
     let output = freshCompute.Allocate(5, cols)
     fresh.DenseAttention(output, upload freshCompute 5 cols q2, upload freshCompute 5 cols k2, upload freshCompute 5 cols v2, 5, heads, headDim)
-    sameValues (download freshCompute output 5, short)
+    TestSupport.assertSameBits "short" (download freshCompute output 5) short
 
 [<Fact>]
 let ``the encoder kernels check their shapes`` () =
@@ -534,13 +528,13 @@ let ``an embedding does not depend on earlier texts, thread counts or concurrent
         // Longest first, then shorter ones: rows left from a longer text must not be read.
         use shared = load path true 4
         for t in order @ List.rev order do
-            Assert.True((shared.Embed t = fresh.[t]), $"'%s{t}' after other texts")
+            TestSupport.assertSameBits $"'%s{t}' after other texts" fresh.[t] (shared.Embed t)
         let jobs =
             [| for i in 0 .. 31 -> Task.Run(fun () -> let t = order.[i % order.Length] in t, shared.Embed t) |]
-        Task.WaitAll(jobs |> Array.map (fun j -> j :> Task))
+        Llama3.Tests.TestWaits.forTasks "the embeddings" jobs
         for j in jobs do
             let t, v = j.Result
-            Assert.True((v = fresh.[t]), $"'%s{t}' concurrently"))
+            TestSupport.assertSameBits $"'%s{t}' concurrently" fresh.[t] v)
 
 [<Fact>]
 let ``a text past the positions is refused, or cut to its first tokens and its last`` () =
@@ -553,16 +547,16 @@ let ``a text past the positions is refused, or cut to its first tokens and its l
         Assert.Throws<ContextOverflowException>(fun () -> encoder.Embed long |> ignore) |> ignore
         Assert.Throws<ContextOverflowException>(fun () -> encoder.EmbedTokens tokens |> ignore) |> ignore
         let cut = Array.append (Array.sub tokens 0 15) [| tokens.[21] |]
-        sameValues (encoder.EmbedTokens cut, encoder.Embed(long, true))
+        TestSupport.assertSameBits "truncated" (encoder.EmbedTokens cut) (encoder.Embed(long, true))
         // Exactly the capacity is not cut.
         let exact = Array.sub tokens 0 16
-        sameValues (encoder.EmbedTokens exact, encoder.EmbedTokens(Array.copy exact))
+        TestSupport.assertSameBits "exact" (encoder.EmbedTokens exact) (encoder.EmbedTokens(Array.copy exact))
         Assert.Throws<ArgumentException>(fun () -> encoder.EmbedTokens [||] |> ignore) |> ignore
         Assert.Throws<ArgumentOutOfRangeException>(fun () -> encoder.EmbedTokens [| 0; 99 |] |> ignore) |> ignore
         Assert.Throws<ArgumentOutOfRangeException>(fun () -> encoder.EmbedTokens [| -1 |] |> ignore) |> ignore
         use small = EncoderEmbedder.Load(path, { EncoderOptions.Default with ContextLength = Some 5; CpuIsa = Some isa })
         Assert.Equal(5, small.EmbeddingCapacity)
-        sameValues (small.EmbedTokens(Array.append (Array.sub tokens 0 4) [| 2 |]), small.Embed(long, true))
+        TestSupport.assertSameBits "small capacity" (small.EmbedTokens(Array.append (Array.sub tokens 0 4) [| 2 |])) (small.Embed(long, true))
         Assert.ThrowsAny<ArgumentException>(fun () -> EncoderEmbedder.Load(path, { EncoderOptions.Default with ContextLength = Some 0 }) |> ignore) |> ignore)
 
 [<Fact>]
@@ -635,7 +629,7 @@ let ``an encoder in split files is read whole, and only bert files are encoders`
         use b = load split false 2
         Assert.Equal(3, (EncoderLoader.load split).SourceFiles.Length)
         for t in texts do
-            sameValues (a.Embed t, b.Embed t)
+            TestSupport.assertSameBits t (a.Embed t) (b.Embed t)
             let expected = referenceEmbedding spec tensors (b.EmbeddingTokens t)
             Assert.True(Array.forall2 (fun (x: float32) e -> abs (float x - e) <= 3e-6) (b.Embed t) expected))
 

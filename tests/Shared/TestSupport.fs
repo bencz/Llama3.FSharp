@@ -4,6 +4,7 @@ module Llama3.Tests.TestSupport
 open System
 open System.IO
 open Llama3.Core
+open Xunit
 
 /// Repository root (directory containing Llama3.FSharp.slnx).
 let repoRoot =
@@ -105,3 +106,33 @@ let relativeError (actual: float32[]) (expected: float32[]) =
 
 /// Index of the largest element.
 let argmax (v: float32[]) = Sampler.Argmax(ReadOnlySpan v)
+
+/// Whether <paramref name="a"/> and <paramref name="b"/> hold the same bits, value by value: -0
+/// and +0 differ and NaNs match only with the same payload, where float equality (<c>=</c>,
+/// SequenceEqual, Assert.Equal) treats -0 and +0 as equal and NaN by its own rule. For checks on
+/// threads that cannot assert; tests assert with assertSameBits.
+let sameBits (a: float32[]) (b: float32[]) =
+    a.Length = b.Length
+    && System.Runtime.InteropServices.MemoryMarshal.Cast<float32, uint32>(ReadOnlySpan a)
+        .SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.Cast<float32, uint32>(ReadOnlySpan b))
+
+/// Asserts that <paramref name="actual"/> holds the bits of <paramref name="expected"/>, value by
+/// value (see sameBits): exactness (batched equal to sequential, restored equal to computed, one
+/// kernel equal to another) is bits, not float equality. The message names the first difference,
+/// with both values' bits, and the largest difference (NaN when a NaN is among them).
+let assertSameBits (what: string) (expected: float32[]) (actual: float32[]) =
+    if expected.Length <> actual.Length then
+        Assert.Fail $"%s{what}: %d{actual.Length} values, expected %d{expected.Length}"
+    let mutable first = -1
+    let mutable largest = 0.0f
+    for i in 0 .. expected.Length - 1 do
+        if BitConverter.SingleToUInt32Bits expected.[i] <> BitConverter.SingleToUInt32Bits actual.[i] then
+            if first < 0 then first <- i
+            let d = abs (expected.[i] - actual.[i])
+            // A NaN difference, once met, stays the largest.
+            if Single.IsNaN d || (not (Single.IsNaN largest) && d > largest) then largest <- d
+    if first >= 0 then
+        let bits (v: float32) = BitConverter.SingleToUInt32Bits v
+        Assert.Fail(
+            $"%s{what} [%d{first}]: %g{actual.[first]} (%08x{bits actual.[first]}), expected %g{expected.[first]} "
+            + $"(%08x{bits expected.[first]}); largest difference %g{largest}")

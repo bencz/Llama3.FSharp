@@ -116,3 +116,34 @@ let ``files written through a temporary one are whole or untouched`` () =
         File.WriteAllBytes(Path.Combine(dir, "other.bin.0a1b.tmp"), [| 1uy |])
         Durable.removeTemporariesOf path
         Assert.Equal<string[]>([| Path.Combine(dir, "other.bin.0a1b.tmp") |], Directory.GetFiles(dir, "*.tmp")))
+
+/// The bounded waits every test uses fail on work that never finishes instead of hanging, let a
+/// finished thread or task pass, and propagate a task's failure.
+[<Fact>]
+let ``bounded waits fail on a hang and pass what finished`` () =
+    let short = TimeSpan.FromMilliseconds 50.0
+    let never = Threading.Tasks.TaskCompletionSource().Task
+    let e = Assert.ThrowsAny<Exception>(fun () -> Llama3.Tests.TestWaits.forTaskWithin short "the never task" never)
+    Assert.Contains("the never task", e.Message)
+    Llama3.Tests.TestWaits.forTaskWithin short "a done task" Threading.Tasks.Task.CompletedTask
+    let failed = Threading.Tasks.Task.FromException(InvalidOperationException "inner")
+    let f = Assert.Throws<AggregateException>(fun () -> Llama3.Tests.TestWaits.forTaskWithin short "a failed task" failed)
+    Assert.IsType<InvalidOperationException>(f.InnerException) |> ignore
+    use release = new Threading.ManualResetEventSlim(false)
+    let stuck = Threading.Thread(fun () -> release.Wait())
+    stuck.IsBackground <- true
+    stuck.Start()
+    let t = Assert.ThrowsAny<Exception>(fun () -> Llama3.Tests.TestWaits.forThreadWithin short "the stuck thread" stuck)
+    Assert.Contains("the stuck thread", t.Message)
+    release.Set()
+    Llama3.Tests.TestWaits.forThread "the released thread" stuck
+    // Several tasks: one that never ends fails the wait; one that failed propagates.
+    let many = Assert.ThrowsAny<Exception>(fun () -> Llama3.Tests.TestWaits.forTasksWithin short "the batch" [| Threading.Tasks.Task.CompletedTask; never |])
+    Assert.Contains("the batch", many.Message)
+    let g = Assert.Throws<AggregateException>(fun () -> Llama3.Tests.TestWaits.forTasks "a failed batch" [| Threading.Tasks.Task.CompletedTask; failed |])
+    Assert.IsType<InvalidOperationException>(g.InnerExceptions |> Seq.exactlyOne) |> ignore
+    Assert.Equal<int[]>([| 1; 2 |], Llama3.Tests.TestWaits.results "the results" [| Threading.Tasks.Task.FromResult 1; Threading.Tasks.Task.FromResult 2 |])
+    Assert.Equal(3, Llama3.Tests.TestWaits.result "a result" (Threading.Tasks.Task.FromResult 3))
+    // A body run within the bound: its failure propagates.
+    let w = Assert.Throws<AggregateException>(fun () -> Llama3.Tests.TestWaits.within "a failing body" (fun () -> invalidOp "body"))
+    Assert.IsType<InvalidOperationException>(w.InnerException) |> ignore
