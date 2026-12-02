@@ -521,3 +521,175 @@ let ``a crash at any step of creating a mind leaves a mind that opens`` () =
             Assert.Equal("primeira", (again.Episode 1UL).Text)
             Assert.Equal(Ok(), again.Verify())
             close again)
+
+/// A view of the registry: counts how often it was closed.
+type private Probe(name: string) =
+    let mutable closed = 0
+    member _.Closed = Threading.Volatile.Read(&closed)
+    member _.Close() = Threading.Interlocked.Increment(&closed) |> ignore
+    member _.Name = name
+
+let private probe (p: Probe) = struct (p, p.Close)
+
+/// The registry of views: one instance per directory, created outside the registry's lock (another
+/// view and IsClosed go on while a slow view is created), requests of one view share its creation
+/// and its failure, a failed creation leaves nothing behind, a view of another type is refused, and
+/// closing the mind waits for a view being created and closes every view exactly once before the
+/// mind's claim is released.
+[<Fact>]
+let ``views are created once, outside the registry's lock, and closed exactly once`` () =
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
+        let m = openOk root "u" "views"
+        let bound = TimeSpan.FromSeconds 30.0
+        use entered = new Threading.ManualResetEventSlim(false)
+        use release = new Threading.ManualResetEventSlim(false)
+        let slow = Probe "slow"
+        let flaky = Probe "flaky"
+        let mutable slowCreations = 0
+        let mutable secondEntered = false
+        let createSlow () =
+            Threading.Interlocked.Increment(&slowCreations) |> ignore
+            entered.Set()
+            release.Wait()
+            probe slow
+        try
+            // A slow creation holds no lock: another view opens and IsClosed answers meanwhile.
+            let first = Threading.Tasks.Task.Run(fun () -> m.View("slow", createSlow))
+            Assert.True(entered.Wait Llama3.Tests.TestWaits.Patience)
+            let quick = Probe "quick"
+            let other = Threading.Tasks.Task.Run(fun () -> m.View("quick", fun () -> probe quick))
+            Assert.Same(quick, Llama3.Tests.TestWaits.result "another view during a slow creation" other)
+            Assert.False(m.IsClosed)
+            // A second request of the slow view, started before the release, waits for the same
+            // creation.
+            let second = Threading.Tasks.Task.Run(fun () -> Threading.Volatile.Write(&secondEntered, true); m.View("slow", createSlow))
+            Assert.True(Threading.SpinWait.SpinUntil((fun () -> Threading.Volatile.Read(&secondEntered)), bound))
+            Assert.False(second.Wait 50)
+            release.Set()
+            Assert.Same(slow, Llama3.Tests.TestWaits.result "the first request" first)
+            Assert.Same(slow, Llama3.Tests.TestWaits.result "the second request" second)
+            Assert.Equal(1, slowCreations)
+            Assert.Same(quick, m.View("quick", fun () -> failwith "created again"))
+            // A failed creation is shared by the requests waiting for it and leaves nothing: the
+            // next request creates it.
+            use failing = new Threading.ManualResetEventSlim(false)
+            use failEntered = new Threading.ManualResetEventSlim(false)
+            let fail () : struct (Probe * (unit -> unit)) =
+                failEntered.Set()
+                failing.Wait()
+                invalidOp "first try"
+            let f1 = Threading.Tasks.Task.Run(fun () -> m.View<Probe>("flaky", fail))
+            Assert.True(failEntered.Wait Llama3.Tests.TestWaits.Patience)
+            let mutable f2Entered = false
+            let f2 =
+                Threading.Tasks.Task.Run(fun () ->
+                    Threading.Volatile.Write(&f2Entered, true)
+                    m.View<Probe>("flaky", fun () -> failwith "a second creation"))
+            Assert.True(Threading.SpinWait.SpinUntil((fun () -> Threading.Volatile.Read(&f2Entered)), bound))
+            Assert.False(f2.Wait 50)
+            failing.Set()
+            for t in [ f1; f2 ] do
+                let e = Assert.Throws<AggregateException>(fun () -> Llama3.Tests.TestWaits.forTask "a failed creation" t)
+                Assert.Equal("first try", e.InnerException.Message)
+            Assert.Same(flaky, m.View("flaky", fun () -> probe flaky))
+            // Another type under a directory is refused.
+            let wrong = Assert.Throws<InvalidOperationException>(fun () -> m.View<string>("quick", fun () -> struct ("x", ignore)) |> ignore)
+            Assert.Contains("not a String", wrong.Message)
+        finally
+            release.Set()
+        // The mind closes during a creation: closing waits for it, IsClosed answers meanwhile, and
+        // the mind's claim is held until every view is closed; the requests of that view fail.
+        use entered2 = new Threading.ManualResetEventSlim(false)
+        use release2 = new Threading.ManualResetEventSlim(false)
+        let late = Probe "late"
+        let mutable claimedDuringClose = None
+        let lateRequest =
+            Threading.Tasks.Task.Run(fun () ->
+                m.View("late", fun () ->
+                    entered2.Set()
+                    release2.Wait()
+                    probe late))
+        try
+            Assert.True(entered2.Wait Llama3.Tests.TestWaits.Patience)
+            let mutable waitingEntered = false
+            let waiting =
+                Threading.Tasks.Task.Run(fun () ->
+                    Threading.Volatile.Write(&waitingEntered, true)
+                    m.View<Probe>("late", fun () -> failwith "a second creation"))
+            Assert.True(Threading.SpinWait.SpinUntil((fun () -> Threading.Volatile.Read(&waitingEntered)), bound))
+            Assert.False(waiting.Wait 50)
+            let closing = Threading.Tasks.Task.Run(fun () -> close m)
+            Assert.True(Threading.SpinWait.SpinUntil((fun () -> m.IsClosed), bound))
+            Assert.False(closing.Wait 50)
+            claimedDuringClose <- Some(Mind.Open(root, "u", "views"))
+            release2.Set()
+            Llama3.Tests.TestWaits.forTaskWithin bound "closing during a creation" closing
+            for t in [ lateRequest; waiting ] do
+                let e = Assert.Throws<AggregateException>(fun () -> Llama3.Tests.TestWaits.forTask "a request during closing" t)
+                Assert.IsType<ObjectDisposedException>(e.InnerException) |> ignore
+        finally
+            release2.Set()
+        match claimedDuringClose with
+        | Some(Error(Busy _)) -> ()
+        | other -> failwith $"the claim was free while a view was being created: %A{other}"
+        Assert.Throws<ObjectDisposedException>(fun () -> m.View("quick", fun () -> struct (Probe "again", ignore)) |> ignore) |> ignore
+        close m
+        for p in [ slow; flaky; late ] do Assert.Equal(1, p.Closed))
+
+/// Requests of several views from several threads, with creations that take time or fail, while
+/// the mind closes: every view created is closed exactly once by the time closing returns, none
+/// that failed is, and a request after closing fails.
+[<Fact>]
+let ``views requested from many threads while the mind closes are each closed once`` () =
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
+        for round in 0 .. 19 do
+            let m = openOk root "u" $"race%d{round}"
+            let created = Collections.Concurrent.ConcurrentBag<Probe>()
+            let failed = "a creation that fails"
+            let mutable stop = 0
+            let worker (seed: int) () =
+                let rng = Random(seed)
+                while Threading.Volatile.Read(&stop) = 0 do
+                    let name = $"v%d{rng.Next 5}"
+                    try
+                        m.View(name, fun () ->
+                            Threading.Thread.SpinWait(rng.Next 20000)
+                            if rng.Next 4 = 0 then raise (TimeoutException failed)
+                            let p = Probe name
+                            created.Add p
+                            probe p) |> ignore
+                    with
+                    | :? TimeoutException as e when e.Message = failed -> ()
+                    | :? ObjectDisposedException -> ()
+            let workers = [| for i in 0 .. 7 -> Threading.Tasks.Task.Run(worker (round * 31 + i)) |]
+            Threading.Thread.Sleep(1 + round % 5)
+            let atClose =
+                try
+                    close m
+                    // Every view created so far is closed once; later requests fail fast.
+                    let atClose = created.ToArray()
+                    for p in atClose do Assert.Equal(1, p.Closed)
+                    atClose
+                finally
+                    Threading.Volatile.Write(&stop, 1)
+            Llama3.Tests.TestWaits.forTasks "the requests" workers
+            Assert.Equal(atClose.Length, created.Count)
+            Assert.Throws<ObjectDisposedException>(fun () -> m.View("v0", fun () -> probe (Probe "late")) |> ignore) |> ignore)
+
+/// A view that fails to close does not keep the others open nor the mind claimed: every view is
+/// closed, the claim is released, and the failure reaches the caller.
+[<Fact>]
+let ``a view that fails to close leaves the others closed and the mind released`` () =
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
+        let m = openOk root "u" "closing"
+        let before = Probe "before"
+        let after = Probe "after"
+        m.View("a", fun () -> probe before) |> ignore
+        m.View("b", fun () -> struct (Probe "broken", fun () -> invalidOp "cannot close")) |> ignore
+        m.View("c", fun () -> probe after) |> ignore
+        let e = Assert.Throws<InvalidOperationException>(fun () -> close m)
+        Assert.Equal("cannot close", e.Message)
+        Assert.Equal(1, before.Closed)
+        Assert.Equal(1, after.Closed)
+        Assert.True(m.IsClosed)
+        close (openOk root "u" "closing"))

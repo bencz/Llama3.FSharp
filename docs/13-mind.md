@@ -136,7 +136,14 @@ A view is a cache derived from the mind's journal for one model: it is rebuilt f
 whenever it is missing, damaged, stale or made for another model, and the views of other models
 are never touched. Switching the model therefore rebuilds only the caches of the new model, and
 switching back reuses the old ones. The mind owns its views: opening a view returns the one
-instance of its key for as long as the mind is open, and closing the mind closes them.
+instance of its key for as long as the mind is open, and closing the mind closes them. A view is
+created outside the lock of the mind's registry of views (`Mind.View`): opening another view and
+`IsClosed` go on while a slow view recovers its files, and requests of that view wait for its one
+creation and share its failure, which leaves nothing behind (the next request creates it again).
+Closing the mind waits for the views being created and closes every view, each once, the others
+even when one fails to close (the first failure then reaches the caller), before the snapshot is
+written and the claim released; a request that ends after the mind closed fails, so no view is
+handed out after closing.
 
 `TokenView` holds the token ids of each episode under one tokenizer, in `views/tokens-<key>/`: a
 journal (block 12) whose record n derives from the mind's record n and has its kind (the XxHash64

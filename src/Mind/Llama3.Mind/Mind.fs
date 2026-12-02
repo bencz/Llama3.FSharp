@@ -50,6 +50,14 @@ type MindOptions =
 type EpisodeVisitor() =
     abstract Visit: episode: Episode -> bool
 
+/// One view of a mind's registry: created once, by the first request, outside the registry's lock
+/// (requests of the same view wait for it; other views, IsClosed and the mind's other operations do
+/// not). The mind closes it, waiting for its creation when the mind closes during it.
+[<Sealed>]
+type internal ViewSlot(create: unit -> struct (obj * (unit -> unit))) =
+    let made = Lazy<struct (obj * (unit -> unit))>(create, Threading.LazyThreadSafetyMode.ExecutionAndPublication)
+    member _.Made = made
+
 /// One conversation's mind on disk: the directory <c>root/user/chat</c>, claimed for as long as the
 /// mind is open, holding its format marker (MindFormat), the mind's journal (the one truth:
 /// episodes and the decisions made about them) in <c>journal/</c>, and in <c>snap/</c> a snapshot
@@ -63,7 +71,7 @@ type EpisodeVisitor() =
 [<Sealed>]
 type Mind private (path: string, user: string, chat: string, claim: DirectoryClaim, journal: Journal, table: EpisodeTable, events: EventLog, format: uint32, snapshot0: uint64, verified0: uint64, replayed: uint64, skipped: uint64[]) =
     /// The views open over this mind, by directory: one instance each, closed with the mind.
-    let views = Generic.Dictionary<string, struct (obj * (unit -> unit))>(StringComparer.Ordinal)
+    let views = Generic.Dictionary<string, ViewSlot>(StringComparer.Ordinal)
     let mutable closed = false
     let writeLock = obj ()
     /// The LSN the snapshot on disk was made at.
@@ -352,16 +360,36 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
 
     /// The view in <paramref name="directory"/>: the one already open, or the one
     /// <paramref name="create"/> opens (with the function that closes it), kept until the mind is
-    /// closed.
-    member internal _.View(directory: string, create: unit -> struct (obj * (unit -> unit))) : obj =
-        lock views (fun () ->
-            if closed then raise (ObjectDisposedException "Mind")
-            match views.TryGetValue directory with
-            | true, struct (view, _) -> view
-            | _ ->
-                let struct (view, closeView) = create ()
-                views.[directory] <- struct (view, closeView)
-                view)
+    /// closed. The creation runs outside the registry's lock: requests of other views and IsClosed
+    /// do not wait for it, requests of this view do (and share its failure); closing the mind waits
+    /// for it and closes the view before the mind's claim is released. A creation that fails leaves
+    /// nothing behind (the next request tries again). ObjectDisposedException when the mind is
+    /// closed, also when it closed while the view was created (a creation that fails raises its own
+    /// failure); InvalidOperationException when the directory holds a view of another type.
+    member internal _.View<'T when 'T: not struct>(directory: string, create: unit -> struct ('T * (unit -> unit))) : 'T =
+        let slot =
+            lock views (fun () ->
+                if closed then raise (ObjectDisposedException "Mind")
+                match views.TryGetValue directory with
+                | true, slot -> slot
+                | _ ->
+                    let slot = ViewSlot(fun () -> let struct (view, closeView) = create () in struct (box view, closeView))
+                    views.[directory] <- slot
+                    slot)
+        let struct (view, _) =
+            try slot.Made.Value
+            with _ ->
+                lock views (fun () ->
+                    match views.TryGetValue directory with
+                    | true, s when obj.ReferenceEquals(s, slot) -> views.Remove directory |> ignore
+                    | _ -> ())
+                reraise ()
+        // The mind closed during the creation: it waited for it and closes the view; none is
+        // handed out after closing.
+        lock views (fun () -> if closed then raise (ObjectDisposedException "Mind"))
+        match view with
+        | :? 'T as typed -> typed
+        | other -> invalidOp $"The view in '%s{directory}' is a %s{other.GetType().Name}, not a %s{typeof<'T>.Name}"
 
     /// Committed record <paramref name="lsn"/> as stored (views derive from it).
     member internal _.Record(lsn: uint64) = journal.Read lsn
@@ -603,6 +631,7 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                 lock views (fun () ->
                     let wasClosed = closed
                     closed <- true
+                    // Every view, those still being created included: closing waits for them.
                     let all = Seq.toArray views.Values
                     views.Clear()
                     if wasClosed then None else Some all)
@@ -611,7 +640,17 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
             | Some all ->
                 try
                     try
-                        for struct (_, closeView) in all do closeView ()
+                        // Each view closed (outside the registry's lock, so requests fail fast
+                        // meanwhile), every one even when another fails; a creation that failed
+                        // left nothing to close. Then the first failure propagates.
+                        let mutable failure = None
+                        for slot in all do
+                            match (try ValueSome slot.Made.Value with _ -> ValueNone) with
+                            | ValueSome(struct (_, closeView)) ->
+                                try closeView ()
+                                with e -> if failure.IsNone then failure <- Some(Runtime.ExceptionServices.ExceptionDispatchInfo.Capture e)
+                            | ValueNone -> ()
+                        failure |> Option.iter _.Throw()
                     finally
                         // The table as of the last record, so the next opening applies nothing; only
                         // when nothing is pending, checked under the writer lock: closing never

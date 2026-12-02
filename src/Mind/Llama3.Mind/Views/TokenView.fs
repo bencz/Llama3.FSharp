@@ -179,7 +179,7 @@ type TokenView private (directory: string, key: Fingerprint, mind: Mind, tokeniz
                 | Error(JournalError.Corrupt _) -> fresh ()
                 | Error(JournalError.Unreadable(path, reason)) -> raise (IOException $"The token view in '%s{path}' cannot be read: %s{reason}")
             let view = new TokenView(directory, key, mind, tokenizer, options, journal)
-            struct (box view, view.Close)) :?> TokenView
+            struct (view, view.Close))
 
     /// Closes the view's journal; only the mind that owns the view calls it, when it closes.
     member private _.Close() =

@@ -571,10 +571,10 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
                 let passageFile, signatureFile, episodeFile = handles.[0], handles.[1], handles.[2]
                 let r = EmbeddingRecovery.recover mind format dim budget passageFile signatureFile episodeFile
                 let view = new EmbeddingView(directory, key, mind, embedder, format, dim, budget, passageFile, signatureFile, episodeFile, r.Passages, r.Prefix, r.Entries, r.Owners)
-                struct (box view, view.Close)
+                struct (view, view.Close)
             with _ ->
                 for h in handles do h.Dispose()
-                reraise ()) :?> EmbeddingView
+                reraise ())
 
     /// Checkpoints and closes the files; only the mind that owns the view calls it, when it closes.
     member private this.Close() =
