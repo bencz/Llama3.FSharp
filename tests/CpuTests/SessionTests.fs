@@ -193,6 +193,29 @@ let ``streamed pieces reassemble the result and limits are validated`` () =
         Assert.Contains(r.StopReason, [ TokenLimit; EndOfTurn ])
         Assert.Throws<ArgumentOutOfRangeException>(fun () -> model.Generate("x", { settings with MaxNewTokens = 0 }) |> ignore) |> ignore)
 
+/// An empty raw prompt starts from BOS; a model without one has nothing to start from and refuses
+/// it instead of feeding an arbitrary token.
+[<Fact>]
+let ``an empty raw prompt starts from BOS, and a model without one refuses it`` () =
+    let settings = { greedy 2 with UseChatTemplate = Some false }
+    let withBos (bos: int option) (loaded: LoadedModel) =
+        let t = loaded.Tokenizer
+        { loaded with
+            Tokenizer =
+                { new ITokenizer with
+                    member _.VocabSize = t.VocabSize
+                    member _.BosId = bos
+                    member _.EosId = t.EosId
+                    member _.Encode text = t.Encode text
+                    member _.Decode(previous, token) = t.Decode(previous, token)
+                    member _.TryGetSpecial text = t.TryGetSpecial text
+                    member _.Kind token = t.Kind token
+                    member _.TokenText token = t.TokenText token } }
+    withModel (withBos (Some 1)) (fun model -> Assert.Equal<int[]>([| 1 |], model.BuildPrompt("", settings)))
+    withModel (withBos None) (fun model ->
+        Assert.Throws<ArgumentException>(fun () -> model.BuildPrompt("", settings) |> ignore) |> ignore
+        Assert.NotEmpty(model.BuildPrompt("the cat", settings)))
+
 [<Fact>]
 let ``echoed prompt tokens are streamed but are not part of the result`` () =
     withModel id (fun model ->

@@ -437,10 +437,12 @@ let ``the hook between two tokens injects tokens the sequence then continues fro
     let logits = engine.Logits(all, CpuPriority.Normal)
     for i in [ 5; 6 ] do
         Assert.Equal(published.[i], Sampler.Argmax(ReadOnlySpan logits.[prompt.Length + i - 1]))
-    // A token outside the vocabulary fails that run only.
-    let bad = engine.Submit { jobOf prompt ValueNone (greedyOf 50) CpuPriority.Normal with Hook = ValueSome(Scripted [| model.Config.VocabSize |] :> ITokenHook) }
+    // A token outside the vocabulary fails that run only, and none of the injection is published
+    // (the valid token before it included).
+    let bad = engine.Submit { jobOf prompt ValueNone (greedyOf 50) CpuPriority.Normal with Hook = ValueSome(Scripted [| 5; model.Config.VocabSize |] :> ITokenHook) }
     bad.WaitBeyond(Int32.MaxValue, Int32.MaxValue)
     Assert.Throws<ArgumentOutOfRangeException>(fun () -> bad.Outcome |> ignore) |> ignore
+    Assert.Equal(2, bad.Published)
     let again, tokens = finish (engine.Submit(jobOf prompt ValueNone (greedyOf 2) CpuPriority.Normal))
     Assert.Equal(TokenLimit, again.StopReason)
     Assert.Equal<int[]>(published.[.. 1], tokens)

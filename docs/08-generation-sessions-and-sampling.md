@@ -76,12 +76,13 @@ pool holds for every sequence together.
   way and nothing fails: the engine sleeps until the restore's next call. One that continues a
   session is parked under it with what it holds.
 - **The hook between two tokens** (`ITokenHook.After(tokens, sampled)`) runs on the engine's thread
-  after a sequence samples a token that is not a stop token: `Proceed` (the token is fed),
-  `Inject tokens` (fed after it, provenance `Injected`, before the next sample) or `Halt` (the
-  sequence stops after it: `StopReason.Halted`). Proceeding costs nothing beyond the call; a hook
-  must not block or call the engine. An injected token outside the vocabulary fails that sequence.
-  Injected tokens are published at once; when a limit (`MaxNewTokens`, the context) stops the
-  sequence before the next step, they stay in the sequence unfed.
+  after a sequence samples a token that is not a stop token: `Proceed` (the token is fed), `Inject
+  tokens` (fed after it, provenance `Injected`, before the next sample) or `Halt` (the sequence
+  stops after it: `StopReason.Halted`). Proceeding costs nothing beyond the call; a hook must not
+  block or call the engine. An injected token outside the vocabulary fails that sequence before any
+  token of the injection is appended. Injected tokens are published at once; when a limit
+  (`MaxNewTokens`, the context) stops the sequence before the next step, they stay in the sequence
+  unfed.
 - **Failures:** a step that fails fails the runs in it (their sequences are released, their
   sessions included); the other runs go on. A run whose sampling or hook fails fails alone and
   keeps its session's computed keys and values. A failure of the engine itself fails every run,
@@ -173,12 +174,13 @@ each is a sequence of its engine (`Engine`), at the CPU priority of the thread t
 
 `GenerateStream(prompt, settings, onToken, cancellation)` builds the prompt (the chat protocol
 rendering the optional system prompt and the user message with the generation prompt, when the model
-has one and `UseChatTemplate` allows it; otherwise BOS plus the encoded text) and generates from it
-as a sequence of its own: its shared part is the rendering of the system prompt followed by an empty
-user message, as far as it agrees with the prompt (the part every prompt with that system prompt
-starts with; nothing without a system prompt or when the template cannot render it alone), and the
-rest has a new salt. `Generate` returns the answer text. `Logits(tokens)` gives the raw logits of
-every position of a token sequence fed from position 0 (tests, introspection).
+has one and `UseChatTemplate` allows it; otherwise BOS plus the encoded text; an empty text is BOS
+alone, and `ArgumentException` for a model without one) and generates from it as a sequence of its
+own: its shared part is the rendering of the system prompt followed by an empty user message, as far
+as it agrees with the prompt (the part every prompt with that system prompt starts with; nothing
+without a system prompt or when the template cannot render it alone), and the rest has a new salt.
+`Generate` returns the answer text. `Logits(tokens)` gives the raw logits of every position of a
+token sequence fed from position 0 (tests, introspection).
 
 `Embed(text, truncate)` gives an embedding model's embedding of a text (`Config.Dim` components,
 unit length): the tokens of `EmbeddingTokens(text)` (BOS and EOS around the encoded text when the

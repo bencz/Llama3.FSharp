@@ -102,7 +102,12 @@ type Llama3Model internal
                 | _ -> body
             if settings.LegacyPromptPatch && info.Config.Architecture = Llama2C && tokens.Length > 1 && tokens.[1] = 306 then
                 tokens.[1] <- 76
-            struct ((if tokens.Length = 0 then [| defaultArg info.Tokenizer.BosId 0 |] else tokens), 0)
+            // An empty prompt starts from BOS; a model without one has nothing to start from.
+            if tokens.Length > 0 then struct (tokens, 0)
+            else
+                match info.Tokenizer.BosId with
+                | Some bos -> struct ([| bos |], 0)
+                | None -> invalidArg (nameof prompt) "An empty prompt needs a BOS token to start from, and the model has none"
 
     /// Prompt tokens for a single-shot generation.
     member this.BuildPrompt(prompt: string, settings: GenerationSettings) : int[] =

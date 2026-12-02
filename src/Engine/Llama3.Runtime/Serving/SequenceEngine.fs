@@ -645,10 +645,12 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
             append s run next Provenance.Sampled
             match action with
             | Inject tokens ->
+                // All or nothing: one token outside the vocabulary fails the run before any of
+                // them is appended (and published).
                 for t in tokens do
                     if uint t >= uint config.VocabSize then
                         raise (ArgumentOutOfRangeException("tokens", t, $"An injected token is outside the vocabulary (%d{config.VocabSize})"))
-                    append s run t Provenance.Injected
+                for t in tokens do append s run t Provenance.Injected
             | _ -> ()
             match action with
             | Halt -> stop run Halted
@@ -803,7 +805,7 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
                 if entries = 0 && isNull blocked && not (anyRunning ()) then sleepUntilAdmission ()
             failAll (ObjectDisposedException "SequenceEngine")
         with ex ->
-            faulted <- ex
+            Volatile.Write(&faulted, ex)
             failAll ex
         lock shutdown (fun () ->
             // A full fence between closing and reading the queue: a producer that linked its work
@@ -822,7 +824,8 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
         thread.Start()
 
     let submit (work: EngineWork) =
-        if not (isNull faulted) then raise (InvalidOperationException("The sequence engine failed", faulted))
+        let failure = Volatile.Read(&faulted)
+        if not (isNull failure) then raise (InvalidOperationException("The sequence engine failed", failure))
         if Volatile.Read(&stopping) then raise (ObjectDisposedException "SequenceEngine")
         queue.Add work
         if Volatile.Read(&sleeping) = 1 then wake.Set()
@@ -971,8 +974,8 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
         /// Stops the engine's thread: runs not completed fail with ObjectDisposedException. The
         /// execution engine stays the caller's.
         member _.Dispose() =
-            if not (Volatile.Read(&stopping)) then
-                Volatile.Write(&stopping, true)
+            // Claimed once, atomically: one caller stops the thread.
+            if not (Interlocked.Exchange(&stopping, true)) then
                 wake.Set()
                 if not (obj.ReferenceEquals(Thread.CurrentThread, thread)) then
                     thread.Join()

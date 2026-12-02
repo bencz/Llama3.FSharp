@@ -285,60 +285,60 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   block; gather, scatter and rank-ordered weighted rows.
 - **Sequence engine:** conversations from many threads at once, at mixed priorities, give the
   replies and fed tokens of each alone (the shared system prompt's blocks registered first); six
-  conversations alive together in a pool of one context give each one's replies and feed more
-  than alone (they take blocks from each other); a background sequence holding most of the pool,
-  held by its hook at its 150th token while an urgent one is admitted, is preempted, and both give
-  what each gives alone (the background one recomputing what it lost, each having held nothing
-  when it started); an embedding preempted by an urgent sequence submitted from inside a step
-  gives the embedding computed alone bit for bit (every row pooled once); an embedding admitted
-  while a long generation of its level decodes ends before it; a sequence that stops at the end
-  of the context while another waits for blocks gives them back to it, which gives what it gives
-  alone; when an older sequence filling its prompt and a newer one decoding (continuing a session)
-  both run short, the newer gives way and the older feeds its prompt once; a sequence that lacks
-  blocks while a session restore holds them waits for them instead of failing; a sequence nothing can make room for (sessions parked at a more urgent priority hold the
-  pool) fails alone with `KvPoolExhaustedException` and the sessions keep their blocks, a
-  background session that cannot grow keeps exactly what it holds, and work as urgent as the
-  sessions takes the blocks of the least recently parked; the hook between two tokens injects
-  tokens the sequence continues from (each later token the greedy continuation of everything
-  before it), halts it, sees the tokens before each sample, and an injected token outside the
-  vocabulary fails that run alone; a run cancelled at its third token stops before the next step
-  and its session keeps exactly what it computed (continued with its prompt, it held all of it but
-  the last token), a run abandoned while its hook holds the engine stops with the tokens sampled
-  until then, a run cancelled before admission feeds nothing, a callback that raises abandons its
-  run and the model goes on; a step whose products fail fails its run and drops its session, and
-  the next run gives the expected tokens; embeddings and generations on one model, from many
-  threads, equal each alone bit for bit; the logits of a sequence equal the forward pass's of an
-  execution engine without a sequence engine at every position bit for bit; the engine's thread
-  allocates nothing between two tokens of a decoding sequence (a window where no growing array
-  doubles); an engine disposed while a run's hook holds it fails every run not completed with
-  `ObjectDisposedException` and admits nothing; a conversation whose session gave its blocks back
-  under pressure feeds again what it lost without a file, and with one restores it and feeds only
-  its new message; a session that went another way than its file (an earlier message replaced) is
-  not replaced by the file, and feeds what it feeds without one.
-- **Sessions:** on a synthetic GGUF with greedy decoding: a turn cancelled before or during its
-  prompt leaves the conversation as it was and the conversation then continues token for token like
-  an uninterrupted one; interleaved sessions and generations leave a session in place (its next
-  turn feeds only the new turn); a sampled stop token is replaced by the template's end of turn;
-  after every turn, with thinking on and off, the session holds the tokens the template renders
-  for the conversation; an oversized prompt raises `ContextOverflowException` without side effects;
-  streamed pieces reassemble the result, echoed prompt tokens stay out of it, and a generation
-  prompt that opens reasoning starts the output on the thinking channel, echoed or not (the echoed
-  opener switches the channel and is not shown), turn after turn with a history longer than what
-  the prompt's end is read over; a framed turn the template renders, read back through the frame
-  reader, gives back its reasoning and answer, which render to the same tokens; with a protocol of
-  framed messages, a reply
-  injected between the hook's calls leaves only its reasoning on the thinking channel and its
-  answer (with the model's own tokens around it) in the text, no frame token is streamed, a
-  character left incomplete when a frame closes the reasoning stays on the reasoning, an output
-  cut right after a header keeps the header as its own text, and over three turns of a chat the
-  cache holds the prompt the template renders and no reply holds a frame token. On Qwen3-0.6B
-  (NumericalParityTests), a chat continued on its session equals the same chat with another
-  generation between its turns, which feeds what the first fed, and a chat loaded with the first
-  turn and fed whole at its second; a check raises
-  what a send would (past the context, settings out of range) changing nothing, and a send after it
-  reuses its rendering only over the same messages, message and clock (another conversation of as
-  many messages, or another message, is rendered again: each send gives what a session that never
-  checked gives).
+  conversations alive together in a pool of one context give each one's replies and feed more than
+  alone (they take blocks from each other); a background sequence holding most of the pool, held by
+  its hook at its 150th token while an urgent one is admitted, is preempted, and both give what each
+  gives alone (the background one recomputing what it lost, each having held nothing when it
+  started); an embedding preempted by an urgent sequence submitted from inside a step gives the
+  embedding computed alone bit for bit (every row pooled once); an embedding admitted while a long
+  generation of its level decodes ends before it; a sequence that stops at the end of the context
+  while another waits for blocks gives them back to it, which gives what it gives alone; when an
+  older sequence filling its prompt and a newer one decoding (continuing a session) both run short,
+  the newer gives way and the older feeds its prompt once; a sequence that lacks blocks while a
+  session restore holds them waits for them instead of failing; a sequence nothing can make room for
+  (sessions parked at a more urgent priority hold the pool) fails alone with
+  `KvPoolExhaustedException` and the sessions keep their blocks, a background session that cannot
+  grow keeps exactly what it holds, and work as urgent as the sessions takes the blocks of the least
+  recently parked; the hook between two tokens injects tokens the sequence continues from (each
+  later token the greedy continuation of everything before it), halts it, sees the tokens before
+  each sample, and an injected token outside the vocabulary fails that run alone with none of its
+  injection published; a run cancelled at its third token stops before the next step and its session
+  keeps exactly what it computed (continued with its prompt, it held all of it but the last token),
+  a run abandoned while its hook holds the engine stops with the tokens sampled until then, a run
+  cancelled before admission feeds nothing, a callback that raises abandons its run and the model
+  goes on; a step whose products fail fails its run and drops its session, and the next run gives
+  the expected tokens; embeddings and generations on one model, from many threads, equal each alone
+  bit for bit; the logits of a sequence equal the forward pass's of an execution engine without a
+  sequence engine at every position bit for bit; the engine's thread allocates nothing between two
+  tokens of a decoding sequence (a window where no growing array doubles); an engine disposed while
+  a run's hook holds it fails every run not completed with `ObjectDisposedException` and admits
+  nothing; a conversation whose session gave its blocks back under pressure feeds again what it lost
+  without a file, and with one restores it and feeds only its new message; a session that went
+  another way than its file (an earlier message replaced) is not replaced by the file, and feeds
+  what it feeds without one.
+- **Sessions:** on a synthetic GGUF with greedy decoding: an empty raw prompt is BOS alone, refused
+  for a model without BOS; a turn cancelled before or during its prompt leaves the conversation as
+  it was and the conversation then continues token for token like an uninterrupted one; interleaved
+  sessions and generations leave a session in place (its next turn feeds only the new turn); a
+  sampled stop token is replaced by the template's end of turn; after every turn, with thinking on
+  and off, the session holds the tokens the template renders for the conversation; an oversized
+  prompt raises `ContextOverflowException` without side effects; streamed pieces reassemble the
+  result, echoed prompt tokens stay out of it, and a generation prompt that opens reasoning starts
+  the output on the thinking channel, echoed or not (the echoed opener switches the channel and is
+  not shown), turn after turn with a history longer than what the prompt's end is read over; a
+  framed turn the template renders, read back through the frame reader, gives back its reasoning and
+  answer, which render to the same tokens; with a protocol of framed messages, a reply injected
+  between the hook's calls leaves only its reasoning on the thinking channel and its answer (with
+  the model's own tokens around it) in the text, no frame token is streamed, a character left
+  incomplete when a frame closes the reasoning stays on the reasoning, an output cut right after a
+  header keeps the header as its own text, and over three turns of a chat the cache holds the prompt
+  the template renders and no reply holds a frame token. On Qwen3-0.6B (NumericalParityTests), a
+  chat continued on its session equals the same chat with another generation between its turns,
+  which feeds what the first fed, and a chat loaded with the first turn and fed whole at its second;
+  a check raises what a send would (past the context, settings out of range) changing nothing, and a
+  send after it reuses its rendering only over the same messages, message and clock (another
+  conversation of as many messages, or another message, is rendered again: each send gives what a
+  session that never checked gives).
 - **Journal:** records of every size around the alignment boundaries, empty ones, ones larger than a
   segment and larger than the read block, and 70000 more (past several chunks of a segment's
   offsets) round-trip by scan and by LSN; uncommitted records are invisible and vanish on reopening;
@@ -870,24 +870,25 @@ the underscores of `float`, the int64 bound of literals in every base, the under
 base's digits of radix literals, the leading zero of decimal literals, the digits and spaces of
 other scripts, the ASCII strip, the characters of a float, the base-0 leading zero, the repetition
 of nothing, the bound of string repetition, a boolean indent and the 32-bit bound of indents; for
-GGUF token ids their 32-bit bound, the 0xFFFFFFFF sentinel and a BOS outside the vocabulary; for the
-sampler the id in its ranks, -0 as +0, the heap's eviction of the worst rank, NaN in the argmax and
-in the weights, a row of NaN, infinite logits and the most likely tokens passing the pre-filter; for
-MoE routing the limit of infinite logits and its normalization; for loading the table capacity of a
-single sequence, the `Int32.MinValue` vocabulary, the key/value heads and the checked sizes of
-llama2.c headers and the row bound of host tensors; the pinned definition covers the chat-template
-rule and the file framing of fingerprints. For Inkling 2 it covers the attention window, the
-relative extent, the sink logit, the steering's forget term, the convolution history, the SiTU cap,
-the selection bias and the weight scale of the experts, the blocks of the loop's bank, the log scale
-of full-attention layers, the logit cap and the rows of one sequence in a step; in the sequence
-engine the state copies, each row's slot, waiting and preempting for state slots and the checkpoints
-planned per chunk (and their rows in the step), the count of open runs that tells waiting from
-failing; for `Llama3.Kv` the retention rule (wider and narrower), the retention after a prefix
-match, the registration rule (every boundary, and without the shared end), the plan given back by a
-truncate, by a park and by a release, and the planned rows; in the decoder the checkpoint's
-positions, its reads of the old history, the position a checkpoint slot keeps, checkpoints into a
-slot the step computes in, the slot position check and the distinct experts of the routing. A test
-added for an invariant names it.
+GGUF token ids their 32-bit bound, the 0xFFFFFFFF sentinel and a BOS outside the vocabulary; for
+prompts the refusal of an empty one without BOS; for the sampler the id in its ranks, -0 as +0, the
+heap's eviction of the worst rank, NaN in the argmax and in the weights, a row of NaN, infinite
+logits and the most likely tokens passing the pre-filter; for MoE routing the limit of infinite
+logits and its normalization; for loading the table capacity of a single sequence, the
+`Int32.MinValue` vocabulary, the key/value heads and the checked sizes of llama2.c headers and the
+row bound of host tensors; the pinned definition covers the chat-template rule and the file framing
+of fingerprints. For Inkling 2 it covers the attention window, the relative extent, the sink logit,
+the steering's forget term, the convolution history, the SiTU cap, the selection bias and the weight
+scale of the experts, the blocks of the loop's bank, the log scale of full-attention layers, the
+logit cap and the rows of one sequence in a step; in the sequence engine the injection checked
+before it is appended, the state copies, each row's slot, waiting and preempting for state slots and
+the checkpoints planned per chunk (and their rows in the step), the count of open runs that tells
+waiting from failing; for `Llama3.Kv` the retention rule (wider and narrower), the retention after a
+prefix match, the registration rule (every boundary, and without the shared end), the plan given
+back by a truncate, by a park and by a release, and the planned rows; in the decoder the
+checkpoint's positions, its reads of the old history, the position a checkpoint slot keeps,
+checkpoints into a slot the step computes in, the slot position check and the distinct experts of
+the routing. A test added for an invariant names it.
 
 ## 6. ARM64
 
