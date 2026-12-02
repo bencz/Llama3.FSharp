@@ -424,7 +424,7 @@ RAM only (`Persistent` false).
 | `ReadAll()` | every intact event of the file, in order (more than an array holds raises: read ranges) |
 | `Count`, `Persistent`, `Path` | events in the log, whether it reaches the file, its path |
 
-## 10. Embeddings (`Views/EmbeddingView.fs`, `Views/Passages.fs`, `Views/SignatureIndex.fs`)
+## 10. Embeddings (`Views/EmbeddingView.fs`, `Views/Passages.fs`, `Views/RowColumns.fs`, `Views/SignatureIndex.fs`)
 
 `EmbeddingView.Open(mind, embedder, fingerprint, format, passageTokens)` gives the embeddings of a
 mind's episodes under one embedder (an `IEmbedder`, block 08: an embedding model of the host or an
@@ -553,12 +553,14 @@ Writers and readers do not wait for each other. Writing (`EmbedEpisode`, `CatchU
 closing) is serialized by a `PriorityLock` (block 05): a thread that waits for it lends the holder
 its CPU priority, so a turn behind the background catch-up does not wait behind every other caller
 of the host's pool. Reading (`Covers`, `Prefix`, `Passages`, `Passage`, `Current`, `Vector`,
-`Similarity`, `Nearest`, `Signatures`, `Calibrate`) takes no lock: the passages written are a
-count published with release once their records are written and read with acquire, the episodes
-embedded are a set of bits in chunks that never move (a chunk published before any bit in it, a bit
-set with release once the episode's entry is written; the list of chunks grows by doubling), the
-signature index follows the same rule (a scan reads a chunk's bits with acquire before its words,
-so a passage it takes is scored from the words that set it), records are read by position into a
-buffer of the reading thread, and a record that does not read back intact is written again under the
-writer lock (after checking again that no other writer did it). The embedding model serializes
-embeddings across views (several minds, or both formats of one, share an embedder).
+`Similarity`, `Nearest`, `Signatures`, `Calibrate`) takes no lock: the passages written are a count
+published with release once their records are written and read with acquire, the episodes embedded
+are a set of bits in chunks that never move (`RowBits` over a `ChunkList`, which the view's
+per-episode and per-passage values (`RowValues`, `RowLongs`) and the signature index's words share,
+all with the same chunks of 16384 rows: a chunk published before any bit in it, a bit set with
+release once the episode's entry is written; the list of chunks grows by doubling), the signature
+index follows the same rule (a scan reads a chunk's bits with acquire before its words, so a passage
+it takes is scored from the words that set it), records are read by position into a buffer of the
+reading thread, and a record that does not read back intact is written again under the writer lock
+(after checking again that no other writer did it). The embedding model serializes embeddings across
+views (several minds, or both formats of one, share an embedder).

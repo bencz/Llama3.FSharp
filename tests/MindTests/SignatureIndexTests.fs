@@ -175,3 +175,31 @@ let ``row values hold their values across chunks`` () =
     values.Set(16384, 9)
     Assert.Equal(9, values.Get 16384)
     Assert.Throws<ArgumentOutOfRangeException>(fun () -> values.Set(-1, 3)) |> ignore
+
+/// An int64 per row across chunks, as RowValues, and read whole: a reader beside the writer never
+/// sees a value with the halves of two writes (each value packs a row and its complement).
+[<Fact>]
+let ``row longs hold whole values across chunks`` () =
+    let values = RowLongs()
+    Assert.Equal(0L, values.Get 5)
+    for row, v in [ 0, 7L; 16383, -1L; 16384, Int64.MaxValue; 100000, Int64.MinValue; 3 * 16384 + 1, 0x1234_5678_9ABC_DEF0L ] do
+        values.Set(row, v)
+        Assert.Equal(v, values.Get row)
+    for row in [ 1; 16385; 99999; 500000; -2 ] do Assert.Equal(0L, values.Get row)
+    Assert.Throws<ArgumentOutOfRangeException>(fun () -> values.Set(-1, 3L)) |> ignore
+    let packed (row: int) (k: int) = (int64 (row + k) <<< 32) ||| int64 (uint32 (~~~(row + k)))
+    let rows = 3 * 16384
+    let mutable stop = 0
+    let mutable torn = 0
+    let reader =
+        Threading.Tasks.Task.Run(fun () ->
+            while Threading.Volatile.Read(&stop) = 0 do
+                for row in 0 .. 997 .. rows - 1 do
+                    let v = values.Get row
+                    if v <> 0L && int (v >>> 32) <> ~~~(int (uint32 v)) then Threading.Interlocked.Increment(&torn) |> ignore)
+    for k in 1 .. 20 do
+        for row in 0 .. rows - 1 do values.Set(row, packed row k)
+    Threading.Volatile.Write(&stop, 1)
+    reader.Wait()
+    Assert.Equal(0, torn)
+    for row in 0 .. 997 .. rows - 1 do Assert.Equal(packed row 20, values.Get row)

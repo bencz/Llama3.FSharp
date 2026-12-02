@@ -6,127 +6,6 @@ open System.Numerics
 open Llama3.Simd
 open Llama3.Backend.Cpu
 
-/// Chunk lists that grow by doubling: the list of a given capacity is copied once, so growing to C
-/// chunks copies O(C) references in all. A chunk is allocated before the list that holds it is
-/// published; slots past the chunks allocated are null.
-module internal Chunks =
-
-    /// <paramref name="chunks"/> with chunk <paramref name="c"/> allocated by
-    /// <paramref name="allocate"/>: the same list when it has room, else a list of twice the capacity
-    /// (at least c + 1). Returns the list to publish and whether it is a new one.
-    let ensure (chunks: 'T[][]) (c: int) (allocate: unit -> 'T[]) : struct ('T[][] * bool) =
-        if c < chunks.Length && not (isNull chunks.[c]) then struct (chunks, false)
-        elif c < chunks.Length then
-            // Room in the list: the chunk is allocated, then its slot written with release.
-            Volatile.Write(&chunks.[c], allocate ())
-            struct (chunks, false)
-        else
-            let grown = Array.zeroCreate<'T[]> (max (c + 1) (2 * chunks.Length))
-            Array.blit chunks 0 grown 0 chunks.Length
-            grown.[c] <- allocate ()
-            struct (grown, true)
-
-/// A set of rows, a bit each, in chunks of 16384 rows that never move once published: one writer,
-/// readers on any thread without a lock. A chunk is published before any bit in it, a bit is
-/// written with release semantics, and Get reads it with acquire, so a reader that sees a row in
-/// the set sees what the writer did before adding it. The list of chunks grows by doubling.
-[<Sealed>]
-type internal RowBits() =
-    static let Shift = 14
-    let mutable chunks: uint64[][] = Array.empty
-
-    /// The chunks as published now (a reader's snapshot); a null chunk holds no row.
-    member _.Chunks = Volatile.Read(&chunks)
-
-    /// Whether <paramref name="row"/> is in the set.
-    member _.Get(row: int) =
-        if row < 0 then false
-        else
-            let cs = Volatile.Read(&chunks)
-            let c = row >>> Shift
-            if c >= cs.Length then false
-            else
-                let chunk = Volatile.Read(&cs.[c])
-                not (isNull chunk) && (Volatile.Read(&chunk.[(row &&& 16383) >>> 6]) >>> (row &&& 63)) &&& 1UL = 1UL
-
-    /// Adds <paramref name="row"/> (the writer only); returns whether it was not in the set.
-    member _.Set(row: int) =
-        if row < 0 then raise (ArgumentOutOfRangeException(nameof row, row, "A row is not negative"))
-        let c = row >>> Shift
-        let struct (list, grown) = Chunks.ensure chunks c (fun () -> Array.zeroCreate 256)
-        if grown then Volatile.Write(&chunks, list)
-        let word = &chunks.[c].[(row &&& 16383) >>> 6]
-        let mask = 1UL <<< (row &&& 63)
-        if word &&& mask = 0UL then
-            Volatile.Write(&word, word ||| mask)
-            true
-        else false
-
-    /// Removes <paramref name="row"/> (the writer only); returns whether it was in the set.
-    member _.Clear(row: int) =
-        let c = row >>> Shift
-        if row < 0 || c >= chunks.Length || isNull chunks.[c] then false
-        else
-            let word = &chunks.[c].[(row &&& 16383) >>> 6]
-            let mask = 1UL <<< (row &&& 63)
-            if word &&& mask <> 0UL then
-                Volatile.Write(&word, word &&& ~~~mask)
-                true
-            else false
-
-/// An int per row, in chunks of 16384 rows that never move once published: one writer, readers on
-/// any thread without a lock (a value is written with release semantics and read with acquire; a
-/// row never set reads as 0). The list of chunks grows by doubling.
-[<Sealed>]
-type internal RowValues() =
-    static let Shift = 14
-    let mutable chunks: int[][] = Array.empty
-
-    /// The value of <paramref name="row"/>, 0 when never set.
-    member _.Get(row: int) =
-        if row < 0 then 0
-        else
-            let cs = Volatile.Read(&chunks)
-            let c = row >>> Shift
-            if c >= cs.Length then 0
-            else
-                let chunk = Volatile.Read(&cs.[c])
-                if isNull chunk then 0 else Volatile.Read(&chunk.[row &&& 16383])
-
-    /// Sets the value of <paramref name="row"/> (the writer only).
-    member _.Set(row: int, value: int) =
-        if row < 0 then raise (ArgumentOutOfRangeException(nameof row, row, "A row is not negative"))
-        let struct (list, grown) = Chunks.ensure chunks (row >>> Shift) (fun () -> Array.zeroCreate 16384)
-        if grown then Volatile.Write(&chunks, list)
-        Volatile.Write(&chunks.[row >>> Shift].[row &&& 16383], value)
-
-/// An int64 per row, in chunks of 16384 rows that never move once published: one writer, readers
-/// on any thread without a lock (a value is written with release semantics and read with acquire,
-/// whole: two fields packed in one value are never seen torn; a row never set reads as 0). The list
-/// of chunks grows by doubling.
-[<Sealed>]
-type internal RowLongs() =
-    static let Shift = 14
-    let mutable chunks: int64[][] = Array.empty
-
-    /// The value of <paramref name="row"/>, 0 when never set.
-    member _.Get(row: int) =
-        if row < 0 then 0L
-        else
-            let cs = Volatile.Read(&chunks)
-            let c = row >>> Shift
-            if c >= cs.Length then 0L
-            else
-                let chunk = Volatile.Read(&cs.[c])
-                if isNull chunk then 0L else Volatile.Read(&chunk.[row &&& 16383])
-
-    /// Sets the value of <paramref name="row"/> (the writer only).
-    member _.Set(row: int, value: int64) =
-        if row < 0 then raise (ArgumentOutOfRangeException(nameof row, row, "A row is not negative"))
-        let struct (list, grown) = Chunks.ensure chunks (row >>> Shift) (fun () -> Array.zeroCreate 16384)
-        if grown then Volatile.Write(&chunks, list)
-        Volatile.Write(&chunks.[row >>> Shift].[row &&& 16383], value)
-
 /// A row chosen by its signature: its row and its Hamming distance to the query's signature.
 [<Struct>]
 type SignatureMatch = { Row: int; Distance: int }
@@ -148,16 +27,13 @@ type SignatureMatch = { Row: int; Distance: int }
 [<Sealed>]
 type SignatureIndex(words: int, kernels: VectorKernels) =
     do if words < 1 then raise (ArgumentOutOfRangeException(nameof words, words, "At least one word"))
-    static let ChunkRows = 16384
-    static let ChunkShift = 14
-    let mutable chunks: uint64[][] = Array.empty
+    // The geometry of the row bits (RowChunks): chunk c of signatures pairs with chunk c of bits.
+    static let ChunkRows = RowChunks.Rows
+    static let ChunkShift = RowChunks.Shift
+    let store = ChunkList<uint64>(ChunkRows * words)
     let filled = RowBits()
     let mutable rows = 0
     let mutable held = 0
-
-    let ensure (row: int) =
-        let struct (list, grown) = Chunks.ensure chunks (row >>> ChunkShift) (fun () -> Array.zeroCreate (ChunkRows * words))
-        if grown then Volatile.Write(&chunks, list)
 
     /// One chunk's distances, per thread (the chunks of a query run on the pool's threads).
     [<ThreadStatic; DefaultValue>]
@@ -172,7 +48,7 @@ type SignatureIndex(words: int, kernels: VectorKernels) =
     static val mutable private bits: uint64[]
 
     static member private Bits =
-        if isNull SignatureIndex.bits then SignatureIndex.bits <- Array.zeroCreate (ChunkRows / 64)
+        if isNull SignatureIndex.bits then SignatureIndex.bits <- Array.zeroCreate RowChunks.BitWords
         SignatureIndex.bits
 
     /// Words per signature.
@@ -190,8 +66,7 @@ type SignatureIndex(words: int, kernels: VectorKernels) =
     member this.Set(row: int, signature: ReadOnlySpan<uint64>) =
         if row < 0 then raise (ArgumentOutOfRangeException(nameof row, row, "A row is not negative"))
         if signature.Length <> words then invalidArg (nameof signature) $"%d{signature.Length} words where %d{words} are needed"
-        ensure row
-        let chunk = chunks.[row >>> ChunkShift]
+        let chunk = store.Ensure(row >>> ChunkShift)
         let inChunk = row &&& (ChunkRows - 1)
         let block = inChunk >>> 3
         let lane = inChunk &&& 7
@@ -206,7 +81,7 @@ type SignatureIndex(words: int, kernels: VectorKernels) =
             // The bit first: a reader no longer takes the row before its words go.
             if filled.Clear row then Volatile.Write(&held, held - 1)
             // A chunk never allocated (rows set only past it) has no words to clear.
-            let chunk = chunks.[row >>> ChunkShift]
+            let chunk = store.Existing(row >>> ChunkShift)
             if not (isNull chunk) then
                 let inChunk = row &&& (ChunkRows - 1)
                 for w in 0 .. words - 1 do chunk.[((inChunk >>> 3) * words + w) * 8 + (inChunk &&& 7)] <- 0UL
@@ -224,7 +99,7 @@ type SignatureIndex(words: int, kernels: VectorKernels) =
             // The rows held, read with acquire before the words: a row taken was set before its
             // words were read, so they are the words that set it.
             let bits = SignatureIndex.Bits
-            for w in 0 .. 255 do bits.[w] <- Volatile.Read(&live.[w])
+            for w in 0 .. RowChunks.BitWords - 1 do bits.[w] <- Volatile.Read(&live.[w])
             let worse (a: int) (b: int) =
                 heapDistances.[at + a] > heapDistances.[at + b] || (heapDistances.[at + a] = heapDistances.[at + b] && heapRows.[at + a] < heapRows.[at + b])
             let swap (a: int) (b: int) =
@@ -295,7 +170,7 @@ type SignatureIndex(words: int, kernels: VectorKernels) =
         if count < 0 then raise (ArgumentOutOfRangeException(nameof count, count, "Not negative"))
         // The snapshot: the row count first, then what it covers (published before it).
         let rows = Volatile.Read(&rows)
-        let chunks = Volatile.Read(&chunks)
+        let chunks = store.Snapshot
         let bits = filled.Chunks
         let count = min count (Volatile.Read(&held))
         if count = 0 || rows = 0 then Array.empty

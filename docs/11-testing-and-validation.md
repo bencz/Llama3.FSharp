@@ -647,31 +647,32 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   joining costs more than the pieces, and a piece of no token a split isolates left out; a budget
   with no room for a code point is refused.
 - **Signature index:** on every ISA and with the chunks on several of the pool's threads, the rows
-  nearest a query are the brute force's (ties to the newer row) over three chunks of rows set out
-  of order with gaps, set twice and cleared, for counts from 0 past the rows held (and the largest
+  nearest a query are the brute force's (ties to the newer row) over three chunks of rows set out of
+  order with gaps, set twice and cleared, for counts from 0 past the rows held (and the largest
   count, bounded by the rows held) and filters that take all, some or none, the same on a second
   run; equal signatures come out newest first, a nearer old row first, and the filter is asked only
   about rows that enter; wrong sizes are refused. A view of the same model under other numerics is
   another view, empty, in its own directory. A long query is embedded by all its passages (a fact
   said at its end found first, each passage found once with its best similarity over the query's
-  passages, with every passage a candidate the exact ranking by the best similarity over the
-  query's passages). A view's `Nearest` with every passage a candidate is exactly the ranking by
-  stored vectors (the later passage on ties) for counts up to all passages, with suppressed
-  episodes excluded and a time window applied, in both formats; with the default candidates it
-  keeps that ranking's order; episodes with no passage never come out, vectors with no positive
-  component (a signature of zero words) do, newest first among equal ones, episodes embedded ahead
-  of the prefix do, and a reopened mind (the index rebuilt from the file) gives the same passages.
-  Three readers on other threads (`Covers`, `Vector`, `Nearest`, `Similarity`) beside a catch-up
-  with a slow embedder, a turn embedding later episodes ahead of it and a calibration see only
-  whole rows (each covered row's vector the one a view embedded alone holds, no record of a covered
-  row ever read damaged), every neighbor covered with its stored similarity, nothing thrown, and
-  they do overlap the writers; after the writers they see what a reader alone sees; closing the
-  mind under running readers makes them fail only with `ObjectDisposedException`. An int per row
-  holds its values across chunks (rows never set read 0, negative rows refused). A set of row bits
-  holds rows across the chunk boundary and chunks apart, Set and Clear say whether they changed
-  anything; readers beside one writer setting rows across four chunks see every row set also held
-  by the index and every distance the words' own; clearing rows in chunks never allocated, or rows
-  not held, changes nothing.
+  passages, with every passage a candidate the exact ranking by the best similarity over the query's
+  passages). A view's `Nearest` with every passage a candidate is exactly the ranking by stored
+  vectors (the later passage on ties) for counts up to all passages, with suppressed episodes
+  excluded and a time window applied, in both formats; with the default candidates it keeps that
+  ranking's order; episodes with no passage never come out, vectors with no positive component (a
+  signature of zero words) do, newest first among equal ones, episodes embedded ahead of the prefix
+  do, and a reopened mind (the index rebuilt from the file) gives the same passages. Three readers
+  on other threads (`Covers`, `Vector`, `Nearest`, `Similarity`) beside a catch-up with a slow
+  embedder, a turn embedding later episodes ahead of it and a calibration see only whole rows (each
+  covered row's vector the one a view embedded alone holds, no record of a covered row ever read
+  damaged), every neighbor covered with its stored similarity, nothing thrown, and they do overlap
+  the writers; after the writers they see what a reader alone sees; closing the mind under running
+  readers makes them fail only with `ObjectDisposedException`. An int per row and an int64 per row
+  hold their values across chunks (rows never set read 0, negative rows refused), and a reader
+  beside the writer never sees an int64 with the halves of two writes. A set of row bits holds rows
+  across the chunk boundary and chunks apart, Set and Clear say whether they changed anything;
+  readers beside one writer setting rows across four chunks see every row set also held by the index
+  and every distance the words' own; clearing rows in chunks never allocated, or rows not held,
+  changes nothing.
 - **Recall measurement:** the metrics on hand-built similarities (pessimistic ranks with ties, a
   fact without a vector, all10, the reciprocal rank, calibrated threshold counts, none without a
   calibration); on a synthetic encoder and the 300-turn script every question is ranked, a second
