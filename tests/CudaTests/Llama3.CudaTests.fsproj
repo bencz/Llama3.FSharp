@@ -11,6 +11,7 @@
   <ItemGroup>
     <Compile Include="../Shared/TestWaits.fs" Link="TestWaits.fs" />
     <Compile Include="../Shared/TestSupport.fs" Link="TestSupport.fs" />
+    <Compile Include="../Shared/BackendContracts.fs" Link="BackendContracts.fs" />
     <Compile Include="../Shared/ReferenceModel.fs" Link="ReferenceModel.fs" />
     <Compile Include="CudaKernelTests.fs" />
   </ItemGroup>

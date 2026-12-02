@@ -193,8 +193,8 @@ type internal MatMul(kernels: IWeightKernels, workers: CpuWorkerPool, threads: i
                 let cols = w.Tensor.Columns
                 if x.Columns < cols then invalidArg "inputs" $"Weight '%s{w.Tensor.Name}' expects %d{cols} inputs, rows have %d{x.Columns}"
                 if o.Columns < w.RowCount then invalidArg "outputs" $"Output rows for '%s{w.Tensor.Name}' are too short (%d{o.Columns} < %d{w.RowCount})"
-                CpuArgs.checkRows x rows "inputs"
-                CpuArgs.checkRows o rows "outputs"
+                OperationChecks.bufferRows x rows "inputs"
+                OperationChecks.bufferRows o rows "outputs"
                 totalWork <- totalWork + int64 w.RowCount * int64 cols * int64 rows
         let mutable used = 0
         let mutable quantElements = 0L

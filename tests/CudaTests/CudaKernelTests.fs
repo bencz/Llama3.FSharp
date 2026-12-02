@@ -59,6 +59,22 @@ type CudaKernelTests(fixture: GpuFixture) =
         data.Add(GgmlType.BF16, 5, 290)
         data
 
+    /// The GPU refuses every invalid call of the shared contract with the exception the CPU raises,
+    /// and accepts every call at the limits.
+    [<Fact>]
+    member _.``the GPU refuses invalid calls and accepts those at the limits as the CPU does`` () =
+        let gpu = requireGpu fixture
+        use onCpu = Llama3.Tests.BackendContracts.contractOn cpu
+        use onGpu = Llama3.Tests.BackendContracts.contractOn gpu
+        for (name, cpuCall, expected), (_, gpuCall, _) in Array.zip onCpu.Invalid onGpu.Invalid do
+            for backend, call in [ "CPU", cpuCall; "GPU", gpuCall ] do
+                let struct (ok, e) = Llama3.Tests.BackendContracts.refusedByContract call expected
+                Assert.True(ok, $"%s{backend}, %s{name}: %A{e}, expected %s{expected.Name} from the contract")
+        for (name, cpuCall), (_, gpuCall) in Array.zip onCpu.Valid onGpu.Valid do
+            for backend, call in [ "CPU", cpuCall; "GPU", gpuCall ] do
+                let e = Record.Exception(fun () -> call (); gpu.Synchronize())
+                Assert.True(isNull e, $"%s{backend}, %s{name}: %A{e}")
+
     /// Three activation rows: each output row must equal the single-row product of its input row.
     [<Theory; MemberData(nameof CudaKernelTests.MatVecCases)>]
     member _.``matmul over several rows matches the float64 reference`` (dtype: GgmlType, rows: int, cols: int) =

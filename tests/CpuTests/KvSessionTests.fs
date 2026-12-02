@@ -302,6 +302,19 @@ let ``saving after every turn writes only what the turn changed`` (positions: in
         | Ok r -> Assert.Equal({ Tokens = chat.Position; Dropped = 0L }, r)
         | Error e -> failwith $"%A{e}")
 
+/// The CPU backend refuses every invalid call of the shared contract with the exception it names,
+/// and accepts every call at the limits.
+[<Fact>]
+let ``the CPU backend refuses invalid calls and accepts those at the limits as the contract says`` () =
+    use backend = new Llama3.Backend.Cpu.CpuBackend({ Llama3.Backend.Cpu.CpuOptions.Default with Threads = 1; QuantizedActivations = false })
+    use contract = Llama3.Tests.BackendContracts.contractOn backend
+    for name, call, expected in contract.Invalid do
+        let struct (ok, e) = Llama3.Tests.BackendContracts.refusedByContract call expected
+        Assert.True(ok, $"%s{name}: %A{e}, expected %s{expected.Name} from the contract")
+    for name, call in contract.Valid do
+        let e = Record.Exception(fun () -> call ())
+        Assert.True(isNull e, $"%s{name}: %A{e}")
+
 [<Fact>]
 let ``blocks moved through the host keep their data and the summaries the kernel computes`` () =
     let model = ReferenceModel.synthetic 5 GgmlType.Q8_0 false

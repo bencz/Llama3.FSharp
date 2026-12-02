@@ -117,8 +117,8 @@ type InklingOperations(backend: CpuBackend) =
     /// output[t] = x[t] / sqrt(mean(x[t]^2) + eps), with no weight.
     member _.PlainNorm(output: IBuffer, x: IBuffer, rows: int, eps: float32) =
         let n = x.Columns
-        CpuArgs.checkRowsColumns x rows n "PlainNorm"
-        CpuArgs.checkRowsColumns output rows n "PlainNorm"
+        OperationChecks.bufferRowsColumns x rows n "PlainNorm"
+        OperationChecks.bufferRowsColumns output rows n "PlainNorm"
         let o = CpuArgs.buffer output
         let i = CpuArgs.buffer x
         let w = onesOf n
@@ -127,7 +127,7 @@ type InklingOperations(backend: CpuBackend) =
 
     /// The first <paramref name="columns"/> values of row t multiplied by factors[t].
     member _.ScaleRows(x: IBuffer, rows: int, columns: int, factors: float32[]) =
-        CpuArgs.checkRowsColumns x rows columns "ScaleRows"
+        OperationChecks.bufferRowsColumns x rows columns "ScaleRows"
         let b = CpuArgs.buffer x
         for t in 0 .. rows - 1 do
             let f = factors.[t]
@@ -138,7 +138,7 @@ type InklingOperations(backend: CpuBackend) =
     /// row multiplied by its channels' scale (a [heads x width] F32 weight, when given), then
     /// scaled down to an L2 norm of at most <paramref name="threshold"/>: x * t / max(|x|, t).
     member _.ClipHeads(x: IBuffer, rows: int, heads: int, width: int, scale: IWeight voption, threshold: float32) =
-        CpuArgs.checkRowsColumns x rows (heads * width) "ClipHeads"
+        OperationChecks.bufferRowsColumns x rows (heads * width) "ClipHeads"
         let b = CpuArgs.buffer x
         for t in 0 .. rows - 1 do
             let row = b.Row t
@@ -155,8 +155,8 @@ type InklingOperations(backend: CpuBackend) =
 
     /// x[t][i] *= sigmoid(gate[t][i]) for the first <paramref name="columns"/> values.
     member _.SigmoidGate(x: IBuffer, gate: IBuffer, rows: int, columns: int) =
-        CpuArgs.checkRowsColumns x rows columns "SigmoidGate"
-        CpuArgs.checkRowsColumns gate rows columns "SigmoidGate"
+        OperationChecks.bufferRowsColumns x rows columns "SigmoidGate"
+        OperationChecks.bufferRowsColumns gate rows columns "SigmoidGate"
         let xb = CpuArgs.buffer x
         let gb = CpuArgs.buffer gate
         for t in 0 .. rows - 1 do
@@ -167,8 +167,8 @@ type InklingOperations(backend: CpuBackend) =
     /// SiTU of fused gate/up rows: output[t][i] = beta * tanh(g / beta) * sigmoid(g) * up, with
     /// g = gateUp[t][i], up = gateUp[t][hidden + i], up capped as lb * tanh(up / lb) when lb > 0.
     member _.Situ(output: IBuffer, gateUp: IBuffer, rows: int, hidden: int, beta: float32, linearBeta: float32) =
-        CpuArgs.checkRowsColumns gateUp rows (2 * hidden) "Situ"
-        CpuArgs.checkRowsColumns output rows hidden "Situ"
+        OperationChecks.bufferRowsColumns gateUp rows (2 * hidden) "Situ"
+        OperationChecks.bufferRowsColumns output rows hidden "Situ"
         let ob = CpuArgs.buffer output
         let gb = CpuArgs.buffer gateUp
         for t in 0 .. rows - 1 do
@@ -182,7 +182,7 @@ type InklingOperations(backend: CpuBackend) =
 
     /// The first <paramref name="columns"/> values of every row replaced by their tanh.
     member _.Tanh(x: IBuffer, rows: int, columns: int) =
-        CpuArgs.checkRowsColumns x rows columns "Tanh"
+        OperationChecks.bufferRowsColumns x rows columns "Tanh"
         let b = CpuArgs.buffer x
         for t in 0 .. rows - 1 do
             let row = b.Row t
@@ -190,9 +190,9 @@ type InklingOperations(backend: CpuBackend) =
 
     /// output[t] = [a[t] | b[t]] (a's columns, then b's).
     member _.Concatenate(output: IBuffer, a: IBuffer, b: IBuffer, rows: int) =
-        CpuArgs.checkRowsColumns output rows (a.Columns + b.Columns) "Concatenate"
-        CpuArgs.checkRowsColumns a rows a.Columns "Concatenate"
-        CpuArgs.checkRowsColumns b rows b.Columns "Concatenate"
+        OperationChecks.bufferRowsColumns output rows (a.Columns + b.Columns) "Concatenate"
+        OperationChecks.bufferRowsColumns a rows a.Columns "Concatenate"
+        OperationChecks.bufferRowsColumns b rows b.Columns "Concatenate"
         let ob = CpuArgs.buffer output
         let ab = CpuArgs.buffer a
         let bb = CpuArgs.buffer b
@@ -205,10 +205,10 @@ type InklingOperations(backend: CpuBackend) =
     /// already through their tanh).
     member _.Steer(current: IBuffer, message: IBuffer, forget: IBuffer, gain: IBuffer, rows: int) =
         let n = current.Columns
-        CpuArgs.checkRowsColumns message rows n "Steer"
-        CpuArgs.checkRowsColumns forget rows n "Steer"
-        CpuArgs.checkRowsColumns gain rows n "Steer"
-        CpuArgs.checkRowsColumns current rows n "Steer"
+        OperationChecks.bufferRowsColumns message rows n "Steer"
+        OperationChecks.bufferRowsColumns forget rows n "Steer"
+        OperationChecks.bufferRowsColumns gain rows n "Steer"
+        OperationChecks.bufferRowsColumns current rows n "Steer"
         let cb = CpuArgs.buffer current
         let mb = CpuArgs.buffer message
         let fb = CpuArgs.buffer forget
@@ -234,13 +234,13 @@ type InklingOperations(backend: CpuBackend) =
     member _.ShortConvolution(output: IBuffer, input: IBuffer, rows: int, channels: int, weight: IWeight, taps: IBuffer voption, heads: int,
                               states: float32[][], stateOf: int[], historyOf: int[], stride: int, positions: int[], first: int[],
                               checkpointRows: int[], checkpointStates: float32[][], checkpointCount: int) =
-        CpuArgs.checkRowsColumns input rows channels "ShortConvolution"
-        CpuArgs.checkRowsColumns output rows channels "ShortConvolution"
+        OperationChecks.bufferRowsColumns input rows channels "ShortConvolution"
+        OperationChecks.bufferRowsColumns output rows channels "ShortConvolution"
         let w = CpuArgs.singles weight
         let length = w.Length / channels
         if w.Length <> channels * length || length < 2 then invalidArg (nameof weight) $"ShortConvolution: weight of %d{w.Length} values for %d{channels} channels"
         match taps with
-        | ValueSome d -> CpuArgs.checkRowsColumns d rows (heads * length) "ShortConvolution"
+        | ValueSome d -> OperationChecks.bufferRowsColumns d rows (heads * length) "ShortConvolution"
         | ValueNone -> ()
         if heads <= 0 || channels % heads <> 0 then invalidArg (nameof heads) $"ShortConvolution: %d{channels} channels in %d{heads} heads"
         let ib = CpuArgs.buffer input
@@ -320,9 +320,9 @@ type InklingOperations(backend: CpuBackend) =
         let q = CpuArgs.wholeF32 queries
         if q.Columns <> dim || q.Rows > outputs.Length then invalidArg (nameof queries) $"MixDepth: %d{q.Rows} queries of %d{q.Columns} for %d{outputs.Length} outputs of %d{dim}"
         if count > states.Length then invalidArg (nameof count) "MixDepth: more states than given"
-        CpuArgs.checkRowsColumns current rows dim "MixDepth"
-        for j in 0 .. q.Rows - 1 do CpuArgs.checkRowsColumns outputs.[j] rows dim "MixDepth"
-        for s in 0 .. count - 1 do CpuArgs.checkRowsColumns states.[s] rows dim "MixDepth"
+        OperationChecks.bufferRowsColumns current rows dim "MixDepth"
+        for j in 0 .. q.Rows - 1 do OperationChecks.bufferRowsColumns outputs.[j] rows dim "MixDepth"
+        for s in 0 .. count - 1 do OperationChecks.bufferRowsColumns states.[s] rows dim "MixDepth"
         if mixOutputs.Length < outputs.Length then mixOutputs <- Array.zeroCreate outputs.Length
         if mixStates.Length < count then mixStates <- Array.zeroCreate count
         for j in 0 .. q.Rows - 1 do mixOutputs.[j] <- CpuArgs.buffer outputs.[j]
@@ -355,12 +355,12 @@ type InklingOperations(backend: CpuBackend) =
         let headDim = pool.HeadDim
         let bias = CpuArgs.wholeF32 relativeBias
         let relative = bias.Columns
-        CpuArgs.checkRowsColumns q rows (heads * headDim) "RelativeAttention"
-        CpuArgs.checkRowsColumns output rows (heads * headDim) "RelativeAttention"
-        CpuArgs.checkRowsColumns r rows (heads * relative) "RelativeAttention"
-        CpuArgs.checkRowsColumns sink rows heads "RelativeAttention"
+        OperationChecks.bufferRowsColumns q rows (heads * headDim) "RelativeAttention"
+        OperationChecks.bufferRowsColumns output rows (heads * headDim) "RelativeAttention"
+        OperationChecks.bufferRowsColumns r rows (heads * relative) "RelativeAttention"
+        OperationChecks.bufferRowsColumns sink rows heads "RelativeAttention"
         if heads % pool.KvHeads <> 0 then invalidArg (nameof heads) "RelativeAttention: query heads must be a multiple of KV heads"
-        if uint layer >= uint pool.Layers then raise (ArgumentOutOfRangeException(nameof layer, layer, "Layer outside the pool"))
+        OperationChecks.kvLayer pool layer "RelativeAttention"
         attOutput <- CpuArgs.buffer output
         attQ <- CpuArgs.buffer q
         attR <- CpuArgs.buffer r

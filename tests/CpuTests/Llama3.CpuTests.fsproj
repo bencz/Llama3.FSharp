@@ -12,6 +12,7 @@
     <Compile Include="../Shared/TestFiles.fs" Link="TestFiles.fs" />
     <Compile Include="../Shared/TestWaits.fs" Link="TestWaits.fs" />
     <Compile Include="../Shared/TestSupport.fs" Link="TestSupport.fs" />
+    <Compile Include="../Shared/BackendContracts.fs" Link="BackendContracts.fs" />
     <Compile Include="../Shared/ReferenceModel.fs" Link="ReferenceModel.fs" />
     <Compile Include="../Shared/GgufWriter.fs" Link="GgufWriter.fs" />
     <Compile Include="../Shared/SyntheticEncoder.fs" Link="SyntheticEncoder.fs" />

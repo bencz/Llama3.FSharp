@@ -123,8 +123,8 @@ type CpuBackend(options: CpuOptions) =
     /// <paramref name="output"/>: (x - mean) / sqrt(variance + eps) * weight + bias, the mean and
     /// variance accumulated in double precision. Encoders (block 05).
     member _.LayerNorm(output: IBuffer, x: IBuffer, rows: int, weight: IWeight, bias: IWeight, eps: float32) =
-        CpuArgs.checkRows x rows "LayerNorm"
-        CpuArgs.checkRows output rows "LayerNorm"
+        OperationChecks.bufferRows x rows "LayerNorm"
+        OperationChecks.bufferRows output rows "LayerNorm"
         if output.Columns < x.Columns then invalidArg (nameof output) "LayerNorm: output rows shorter than input rows"
         let w = (CpuArgs.weight weight).Tensor
         let b = (CpuArgs.weight bias).Tensor
@@ -138,7 +138,7 @@ type CpuBackend(options: CpuOptions) =
     /// GELU of every value of the first <paramref name="rows"/> rows of <paramref name="x"/>, in
     /// place: x * Phi(x) (VectorKernels.Gelu), rows in chunks on the worker pool.
     member _.Gelu(x: IBuffer, rows: int) =
-        CpuArgs.checkRows x rows "Gelu"
+        OperationChecks.bufferRows x rows "Gelu"
         if rows > 0 then
             claim ()
             try encoder.Gelu(CpuArgs.buffer x, rows)
@@ -152,7 +152,7 @@ type CpuBackend(options: CpuOptions) =
     member _.DenseAttention(output: IBuffer, q: IBuffer, k: IBuffer, v: IBuffer, rows: int, heads: int, headDim: int) =
         if heads <= 0 || headDim <= 0 then invalidArg (nameof heads) $"DenseAttention: %d{heads} heads of %d{headDim}"
         let check (b: IBuffer) (what: string) =
-            CpuArgs.checkRows b rows "DenseAttention"
+            OperationChecks.bufferRows b rows "DenseAttention"
             if b.Columns < heads * headDim then invalidArg what $"DenseAttention: %s{what} rows are shorter than %d{heads} heads of %d{headDim}"
         check output "output"
         check q "q"
@@ -181,14 +181,14 @@ type CpuBackend(options: CpuOptions) =
 
         member _.Upload(source, destination, rows) =
             let d = CpuArgs.buffer destination
-            CpuArgs.checkRows destination rows "Upload"
+            OperationChecks.bufferRows destination rows "Upload"
             let n = rows * destination.Columns
             if source.Length < n then invalidArg (nameof source) $"Upload of %d{rows} rows needs %d{n} values, got %d{source.Length}"
             Array.Copy(source, d.Data, n)
 
         member _.Download(source, destination, rows) =
             let s = CpuArgs.buffer source
-            CpuArgs.checkRows source rows "Download"
+            OperationChecks.bufferRows source rows "Download"
             let n = rows * source.Columns
             if destination.Length < n then invalidArg (nameof destination) $"Download of %d{rows} rows needs %d{n} values, got %d{destination.Length}"
             Array.Copy(s.Data, destination, n)
@@ -213,8 +213,8 @@ type CpuBackend(options: CpuOptions) =
         member _.RmsNorm(output, x, rows, weight, eps) =
             let xb = CpuArgs.buffer x
             let ob = CpuArgs.buffer output
-            CpuArgs.checkRows x rows "RmsNorm"
-            CpuArgs.checkRows output rows "RmsNorm"
+            OperationChecks.bufferRows x rows "RmsNorm"
+            OperationChecks.bufferRows output rows "RmsNorm"
             if output.Columns < x.Columns then invalidArg (nameof output) "RmsNorm: output rows shorter than input rows"
             let w = CpuArgs.singles weight
             for t in 0 .. rows - 1 do
@@ -222,7 +222,7 @@ type CpuBackend(options: CpuOptions) =
 
         member _.HeadRmsNorm(x, rows, weight, numHeads, headDim, eps) =
             let xb = CpuArgs.buffer x
-            CpuArgs.checkRows x rows "HeadRmsNorm"
+            OperationChecks.bufferRows x rows "HeadRmsNorm"
             if numHeads * headDim > x.Columns then invalidArg (nameof numHeads) "HeadRmsNorm: heads exceed the row"
             let w = CpuArgs.singles weight
             for t in 0 .. rows - 1 do
@@ -245,23 +245,23 @@ type CpuBackend(options: CpuOptions) =
             finally release ()
 
         member _.Add(target, other, rows) =
-            CpuArgs.checkRows target rows "Add"
-            CpuArgs.checkRows other rows "Add"
+            OperationChecks.bufferRows target rows "Add"
+            OperationChecks.bufferRows other rows "Add"
             if other.Columns <> target.Columns then invalidArg (nameof other) "Add: operand rows differ in width"
             let n = rows * target.Columns
             vector.Add(Span((CpuArgs.buffer target).Data, 0, n), ReadOnlySpan((CpuArgs.buffer other).Data, 0, n))
 
         member _.AddBias(target, rows, bias) =
             let tb = CpuArgs.buffer target
-            CpuArgs.checkRows target rows "AddBias"
+            OperationChecks.bufferRows target rows "AddBias"
             let b = CpuArgs.singles bias
             if b.Length < target.Columns then invalidArg (nameof bias) $"Bias '%s{bias.Name}' is shorter than the rows"
             for t in 0 .. rows - 1 do
                 vector.Add(tb.Row t, b.Slice(0, target.Columns))
 
         member _.SwiGlu(gate, up, rows) =
-            CpuArgs.checkRows gate rows "SwiGlu"
-            CpuArgs.checkRows up rows "SwiGlu"
+            OperationChecks.bufferRows gate rows "SwiGlu"
+            OperationChecks.bufferRows up rows "SwiGlu"
             if up.Columns <> gate.Columns then invalidArg (nameof up) "SwiGlu: gate and up rows differ in width"
             let n = rows * gate.Columns
             vector.SwiGlu(Span((CpuArgs.buffer gate).Data, 0, n), ReadOnlySpan((CpuArgs.buffer up).Data, 0, n))
@@ -270,10 +270,7 @@ type CpuBackend(options: CpuOptions) =
             let qb = CpuArgs.buffer q
             let kb = CpuArgs.buffer k
             let pos = CpuArgs.indices positions
-            CpuArgs.checkRows q rows "Rope"
-            CpuArgs.checkRows k rows "Rope"
-            if q.Columns < spec.NumHeads * spec.HeadDim || k.Columns < spec.NumKvHeads * spec.HeadDim then
-                invalidArg (nameof q) "Rope: q/k rows too short"
+            OperationChecks.rope q k rows positions spec
             let half = spec.HeadDim / 2
             if ropeCos.Length < half then
                 ropeCos <- Array.zeroCreate half
@@ -295,12 +292,8 @@ type CpuBackend(options: CpuOptions) =
             let kd = CpuArgs.buffer k
             let vd = CpuArgs.buffer v
             let s = CpuArgs.indices slots
-            CpuArgs.checkRows k rows "WriteKv"
-            CpuArgs.checkRows v rows "WriteKv"
+            OperationChecks.writeKv pool layer k v rows slots
             let headDim = pool.HeadDim
-            let kvDim = pool.KvHeads * headDim
-            if k.Columns < kvDim || v.Columns < kvDim then invalidArg (nameof k) "WriteKv: k/v rows shorter than the pool's KV width"
-            if uint layer >= uint pool.Layers then raise (ArgumentOutOfRangeException(nameof layer, layer, "Layer outside the pool"))
             let shift = System.Numerics.BitOperations.Log2(uint pool.BlockSize)
             let mask = pool.BlockSize - 1
             let capacity = pool.Blocks * pool.BlockSize
@@ -315,18 +308,19 @@ type CpuBackend(options: CpuOptions) =
 
         member _.SummarizeKeys(pool, layer, slots, summaryRows, count) =
             let p = CpuArgs.kvPool pool
-            if not pool.HasKeySummaries then invalidOp "This KV pool keeps no key summaries"
-            if uint layer >= uint pool.Layers then raise (ArgumentOutOfRangeException(nameof layer, layer, "Layer outside the pool"))
+            OperationChecks.summarizeKeys pool layer summaryRows count
             let s = CpuArgs.indices slots
             let r = CpuArgs.indices summaryRows
-            if count < 0 || count > r.Length then raise (ArgumentOutOfRangeException(nameof count, count, "More summary rows than listed"))
             let capacity = pool.Blocks * pool.BlockSize
             let headDim = pool.HeadDim
             let shift = System.Numerics.BitOperations.Log2(uint pool.BlockSize)
             let mask = pool.BlockSize - 1
+            // Every row checked before any summary is written: a refusal changes nothing.
+            for i in 0 .. count - 1 do
+                if uint r.[i] >= uint s.Length then raise (ArgumentOutOfRangeException(nameof summaryRows, r.[i], "A summary row outside the slots listed"))
+                if uint s.[r.[i]] >= uint capacity then raise (ArgumentOutOfRangeException(nameof slots, s.[r.[i]], "KV slot outside the pool"))
             for i in 0 .. count - 1 do
                 let slot = s.[r.[i]]
-                if uint slot >= uint capacity then raise (ArgumentOutOfRangeException(nameof slots, slot, "KV slot outside the pool"))
                 let blockIndex = slot >>> shift
                 let block = p.Data.[blockIndex]
                 let summary = p.Summaries.[blockIndex]
@@ -346,13 +340,7 @@ type CpuBackend(options: CpuOptions) =
 
         member _.Attention(output, q, rows, pool, layer, attention, spec) =
             let p = CpuArgs.kvPool pool
-            CpuArgs.checkRows q rows "Attention"
-            CpuArgs.checkRows output rows "Attention"
-            if q.Columns < spec.NumHeads * spec.HeadDim || output.Columns < spec.NumHeads * spec.HeadDim then
-                invalidArg (nameof q) "Attention: q/output rows too short"
-            if spec.NumKvHeads <> pool.KvHeads || spec.HeadDim <> pool.HeadDim then invalidArg (nameof spec) "Attention: spec does not match the pool"
-            if spec.NumHeads % spec.NumKvHeads <> 0 then invalidArg (nameof spec) "Attention: query heads must be a multiple of KV heads"
-            if uint layer >= uint pool.Layers then raise (ArgumentOutOfRangeException(nameof layer, layer, "Layer outside the pool"))
+            OperationChecks.attention output q rows pool layer attention spec
             claim ()
             try
                 attOutput <- CpuArgs.buffer output
@@ -381,11 +369,7 @@ type CpuBackend(options: CpuOptions) =
 
         member _.CopyBlocks(pool, sources, destinations, count) =
             let p = CpuArgs.kvPool pool
-            if count < 0 || count > sources.Length || count > destinations.Length then
-                raise (ArgumentOutOfRangeException(nameof count, count, "Fewer sources or destinations than copies"))
-            for i in 0 .. count - 1 do
-                if uint sources.[i] >= uint pool.Blocks || uint destinations.[i] >= uint pool.Blocks then
-                    raise (ArgumentOutOfRangeException(nameof sources, $"Block copy %d{sources.[i]} -> %d{destinations.[i]} outside the pool"))
+            OperationChecks.blockCopies pool sources destinations count
             for i in 0 .. count - 1 do
                 let src = sources.[i]
                 let dst = destinations.[i]
@@ -396,11 +380,7 @@ type CpuBackend(options: CpuOptions) =
             let p = CpuArgs.kvPool pool
             let blockFloats = p.Data.[0].Length
             let summaryFloats = if pool.HasKeySummaries then p.Summaries.[0].Length else 0
-            if count < 0 || count > blocks.Length then raise (ArgumentOutOfRangeException(nameof count, count, "More blocks than listed"))
-            if int64 destination.Length < int64 count * int64 (blockFloats + summaryFloats) then
-                invalidArg (nameof destination) "ReadBlocks: the destination is shorter than the blocks"
-            for i in 0 .. count - 1 do
-                if uint blocks.[i] >= uint pool.Blocks then raise (ArgumentOutOfRangeException(nameof blocks, blocks.[i], "Block outside the pool"))
+            OperationChecks.blockTransfer "ReadBlocks" pool blocks count "destination" destination.Length (int64 (blockFloats + summaryFloats))
             for i in 0 .. count - 1 do
                 Array.Copy(p.Data.[blocks.[i]], 0, destination, i * blockFloats, blockFloats)
                 if summaryFloats > 0 then
@@ -410,11 +390,7 @@ type CpuBackend(options: CpuOptions) =
             let p = CpuArgs.kvPool pool
             let blockFloats = p.Data.[0].Length
             let summaryFloats = if pool.HasKeySummaries then p.Summaries.[0].Length else 0
-            if count < 0 || count > blocks.Length then raise (ArgumentOutOfRangeException(nameof count, count, "More blocks than listed"))
-            if int64 source.Length < int64 count * int64 (blockFloats + summaryFloats) then
-                invalidArg (nameof source) "WriteBlocks: the source is shorter than the blocks"
-            for i in 0 .. count - 1 do
-                if uint blocks.[i] >= uint pool.Blocks then raise (ArgumentOutOfRangeException(nameof blocks, blocks.[i], "Block outside the pool"))
+            OperationChecks.blockTransfer "WriteBlocks" pool blocks count "source" source.Length (int64 (blockFloats + summaryFloats))
             for i in 0 .. count - 1 do
                 Array.Copy(source, i * blockFloats, p.Data.[blocks.[i]], 0, blockFloats)
                 if summaryFloats > 0 then
@@ -424,8 +400,7 @@ type CpuBackend(options: CpuOptions) =
             let o = CpuArgs.buffer output
             let xb = CpuArgs.buffer x
             let idx = CpuArgs.indices rowIndices
-            CpuArgs.checkRows output count "GatherRows"
-            if output.Columns < x.Columns then invalidArg (nameof output) "GatherRows: output rows shorter than input rows"
+            OperationChecks.gatherRows output x rowIndices count
             for i in 0 .. count - 1 do
                 let r = idx.[i]
                 if uint r >= uint x.Rows then raise (ArgumentOutOfRangeException(nameof rowIndices, r, "Row outside the input"))
@@ -435,8 +410,7 @@ type CpuBackend(options: CpuOptions) =
             let o = CpuArgs.buffer output
             let xb = CpuArgs.buffer x
             let idx = CpuArgs.indices rowIndices
-            CpuArgs.checkRows x count "ScatterRows"
-            if output.Columns < x.Columns then invalidArg (nameof output) "ScatterRows: output rows shorter than input rows"
+            OperationChecks.scatterRows output x rowIndices count
             for i in 0 .. count - 1 do
                 let r = idx.[i]
                 if uint r >= uint output.Rows then raise (ArgumentOutOfRangeException(nameof rowIndices, r, "Row outside the output"))
@@ -446,10 +420,7 @@ type CpuBackend(options: CpuOptions) =
             let tb = CpuArgs.buffer target
             let xb = CpuArgs.buffer x
             let wb = CpuArgs.buffer weights
-            CpuArgs.checkRows target rows "AddWeightedRows"
-            CpuArgs.checkRows weights rows "AddWeightedRows"
-            if ranks <= 0 || weights.Columns < ranks || x.Rows < rows * ranks || x.Columns < target.Columns then
-                invalidArg (nameof ranks) "AddWeightedRows: shapes do not match"
+            OperationChecks.addWeightedRows target x weights ranks rows
             let width = target.Columns
             for t in 0 .. rows - 1 do
                 let row = tb.Row t

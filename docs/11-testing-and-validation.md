@@ -14,7 +14,7 @@
 | `tests/StorageTests` | `Llama3.Storage`: the journal (round trips, crashes, corruption, concurrency), sealed headers (their on-disk layout; recognized only whole: every byte flipped, another magic, a short span), files written through a temporary one (whole or untouched, no temporary left by a failure or by a replacement, crash leftovers swept, one file's leftovers alone) and the file helpers |
 | `tests/MindTests` | `Llama3.Mind`: names, the episode and Shown codecs, minds on disk, decisions, the episode table and recall, model fingerprints, token views, events, the conversation; the cost ruler of the CLI |
 | `tests/NumericalParityTests` | end to end against `llama3.cu`'s golden output, the NumPy reference and the float64 reference model; every placement (models load with a KV pool of one context, so test processes share the GPU) |
-| `tests/Shared` | linked into the projects (not referenced): `TestFiles` (temporary directories) and `TestWaits` (bounded waits), which depend on nothing of the engine (the storage tests link them too); `TestSupport`, `ReferenceModel`, `GgufWriter`, `SyntheticEncoder`, `SyntheticInkling` |
+| `tests/Shared` | linked into the projects (not referenced): `TestFiles` (temporary directories) and `TestWaits` (bounded waits), which depend on nothing of the engine (the storage tests link them too); `TestSupport`, `BackendContracts` (the calls every backend refuses, and accepts at the limits, the same way), `ReferenceModel`, `GgufWriter`, `SyntheticEncoder`, `SyntheticInkling` |
 
 All use xUnit v3 on Microsoft.Testing.Platform (`dotnet test --solution Llama3.FSharp.slnx -c
 Release`). `NumericalParityTests` disables test parallelization (large models, one GPU).
@@ -532,38 +532,41 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   writes only from its cut; a session that gave blocks back holds a prefix of its file, whose save
   writes nothing and keeps the file, which then restores the whole session; a save during which the
   session gives its blocks back (a sequence as urgent takes its tail at the third block read) ends
-  after that read, and the file restores those positions with their own keys and values bit for
-  bit; a save during which another sequence resumes the session and parks it with other tokens ends
+  after that read, and the file restores those positions with their own keys and values bit for bit;
+  a save during which another sequence resumes the session and parks it with other tokens ends
   before the changed positions, at whole segments, which restore with their own keys and values; a
-  restore the pool cannot hold whole (a more urgent session holding half of it) puts back the
-  blocks it makes room for, bit for bit, and the next save keeps the file; a restore whose device
-  writes fail raises and gives back every block; a file restored with a shared prefix is continued
-  under the same shared tokens (everything kept) and, under fewer, only within the shared
-  namespace; a later save's segment followed by an earlier save's stale segments
-  (positions and hashes sound, the chain not) restores only up to the later segment. A flipped byte
-  in the file header, an empty and a short file are `Damaged`; a flipped byte in any part of any
-  segment, a cut at every kind of place inside it, a segment taken out or repeated restore the
-  segments before it, report the bytes left out, and the conversation continues exactly; another
-  model's fingerprint and another geometry are `Foreign`, and so are keys and values of other
-  engine numerics (int8 CPU activations instead of float: refused without touching the file, the
-  next save writing it again from its header, the numerics key changing with the activation mode
-  and the outlier policy and ignoring the policy without int8 activations, one log synced by an
-  engine of other numerics writing the file again from its header and then refused by the first
-  engine's numerics, F32 weights giving one numerics under both modes), a sound header of another
-  format version is `Foreign`, a flip in the numerics field is `Damaged`, a context too short is
-  `TooLong` (and a save after it keeps the segments the conversation shares with the file), a
-  missing file is `Missing`, another model's file is replaced by a save; a refusal that passes the
-  header (another model) leaves another conversation's session in place; a conversation that
-  never spoke saves and restores an empty session. A session restored into an engine with key
-  summaries from a session saved under another block size (in one segment, or in segments of 1, 3
-  or 7 positions over two saves, crossing blocks) holds the uninterrupted session's blocks bit for
-  bit (data, zeros past the last token, summaries, in its table's order) and computes the same
-  logits after; on the GPU, a plan splitting
-  the cache between GPU and CPU (pool layers that are not the model's layers) and a CPU-only plan
-  of another block size save the same bytes, and the split plan restored holds the uninterrupted
-  session's rows and summaries and continues with its logits. Blocks written and read back through
-  the host keep data and key summaries bit for bit on the CPU, and on the GPU in any order and in
-  the CPU's layout.
+  restore the pool cannot hold whole (a more urgent session holding half of it) puts back the blocks
+  it makes room for, bit for bit, and the next save keeps the file; a restore whose device writes
+  fail raises and gives back every block; a file restored with a shared prefix is continued under
+  the same shared tokens (everything kept) and, under fewer, only within the shared namespace; a
+  later save's segment followed by an earlier save's stale segments (positions and hashes sound, the
+  chain not) restores only up to the later segment. A flipped byte in the file header, an empty and
+  a short file are `Damaged`; a flipped byte in any part of any segment, a cut at every kind of
+  place inside it, a segment taken out or repeated restore the segments before it, report the bytes
+  left out, and the conversation continues exactly; another model's fingerprint and another geometry
+  are `Foreign`, and so are keys and values of other engine numerics (int8 CPU activations instead
+  of float: refused without touching the file, the next save writing it again from its header, the
+  numerics key changing with the activation mode and the outlier policy and ignoring the policy
+  without int8 activations, one log synced by an engine of other numerics writing the file again
+  from its header and then refused by the first engine's numerics, F32 weights giving one numerics
+  under both modes), a sound header of another format version is `Foreign`, a flip in the numerics
+  field is `Damaged`, a context too short is `TooLong` (and a save after it keeps the segments the
+  conversation shares with the file), a missing file is `Missing`, another model's file is replaced
+  by a save; a refusal that passes the header (another model) leaves another conversation's session
+  in place; a conversation that never spoke saves and restores an empty session. A session restored
+  into an engine with key summaries from a session saved under another block size (in one segment,
+  or in segments of 1, 3 or 7 positions over two saves, crossing blocks) holds the uninterrupted
+  session's blocks bit for bit (data, zeros past the last token, summaries, in its table's order)
+  and computes the same logits after; on the GPU, a plan splitting the cache between GPU and CPU
+  (pool layers that are not the model's layers) and a CPU-only plan of another block size save the
+  same bytes, and the split plan restored holds the uninterrupted session's rows and summaries and
+  continues with its logits. Blocks written and read back through the host keep data and key
+  summaries bit for bit on the CPU, and on the GPU in any order and in the CPU's layout. The CPU and
+  the GPU refuse every invalid call of `BackendContracts` (KV writes and summaries, attention, RoPE,
+  row gathers, scatters and weighted rows, block copies and transfers) with the same exception and
+  the message of the shared check (a later failure of the unchecked call does not count), and accept
+  every call at a limit (the last layer or block, a count equal to what is listed, a host array of
+  exactly the size needed).
 - **Fingerprints:** the definition is pinned (fixed inputs give fixed values). File fingerprints
   depend on contents and order only: equal under other names, equal at every parallelism, different
   for another order, a concatenation, an empty file added, every single flipped byte of a file of

@@ -154,9 +154,6 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
         | :? CudaKvPool as k -> k
         | other -> invalidArg (nameof p) $"Expected a CUDA KV pool, got %s{other.GetType().Name}"
 
-    static let rowsOf (b: IBuffer) (rows: int) (what: string) =
-        if rows < 0 || rows > b.Rows then raise (ArgumentOutOfRangeException(what, rows, $"%s{what}: %d{rows} rows of a buffer of %d{b.Rows}"))
-
     /// rows x columns as a launch size (buffers never exceed int elements, see Allocate).
     static let elements (rows: int) (columns: int) = int (int64 rows * int64 columns)
 
@@ -199,8 +196,8 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
         let cols = w.Columns
         if x.Columns < cols then fail $"'%s{w.Name}' needs %d{cols} inputs, rows have %d{x.Columns}"
         if output.Columns < outRows then fail $"'%s{w.Name}' writes %d{outRows} outputs, rows have %d{output.Columns}"
-        rowsOf x rows "MatMul"
-        rowsOf output rows "MatMul"
+        OperationChecks.bufferRows x rows "MatMul"
+        OperationChecks.bufferRows output rows "MatMul"
         gridRows rows "MatMul"
         if rows > 0 && outRows > 0 then
             let o = view output
@@ -254,7 +251,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
 
         member _.Upload(source, destination, rows) =
             bind ()
-            rowsOf destination rows "Upload"
+            OperationChecks.bufferRows destination rows "Upload"
             let n = elements rows destination.Columns
             if not (source.Length >= n) then fail ($"Upload of %d{rows} rows needs %d{n} values, got %d{source.Length}")
             if n > 0 then
@@ -263,7 +260,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
 
         member _.Download(source, destination, rows) =
             bind ()
-            rowsOf source rows "Download"
+            OperationChecks.bufferRows source rows "Download"
             let n = elements rows source.Columns
             if not (destination.Length >= n) then fail ($"Download of %d{rows} rows needs %d{n} values, got %d{destination.Length}")
             if n > 0 then
@@ -303,8 +300,8 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
 
         member _.RmsNorm(output, x, rows, w, eps) =
             bind ()
-            rowsOf x rows "RmsNorm"
-            rowsOf output rows "RmsNorm"
+            OperationChecks.bufferRows x rows "RmsNorm"
+            OperationChecks.bufferRows output rows "RmsNorm"
             if not (output.Columns >= x.Columns) then fail ("RmsNorm: output rows shorter than input rows")
             requireVector w x.Columns "RmsNorm"
             if rows > 0 then
@@ -315,7 +312,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
         member _.HeadRmsNorm(x, rows, w, numHeads, headDim, eps) =
             bind ()
             gridRows rows "HeadRmsNorm"
-            rowsOf x rows "HeadRmsNorm"
+            OperationChecks.bufferRows x rows "HeadRmsNorm"
             if not (numHeads * headDim <= x.Columns) then fail ("HeadRmsNorm: heads exceed the row")
             requireVector w headDim "HeadRmsNorm"
             if rows > 0 then
@@ -334,23 +331,23 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
 
         member _.Add(target, other, rows) =
             bind ()
-            rowsOf target rows "Add"
-            rowsOf other rows "Add"
+            OperationChecks.bufferRows target rows "Add"
+            OperationChecks.bufferRows other rows "Add"
             if not (other.Columns = target.Columns) then fail ("Add: operand rows differ in width")
             let n = elements rows target.Columns
             if n > 0 then kernels.Add.Value.Invoke(Index1D(n), view target, view other)
 
         member _.AddBias(target, rows, bias) =
             bind ()
-            rowsOf target rows "AddBias"
+            OperationChecks.bufferRows target rows "AddBias"
             if not (bias.Type = GgmlType.F32 && int64 bias.Rows * int64 bias.Columns >= int64 target.Columns) then fail ($"Bias '%s{bias.Name}' must be F32 and cover the rows")
             let n = elements rows target.Columns
             if n > 0 then kernels.AddBias.Value.Invoke(Index1D(n), view target, (weight bias).Singles, target.Columns)
 
         member _.SwiGlu(gate, up, rows) =
             bind ()
-            rowsOf gate rows "SwiGlu"
-            rowsOf up rows "SwiGlu"
+            OperationChecks.bufferRows gate rows "SwiGlu"
+            OperationChecks.bufferRows up rows "SwiGlu"
             if not (up.Columns = gate.Columns) then fail ("SwiGlu: gate and up rows differ in width")
             let n = elements rows gate.Columns
             if n > 0 then kernels.SwiGlu.Value.Invoke(Index1D(n), view gate, view up)
@@ -358,10 +355,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
         member _.Rope(q, k, rows, positions, spec) =
             bind ()
             gridRows rows "Rope"
-            rowsOf q rows "Rope"
-            rowsOf k rows "Rope"
-            if not (q.Columns >= spec.NumHeads * spec.HeadDim && k.Columns >= spec.NumKvHeads * spec.HeadDim) then fail ("Rope: q/k rows too short")
-            if not (positions.Length >= rows) then fail ("Rope: fewer positions than rows")
+            OperationChecks.rope q k rows positions spec
             let factors, has =
                 match spec.FreqFactors with
                 | Some f ->
@@ -377,12 +371,8 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             bind ()
             gridRows rows "WriteKv"
             let p = kvPool pool
-            rowsOf k rows "WriteKv"
-            rowsOf v rows "WriteKv"
+            OperationChecks.writeKv pool layer k v rows slots
             let kvDim = pool.KvHeads * pool.HeadDim
-            if not (k.Columns >= kvDim && v.Columns >= kvDim) then fail ("WriteKv: k/v rows shorter than the pool's KV width")
-            if not (uint layer < uint pool.Layers) then fail ($"WriteKv: layer %d{layer} outside the pool")
-            if not (slots.Length >= rows) then fail ("WriteKv: fewer slots than rows")
             if rows > 0 then
                 kernels.WriteKv.Value.Invoke(Index2D(kvDim, rows), p.Data, view k, view v, indices slots, k.Columns, v.Columns, p.Args layer)
 
@@ -390,10 +380,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             bind ()
             gridRows count "SummarizeKeys"
             let p = kvPool pool
-            if not pool.HasKeySummaries then fail "This KV pool keeps no key summaries"
-            if count < 0 then fail "SummarizeKeys: negative row count"
-            if not (uint layer < uint pool.Layers) then fail ($"SummarizeKeys: layer %d{layer} outside the pool")
-            if not (count <= summaryRows.Length) then fail ("SummarizeKeys: more rows than listed")
+            OperationChecks.summarizeKeys pool layer summaryRows count
             if count > 0 then
                 kernels.SummarizeKeys.Value.Invoke(
                     Index2D(pool.KvHeads * pool.HeadDim, count), p.Data, p.Summaries, indices slots, indices summaryRows, p.Args layer)
@@ -402,14 +389,8 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             bind ()
             gridRows rows "Attention"
             let p = kvPool pool
-            rowsOf q rows "Attention"
-            rowsOf output rows "Attention"
-            if not (q.Columns >= spec.NumHeads * spec.HeadDim && output.Columns >= spec.NumHeads * spec.HeadDim) then fail ("Attention: q/output rows too short")
-            if not (spec.NumKvHeads = pool.KvHeads && spec.HeadDim = pool.HeadDim) then fail ("Attention: spec does not match the pool")
+            OperationChecks.attention output q rows pool layer attention spec
             if spec.HeadDim > AttentionKernels.MaxHeadDim then fail $"Attention: head size %d{spec.HeadDim} above %d{AttentionKernels.MaxHeadDim}"
-            if spec.NumKvHeads <= 0 || spec.NumHeads % spec.NumKvHeads <> 0 then fail "Attention: query heads must be a multiple of KV heads"
-            if not (uint layer < uint pool.Layers) then fail ($"Attention: layer %d{layer} outside the pool")
-            if attention.TableOffsets.Length < rows || attention.Lengths.Length < rows then fail "Attention: fewer table offsets or lengths than rows"
             if rows > 0 then
                 let args = AttentionArgs(p.Args layer, spec.KvMul, MathF.Sqrt(float32 spec.HeadDim), q.Columns, output.Columns)
                 let partials = (AttentionKernels.ReductionGroupSize / 32) * spec.HeadDim
@@ -420,10 +401,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
         member _.CopyBlocks(pool, sources, destinations, count) =
             bind ()
             let p = kvPool pool
-            if count < 0 || count > sources.Length || count > destinations.Length then fail "CopyBlocks: fewer sources or destinations than copies"
-            for i in 0 .. count - 1 do
-                if uint sources.[i] >= uint pool.Blocks || uint destinations.[i] >= uint pool.Blocks then
-                    fail $"Block copy %d{sources.[i]} -> %d{destinations.[i]} outside the pool"
+            OperationChecks.blockCopies pool sources destinations count
             let floats = p.BlockFloats
             let summary = int64 p.SummaryFloats
             for i in 0 .. count - 1 do
@@ -438,10 +416,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             let p = kvPool pool
             let floats = p.BlockFloats
             let summary = if pool.HasKeySummaries then int64 p.SummaryFloats else 0L
-            if count < 0 || count > blocks.Length then fail "ReadBlocks: more blocks than listed"
-            if int64 destination.Length < int64 count * (floats + summary) then fail "ReadBlocks: the destination is shorter than the blocks"
-            for i in 0 .. count - 1 do
-                if uint blocks.[i] >= uint pool.Blocks then fail $"ReadBlocks: block %d{blocks.[i]} outside the pool"
+            OperationChecks.blockTransfer "ReadBlocks" pool blocks count "destination" destination.Length (floats + summary)
             for i in 0 .. count - 1 do
                 let span = Span<float32>(destination, int (int64 i * floats), int floats)
                 p.Data.SubView(int64 blocks.[i] * floats, floats).CopyToCPU(stream, &span)
@@ -455,10 +430,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             let p = kvPool pool
             let floats = p.BlockFloats
             let summary = if pool.HasKeySummaries then int64 p.SummaryFloats else 0L
-            if count < 0 || count > blocks.Length then fail "WriteBlocks: more blocks than listed"
-            if int64 source.Length < int64 count * (floats + summary) then fail "WriteBlocks: the source is shorter than the blocks"
-            for i in 0 .. count - 1 do
-                if uint blocks.[i] >= uint pool.Blocks then fail $"WriteBlocks: block %d{blocks.[i]} outside the pool"
+            OperationChecks.blockTransfer "WriteBlocks" pool blocks count "source" source.Length (floats + summary)
             for i in 0 .. count - 1 do
                 let span = ReadOnlySpan<float32>(source, int (int64 i * floats), int floats)
                 p.Data.SubView(int64 blocks.[i] * floats, floats).CopyFromCPU(stream, &span)
@@ -470,27 +442,21 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
         member _.GatherRows(output, x, rowIndices, count) =
             bind ()
             gridRows count "GatherRows"
-            rowsOf output count "GatherRows"
-            if not (output.Columns >= x.Columns) then fail ("GatherRows: output rows shorter than input rows")
-            if not (count <= rowIndices.Length) then fail ("GatherRows: more rows than indices")
+            OperationChecks.gatherRows output x rowIndices count
             if count > 0 then
                 kernels.GatherRows.Value.Invoke(Index2D(x.Columns, count), view output, view x, indices rowIndices, output.Columns, x.Columns)
 
         member _.ScatterRows(output, x, rowIndices, count) =
             bind ()
             gridRows count "ScatterRows"
-            rowsOf x count "ScatterRows"
-            if not (output.Columns >= x.Columns) then fail ("ScatterRows: output rows shorter than input rows")
-            if not (count <= rowIndices.Length) then fail ("ScatterRows: more rows than indices")
+            OperationChecks.scatterRows output x rowIndices count
             if count > 0 then
                 kernels.ScatterRows.Value.Invoke(Index2D(x.Columns, count), view output, view x, indices rowIndices, output.Columns, x.Columns)
 
         member _.AddWeightedRows(target, x, weights, ranks, rows) =
             bind ()
             gridRows rows "AddWeightedRows"
-            rowsOf target rows "AddWeightedRows"
-            rowsOf weights rows "AddWeightedRows"
-            if not (ranks > 0 && weights.Columns >= ranks && x.Rows >= rows * ranks && x.Columns >= target.Columns) then fail ("AddWeightedRows: shapes do not match")
+            OperationChecks.addWeightedRows target x weights ranks rows
             if rows > 0 then
                 kernels.AddWeightedRows.Value.Invoke(
                     Index2D(target.Columns, rows), view target, view x, view weights, ranks, target.Columns, x.Columns, weights.Columns)

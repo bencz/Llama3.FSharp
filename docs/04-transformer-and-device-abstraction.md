@@ -6,7 +6,7 @@
 > Code: `src/Engine/Llama3.Core/{Compute,Inference}`, `src/Engine/Llama3.Runtime/Execution/InklingDecoder.fs`,
 > `src/Backends/Llama3.Backend.CPU/InklingOperations.fs`.
 
-## 1. The backend interface (`Compute/Backend.fs`)
+## 1. The backend interface (`Compute/Backend.fs`, `Compute/OperationChecks.fs`)
 
 `IComputeBackend` is all the transformer knows about a device. Every operation acts on the first
 `rows` rows of its buffers: the tokens of the current step. A single token is the case rows = 1
@@ -40,6 +40,17 @@ summaries are exact even after a block is rewritten and no two rows race on one 
 
 `IWeightStreaming` is the optional capability of copying layers in from pinned host memory
 (`StagingBytes`, `CreateStreamedSource`).
+
+`OperationChecks`, which every backend calls, checks the row counts of every operation on rows of a
+buffer and all the arguments of RoPE, KV writes, key summaries, attention, row gathers and
+scatters, weighted rows, block copies and block transfers to and from the host, so every backend
+refuses these calls the same way: an index, a count or a layer out of range, or a row or column
+count beyond a buffer's, raises `ArgumentOutOfRangeException`; a shape that does not fit the
+operation (rows too short for its heads, fewer positions, slots or table entries than rows), a host
+array too short, or a pool that lacks what the operation needs raises `ArgumentException`. The
+widths of the other row operations, a device's own limits (a CUDA grid, a head size the GPU kernel
+holds) and the values of indices (a slot inside the pool), which only the host reads, are checked
+by each backend.
 
 A new kind of device is added by implementing `IComputeBackend` (and optionally
 `IWeightStreaming`) and opening it from `DeviceManager`; the transformer and the scheduler do not

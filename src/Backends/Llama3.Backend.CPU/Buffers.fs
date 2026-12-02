@@ -109,13 +109,3 @@ module internal CpuArgs =
         match w with
         | :? CpuWeight as c when c.Tensor.Type = GgmlType.F32 && c.FirstRow = 0 && c.RowCount = c.Tensor.Rows -> c.Tensor
         | _ -> invalidArg (nameof w) "Expected a whole F32 CPU weight"
-
-    /// The first <paramref name="rows"/> rows of <paramref name="b"/> exist.
-    let checkRows (b: IBuffer) (rows: int) (what: string) =
-        if rows < 0 || rows > b.Rows then raise (ArgumentOutOfRangeException(what, rows, $"%s{what}: %d{rows} rows of a buffer of %d{b.Rows}"))
-
-    /// The first <paramref name="rows"/> rows of <paramref name="b"/> exist and hold
-    /// <paramref name="columns"/> columns.
-    let checkRowsColumns (b: IBuffer) (rows: int) (columns: int) (what: string) =
-        if rows < 0 || rows > b.Rows then raise (ArgumentOutOfRangeException(what, rows, $"%s{what}: %d{rows} rows of a buffer of %d{b.Rows}"))
-        if columns > b.Columns then raise (ArgumentOutOfRangeException(what, columns, $"%s{what}: %d{columns} columns of rows of %d{b.Columns}"))
