@@ -31,6 +31,9 @@
     <Compile Include="Protocol/JinjaRuntime.fs" />
     <Compile Include="Protocol/ModelProtocol.fs" />
     <Compile Include="Sampling/Sampler.fs" />
+    <Compile Include="Loading/LoadedModel.fs" />
+    <Compile Include="Loading/ModelValidation.fs" />
+    <Compile Include="Loading/GgufConfig.fs" />
     <Compile Include="Loading/ModelLoader.fs" />
     <Compile Include="Loading/EncoderLoader.fs" />
     <Compile Include="Compute/Backend.fs" />

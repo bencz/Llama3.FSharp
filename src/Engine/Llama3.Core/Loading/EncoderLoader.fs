@@ -63,7 +63,7 @@ module EncoderLoader =
         let arch = gguf.TryGetString "general.architecture" |> Option.defaultValue ""
         if arch <> "bert" then raise (NotSupportedException $"GGUF architecture '%s{arch}' is not an encoder this build reads (bert)")
         let tokenizer = UnigramTokenizer.FromGguf gguf :> ITokenizer
-        let int' key = gguf.TryGet key |> Option.map (ModelLoader.narrow key) |> Option.defaultWith (fun () -> raise (InvalidDataException $"GGUF key '%s{key}' missing"))
+        let int' key = gguf.TryGet key |> Option.map (GgufConfig.narrow key) |> Option.defaultWith (fun () -> raise (InvalidDataException $"GGUF key '%s{key}' missing"))
         let dim = int' "bert.embedding_length"
         let heads = int' "bert.attention.head_count"
         if heads <= 0 then raise (InvalidDataException $"bert.attention.head_count is %d{heads}")

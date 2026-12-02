@@ -5,7 +5,12 @@
 > configuration and fingerprints.
 > Code: `src/Engine/Llama3.Core/{Storage,Tensors,Model,Formats,Identity,Loading}`.
 
-## 1. Entry point
+## 1. Entry point (`Loading/`)
+
+`Loading/ModelLoader.fs` holds the loaders, `Loading/LoadedModel.fs` what they return and take
+(`LoadedModel`, `StopMetadata`, `LoadOptions`), `Loading/GgufConfig.fs` the configuration a GGUF
+file describes and the tensor names it may use, `Loading/ModelValidation.fs` the shape checks, and
+`Loading/EncoderLoader.fs` the encoders (section 6).
 
 `ModelLoader.load path tokenizerPath options` picks the loader by content: a file that starts with
 the GGUF magic goes to `loadGguf`; anything else must be a llama2.c checkpoint. The result is a
@@ -69,7 +74,7 @@ tensors have no such limit).
 the first file declares `split.count > 1`. Opening any other part, or missing a part, is an error.
 `tensorDirectory` locates every tensor the configuration needs across the parts.
 
-### Configuration (`configOf`)
+### Configuration (`GgufConfig.configOf`)
 
 | `ModelConfig` field | GGUF key (prefixed by `general.architecture`) |
 |---|---|
@@ -128,11 +133,10 @@ layers), `ffn_res_query`, `ffn_norm`, `ffn_gate_inp`, optional `exp_probs_b`, th
 `ffn_gate_up_exps` and `ffn_down_exps`, and in the loop's core `loop_msg_query` and the
 controllers `loop_{q,k,v,ffn}_ctrl_{down,gain,forget}`.
 
-Each tensor is taken out of the loaded set as it is converted, so converted originals become
-garbage immediately. `ModelValidation.model` checks every tensor's shape against the
-configuration (for Inkling 2, `ModelValidation.inkling`: also that each layer has the norms and
-taps of its kind and the loop's gates exactly in its core) and fails at load time instead of later
-on a device.
+Each tensor is taken out of the loaded set as it is converted, so converted originals become garbage
+immediately. `ModelValidation.model` checks every tensor's shape against the configuration (for
+Inkling 2 also that each layer has the norms and taps of its kind and the loop's gates exactly in
+its core) and fails at load time instead of later on a device.
 
 ### Stop tokens, BOS
 
