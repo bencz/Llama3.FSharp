@@ -173,8 +173,10 @@ keeps its cached fingerprint: the cache trusts what the file system reports.
 One cache file per list of files, named by the SHA-256 of the full paths: magic `LLMODFP1`, file
 count, then per file its path (length and UTF-8), size and modification time (UTC ticks), the
 fingerprint, and CRC-32 of everything before. A cache file that is missing, damaged or describes
-other files is recomputed; one that cannot be written is not an error. Nothing is cached when the
-files change while they are read.
+other files is recomputed; one that cannot be written is not an error. It is written through
+`Durable.writeThrough` without a flush to the device (its checksum refuses a torn file), and the
+temporary files a crash left for that cache file are removed before each write. Nothing is cached
+when the files change while they are read.
 
 ## 6. Decisions, the episode table and recall (`Episodes/Decision.fs`, `Episodes/EpisodeTable.fs`, `Episodes/Recall.fs`)
 

@@ -112,12 +112,14 @@ module ModelFingerprints =
             let fp = Fingerprint.ofFiles (stamps |> Array.map (fun (struct (p, _, _)) -> p)) parallelism
             if not (matches (describe files)) then
                 raise (IOException "The model's files changed while they were fingerprinted")
-            let temporary = path + "." + Guid.NewGuid().ToString "N" + ".tmp"
             try
+                // A cache (checksummed, not flushed to the device): this file's temporaries a crash
+                // left are swept, a failed write is only a miss later.
                 Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
-                File.WriteAllBytes(temporary, encode stamps fp)
-                File.Move(temporary, path, true)
+                Llama3.Storage.Durable.removeTemporariesOf path
+                let bytes = encode stamps fp
+                Llama3.Storage.Durable.writeThrough path 1 false (fun stream -> stream.Write(bytes, 0, bytes.Length))
             with
             | :? IOException
-            | :? UnauthorizedAccessException -> try File.Delete temporary with _ -> ()
+            | :? UnauthorizedAccessException -> ()
             fp

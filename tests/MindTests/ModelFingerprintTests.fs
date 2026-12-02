@@ -8,10 +8,7 @@ open Xunit
 open Llama3.Core
 open Llama3.Mind
 
-let private inTempDirectory (f: string -> unit) =
-    let dir = Directory.CreateTempSubdirectory("llama3-modelfp-").FullName
-    try f dir
-    finally Directory.Delete(dir, true)
+let private inTempDirectory f = Llama3.Tests.TestFiles.inTempDirectory "llama3-modelfp-" f
 
 /// The fingerprint of files as they are now (stamped now, as a load would).
 let private get (root: string) (files: string[]) (parallelism: int) =
@@ -34,8 +31,18 @@ let ``a model's fingerprint is computed once and recomputed when its files chang
         File.WriteAllBytes(b, bytesOf 2 30000)
         let files = [| a; b |]
         let expected = Fingerprint.ofFiles files 1
-        Assert.Equal(expected, get root files 4)
+        // A temporary file a crash left for this cache is swept by its next write; another
+        // cache's is not touched.
         let cache = ModelFingerprints.cachePath root files
+        let leftover = cache + ".0123abcd.tmp"
+        let others = Path.Combine(root, ModelFingerprints.DirectoryName, "other.fp.0123abcd.tmp")
+        Directory.CreateDirectory(Path.GetDirectoryName leftover) |> ignore
+        File.WriteAllBytes(leftover, [| 1uy |])
+        File.WriteAllBytes(others, [| 1uy |])
+        Assert.Equal(expected, get root files 4)
+        Assert.False(File.Exists leftover)
+        Assert.True(File.Exists others)
+        File.Delete others
         Assert.True(File.Exists cache)
         Assert.Equal(Path.Combine(root, ModelFingerprints.DirectoryName), Path.GetDirectoryName cache)
         // From the cache: a forged cached value proves the files were not read again.

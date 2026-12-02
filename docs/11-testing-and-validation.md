@@ -11,10 +11,10 @@
 | `tests/CpuTests` | formats and dequantization, the instruction-set layer per family (span and weight kernels), the encoder kernels, the unigram tokenizer and the encoder, loader, runtime (sampler, planner and the KV pool, generation), the sequence engine, chat protocol, chat sessions and their files, Inkling 2 |
 | `tests/CudaTests` | every GPU kernel against float64 or CPU references |
 | `tests/KvTests` | `Llama3.Kv`: unit tests and model-based random tests against a simulated device |
-| `tests/StorageTests` | `Llama3.Storage`: the journal (round trips, crashes, corruption, concurrency), sealed headers (recognized only whole: every byte flipped, another magic, a short span) and the file helpers |
+| `tests/StorageTests` | `Llama3.Storage`: the journal (round trips, crashes, corruption, concurrency), sealed headers (their on-disk layout; recognized only whole: every byte flipped, another magic, a short span), files written through a temporary one (whole or untouched, no temporary left by a failure or by a replacement, crash leftovers swept, one file's leftovers alone) and the file helpers |
 | `tests/MindTests` | `Llama3.Mind`: names, the episode and Shown codecs, minds on disk, decisions, the episode table and recall, model fingerprints, token views, events, the conversation; the cost ruler of the CLI |
 | `tests/NumericalParityTests` | end to end against `llama3.cu`'s golden output, the NumPy reference and the float64 reference model; every placement (models load with a KV pool of one context, so test processes share the GPU) |
-| `tests/Shared` | linked into the projects (not referenced): `TestSupport`, `ReferenceModel`, `GgufWriter`, `SyntheticEncoder`, `SyntheticInkling` |
+| `tests/Shared` | linked into the projects (not referenced): `TestFiles` (temporary directories; depends on nothing of the engine, so the storage tests link it with the CPU and mind tests), `TestSupport`, `ReferenceModel`, `GgufWriter`, `SyntheticEncoder`, `SyntheticInkling` |
 
 All use xUnit v3 on Microsoft.Testing.Platform (`dotnet test --solution Llama3.FSharp.slnx -c
 Release`). `NumericalParityTests` disables test parallelization (large models, one GPU).
@@ -745,17 +745,18 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   stopped (`length` only at the token limit) and every row has prompt tokens and cache bytes; rows
   lost with a torn last line, and transcript lines lost alone, are rebuilt from the mind's events
   equal to the originals; a directory of another script is refused.
-- **Model fingerprint cache and views:** a model's fingerprint is computed once (a forged cached
-  value proves the files are not read again), kept for a file rewritten with the same size and time
-  (documented), and recomputed for another time, size, order or path; files changed since loading
-  (another size, or the same size with another time) are refused; every single-bit change of a cache
-  file, every cut, and a directory in its place still give the right fingerprint. Each tokenizer has
-  its own view, caught up exactly from the mind (uncommitted episodes excluded, more than one
-  segment); switching tokenizers leaves the first view byte for byte as it was and switching back
-  reuses it; the same metadata fingerprint with other merges gets another view; a deleted, damaged,
-  commit-less or garbage view, one ahead of its mind, and one derived from other text are rebuilt
-  and read right. A catch-up that fails midway (records committed before the failure, two pending at
-  it) drops what it did not commit and resumes to exact tokens; readers beside a catch-up get exact
+- **Model fingerprint cache and views:** a leftover temporary of a cache is swept by its next write
+  while another cache's stays; a model's fingerprint is computed once (a forged cached value proves
+  the files are not read again), kept for a file rewritten with the same size and time (documented),
+  and recomputed for another time, size, order or path; files changed since loading (another size,
+  or the same size with another time) are refused; every single-bit change of a cache file, every
+  cut, and a directory in its place still give the right fingerprint. Each tokenizer has its own
+  view, caught up exactly from the mind (uncommitted episodes excluded, more than one segment);
+  switching tokenizers leaves the first view byte for byte as it was and switching back reuses it;
+  the same metadata fingerprint with other merges gets another view; a deleted, damaged, commit-less
+  or garbage view, one ahead of its mind, and one derived from other text are rebuilt and read
+  right. A catch-up that fails midway (records committed before the failure, two pending at it)
+  drops what it did not commit and resumes to exact tokens; readers beside a catch-up get exact
   tokens; a view stops a running catch-up when its mind closes and refuses to catch up once it is
   closed and the reopened mind gives a new instance that goes on; the implementation and runtime
   versions change the key; a view directory that cannot be read raises and is left as it was; a

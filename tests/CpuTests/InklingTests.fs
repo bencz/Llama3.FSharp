@@ -40,10 +40,7 @@ let private goldens =
                  Logits = [| for row in m.GetProperty("logits").EnumerateArray() -> [| for v in row.EnumerateArray() -> v.GetDouble() |] |] } ]
          |> Map.ofList)
 
-let private inTemp (f: string -> 'T) =
-    let dir = Directory.CreateTempSubdirectory("llama3-inkling-").FullName
-    try f dir
-    finally Directory.Delete(dir, true)
+let private inTemp f = Llama3.Tests.TestFiles.inTempDirectory "llama3-inkling-" f
 
 /// The synthetic file of the golden: the same bytes the reference read.
 let private written (dir: string) (looped: bool) =

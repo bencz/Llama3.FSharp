@@ -45,7 +45,7 @@ let ``replacing a file leaves either the old or the new contents`` () =
         Assert.Equal(100000L, FileInfo(path).Length)
         Durable.replaceFile path ReadOnlySpan.Empty
         Assert.Equal(0L, FileInfo(path).Length)
-        Assert.False(File.Exists(path + ".tmp"), "the temporary file was left behind")
+        Assert.Empty(Directory.GetFiles(root, "*.tmp"))
     finally
         Directory.Delete(root, true)
 
@@ -92,3 +92,27 @@ let ``a sealed header is recognized only whole`` () =
         let damaged = Array.copy header
         damaged.[i] <- damaged.[i] ^^^ 0x10uy
         Assert.False(SealedHeader.isSealed (ReadOnlySpan damaged) magic, $"byte %d{i} flipped")
+
+/// A file written through a temporary one: the target holds the new bytes, a write that fails
+/// leaves the old file and no temporary, and the temporaries a crash left are swept (only them).
+[<Fact>]
+let ``files written through a temporary one are whole or untouched`` () =
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-write-" (fun dir ->
+        let path = Path.Combine(dir, "data.bin")
+        Durable.writeThrough path 1 true (fun s -> s.Write("first"B, 0, 5))
+        Assert.Equal<byte[]>("first"B, File.ReadAllBytes path)
+        let e = Assert.Throws<InvalidOperationException>(fun () -> Durable.writeThrough path 1 false (fun s -> s.Write("x"B, 0, 1); invalidOp "stop"))
+        Assert.Equal("stop", e.Message)
+        Assert.Equal<byte[]>("first"B, File.ReadAllBytes path)
+        Assert.Empty(Directory.GetFiles(dir, "*.tmp"))
+        File.WriteAllBytes(Path.Combine(dir, "data.bin.0a1b.tmp"), [| 1uy |])
+        File.WriteAllBytes(Path.Combine(dir, "keep.bin"), [| 2uy |])
+        Durable.removeTemporaries dir
+        Assert.Empty(Directory.GetFiles(dir, "*.tmp"))
+        Assert.True(File.Exists(Path.Combine(dir, "keep.bin")))
+        Durable.removeTemporaries (Path.Combine(dir, "missing"))
+        // Only one file's temporaries: another file's stay.
+        File.WriteAllBytes(Path.Combine(dir, "data.bin.0a1b.tmp"), [| 1uy |])
+        File.WriteAllBytes(Path.Combine(dir, "other.bin.0a1b.tmp"), [| 1uy |])
+        Durable.removeTemporariesOf path
+        Assert.Equal<string[]>([| Path.Combine(dir, "other.bin.0a1b.tmp") |], Directory.GetFiles(dir, "*.tmp")))

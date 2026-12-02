@@ -53,8 +53,7 @@ let private openView (m: Mind) (t: ITokenizer) (fp: Fingerprint) = TokenView.Ope
 
 [<Fact>]
 let ``each tokenizer has its own view, caught up from the mind and exact`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-view-" (fun root ->
         let m = openMind root "chat"
         try
             texts |> Array.iteri (say m)
@@ -81,14 +80,11 @@ let ``each tokenizer has its own view, caught up from the mind and exact`` () =
             Assert.Equal<int[]>(sentencePiece.Value.Encode "mais 150 \u00e7", a.Tokens(uint64 texts.Length + 151UL))
             Assert.True(Directory.GetFiles(a.Directory, "*.seg").Length > 1)
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 [<Fact>]
 let ``switching tokenizers rebuilds only that tokenizer's view, and switching back reuses the first`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-view-" (fun root ->
         let m = openMind root "chat"
         try
             texts |> Array.iteri (say m)
@@ -112,14 +108,11 @@ let ``switching tokenizers rebuilds only that tokenizer's view, and switching ba
             Assert.NotEqual(TokenView.KeyOf(other, bpeFingerprint), c.Key)
             Assert.Equal(TokenView.KeyOf(other, bpeFingerprint), TokenView.KeyOf(bpe [| "\u0120 t"; "h e" |], bpeFingerprint))
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 [<Fact>]
 let ``views that cannot be used are rebuilt from the text`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-view-" (fun root ->
         let viewDir =
             let m = openMind root "chat"
             texts |> Array.iteri (say m)
@@ -194,9 +187,7 @@ let ``views that cannot be used are rebuilt from the text`` () =
                 Assert.Equal<int[]>(sentencePiece.Value.Encode (texts.[0] + " outro"), again.Tokens 1UL)
                 close m
             finally
-                Directory.Delete(otherRoot, true)
-    finally
-        Directory.Delete(root, true)
+                Directory.Delete(otherRoot, true))
 
 /// A real tokenizer that fails once on one text: a fault at the boundary, the view under test.
 type private FailingOnce(inner: ITokenizer, poison: string) =
@@ -217,8 +208,7 @@ type private FailingOnce(inner: ITokenizer, poison: string) =
 
 [<Fact>]
 let ``a catch-up that fails midway drops what it did not commit and resumes exactly`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-view-" (fun root ->
         let m = openMind root "chat"
         try
             let poison = "falha aqui"
@@ -249,14 +239,11 @@ let ``a catch-up that fails midway drops what it did not commit and resumes exac
             Assert.Equal(uint64 texts.Length + 5UL, v.Covered)
         finally
             close m
-        Assert.Throws<ObjectDisposedException>(fun () -> TokenView.Open(m, sentencePiece.Value, sentencePieceFingerprint.Value) |> ignore) |> ignore
-    finally
-        Directory.Delete(root, true)
+        Assert.Throws<ObjectDisposedException>(fun () -> TokenView.Open(m, sentencePiece.Value, sentencePieceFingerprint.Value) |> ignore) |> ignore)
 
 [<Fact>]
 let ``a damaged view record is a cache miss, never wrong tokens`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-view-" (fun root ->
         let m = openMind root "chat"
         try
             for i in 0 .. 299 do say m i $"texto numero %d{i} \u00e7\u00e3o"
@@ -274,14 +261,11 @@ let ``a damaged view record is a cache miss, never wrong tokens`` () =
             for lsn in 1UL .. 300UL do
                 Assert.Equal<int[]>(sentencePiece.Value.Encode (m.Episode lsn).Text, v.Tokens lsn)
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 [<Fact>]
 let ``views refuse work after their mind closes, read beside a catch-up, and are keyed by versions`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-view-" (fun root ->
         let m = openMind root "chat"
         let v =
             for i in 0 .. 399 do say m i $"frase %d{i} com acentos \u00e1\u00e9\u00ed e \u4e2d"
@@ -318,15 +302,12 @@ let ``views refuse work after their mind closes, read beside a catch-up, and are
         let baseKey = TokenView.KeyWith(tok, fp, 1, 11)
         Assert.Equal(TokenView.KeyOf(tok, fp), TokenView.KeyWith(tok, fp, Tokenization.ImplementationVersion, Environment.Version.Major))
         Assert.NotEqual(baseKey, TokenView.KeyWith(tok, fp, 2, 11))
-        Assert.NotEqual(baseKey, TokenView.KeyWith(tok, fp, 1, 12))
-    finally
-        Directory.Delete(root, true)
+        Assert.NotEqual(baseKey, TokenView.KeyWith(tok, fp, 1, 12)))
 
 [<Fact>]
 let ``a view that cannot be read is not removed, and records of no kind stop a catch-up`` () =
     if not (OperatingSystem.IsLinux()) then Assert.Skip "needs Unix permissions"
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-view-" (fun root ->
         let dir =
             let m = openMind root "chat"
             texts |> Array.iteri (say m)
@@ -368,14 +349,11 @@ let ``a view that cannot be read is not removed, and records of no kind stop a c
             Assert.Equal(uint64 texts.Length, v.Covered)
             Assert.Throws<InvalidDataException>(fun () -> v.Tokens(uint64 texts.Length + 1UL) |> ignore) |> ignore
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 [<Fact>]
 let ``closing a mind stops a running catch-up at its next record`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-view-" (fun root ->
         let total = 3000
         let m = openMind root "long"
         for i in 0 .. total - 1 do say m i (String.replicate 20 $"palavra %d{i} ")
@@ -394,6 +372,4 @@ let ``closing a mind stops a running catch-up at its next record`` () =
             Assert.Equal(uint64 total, again.CatchUp())
             Assert.Equal<int[]>(sentencePiece.Value.Encode (m.Episode(uint64 total)).Text, again.Tokens(uint64 total))
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)

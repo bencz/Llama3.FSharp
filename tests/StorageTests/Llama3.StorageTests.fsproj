@@ -9,6 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../Shared/TestFiles.fs" Link="TestFiles.fs" />
     <Compile Include="JournalTests.fs" />
     <Compile Include="FileTests.fs" />
   </ItemGroup>

@@ -24,10 +24,7 @@ let private options blockSize context =
 
 let private greedy n = { GenerationSettings.Default with MaxNewTokens = n; Sampling = SamplingSettings.Greedy }
 
-let private inTempDirectory (f: string -> unit) =
-    let dir = Directory.CreateTempSubdirectory("llama3-kvsession-").FullName
-    try f dir
-    finally Directory.Delete(dir, true)
+let private inTempDirectory f = Llama3.Tests.TestFiles.inTempDirectory "llama3-kvsession-" f
 
 let private fingerprintOf (path: string) = Fingerprint.ofFiles [| path |] 1
 

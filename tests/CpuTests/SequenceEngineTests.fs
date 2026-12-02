@@ -171,10 +171,7 @@ let sessionBlocks (engine: SequenceEngine) (session: string) =
                    all |]
         | ValueNone -> Array.empty)
 
-let private inTemp (f: string -> unit) =
-    let dir = Directory.CreateTempSubdirectory("llama3-engine-").FullName
-    try f dir
-    finally Directory.Delete(dir, true)
+let private inTemp f = Llama3.Tests.TestFiles.inTempDirectory "llama3-engine-" f
 
 let private modelOptions (steps: int) (context: int) (pool: int option) =
     { ModelOptions.Default with

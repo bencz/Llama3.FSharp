@@ -10,10 +10,7 @@ open Llama3.Core
 open Llama3.Tests.TestSupport
 open Llama3.Tests.GgufWriter
 
-let private inTempDirectory (f: string -> unit) =
-    let dir = Directory.CreateTempSubdirectory("llama3-fingerprint-").FullName
-    try f dir
-    finally Directory.Delete(dir, true)
+let private inTempDirectory f = Llama3.Tests.TestFiles.inTempDirectory "llama3-fingerprint-" f
 
 let private bytesOf (seed: int) (size: int) =
     let rng = Random seed

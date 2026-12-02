@@ -56,8 +56,7 @@ let private snapshot (dir: string) =
 
 [<Fact>]
 let ``a conversation over years keeps every episode dated on the speaker's clock`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
         let said =
             [ Speaker.User, "eu moro em Curitiba", at "America/Sao_Paulo" 2021 3 14 9 30
               Speaker.Assistant, "Anotado: voc\u00ea mora em Curitiba.", at "America/Sao_Paulo" 2021 3 14 9 30
@@ -91,14 +90,11 @@ let ``a conversation over years keeps every episode dated on the speaker's clock
             Assert.True(Directory.Exists(Path.Combine(root, "alice", "casa", Mind.JournalDirectory)))
             Assert.Equal(Path.Combine(root, "alice", "casa"), m.Path)
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 [<Fact>]
 let ``a turn is durable whole or not at all`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
         let commitFile = Path.Combine(root, "bob", "chat", Mind.JournalDirectory, JournalFormat.CommitFileName)
         do
             let m = openOk root "bob" "chat"
@@ -124,14 +120,11 @@ let ``a turn is durable whole or not at all`` () =
             close m
         let m = openOk root "bob" "chat"
         Assert.Equal(2UL, m.DurableLsn)
-        close m
-    finally
-        Directory.Delete(root, true)
+        close m)
 
 [<Fact>]
 let ``a mind has one owner at a time and minds are independent`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
         let a = openOk root "alice" "chat"
         match Mind.Open(root, "alice", "chat") with
         | Error(Busy _) -> ()
@@ -148,16 +141,13 @@ let ``a mind has one owner at a time and minds are independent`` () =
         for user, chat in [ "alice", "chat"; "alice", "other"; "carol", "chat"; "Alice", "chat" ] do
             let m = openOk root user chat
             Assert.Equal<string[]>([| user + "/" + chat |], episodes m |> Array.map _.Text)
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 [<Fact>]
 let ``another process cannot open a mind that is open`` () =
     if not (OperatingSystem.IsLinux()) || not (File.Exists "/usr/bin/flock") then
         Assert.Skip "needs Linux and flock(1)"
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
         let m = openOk root "dave" "chat"
         let lockFile = Path.Combine(m.Path, DirectoryClaim.LockFileName)
         let tryLock () =
@@ -166,14 +156,11 @@ let ``another process cannot open a mind that is open`` () =
             p.ExitCode
         Assert.NotEqual(0, tryLock ())
         close m
-        Assert.Equal(0, tryLock ())
-    finally
-        Directory.Delete(root, true)
+        Assert.Equal(0, tryLock ()))
 
 [<Fact>]
 let ``hostile names stay inside the root and invalid ones are refused`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
         for user in [ ".."; "../../etc"; "/abs"; "C:\\x"; "con"; "a\u0000b"; "\u202etxt.exe"; String('\u00e9', 300) ] do
             let m = openOk root user ".."
             Assert.Equal(root, Path.GetDirectoryName(Path.GetDirectoryName m.Path))
@@ -188,14 +175,11 @@ let ``hostile names stay inside the root and invalid ones are refused`` () =
         for user, chat in [ "", "chat"; "user", ""; lone 0xD800, "chat"; "user", "x" + lone 0xDC00 ] do
             match Mind.Open(root, user, chat) with
             | Error(InvalidName _) -> ()
-            | other -> failwith $"%A{user}/%A{chat}: %A{other}"
-    finally
-        Directory.Delete(root, true)
+            | other -> failwith $"%A{user}/%A{chat}: %A{other}")
 
 [<Fact>]
 let ``text, zones or clients that cannot be stored are refused and nothing is appended`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
         let m = openOk root "erin" "chat"
         try
             m.Say(EpisodeTests.person, "antes", at "UTC" 2026 1 1 0 0) |> ignore
@@ -221,9 +205,7 @@ let ``text, zones or clients that cannot be stored are refused and nothing is ap
             Assert.Equal<string[]>([| "antes"; "depois"; "fuso do Windows" |], episodes m |> Array.map _.Text)
             Assert.Equal("E. South America Standard Time", (m.Episode 3UL).ZoneId)
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 /// Appends a raw record to a closed mind's journal, as a damaged or newer writer would.
 let private forge (mindPath: string) (kind: uint32) (payload: byte[]) =
@@ -299,8 +281,7 @@ let ``invalid records are found by verification and reads, never returned`` () =
 
 [<Fact>]
 let ``a mind of a newer format, or with a damaged or missing marker, is refused unchanged`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
         let path =
             let m = openOk root "kate" "chat"
             m.Say(EpisodeTests.person, "ola", at "UTC" 2026 3 3 3 3) |> ignore
@@ -339,14 +320,11 @@ let ``a mind of a newer format, or with a damaged or missing marker, is refused 
         let m = openOk root "kate" "chat"
         Assert.Equal("ola", (m.Episode 1UL).Text)
         Assert.Equal(Ok(), m.Verify())
-        close m
-    finally
-        Directory.Delete(root, true)
+        close m)
 
 [<Fact>]
 let ``opening a long conversation reads only its last segment`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
         let options = { SegmentBytes = 32L <<< 10 }
         let count = 20000
         do
@@ -370,14 +348,11 @@ let ``opening a long conversation reads only its last segment`` () =
                 Assert.Equal($"mensagem %d{count - 1}", (m.Episode(uint64 count)).Text)
                 Assert.Equal(Ok(), m.Verify())
             finally
-                close m
-    finally
-        Directory.Delete(root, true)
+                close m)
 
 [<Fact>]
 let ``concurrent speakers keep their own order and large conversations reopen whole`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
         let threads = 8
         let perThread = 2500
         do
@@ -415,14 +390,11 @@ let ``concurrent speakers keep their own order and large conversations reopen wh
                     Assert.Equal((if i % 2 = 0 then Speaker.User else Speaker.Assistant), e.Speaker)
                 Assert.Equal(String.replicate 200000 "a\u00e9\u4e2d\ud83d\ude00", (Array.last read).Text)
             finally
-                close m
-    finally
-        Directory.Delete(root, true)
+                close m)
 
 [<Fact>]
 let ``a damaged journal byte, an unusable root and damage after opening are reported`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
         let path =
             let m = openOk root "henry" "chat"
             for i in 1 .. 10 do m.Say(EpisodeTests.person, $"episodio %d{i}", at "UTC" 2026 2 2 2 i) |> ignore
@@ -462,14 +434,11 @@ let ``a damaged journal byte, an unusable root and damage after opening are repo
         File.WriteAllText(file, "x")
         match Mind.Open(file, "u", "c") with
         | Error(Unavailable _) -> ()
-        | other -> failwith $"a file root was not refused: %A{other}"
-    finally
-        Directory.Delete(root, true)
+        | other -> failwith $"a file root was not refused: %A{other}")
 
 [<Fact>]
 let ``episodes can be read from any point and a visitor can stop`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
         let m = openOk root "iris" "chat"
         try
             for i in 1 .. 50 do m.Say((if i % 2 = 1 then EpisodeTests.person else EpisodeTests.model), string i, at "America/Sao_Paulo" 2026 6 1 12 i) |> ignore
@@ -484,14 +453,11 @@ let ``episodes can be read from any point and a visitor can stop`` () =
             m.Episodes(51UL, past)
             Assert.Empty past.Items
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 [<Fact>]
 let ``a crash at any step of creating a mind leaves a mind that opens`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-mind-" (fun root ->
         // Each state a crash can leave while a mind is created: the directory and its lock only;
         // the marker with its temporary file left; the marker without a journal; the marker and an
         // empty journal.
@@ -505,7 +471,7 @@ let ``a crash at any step of creating a mind leaves a mind that opens`` () =
             | 0 -> File.Delete format
             | 1 ->
                 // The marker replaced, its temporary file not yet gone.
-                File.WriteAllBytes(format + ".tmp", MindFormat.encode MindFormat.Version)
+                File.WriteAllBytes(format + ".0123456789abcdef0123456789abcdef.tmp", MindFormat.encode MindFormat.Version)
             | 2 -> ()
             | _ -> Directory.CreateDirectory(Path.Combine(path, Mind.JournalDirectory)) |> ignore
             path
@@ -523,6 +489,4 @@ let ``a crash at any step of creating a mind leaves a mind that opens`` () =
             let again = openOk root "mia" chat
             Assert.Equal("primeira", (again.Episode 1UL).Text)
             Assert.Equal(Ok(), again.Verify())
-            close again
-    finally
-        Directory.Delete(root, true)
+            close again)

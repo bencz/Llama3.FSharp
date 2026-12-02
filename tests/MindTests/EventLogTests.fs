@@ -11,10 +11,7 @@ open NodaTime
 open Xunit
 open Llama3.Mind
 
-let private inDirectory (f: string -> unit) =
-    let dir = Directory.CreateTempSubdirectory("llama3-events-").FullName
-    try f dir
-    finally Directory.Delete(dir, true)
+let private inDirectory f = Llama3.Tests.TestFiles.inTempDirectory "llama3-events-" f
 
 let private event (i: int) =
     { Kind = (if i % 2 = 0 then EventKind.TurnBegan else EventKind.Ended)

@@ -275,25 +275,18 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
               try
                 if not snapshotsClosed && (applied > Volatile.Read &snapshotLsn || (applied = snapshotLsn && verified > snapshotVerified)) then
                     Directory.CreateDirectory(Path.GetDirectoryName file) |> ignore
-                    let temporary = file + "." + Guid.NewGuid().ToString "N" + ".tmp"
                     try
-                        do
-                            use stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1 <<< 16)
-                            image.Write(stream, applied, tieValue, verified, cancellation)
-                            // On the device before the rename: a power cut cannot leave the snapshot's
-                            // name on bytes that never arrived (a damaged snapshot costs replaying
-                            // every record).
-                            stream.Flush true
-                        File.Move(temporary, file, true)
+                        // On the device before the rename: a power cut cannot leave the snapshot's
+                        // name on bytes that never arrived (a damaged snapshot costs replaying
+                        // every record).
+                        Durable.writeThrough file (1 <<< 16) true (fun stream -> image.Write(stream, applied, tieValue, verified, cancellation))
                         Volatile.Write(&snapshotLsn, applied)
                         Volatile.Write(&snapshotVerified, verified)
                         this.Event(EventKind.Snapshot, 0UL, Diagnostics.Stopwatch.GetElapsedTime started, int64 applied, int64 image.Rows, 0L)
                     with
+                    // A failed snapshot leaves the last one (writeThrough removed its temporary).
                     | :? IOException
-                    | :? UnauthorizedAccessException -> try File.Delete temporary with _ -> ()
-                    | :? OperationCanceledException ->
-                        (try File.Delete temporary with _ -> ())
-                        reraise ()
+                    | :? UnauthorizedAccessException -> ()
               finally Monitor.Exit snapshotLock
         Volatile.Read &snapshotLsn
 
@@ -566,10 +559,8 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                 let opened =
                     try
                         // A crash inside an atomic replacement leaves its temporary file.
-                        for t in Directory.GetFiles(path, "*.tmp") do File.Delete t
-                        let snapDirectory = Path.Combine(path, Mind.SnapshotDirectory)
-                        if Directory.Exists snapDirectory then
-                            for t in Directory.GetFiles(snapDirectory, "*.tmp") do File.Delete t
+                        Durable.removeTemporaries path
+                        Durable.removeTemporaries (Path.Combine(path, Mind.SnapshotDirectory))
                         let format =
                             if File.Exists formatPath then
                                 match MindFormat.decode (ReadOnlySpan(File.ReadAllBytes formatPath)) with

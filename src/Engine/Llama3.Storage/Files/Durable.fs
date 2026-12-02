@@ -39,20 +39,48 @@ module Durable =
             finally
                 NativeFs.sysClose fd |> ignore
 
+    /// Writes <paramref name="path"/> through a temporary file next to it (its name, a unique part
+    /// and .tmp, which removeTemporaries sweeps after a crash): <paramref name="write"/> fills it,
+    /// it is flushed to the device when <paramref name="flush"/> (then a power cut leaves the old
+    /// file, the new one or none, never a name on bytes that never arrived), and renamed over the
+    /// target. A failure (cancellation included) deletes the temporary file and propagates. The
+    /// directory is not flushed (replaceFile does).
+    let writeThrough (path: string) (bufferSize: int) (flush: bool) (write: FileStream -> unit) =
+        let temporary = path + "." + Guid.NewGuid().ToString "N" + ".tmp"
+        try
+            do
+                use stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, bufferSize)
+                write stream
+                if flush then stream.Flush true
+            File.Move(temporary, path, true)
+        with _ ->
+            (try File.Delete temporary with _ -> ())
+            reraise ()
+
+    /// Deletes the temporary files (*.tmp) a crash inside writeThrough left in
+    /// <paramref name="directory"/>, when it exists. For a directory no other writer uses at the
+    /// time (the caller holds its claim).
+    let removeTemporaries (directory: string) =
+        if Directory.Exists directory then
+            for t in Directory.GetFiles(directory, "*.tmp") do File.Delete t
+
+    /// Deletes the temporary files of <paramref name="path"/> alone (its name, a part, .tmp): in a
+    /// directory others write to, a leftover of this file is swept and another file's live
+    /// temporary is left alone (a temporary of this file another writer holds open is skipped).
+    let removeTemporariesOf (path: string) =
+        let directory = Path.GetDirectoryName(Path.GetFullPath path)
+        if Directory.Exists directory then
+            for t in Directory.GetFiles(directory, Path.GetFileName path + ".*.tmp") do
+                try File.Delete t with :? IOException | :? UnauthorizedAccessException -> ()
+
     /// Replaces <paramref name="path"/> with <paramref name="contents"/> so that after a crash the
-    /// file holds either its old contents or the new ones, never a mix: the bytes go to a temporary
-    /// file in the same directory, are flushed, renamed over the target, and the directory is
-    /// flushed.
+    /// file holds either its old contents or the new ones, never a mix: writeThrough, then the
+    /// directory flushed.
     let replaceFile (path: string) (contents: ReadOnlySpan<byte>) =
         let full = Path.GetFullPath path
-        let directory = Path.GetDirectoryName full
-        let temporary = full + ".tmp"
-        do
-            use stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 1, FileOptions.None)
-            stream.Write contents
-            stream.Flush true
-        File.Move(temporary, full, true)
-        syncDirectory directory
+        let bytes = contents.ToArray()
+        writeThrough full 1 true (fun stream -> stream.Write(bytes, 0, bytes.Length))
+        syncDirectory (Path.GetDirectoryName full)
 
     /// Creates <paramref name="path"/> and every missing parent, flushing each directory whose
     /// entries changed, so a directory that was created stays created after a crash.

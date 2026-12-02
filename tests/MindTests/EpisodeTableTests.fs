@@ -316,8 +316,7 @@ let private say (m: Mind) (i: int) =
 
 [<Fact>]
 let ``a mind decides about its episodes, refuses what is not valid and keeps it all across reopenings`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-episodes-" (fun root ->
         let snapshotOf (m: Mind) = [| for row in 0 .. m.Table.Count - 1 -> m.Table.State row |]
         let expected =
             let m = openMind root
@@ -363,9 +362,7 @@ let ``a mind decides about its episodes, refuses what is not valid and keeps it 
         let m = openMind root
         Assert.Equal(m.LastLsn, m.Replayed)
         Assert.Equal<EpisodeState[]>(expected, (snapshotOf m).[.. 9])
-        close m
-    finally
-        Directory.Delete(root, true)
+        close m)
 
 [<Fact>]
 let ``a snapshot is used only over the journal it was made from`` () =
@@ -403,8 +400,7 @@ let ``a snapshot is used only over the journal it was made from`` () =
         | Error e -> failwith $"%A{e}"
         // A snapshot ahead of its journal (a mind restored to fewer records under a newer snapshot).
         let ahead = File.ReadAllBytes snapshot
-        let fewer = tempRoot ()
-        try
+        Llama3.Tests.TestFiles.inTempDirectory "llama3-episodes-" (fun fewer ->
             let m =
                 match Mind.Open(fewer, "nina", "chat") with
                 | Ok m -> m
@@ -419,9 +415,7 @@ let ``a snapshot is used only over the journal it was made from`` () =
                 Assert.Equal(5, m.Table.Count)
                 Assert.Equal(5UL, m.Replayed)
                 close m
-            | Error e -> failwith $"%A{e}"
-        finally
-            Directory.Delete(fewer, true)
+            | Error e -> failwith $"%A{e}")
     finally
         Directory.Delete(root, true)
         Directory.Delete(other, true)
@@ -430,8 +424,7 @@ let ``a snapshot is used only over the journal it was made from`` () =
 /// opening, nothing changed; pending records are never committed by closing.
 [<Fact>]
 let ``older minds are refused, and closing never commits`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-episodes-" (fun root ->
         let path =
             let m = openMind root
             say m 0 |> ignore
@@ -458,17 +451,14 @@ let ``older minds are refused, and closing never commits`` () =
         Assert.True(m.DurableLsn < pending)
         Assert.Equal(1, m.Table.Count)
         Assert.Equal(Ok(), m.Verify())
-        close m
-    finally
-        Directory.Delete(root, true)
+        close m)
 
 /// A snapshot made at any point of a chain of Shown records (rebases, additions, removals) and the
 /// records after it replayed give the state the whole journal gives: the
 /// Shown flags, the last Shown record and whether the chain is broken.
 [<Fact>]
 let ``Shown state replayed over a snapshot from any point equals the whole journal's`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-episodes-" (fun root ->
         let snapshots = Collections.Generic.List<byte[]>()
         let final, path =
             let m = openMind root
@@ -511,14 +501,11 @@ let ``Shown state replayed over a snapshot from any point equals the whole journ
             let state = [| for row in 0 .. m.Table.Count - 1 -> m.Table.State row |], m.Table.LastShown, m.Table.ShownBroken
             Assert.Equal(final, state)
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 [<Fact>]
 let ``records the table cannot apply are skipped at opening and reported by verification`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-episodes-" (fun root ->
         let path =
             let m = openMind root
             for i in 0 .. 4 do say m i |> ignore
@@ -549,9 +536,7 @@ let ``records the table cannot apply are skipped at opening and reported by veri
             | Error(InvalidRecord(7UL, _)) -> ()
             | other -> failwith $"%A{other}"
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 /// A snapshot's bytes with both checksums made right after <paramref name="edit"/>.
 let private reseal (bytes: byte[]) (edit: byte[] -> unit) =
@@ -592,8 +577,7 @@ let ``forged loops, rows without records and huge k are handled`` () =
 
 [<Fact>]
 let ``a snapshot of rows that names no record falls back to replaying everything`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-episodes-" (fun root ->
         let path =
             let m = openMind root
             for i in 0 .. 2 do say m i |> ignore
@@ -611,14 +595,11 @@ let ``a snapshot of rows that names no record falls back to replaying everything
             Assert.Equal(3UL, m.Replayed)
             Assert.Equal(3, m.Table.Count)
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 [<Fact>]
 let ``a replacement that closes a loop is skipped at opening and reported by verification`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-episodes-" (fun root ->
         let path =
             let m = openMind root
             for i in 0 .. 3 do say m i |> ignore
@@ -645,14 +626,11 @@ let ``a replacement that closes a loop is skipped at opening and reported by ver
             | Error(InvalidRecord(6UL, _)) -> ()
             | other -> failwith $"%A{other}"
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 [<Fact>]
 let ``closing a mind whose last record went bad still releases it`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-episodes-" (fun root ->
         let m = openMind root
         for i in 0 .. 2 do say m i |> ignore
         m.Commit() |> ignore
@@ -668,9 +646,7 @@ let ``closing a mind whose last record went bad still releases it`` () =
         close m
         match DirectoryClaim.Acquire path with
         | Ok c -> (c :> IDisposable).Dispose()
-        | Error e -> failwith $"the claim leaked: %A{e}"
-    finally
-        Directory.Delete(root, true)
+        | Error e -> failwith $"the claim leaked: %A{e}")
 
 [<Fact>]
 let ``recall queries select what direct calls select, and allocate the same`` () =
@@ -720,8 +696,7 @@ let ``recall queries select what direct calls select, and allocate the same`` ()
 /// the snapshot, also when nothing new was committed since the last one.
 [<Fact>]
 let ``the tail of the journal is verified once, incrementally`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-episodes-" (fun root ->
         let path =
             let m = openMind root
             try
@@ -783,13 +758,10 @@ let ``the tail of the journal is verified once, incrementally`` () =
         try
             Assert.Equal(m.DurableLsn, m.VerifiedLsn)
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
     // A mind closed before verifying, then reopened, verified and closed with nothing new: the
     // snapshot is written again for the verification alone.
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-episodes-" (fun root ->
         do
             let m = openMind root
             for i in 0 .. 4 do say m i |> ignore
@@ -806,17 +778,14 @@ let ``the tail of the journal is verified once, incrementally`` () =
             Assert.Equal(m.DurableLsn, m.VerifiedLsn)
             Assert.Equal(0UL, m.Replayed)
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 /// A second replacement of an episode, forged into the journal: replay leaves it out (Skipped) and
 /// the episode keeps its first replacement, the full verification reports it, and so does the
 /// verification of the tail.
 [<Fact>]
 let ``a second replacement forged into the journal is skipped and reported`` () =
-    let root = tempRoot ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-episodes-" (fun root ->
         let path =
             let m = openMind root
             for i in 0 .. 3 do say m i |> ignore
@@ -847,9 +816,7 @@ let ``a second replacement forged into the journal is skipped and reported`` () 
             | Error(InvalidRecord(lsn, _)) -> Assert.Equal(forged, lsn)
             | other -> failwith $"%A{other}"
         finally
-            close m
-    finally
-        Directory.Delete(root, true)
+            close m)
 
 /// Readers following replacement chains beside the writer that builds them (and the walks
 /// shortening the links on every thread): every current value a reader gets is on the episode's

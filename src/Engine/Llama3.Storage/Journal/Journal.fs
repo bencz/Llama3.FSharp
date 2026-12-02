@@ -279,7 +279,6 @@ module internal SegmentFiles =
     /// rebuilt). A failure to write it,
     /// including a journal disposed meanwhile, is not an error: the next opening walks the segment.
     let writeIndex (path: string) (handle: SafeFileHandle) (firstLsn: uint64) (table: OffsetTable) (length: int64) =
-        let temporary = path + "." + Guid.NewGuid().ToString "N" + ".tmp"
         try
             let count = table.Count
             if count > 0 then
@@ -290,30 +289,26 @@ module internal SegmentFiles =
                     let crc = Crc32()
                     let buffer = ArrayPool<byte>.Shared.Rent(64 <<< 10)
                     try
-                        use stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 1, FileOptions.None)
-                        let header = Array.zeroCreate<byte> JournalFormat.IndexHeaderSize
-                        stream.Write(header, 0, header.Length)
-                        let mutable i = 0
-                        while i < count do
-                            let n = min (count - i) (buffer.Length / 4)
-                            for k in 0 .. n - 1 do
-                                BinaryPrimitives.WriteUInt32LittleEndian(Span(buffer, 4 * k, 4), uint32 (table.Get(i + k)))
-                            crc.Append(ReadOnlySpan(buffer, 0, 4 * n))
-                            stream.Write(buffer, 0, 4 * n)
-                            i <- i + n
-                        JournalFormat.writeIndexHeader (Span header) firstLsn (uint64 count) length (crc.GetCurrentHashAsUInt32()) (uint32 lastOffset) lastHead
-                        stream.Position <- 0L
-                        stream.Write(header, 0, header.Length)
-                        // On the device before the rename: a power cut cannot leave the name on
-                        // bytes that never arrived.
-                        stream.Flush true
+                        Durable.writeThrough path 1 true (fun stream ->
+                            let header = Array.zeroCreate<byte> JournalFormat.IndexHeaderSize
+                            stream.Write(header, 0, header.Length)
+                            let mutable i = 0
+                            while i < count do
+                                let n = min (count - i) (buffer.Length / 4)
+                                for k in 0 .. n - 1 do
+                                    BinaryPrimitives.WriteUInt32LittleEndian(Span(buffer, 4 * k, 4), uint32 (table.Get(i + k)))
+                                crc.Append(ReadOnlySpan(buffer, 0, 4 * n))
+                                stream.Write(buffer, 0, 4 * n)
+                                i <- i + n
+                            JournalFormat.writeIndexHeader (Span header) firstLsn (uint64 count) length (crc.GetCurrentHashAsUInt32()) (uint32 lastOffset) lastHead
+                            stream.Position <- 0L
+                            stream.Write(header, 0, header.Length))
                     finally
                         ArrayPool<byte>.Shared.Return buffer
-                    File.Move(temporary, path, true)
         with
         | :? IOException
         | :? UnauthorizedAccessException
-        | :? ObjectDisposedException -> try File.Delete temporary with _ -> ()
+        | :? ObjectDisposedException -> ()
 
     /// A segment's offsets rebuilt by walking it whole: exactly <paramref name="count"/> records
     /// ending at <paramref name="length"/>, or nothing.
@@ -698,7 +693,7 @@ type Journal private (directory: string, options: JournalOptions, segmentList: L
         try
             let dir = Durable.createDirectory directory
             // Temporary files of index writes and file replacements a crash left behind.
-            for t in Directory.GetFiles(dir, "*.tmp") do File.Delete t
+            Durable.removeTemporaries dir
             let commitPath = Path.Combine(dir, JournalFormat.CommitFileName)
             let files =
                 Directory.GetFiles dir

@@ -61,8 +61,7 @@ let private segmentFiles (dir: string) = Directory.GetFiles(dir, "*.seg") |> Arr
 
 [<Fact>]
 let ``records round-trip across sizes, kinds and segments`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         // Sizes around every alignment boundary, empty ones, and ones larger than a whole segment.
         let options = { SegmentBytes = 4096L }
         let sizes = [| yield! [ 0 .. 40 ]; 1000; 4040; 4041; 4096; 9000; 0; 17 |]
@@ -95,9 +94,7 @@ let ``records round-trip across sizes, kinds and segments`` () =
             j.Scan(1UL, { new RecordVisitor() with member _.Visit(_, _, _) = seen <- seen + 1; seen < 3 })
             Assert.Equal(3, seen)
         finally
-            close j
-    finally
-        Directory.Delete(dir, true)
+            close j)
 
 /// Payload of record <paramref name="lsn"/> in the scan test: large ones first, then small ones.
 let private scanPayload (sizes: int[]) (lsn: uint64) =
@@ -107,8 +104,7 @@ let private scanPayload (sizes: int[]) (lsn: uint64) =
 
 [<Fact>]
 let ``scans cross read blocks, records larger than a block and tens of thousands of records`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let options = { SegmentBytes = 8L <<< 20 }
         // Records that straddle the 1 MiB read block, two larger than it, then 70000 small ones
         // (past several chunks of a segment's offsets).
@@ -132,14 +128,11 @@ let ``scans cross read blocks, records larger than a block and tens of thousands
                 let struct (_, p) = j.Read lsn
                 Assert.Equal<byte[]>(scanPayload sizes lsn, p)
         finally
-            close j
-    finally
-        Directory.Delete(dir, true)
+            close j)
 
 [<Fact>]
 let ``uncommitted records are invisible and reads past the durable end are refused`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let j = openOk dir JournalOptions.Default
         try
             j.Append(1u, ReadOnlySpan(payloadFor 1 10)) |> ignore
@@ -155,19 +148,14 @@ let ``uncommitted records are invisible and reads past the durable end are refus
         // Never committed: gone after reopening.
         let j = openOk dir JournalOptions.Default
         Assert.Equal(1UL, j.DurableLsn)
-        close j
-    finally
-        Directory.Delete(dir, true)
+        close j)
 
 [<Fact>]
 let ``segment sizes outside the limits are refused`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         for bytes in [ 0L; 87L; JournalFormat.MaxSegmentBytes + 1L; 8L <<< 30 ] do
             Assert.Throws<ArgumentOutOfRangeException>(fun () -> Journal.Open(dir, { SegmentBytes = bytes }) |> ignore) |> ignore
-        close (openOk dir { SegmentBytes = 88L })
-    finally
-        Directory.Delete(dir, true)
+        close (openOk dir { SegmentBytes = 88L }))
 
 /// A journal of many small commits over small segments, keeping the commit file as it was after
 /// each commit: the state a crash during the next commit leaves it in.
@@ -273,8 +261,7 @@ let ``a crash at any byte of any segment keeps exactly the committed records`` (
 
 [<Fact>]
 let ``damaged committed data is refused and nothing on disk is changed`` () =
-    let reference = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun reference ->
         let options = { SegmentBytes = 512L }
         history reference options |> ignore
         let files = segmentFiles reference
@@ -320,14 +307,11 @@ let ``damaged committed data is refused and nothing on disk is changed`` () =
             File.WriteAllBytes(path, bytes))
         damage "cut committed segment" (fun w ->
             use s = new FileStream(Path.Combine(w, Path.GetFileName files.[1]), FileMode.Open)
-            s.SetLength(s.Length - 9L))
-    finally
-        Directory.Delete(reference, true)
+            s.SetLength(s.Length - 9L)))
 
 [<Fact>]
 let ``damage that appears on disk after opening is reported by reads, never returned`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let j = openOk dir { SegmentBytes = 1L <<< 20 }
         try
             for i in 0 .. 99 do j.Append(1u, ReadOnlySpan(payloadFor i 50)) |> ignore
@@ -345,14 +329,11 @@ let ``damage that appears on disk after opening is reported by reads, never retu
             let struct (_, p) = j.Read 41UL
             Assert.Equal<byte[]>(payloadFor 40 50, p)
         finally
-            close j
-    finally
-        Directory.Delete(dir, true)
+            close j)
 
 [<Fact>]
 let ``a torn newest commit slot falls back to the older one`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let options = { SegmentBytes = 512L }
         let records, commits = history dir options
         let path = Path.Combine(dir, "commit")
@@ -369,14 +350,11 @@ let ``a torn newest commit slot falls back to the older one`` () =
             Assert.True(previous < uint64 records.Length)
             Assert.Equal(int previous, all j |> Array.length)
         finally
-            close j
-    finally
-        Directory.Delete(dir, true)
+            close j)
 
 [<Fact>]
 let ``garbage and zeros after the last commit are discarded`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let options = { SegmentBytes = 1L <<< 20 }
         let records, _ = history dir options
         let last = segmentFiles dir |> Array.last
@@ -387,14 +365,11 @@ let ``garbage and zeros after the last commit are discarded`` () =
             let j = openOk dir options
             Assert.Equal(uint64 records.Length, j.DurableLsn)
             Assert.Equal(int64 tail.Length, j.Recovery.DiscardedBytes)
-            close j
-    finally
-        Directory.Delete(dir, true)
+            close j)
 
 [<Fact>]
 let ``concurrent writers share flushes and every record survives in order`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let options = { SegmentBytes = 1L <<< 16 }
         let threads = 8
         let perThread = 1500
@@ -428,14 +403,11 @@ let ``concurrent writers share flushes and every record survives in order`` () =
                 Assert.Equal(8 + (i % 50), payload.Length)
                 next.[t] <- i + 1
         finally
-            close j
-    finally
-        Directory.Delete(dir, true)
+            close j)
 
 [<Fact>]
 let ``readers running beside writers always see whole committed records`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let j = openOk dir { SegmentBytes = 1L <<< 14 }
         try
             let payloadOf (lsn: uint64) = payloadFor (int lsn) (int (lsn % 97UL))
@@ -471,14 +443,11 @@ let ``readers running beside writers always see whole committed records`` () =
             for n in Task.WhenAll(readers).Result do
                 Assert.True(n >= 50)
         finally
-            close j
-    finally
-        Directory.Delete(dir, true)
+            close j)
 
 [<Fact>]
 let ``disposing during commits leaves a journal that reopens consistent`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let j = openOk dir { SegmentBytes = 1L <<< 12 }
         let best = ref 0UL
         let tasks =
@@ -500,14 +469,11 @@ let ``disposing during commits leaves a journal that reopens consistent`` () =
             Assert.True(again.DurableLsn >= best.Value, $"a returned commit (%d{best.Value}) was lost (%d{again.DurableLsn})")
             Assert.Equal(int again.DurableLsn, all again |> Array.length)
         finally
-            close again
-    finally
-        Directory.Delete(dir, true)
+            close again)
 
 [<Fact>]
 let ``sessions with crashes between them keep exactly what was committed`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let options = { SegmentBytes = 700L }
         let rng = Random 5
         let truth = List<byte[]>()
@@ -535,9 +501,7 @@ let ``sessions with crashes between them keep exactly what was committed`` () =
             else close j
         let j = openOk dir options
         Assert.Equal(uint64 truth.Count, j.DurableLsn)
-        close j
-    finally
-        Directory.Delete(dir, true)
+        close j)
 
 [<Fact>]
 let ``record format detects every single-bit change and every cut`` () =
@@ -566,8 +530,7 @@ let ``record format detects every single-bit change and every cut`` () =
 
 [<Fact>]
 let ``a record forged with a valid checksum but a wrong length is refused by reads`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let j = openOk dir { SegmentBytes = 1L <<< 20 }
         try
             for i in 0 .. 19 do j.Append(1u, ReadOnlySpan(payloadFor i 40)) |> ignore
@@ -593,14 +556,11 @@ let ``a record forged with a valid checksum but a wrong length is refused by rea
             forge 19 (40 + 64)
             Assert.Throws<InvalidDataException>(fun () -> j.Read 20UL |> ignore) |> ignore
         finally
-            close j
-    finally
-        Directory.Delete(dir, true)
+            close j)
 
 [<Fact>]
 let ``a forged shorter last record of a closed segment is refused by reads`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let j = openOk dir { SegmentBytes = 512L }
         try
             for i in 0 .. 29 do j.Append(1u, ReadOnlySpan(payloadFor i 40)) |> ignore
@@ -622,14 +582,11 @@ let ``a forged shorter last record of a closed segment is refused by reads`` () 
             let struct (_, p) = j.Read(uint64 records + 1UL)
             Assert.Equal<byte[]>(payloadFor records 40, p)
         finally
-            close j
-    finally
-        Directory.Delete(dir, true)
+            close j)
 
 [<Fact>]
 let ``records larger than the recovery block reopen, and a cut one is corruption`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let options = { SegmentBytes = 16L <<< 20 }
         let sizes = [| 100; 6 <<< 20; 5 <<< 20; 9 <<< 20; 77 |]
         do
@@ -651,14 +608,11 @@ let ``records larger than the recovery block reopen, and a cut one is corruption
             s.SetLength(s.Length - 3000000L)
         match Journal.Open(dir, options) with
         | Error(Corrupt _) -> ()
-        | other -> failwith $"a cut committed record was not refused: %A{other}"
-    finally
-        Directory.Delete(dir, true)
+        | other -> failwith $"a cut committed record was not refused: %A{other}")
 
 [<Fact>]
 let ``a journal whose every segment is past the commit starts over cleanly`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let options = { SegmentBytes = 300L }
         let empty = Path.Combine(dir, "empty-commit")
         do
@@ -684,14 +638,11 @@ let ``a journal whose every segment is past the commit starts over cleanly`` () 
         let again = openOk dir options
         Assert.Equal(1UL, again.DurableLsn)
         Assert.Single(segmentFiles dir) |> ignore
-        close again
-    finally
-        Directory.Delete(dir, true)
+        close again)
 
 [<Fact>]
 let ``a damaged committed length is corruption, found without allocating for it`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let options = { SegmentBytes = 16L <<< 20 }
         do
             let j = openOk dir options
@@ -710,14 +661,11 @@ let ``a damaged committed length is corruption, found without allocating for it`
         | Error(Corrupt _) -> ()
         | other -> failwith $"a damaged length was not refused: %A{other}"
         let allocated = GC.GetAllocatedBytesForCurrentThread() - before
-        Assert.True(allocated < (64L <<< 20), $"opening allocated %d{allocated} bytes for a damaged length")
-    finally
-        Directory.Delete(dir, true)
+        Assert.True(allocated < (64L <<< 20), $"opening allocated %d{allocated} bytes for a damaged length"))
 
 [<Fact>]
 let ``damage in an indexed sealed segment is found by verification and reads, never returned`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let options = { SegmentBytes = 512L }
         let records, _ = history dir options
         let files = segmentFiles dir
@@ -741,14 +689,11 @@ let ``damage in an indexed sealed segment is found by verification and reads, ne
             let struct (_, p0) = j.Read 1UL
             Assert.Equal<byte[]>(records.[0], p0)
         finally
-            close j
-    finally
-        Directory.Delete(dir, true)
+            close j)
 
 [<Fact>]
 let ``opening reads only indexes and the last segment, and bad indexes are rebuilt`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let options = { SegmentBytes = 64L <<< 10 }
         let count = 60000
         let payloadOf (lsn: uint64) = payloadFor (int lsn) (int (lsn % 61UL))
@@ -858,14 +803,11 @@ let ``opening reads only indexes and the last segment, and bad indexes are rebui
                 Assert.Equal(uint64 count, n)
             finally
                 close j
-        check (files.Length - 1) options.SegmentBytes
-    finally
-        Directory.Delete(dir, true)
+        check (files.Length - 1) options.SegmentBytes)
 
 [<Fact>]
 let ``an index left from an earlier content of the same length is not trusted`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let options = { SegmentBytes = 512L }
         let first = Path.Combine(dir, JournalFormat.segmentName 1UL)
         let index = Path.ChangeExtension(first, ".idx")
@@ -902,14 +844,11 @@ let ``an index left from an earlier content of the same length is not trusted`` 
             let expected = Array.append [| for i in 0 .. 2 -> payloadFor i 40 |] [| for i in 10 .. 12 -> payloadFor i 104 |]
             Assert.Equal<byte[][]>(expected, read |> Array.map (fun (struct (_, _, p)) -> p))
         finally
-            close j
-    finally
-        Directory.Delete(dir, true)
+            close j)
 
 [<Fact>]
 let ``indexes that cannot be written never fail a commit, and leftovers are cleaned`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let options = { SegmentBytes = 512L }
         // Seven 64-byte records per segment: segments start at LSN 1, 8, 15, ... Directories in
         // place of their index files make every index write fail.
@@ -924,8 +863,8 @@ let ``indexes that cannot be written never fail a commit, and leftovers are clea
         for b in blocked do Assert.True(Directory.Exists b)
         Assert.Empty(Directory.GetFiles(dir, "*.tmp"))
         // Leftovers of a crash in the middle of writes.
-        File.WriteAllBytes(Path.Combine(dir, JournalFormat.indexName 8UL + ".tmp"), [| 1uy; 2uy |])
-        File.WriteAllBytes(Path.Combine(dir, JournalFormat.CommitFileName + ".tmp"), [| 3uy |])
+        File.WriteAllBytes(Path.Combine(dir, JournalFormat.indexName 8UL + ".0123456789abcdef0123456789abcdef.tmp"), [| 1uy; 2uy |])
+        File.WriteAllBytes(Path.Combine(dir, JournalFormat.CommitFileName + ".0123456789abcdef0123456789abcdef.tmp"), [| 3uy |])
         do
             let j = openOk dir options
             Assert.Equal(0, j.Recovery.IndexedSegments)
@@ -938,14 +877,11 @@ let ``indexes that cannot be written never fail a commit, and leftovers are clea
         close (openOk dir options)
         let j = openOk dir options
         Assert.Equal((segmentFiles dir).Length - 1, j.Recovery.IndexedSegments)
-        close j
-    finally
-        Directory.Delete(dir, true)
+        close j)
 
 [<Fact>]
 let ``damage a visitor meets elsewhere never heals the scanned segment or repeats a visit`` () =
-    let dir = tempDir ()
-    try
+    Llama3.Tests.TestFiles.inTempDirectory "llama3-journal-" (fun dir ->
         let options = { SegmentBytes = 512L }
         // Seven 64-byte records per segment: segment 2 holds LSN 8 to 14, segment 6 holds 36 to 42.
         do
@@ -994,6 +930,4 @@ let ``damage a visitor meets elsewhere never heals the scanned segment or repeat
             | Error(Corrupt(file, _, _)) -> Assert.EndsWith(JournalFormat.segmentName 36UL, file)
             | other -> failwith $"%A{other}"
         finally
-            close j
-    finally
-        Directory.Delete(dir, true)
+            close j)

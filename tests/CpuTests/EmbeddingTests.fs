@@ -13,10 +13,7 @@ open Llama3.Core
 open Llama3.Runtime
 open Llama3.Tests.GgufWriter
 
-let private inTemp (f: string -> unit) =
-    let dir = Directory.CreateTempSubdirectory("llama3-embedding-").FullName
-    try f dir
-    finally Directory.Delete(dir, true)
+let private inTemp f = Llama3.Tests.TestFiles.inTempDirectory "llama3-embedding-" f
 
 let private options steps =
     { ModelOptions.Default with

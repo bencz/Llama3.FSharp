@@ -106,16 +106,25 @@ idempotent: a crash during it leaves a state it handles again the same way.
 
 ## 2. Files (`Files/SealedHeader.fs`, `Files/Durable.fs`, `Files/DirectoryClaim.fs`)
 
-- `SealedHeader` is the 64-byte header of the engine's binary files that have one (journal segments and indexes, session files and their segments, the mind's snapshot, views and event log): an 8-byte
-  magic at 0, the format's fields in bytes 8..59 and the CRC-32 of bytes 0..59 at 60, written last
-  (`seal`); `isSealed` accepts a header only whole (64 bytes, its magic, its CRC), and each format
-  checks its own fields after.
+- `SealedHeader` is the 64-byte header of the engine's binary files that have one (journal segments
+  and indexes, session files and their segments, the mind's snapshot, views and event log): an
+  8-byte magic at 0, the format's fields in bytes 8..59 and the CRC-32 of bytes 0..59 at 60, written
+  last (`seal`); `isSealed` accepts a header only whole (64 bytes, its magic, its CRC), and each
+  format checks its own fields after.
 
 - `Durable.syncDirectory` flushes a directory, so files created, renamed or removed in it survive
   a power cut (on Windows NTFS journals directory metadata itself).
-- `Durable.replaceFile` writes a temporary file in the same directory, flushes it, renames it over
-  the target and flushes the directory: after a crash the file holds the old or the new contents,
-  never a mix.
+- `Durable.writeThrough` writes a file through a temporary one next to it (a unique name ending in
+  `.tmp`): the caller fills it, it is flushed to the device when asked (then a power cut leaves the
+  old file, the new one or none, never a name on bytes that never arrived) and renamed over the
+  target; a failure (cancellation included) deletes the temporary file and propagates. The journal's
+  indexes and the mind's snapshot are written through it and flushed, the model fingerprint cache
+  (checksummed) without the flush. `Durable.removeTemporaries` deletes the `.tmp` files a crash left
+  in a directory no other writer uses at the time (the journal and the mind at opening, under their
+  claims); `Durable.removeTemporariesOf` those of one file alone (the fingerprint cache before a
+  write, in a directory other writers share).
+- `Durable.replaceFile` is `writeThrough` followed by a flush of the directory: after a crash the
+  file holds the old or the new contents, never a mix.
 - `Durable.createDirectory` creates a directory and its missing parents, flushing each parent.
 - `DirectoryClaim.Acquire` takes an operating-system lock (`flock` on Unix, a share-none handle on
   Windows) on `.lock` inside a directory, creating it when missing. A second claim, from this or

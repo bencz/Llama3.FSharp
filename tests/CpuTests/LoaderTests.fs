@@ -14,10 +14,7 @@ open Llama3.Tests.GgufWriter
 let private tokens = [| 3; 77; 300; 12 |]
 
 /// Fresh scratch directory, removed afterwards (mapped files are released before deletion).
-let private inTempDirectory (f: string -> unit) =
-    let dir = Directory.CreateTempSubdirectory("llama3-tests-").FullName
-    try f dir
-    finally Directory.Delete(dir, true)
+let private inTempDirectory f = Llama3.Tests.TestFiles.inTempDirectory "llama3-tests-" f
 
 /// Logits of a host model on the exact (float) CPU path.
 let private cpuLogits (model: HostModel) =

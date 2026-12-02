@@ -19,10 +19,7 @@ open Llama3.Simd
 open Llama3.Tests.GgufWriter
 open Llama3.Tests.SyntheticEncoder
 
-let private inTemp (f: string -> unit) =
-    let dir = Directory.CreateTempSubdirectory("llama3-encoder-").FullName
-    try f dir
-    finally Directory.Delete(dir, true)
+let private inTemp f = Llama3.Tests.TestFiles.inTempDirectory "llama3-encoder-" f
 
 let private isa = CpuIsa.Portable
 
