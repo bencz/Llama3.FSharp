@@ -341,6 +341,16 @@ let ``torn, deleted and damaged files are recovered or rebuilt`` () =
     reopen (fun v ->
         Assert.Equal(texts.Length - 1, v.Prefix)
         Assert.Equal(1, v.CatchUp()))
+    // An entry whose count was damaged to 0 (its CRC no longer matches; every other check of it
+    // still passes): dropped, under the prefix too, and its episode embedded again.
+    do
+        let bytes = File.ReadAllBytes episodes
+        Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 64 + 2 * 24 + 12, 4), 0)
+        File.WriteAllBytes(episodes, bytes)
+    reopen (fun v ->
+        Assert.Equal(2, v.Prefix)
+        Assert.Equal(ValueNone, v.Passages 2)
+        Assert.Equal(1, v.CatchUp()))
     // A header that is not the view's (magic, CRC, version of either file, an episode prefix past
     // the mind's rows): begun again.
     let versionTwo (b: byte[]) =
@@ -358,7 +368,12 @@ let ``torn, deleted and damaged files are recovered or rebuilt`` () =
         let bytes = File.ReadAllBytes file
         edit bytes
         File.WriteAllBytes(file, bytes)
-        reopen (fun v -> Assert.Equal(0, v.Prefix))
+        // Begun again: nothing but the headers is left of the files.
+        reopen (fun v ->
+            Assert.Equal(0, v.Prefix)
+            Assert.Equal(0, v.PassageCount)
+            for path in [ passages; episodes; signatures ] do
+                Assert.Equal(64L, FileInfo(path).Length))
     // A passage count past the log (a torn end): what the log holds is kept.
     setHeaderValue passages 1000L
     reopen (fun v -> Assert.Equal(texts.Length, v.Prefix))

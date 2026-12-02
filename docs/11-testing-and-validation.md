@@ -601,55 +601,56 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   any order, repeated, intersecting intervals) select what direct calls select over 50000 rows under
   random filters, and allocate the same.
 - **Embedding view:** every committed episode is embedded (each short text one passage, its index
-  its order) with a signature that is the signs of what is stored and its similarity to its own
-  text near 1, while a pending episode is never embedded; the turn's message is embedded while
-  older episodes wait (a message over one passage's budget is left to the background catch-up,
-  which embeds it whole), and after reopening it is found again and a catch-up fills the rest
-  around it; headers whose passage count and episode prefix lag (set back to 0) lose nothing, a
-  flipped byte in a passage's record is embedded again in place when read (one damaged read), and
-  another mind's files copied over a view make it begin again, also from a mind with the same LSNs
-  and other words, with the headers intact or at 0; a catch-up asked to stop does nothing, a text
-  longer than a passage is embedded as passages that cover it in order, each within the budget,
-  with its parts and its row, one key gives one instance and another format another view (the key
-  also changes with the tokenizers' implementation version and the runtime's major version); a
-  conversation embeds each turn's message on the turn's path (an event per turn), its background
-  catch-up embeds the replies, and a view of another mind is refused; two views of one embedder
-  catching up at once beside turn-path embeddings and reads give, for every passage, the embedding
-  a lone model gives of its span, and a catch-up running when its mind closes stops quietly; a
-  deleted or shortened signature file is rebuilt from the records with nothing embedded again, a
-  torn last record the headers still count leaves the passages before it and its episode is
-  embedded again, a long episode's run of passages torn in its middle is cut where it began and
-  embedded again into the same passages, headers with another magic, CRC or version (either file)
-  or an episode prefix past the mind's rows begin the view again, and a passage count past the log
-  keeps what the log holds; an episode with no token to embed (a model adding neither BOS nor EOS)
-  has no passage and no failure event; passages an episode embedded again left behind are not current and never found, and such
-  a passage damaged is not repaired and adds no passage; a record in the middle of a long episode's
-  run damaged with the signature file lost takes the episode's entry away and a catch-up embeds it
-  again; a damaged record of one episode with the signature file lost leaves that passage of no
-  episode, the search working and the episode embedded again; a log cut short leaves headers that
-  say what is left; the last record the headers vouch for damaged keeps the view and is embedded
-  again when read; a damaged passage whose run no longer matches the episode's split makes the
-  episode embedded again as new passages; a long text's passages are as full as the budget allows
-  (two joined do not fit, the embedder's own tokens counted once); readers beside the writers also
-  read the newest passages by index, each whole and its episode's; no reader of views embedding
-  side by side ever meets a damaged record; a view of a synthetic encoder embeds every passage as
-  the encoder does its span, scores each as the double sum over its stored components, and gives
-  the same bytes after reopening; the calibration maps its anchors to 0, 0.5, 0.75 and 1, rises
-  everywhere, goes on below the mean down to -1, runs without a reply anchor, refuses anchors that
-  do not rise and leaves out a reply outside (90th percentile, 1); a view calibrates on its own
-  episodes (a random passage of each; none with fewer than 16 episodes with passages, the replies
-  counted from consecutive user and assistant rows, the reply anchor the mean of those pairs, the
-  same result twice, a fixed sample when samples are fewer than pairs), its sampled 90th percentile
-  has 84% to 96% of all pairs at or below it and its mean is within four standard errors of the
-  mean of all pairs; episodes embedded ahead of the prefix take part (no reply pair across the
-  gap), episodes without passages are left out, and the reply sample is drawn from all pairs, not
-  the first ones. Passages: in order without overlap, covering everything but white space, each
-  within the budget, as many whole sentences per passage as fit, a sentence over the budget cut at
-  its words, a stretch with no boundary halved, empty and blank texts without passage, over
-  Chinese, Arabic, Cyrillic, emoji sequences and astral characters with surrogate pairs kept whole,
-  and with counters that do not add up, every passage within the budget by its own count also when
-  joining costs more than the pieces, and a piece of no token a split isolates left out; a budget
-  with no room for a code point is refused.
+  its order) with a signature that is the signs of what is stored and its similarity to its own text
+  near 1, while a pending episode is never embedded; the turn's message is embedded while older
+  episodes wait (a message over one passage's budget is left to the background catch-up, which
+  embeds it whole), and after reopening it is found again and a catch-up fills the rest around it;
+  headers whose passage count and episode prefix lag (set back to 0) lose nothing, a flipped byte in
+  a passage's record is embedded again in place when read (one damaged read), and another mind's
+  files copied over a view make it begin again, also from a mind with the same LSNs and other words,
+  with the headers intact or at 0; a catch-up asked to stop does nothing, a text longer than a
+  passage is embedded as passages that cover it in order, each within the budget, with its parts and
+  its row, one key gives one instance and another format another view (the key also changes with the
+  tokenizers' implementation version and the runtime's major version); a conversation embeds each
+  turn's message on the turn's path (an event per turn), its background catch-up embeds the replies,
+  and a view of another mind is refused; two views of one embedder catching up at once beside
+  turn-path embeddings and reads give, for every passage, the embedding a lone model gives of its
+  span, and a catch-up running when its mind closes stops quietly; a deleted or shortened signature
+  file is rebuilt from the records with nothing embedded again, a torn last record the headers still
+  count leaves the passages before it and its episode is embedded again, a long episode's run of
+  passages torn in its middle is cut where it began and embedded again into the same passages, an
+  entry whose count was damaged to 0 (its CRC broken) is dropped under the prefix too and its
+  episode embedded again, headers with another magic, CRC or version (either file) or an episode
+  prefix past the mind's rows begin the view again (nothing but the headers left of the files), and
+  a passage count past the log keeps what the log holds; an episode with no token to embed (a model
+  adding neither BOS nor EOS) has no passage and no failure event; passages an episode embedded
+  again left behind are not current and never found, and such a passage damaged is not repaired and
+  adds no passage; a record in the middle of a long episode's run damaged with the signature file
+  lost takes the episode's entry away and a catch-up embeds it again; a damaged record of one
+  episode with the signature file lost leaves that passage of no episode, the search working and the
+  episode embedded again; a log cut short leaves headers that say what is left; the last record the
+  headers vouch for damaged keeps the view and is embedded again when read; a damaged passage whose
+  run no longer matches the episode's split makes the episode embedded again as new passages; a long
+  text's passages are as full as the budget allows (two joined do not fit, the embedder's own tokens
+  counted once); readers beside the writers also read the newest passages by index, each whole and
+  its episode's; no reader of views embedding side by side ever meets a damaged record; a view of a
+  synthetic encoder embeds every passage as the encoder does its span, scores each as the double sum
+  over its stored components, and gives the same bytes after reopening; the calibration maps its
+  anchors to 0, 0.5, 0.75 and 1, rises everywhere, goes on below the mean down to -1, runs without a
+  reply anchor, refuses anchors that do not rise and leaves out a reply outside (90th percentile,
+  1); a view calibrates on its own episodes (a random passage of each; none with fewer than 16
+  episodes with passages, the replies counted from consecutive user and assistant rows, the reply
+  anchor the mean of those pairs, the same result twice, a fixed sample when samples are fewer than
+  pairs), its sampled 90th percentile has 84% to 96% of all pairs at or below it and its mean is
+  within four standard errors of the mean of all pairs; episodes embedded ahead of the prefix take
+  part (no reply pair across the gap), episodes without passages are left out, and the reply sample
+  is drawn from all pairs, not the first ones. Passages: in order without overlap, covering
+  everything but white space, each within the budget, as many whole sentences per passage as fit, a
+  sentence over the budget cut at its words, a stretch with no boundary halved, empty and blank
+  texts without passage, over Chinese, Arabic, Cyrillic, emoji sequences and astral characters with
+  surrogate pairs kept whole, and with counters that do not add up, every passage within the budget
+  by its own count also when joining costs more than the pieces, and a piece of no token a split
+  isolates left out; a budget with no room for a code point is refused.
 - **Signature index:** on every ISA and with the chunks on several of the pool's threads, the rows
   nearest a query are the brute force's (ties to the newer row) over three chunks of rows set out of
   order with gaps, set twice and cleared, for counts from 0 past the rows held (and the largest

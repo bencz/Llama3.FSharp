@@ -21,6 +21,9 @@
     <Compile Include="Views/Passages.fs" />
     <Compile Include="Views/RowColumns.fs" />
     <Compile Include="Views/SignatureIndex.fs" />
+    <Compile Include="Views/EmbeddingTypes.fs" />
+    <Compile Include="Views/EmbeddingCodec.fs" />
+    <Compile Include="Views/EmbeddingRecovery.fs" />
     <Compile Include="Views/EmbeddingView.fs" />
     <Compile Include="Dialogue/Conversation.fs" />
   </ItemGroup>

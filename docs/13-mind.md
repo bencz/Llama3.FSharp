@@ -424,7 +424,7 @@ RAM only (`Persistent` false).
 | `ReadAll()` | every intact event of the file, in order (more than an array holds raises: read ranges) |
 | `Count`, `Persistent`, `Path` | events in the log, whether it reaches the file, its path |
 
-## 10. Embeddings (`Views/EmbeddingView.fs`, `Views/Passages.fs`, `Views/RowColumns.fs`, `Views/SignatureIndex.fs`)
+## 10. Embeddings (`Views/Embedding*.fs`, `Views/Passages.fs`, `Views/RowColumns.fs`, `Views/SignatureIndex.fs`)
 
 `EmbeddingView.Open(mind, embedder, fingerprint, format, passageTokens)` gives the embeddings of a
 mind's episodes under one embedder (an `IEmbedder`, block 08: an embedding model of the host or an
@@ -456,8 +456,10 @@ byte fallback) is refused. The work is O(n log n) in the text's length.
 | `Int8` | one signed byte per component and the scale (the largest magnitude / 127) |
 | `Float16` | one IEEE half per component |
 
-Each file has a 64-byte header (magic, version, format, dimensions, passage budget, a count, CRC-32
-of bytes 0..59):
+`EmbeddingView.fs` holds the view, `EmbeddingTypes.fs` its public types (`EmbeddingFormat`,
+`PassageInfo`, `Neighbor`, `EmbeddingCalibration`), `EmbeddingCodec.fs` the layout of its files
+below and `EmbeddingRecovery.fs` what opening keeps of them. Each file has a 64-byte header (magic,
+version, format, dimensions, passage budget, a count, CRC-32 of bytes 0..59):
 
 | File | Content |
 |---|---|
