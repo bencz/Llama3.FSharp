@@ -10,6 +10,7 @@
     <Compile Include="Blocks/BlockPool.fs" />
     <Compile Include="State/StatePool.fs" />
     <Compile Include="Sequences/Sequence.fs" />
+    <Compile Include="KvTypes.fs" />
     <Compile Include="KvManager.fs" />
   </ItemGroup>
 

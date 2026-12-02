@@ -22,6 +22,10 @@
 | `KvManager` | the operations below; not thread-safe (one owner thread) |
 | `BlockCopy`, `StateCopy` | device copies to replay, in issue order, before the next step's writes |
 
+The types a caller hands to and gets from the manager (`KvConfig`, `OpenRequest`, `BlockCopy`,
+`StateCopy`, `KvStats`) are in `KvTypes.fs`, the manager in `KvManager.fs`, the pools and
+sequences in `Blocks/`, `State/`, `Sequences/` and the block hash in `Hashing/`.
+
 A sequence's KV for position `p` lives in slot `Blocks[p / BlockSize] * BlockSize + p % BlockSize`
 (`SlotOf`).
 
