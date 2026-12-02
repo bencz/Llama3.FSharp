@@ -1,7 +1,7 @@
 # Durable storage
 
 > Block on state that must survive crashes and power cuts: the append-only journal (segments,
-> records, the commit file, group commit, recovery), directory claims and atomic file replacement.
+> records, the commit file, group commit, recovery), sealed 64-byte headers, directory claims and atomic file replacement.
 > Code: `src/Engine/Llama3.Storage`.
 
 ## 1. The journal (`Journal/Journal.fs`, `Journal/JournalFormat.fs`)
@@ -104,7 +104,12 @@ before anything is allocated for it.
 A missing commit file next to existing segments, or two damaged slots, is corruption. Recovery is
 idempotent: a crash during it leaves a state it handles again the same way.
 
-## 2. Files (`Files/Durable.fs`, `Files/DirectoryClaim.fs`)
+## 2. Files (`Files/SealedHeader.fs`, `Files/Durable.fs`, `Files/DirectoryClaim.fs`)
+
+- `SealedHeader` is the 64-byte header of the engine's binary files that have one (journal segments and indexes, session files and their segments, the mind's snapshot, views and event log): an 8-byte
+  magic at 0, the format's fields in bytes 8..59 and the CRC-32 of bytes 0..59 at 60, written last
+  (`seal`); `isSealed` accepts a header only whole (64 bytes, its magic, its CRC), and each format
+  checks its own fields after.
 
 - `Durable.syncDirectory` flushes a directory, so files created, renamed or removed in it survive
   a power cut (on Windows NTFS journals directory metadata itself).

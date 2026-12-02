@@ -11,7 +11,7 @@
 | `tests/CpuTests` | formats and dequantization, the instruction-set layer per family (span and weight kernels), the encoder kernels, the unigram tokenizer and the encoder, loader, runtime (sampler, planner and the KV pool, generation), the sequence engine, chat protocol, chat sessions and their files, Inkling 2 |
 | `tests/CudaTests` | every GPU kernel against float64 or CPU references |
 | `tests/KvTests` | `Llama3.Kv`: unit tests and model-based random tests against a simulated device |
-| `tests/StorageTests` | `Llama3.Storage`: the journal (round trips, crashes, corruption, concurrency) and the file helpers |
+| `tests/StorageTests` | `Llama3.Storage`: the journal (round trips, crashes, corruption, concurrency), sealed headers (recognized only whole: every byte flipped, another magic, a short span) and the file helpers |
 | `tests/MindTests` | `Llama3.Mind`: names, the episode and Shown codecs, minds on disk, decisions, the episode table and recall, model fingerprints, token views, events, the conversation; the cost ruler of the CLI |
 | `tests/NumericalParityTests` | end to end against `llama3.cu`'s golden output, the NumPy reference and the float64 reference model; every placement (models load with a KV pool of one context, so test processes share the GPU) |
 | `tests/Shared` | linked into the projects (not referenced): `TestSupport`, `ReferenceModel`, `GgufWriter`, `SyntheticEncoder`, `SyntheticInkling` |

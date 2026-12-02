@@ -151,7 +151,7 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
         BinaryPrimitives.WriteInt32LittleEndian(span.Slice 20, kvHeads)
         BinaryPrimitives.WriteInt32LittleEndian(span.Slice 24, headDim)
         fingerprint.WriteTo(span.Slice(32, 16))
-        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice 60, Crc32.HashToUInt32(Span<byte>.op_Implicit (span.Slice(0, 60))))
+        Llama3.Storage.SealedHeader.seal span
 
     /// The chain of a segment whose tokens are <paramref name="tokens"/> after a segment of chain
     /// <paramref name="previous"/>.
@@ -170,8 +170,7 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
             let h = file.Slice(offset, HeaderSize)
             let first = BinaryPrimitives.ReadInt32LittleEndian(h.Slice 8)
             let count = BinaryPrimitives.ReadInt32LittleEndian(h.Slice 12)
-            if BinaryPrimitives.ReadUInt64LittleEndian h <> segmentMagic
-               || BinaryPrimitives.ReadUInt32LittleEndian(h.Slice 60) <> Crc32.HashToUInt32(h.Slice(0, 60))
+            if not (Llama3.Storage.SealedHeader.isSealed h segmentMagic)
                || first <> next || count < 1 || int64 next + int64 count > int64 Int32.MaxValue
                || offset + int64 HeaderSize + bodyBytes runs headDim count > file.Length
                || chainOf chain (file.Slice(offset + int64 HeaderSize, 4 * count)) <> BinaryPrimitives.ReadUInt64LittleEndian(h.Slice 24) then
@@ -245,8 +244,7 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
         else
             use file = new MappedFile(path)
             let header = file.Slice(0L, HeaderSize)
-            if BinaryPrimitives.ReadUInt64LittleEndian header <> fileMagic
-               || BinaryPrimitives.ReadUInt32LittleEndian(header.Slice 60) <> Crc32.HashToUInt32(header.Slice(0, 60)) then
+            if not (Llama3.Storage.SealedHeader.isSealed header fileMagic) then
                 Error(Damaged "not a session file, or a damaged header")
             elif BinaryPrimitives.ReadUInt32LittleEndian(header.Slice 8) <> 2u then
                 Error(Foreign $"format version %d{BinaryPrimitives.ReadUInt32LittleEndian(header.Slice 8)}, this build reads 2")
@@ -538,7 +536,7 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                             chain <- chainOf (if segments.Count = 0 then 0UL else segments.[segments.Count - 1].Chain) (Span<byte>.op_Implicit (body.Slice(0, 4 * count)))
                             BinaryPrimitives.WriteUInt64LittleEndian(h.Slice 16, XxHash64.HashToUInt64(Span<byte>.op_Implicit body))
                             BinaryPrimitives.WriteUInt64LittleEndian(h.Slice 24, chain)
-                            BinaryPrimitives.WriteUInt32LittleEndian(h.Slice 60, Crc32.HashToUInt32(Span<byte>.op_Implicit (h.Slice(0, 60))))
+                            Llama3.Storage.SealedHeader.seal h
                             RandomAccess.Write(handle, ReadOnlySpan(segment, 0, int size), intactEnd)
                     finally
                         ArrayPool<byte>.Shared.Return segment

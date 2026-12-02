@@ -74,15 +74,13 @@ module internal EventCodec =
         BinaryPrimitives.WriteUInt64LittleEndian(Span h, Magic)
         BinaryPrimitives.WriteUInt32LittleEndian(Span(h, 8, 4), 1u)
         BinaryPrimitives.WriteUInt32LittleEndian(Span(h, 12, 4), uint32 Size)
-        BinaryPrimitives.WriteUInt32LittleEndian(Span(h, 60, 4), Crc32.HashToUInt32(ReadOnlySpan(h, 0, 60)))
+        Llama3.Storage.SealedHeader.seal (Span h)
         h
 
     let isHeader (src: ReadOnlySpan<byte>) =
-        src.Length >= Size
-        && BinaryPrimitives.ReadUInt64LittleEndian src = Magic
+        Llama3.Storage.SealedHeader.isSealed src Magic
         && BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 8) = 1u
         && BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 12) = uint32 Size
-        && BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 60) = Crc32.HashToUInt32(src.Slice(0, 60))
 
     /// <paramref name="d"/> in nanoseconds, clamped to the int64 range (about 292 years each way):
     /// exact inside it, the nearest end past it.

@@ -1,9 +1,11 @@
-/// Directory claims and atomic file replacement.
+/// Sealed headers, directory claims and atomic file replacement.
 module Llama3.Tests.FileTests
 
 open System
 open System.Diagnostics
+open System.Buffers.Binary
 open System.IO
+open System.IO.Hashing
 open Xunit
 open Llama3.Storage
 
@@ -69,3 +71,24 @@ let ``another process cannot take a claimed directory`` () =
         Assert.Equal(0, tryLock ())
     finally
         Directory.Delete(dir, true)
+
+/// A sealed header is recognized only whole: its magic, then the CRC-32 of bytes 0..59 at 60;
+/// any changed byte of the first 60 or of the CRC, another magic or fewer than 64 bytes is not one.
+[<Fact>]
+let ``a sealed header is recognized only whole`` () =
+    let magic = BinaryPrimitives.ReadUInt64LittleEndian("LLTEST01"B)
+    let header = Array.zeroCreate<byte> 64
+    BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 0, 8), magic)
+    for i in 8 .. 59 do header.[i] <- byte (i * 7)
+    let fields = header.[.. 59]
+    SealedHeader.seal (Span header)
+    // The on-disk layout: the fields untouched, the CRC-32 of bytes 0..59 little-endian at 60.
+    Assert.Equal<byte[]>(fields, header.[.. 59])
+    Assert.Equal(Crc32.HashToUInt32(ReadOnlySpan fields), BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 60, 4)))
+    Assert.True(SealedHeader.isSealed (ReadOnlySpan header) magic)
+    Assert.False(SealedHeader.isSealed (ReadOnlySpan header) (magic + 1UL))
+    Assert.False(SealedHeader.isSealed (ReadOnlySpan(header, 0, 63)) magic)
+    for i in 0 .. 63 do
+        let damaged = Array.copy header
+        damaged.[i] <- damaged.[i] ^^^ 0x10uy
+        Assert.False(SealedHeader.isSealed (ReadOnlySpan damaged) magic, $"byte %d{i} flipped")

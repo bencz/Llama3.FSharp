@@ -34,7 +34,7 @@ Llama3.CLI (+ Llama3.Mind) -> Llama3.Runtime ----------> Llama3.Backend.CPU  --+
                                                     +---------------------------------> tokenizers,
                                                                                          transformer,
 Llama3.Kv (paged KV bookkeeping, depends on nothing) <-- Llama3.Runtime                    device abstraction)
-Llama3.Storage (journal, directory claims, atomic files; depends on nothing)
+Llama3.Storage (journal, sealed headers, directory claims, atomic files; depends on nothing) <-- Llama3.Runtime
 Llama3.Simd (instruction-set layer; depends on nothing) <-- Llama3.Core (so every project), Llama3.Backend.CPU, Llama3.Mind
 Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage, Llama3.Simd, Llama3.Core
 ```
@@ -48,8 +48,8 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 - `Llama3.Kv` is the host bookkeeping of a paged KV cache (blocks, prefix sharing, sessions,
   recurrent state slots). It depends on nothing and is tested on its own against a simulated
   device; the runtime's sequence engine keeps every sequence through it.
-- `Llama3.Storage` keeps durable state: the crash-safe append-only journal, directory claims and
-  atomic file replacement.
+- `Llama3.Storage` keeps durable state: the crash-safe append-only journal, sealed 64-byte headers,
+  directory claims and atomic file replacement.
 - `Llama3.Simd` is the instruction-set layer: the ISA families and their detection, the span
   kernels every project uses (float dots, activations, normalizations, decoders and dots of stored
   vectors, sign bits) and the integer kernels of the ggml weight formats with quantized
@@ -67,7 +67,7 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 | `src/Engine/Llama3.Kv` | block pool, chained hashing, sequences, sessions, recurrent state slots | 09 |
 | `src/Engine/Llama3.Runtime` | options, device manager, memory estimate and scheduler, execution engine, Inkling 2's decoder, the sequence engine (admission, batching, the KV pool, recurrent state), generation, sessions in files, public facade, embedders (`IEmbedder`, `EncoderEmbedder`) | 04, 07, 08 |
 | `src/Engine/Llama3.Simd` | ISA families and detection, lanes, span kernels and weight-format kernels per family (portable, x86, ARM), dispatch | 05 |
-| `src/Engine/Llama3.Storage` | journal (segments, records, commit file, group commit, recovery), directory claims, atomic file replacement | 12 |
+| `src/Engine/Llama3.Storage` | journal (segments, records, commit file, group commit, recovery), sealed 64-byte headers, directory claims, atomic file replacement | 12 |
 | `src/Mind/Llama3.Mind` | user and chat names, the mind's directory, claim and format marker, episodes, decisions and Shown records and their formats, the episode table, its snapshot and recall, model fingerprints, views (token, embedding by passages, the signature index), events, the conversation | 13 |
 | `src/Backends/Llama3.Backend.CPU` | CPU topology and worker pool, row dots by tensor format, autotune, CPU backend, encoder kernels, Inkling 2's operations | 04, 05 |
 | `src/Backends/Llama3.Backend.CUDA` | ILGPU kernels, device layouts, uploads and streaming, CUDA backend and platform | 06 |
@@ -91,7 +91,7 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 | [09 KV bookkeeping](09-kv-bookkeeping.md) | `Llama3.Kv`: blocks, prefix sharing, sessions, recurrent state |
 | [10 Command line](10-cli.md) | `llama3` options and behavior |
 | [11 Testing and validation](11-testing-and-validation.md) | test suites, references, golden output, ARM64, deliberate-bug checks |
-| [12 Durable storage](12-durable-storage.md) | `Llama3.Storage`: journal, recovery, directory claims, atomic files |
+| [12 Durable storage](12-durable-storage.md) | `Llama3.Storage`: journal, recovery, sealed headers, directory claims, atomic files |
 | [13 The mind on disk](13-mind.md) | `Llama3.Mind`: names and layout, the claim and format marker, episodes, decisions, the episode table and recall, views, model fingerprints, Shown records, the conversation, events |
 
 ## 6. Glossary

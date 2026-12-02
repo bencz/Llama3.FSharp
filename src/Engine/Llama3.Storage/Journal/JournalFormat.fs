@@ -91,15 +91,14 @@ module JournalFormat =
         BinaryPrimitives.WriteUInt64LittleEndian(dest.Slice 16, firstLsn)
         BinaryPrimitives.WriteUInt64LittleEndian(dest.Slice 24, ordinal)
         BinaryPrimitives.WriteInt64LittleEndian(dest.Slice 32, createdMs)
-        BinaryPrimitives.WriteUInt32LittleEndian(dest.Slice 60, Crc32.HashToUInt32(Span<byte>.op_Implicit (dest.Slice(0, 60))))
+        SealedHeader.seal dest
 
     /// A segment header's first LSN and ordinal, when the header is intact.
     let tryReadSegmentHeader (src: ReadOnlySpan<byte>) =
         if src.Length < SegmentHeaderSize then ValueNone
-        elif BinaryPrimitives.ReadUInt64LittleEndian src <> SegmentMagic then ValueNone
+        elif not (SealedHeader.isSealed src SegmentMagic) then ValueNone
         elif BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 8) <> Version then ValueNone
         elif BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 12) <> uint32 SegmentHeaderSize then ValueNone
-        elif BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 60) <> Crc32.HashToUInt32(src.Slice(0, 60)) then ValueNone
         else ValueSome(struct (BinaryPrimitives.ReadUInt64LittleEndian(src.Slice 16), BinaryPrimitives.ReadUInt64LittleEndian(src.Slice 24)))
 
     /// The length a record header states (header plus payload).
@@ -168,15 +167,14 @@ module JournalFormat =
         BinaryPrimitives.WriteUInt32LittleEndian(dest.Slice 40, bodyCrc)
         BinaryPrimitives.WriteUInt32LittleEndian(dest.Slice 44, lastOffset)
         BinaryPrimitives.WriteUInt64LittleEndian(dest.Slice 48, lastHead)
-        BinaryPrimitives.WriteUInt32LittleEndian(dest.Slice 60, Crc32.HashToUInt32(Span<byte>.op_Implicit (dest.Slice(0, 60))))
+        SealedHeader.seal dest
 
     /// An index header's first LSN, record count, covered length, offsets CRC, last record offset and
     /// last record head, when the header is intact.
     let tryReadIndexHeader (src: ReadOnlySpan<byte>) =
         if src.Length < IndexHeaderSize then ValueNone
-        elif BinaryPrimitives.ReadUInt64LittleEndian src <> IndexMagic then ValueNone
+        elif not (SealedHeader.isSealed src IndexMagic) then ValueNone
         elif BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 8) <> Version then ValueNone
-        elif BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 60) <> Crc32.HashToUInt32(src.Slice(0, 60)) then ValueNone
         else
             ValueSome(
                 struct (BinaryPrimitives.ReadUInt64LittleEndian(src.Slice 16),

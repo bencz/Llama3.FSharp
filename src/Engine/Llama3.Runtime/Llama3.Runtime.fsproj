@@ -25,6 +25,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Llama3.Core\Llama3.Core.fsproj" />
     <ProjectReference Include="..\Llama3.Kv\Llama3.Kv.fsproj" />
+    <ProjectReference Include="..\Llama3.Storage\Llama3.Storage.fsproj" />
     <ProjectReference Include="..\..\Backends\Llama3.Backend.CPU\Llama3.Backend.CPU.fsproj" />
     <ProjectReference Include="..\..\Backends\Llama3.Backend.CUDA\Llama3.Backend.CUDA.fsproj" />
   </ItemGroup>

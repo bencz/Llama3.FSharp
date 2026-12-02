@@ -181,7 +181,7 @@ type EpisodeTableImage internal (rows: int, columns: struct (byte[] * int)[][], 
         BinaryPrimitives.WriteDoubleLittleEndian(Span(header, 40, 8), halfLife.TotalSeconds)
         BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 48, 4), crc.GetCurrentHashAsUInt32())
         BinaryPrimitives.WriteUInt64LittleEndian(Span(header, 52, 8), lastShown)
-        BinaryPrimitives.WriteUInt32LittleEndian(Span(header, 60, 4), Crc32.HashToUInt32(ReadOnlySpan(header, 0, 60)))
+        Llama3.Storage.SealedHeader.seal (Span header)
         stream.Position <- 0L
         stream.Write(header, 0, header.Length)
 
@@ -447,10 +447,9 @@ type EpisodeTable(halfLife: Duration) =
         let header = Array.zeroCreate<byte> EpisodeTable.SnapshotHeaderSize
         let u64 (at: int) = BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(header, at, 8))
         if stream.ReadAtLeast(Span header, header.Length, false) < header.Length then ValueNone
-        elif BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan header) <> EpisodeTable.SnapshotMagic
+        elif not (Llama3.Storage.SealedHeader.isSealed (ReadOnlySpan header) EpisodeTable.SnapshotMagic)
              || BinaryPrimitives.ReadUInt16LittleEndian(ReadOnlySpan(header, 8, 2)) <> 3us
              || header.[10] > 1uy || header.[11] <> 0uy
-             || BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(header, 60, 4)) <> Crc32.HashToUInt32(ReadOnlySpan(header, 0, 60))
              || BinaryPrimitives.ReadDoubleLittleEndian(ReadOnlySpan(header, 40, 8)) <> halfLife.TotalSeconds then ValueNone
         elif u64 52 > u64 24 || u64 16 > u64 24 then ValueNone
         else

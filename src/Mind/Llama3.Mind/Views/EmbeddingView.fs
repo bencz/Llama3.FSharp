@@ -252,7 +252,7 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
         BinaryPrimitives.WriteUInt32LittleEndian(Span(h, 16, 4), uint32 dim)
         BinaryPrimitives.WriteUInt32LittleEndian(Span(h, 20, 4), uint32 budget)
         BinaryPrimitives.WriteInt64LittleEndian(Span(h, 24, 8), int64 value)
-        BinaryPrimitives.WriteUInt32LittleEndian(Span(h, 60, 4), Crc32.HashToUInt32(ReadOnlySpan(h, 0, 60)))
+        Llama3.Storage.SealedHeader.seal (Span h)
         h
 
     /// Forces the files to the device, then the passage count, then the episode prefix: the prefix
@@ -752,7 +752,7 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
                     let h = Array.zeroCreate<byte> HeaderSize
                     let expected = EmbeddingView.Header(magic, format, dim, budget, 0)
                     if RandomAccess.Read(file, Span h, 0L) = HeaderSize
-                       && BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(h, 60, 4)) = Crc32.HashToUInt32(ReadOnlySpan(h, 0, 60))
+                       && Llama3.Storage.SealedHeader.isSealed (ReadOnlySpan h) magic
                        && ReadOnlySpan(h, 0, 24).SequenceEqual(ReadOnlySpan(expected, 0, 24)) then
                         ValueSome(BinaryPrimitives.ReadInt64LittleEndian(ReadOnlySpan(h, 24, 8)))
                     else ValueNone
