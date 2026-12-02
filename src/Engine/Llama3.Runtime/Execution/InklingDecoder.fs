@@ -96,7 +96,6 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
     let checkpointStates = Array.zeroCreate<float32[]> limits.MaxRows
     /// Per slot, the position its history ends before: the next position a sequence in it feeds.
     let nextPosition = Array.zeroCreate<int> stateSlots
-    let blockShift = BitOperations.Log2(uint kv.BlockSize)
     let pushes = visits |> Array.filter (fun ip -> ip % ic.ResidualBlock = 0) |> Array.length
     let resources = List<IDisposable>()
     let track (d: #IDisposable) =
@@ -214,12 +213,9 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
     let historyOf = Array.zeroCreate<int> rows'
     let stateOf = Array.zeroCreate<int> rows'
     let tau = Array.zeroCreate<float32> rows'
-    let gatherHost = Array.init k (fun _ -> Array.zeroCreate<int> rows')
-    let scatterHost = Array.init k (fun _ -> Array.zeroCreate<int> rows')
+    let dispatch = ExpertDispatch(rows', k, experts)
     let chosen = Array.zeroCreate<int> (rows' * k)
     let chosenWeights = Array.zeroCreate<float32> (rows' * k)
-    let start = Array.zeroCreate<int> (experts + 1)
-    let routed = Array.zeroCreate<int> (rows' * k)
     let selection = Array.zeroCreate<float32> experts
     let taken = Array.zeroCreate<bool> experts
     let gateUpInputs = Array.zeroCreate<IBuffer> k
@@ -282,35 +278,16 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
     /// state slot and one block table, or whose first row is not the position its slot's history
     /// ends before (a state of another position, never entered into the model).
     let validate (batch: StepBatch) =
-        let own = batch.Limits
+        StepValidation.common limits kv.Blocks kv.BlockSize config.VocabSize writtenSlots batch
         let checkpoints = batch.CheckpointCount
         let rows = batch.Rows
-        if rows <= 0 || rows > limits.MaxRows || rows > own.MaxRows then
-            raise (ArgumentOutOfRangeException("Rows", rows, $"A step carries 1 to %d{min limits.MaxRows own.MaxRows} rows"))
-        let tableLength = batch.TableLength
-        if tableLength < 0 || tableLength > limits.MaxTableEntries || tableLength > own.MaxTableEntries then
-            raise (ArgumentOutOfRangeException("TableLength", tableLength, $"A step references 0 to %d{min limits.MaxTableEntries own.MaxTableEntries} table entries"))
-        for i in 0 .. tableLength - 1 do
-            if uint batch.Tables.[i] >= uint kv.Blocks then
-                raise (ArgumentOutOfRangeException("Tables", batch.Tables.[i], $"Block id outside the pool of %d{kv.Blocks}"))
-        writtenSlots.Clear()
         sequenceStates.Clear()
         checkpointSlotsSeen.Clear()
+        // Recurrent state: each sequence's rows consecutive, at consecutive positions, with one
+        // state slot and one block table, its first row the position its slot's history ends before.
         for t in 0 .. rows - 1 do
-            let token = batch.Tokens.[t]
-            if uint token >= uint config.VocabSize then
-                raise (ArgumentOutOfRangeException("Tokens", token, $"Token outside vocabulary (%d{config.VocabSize})"))
             let position = batch.Positions.[t]
             let offset = batch.TableOffsets.[t]
-            if position < 0 || batch.Lengths.[t] <> position + 1 then
-                raise (ArgumentOutOfRangeException("Lengths", batch.Lengths.[t], $"Row %d{t}: the length must be the position + 1"))
-            if offset < 0 || int64 offset + int64 (position >>> blockShift) >= int64 tableLength then
-                raise (ArgumentOutOfRangeException("TableOffsets", offset, $"Row %d{t} attends beyond its block table"))
-            let slot = batch.Tables.[offset + (position >>> blockShift)] * kv.BlockSize + (position &&& (kv.BlockSize - 1))
-            if batch.Slots.[t] <> slot then
-                raise (ArgumentOutOfRangeException("Slots", batch.Slots.[t], $"Row %d{t}: its table puts position %d{position} in slot %d{slot}"))
-            if not (writtenSlots.Add slot) then
-                raise (ArgumentOutOfRangeException("Slots", slot, $"Row %d{t} writes a slot another row of the step writes"))
             let s = batch.States.[t]
             if uint s >= uint stateSlots then
                 raise (ArgumentOutOfRangeException("States", s, $"Row %d{t}: state slot outside the %d{stateSlots} slots"))
@@ -335,14 +312,6 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
                 raise (ArgumentOutOfRangeException("CheckpointSlots", d, $"Checkpoint slot %d{d} is outside the slots or computed in by the step"))
             if not (checkpointSlotsSeen.Add d) then
                 raise (ArgumentOutOfRangeException("CheckpointSlots", d, $"Checkpoint slot %d{d} is written twice"))
-        let samples = batch.SampleCount
-        if batch.Hidden && samples <> 0 then
-            raise (ArgumentOutOfRangeException("SampleCount", samples, "A step that gives hidden states samples nothing"))
-        if samples < 0 || samples > limits.MaxSamples || samples > own.MaxSamples then
-            raise (ArgumentOutOfRangeException("SampleCount", samples, $"A step samples 0 to %d{min limits.MaxSamples own.MaxSamples} rows"))
-        for i in 0 .. samples - 1 do
-            if uint batch.SampleRows.[i] >= uint rows then
-                raise (ArgumentOutOfRangeException("SampleRows", batch.SampleRows.[i], "Sampled row outside the step"))
 
     /// The convolution of one visit's channels [offset, offset + width) of input into output.
     let convolve (output: IBuffer) (input: IBuffer) (rows: int) (width: int) (weight: IWeight) (dynamic: IBuffer voption) (tapHeads: int) (visit: int) (offset: int) (batch: StepBatch) =
@@ -377,68 +346,39 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
         backend.MatMulBatch(activationBuffers, resultBuffers, downRows, downWeights)
         for j in 0 .. used - 1 do backend.ScatterRows(expertOutputs, expertResults.[j], scatterIndices.[j], downRows.[j])
 
-    /// The mixture of experts of ffnNormed into ffn: route every row on the host (sigmoid
-    /// probabilities, top-k by probability plus the selection bias, weights normalized and scaled),
-    /// group the rows by expert, run the experts in chunks, then add each row's weighted outputs in
-    /// rank order.
+    // The layer whose experts are being dispatched (set around ExpertDispatch.Run).
+    let mutable chunkLayer = Unchecked.defaultof<InklingLayer>
+
+    /// Inkling's side of an expert chunk: a slot gathers its expert's rows and takes its fused
+    /// gate/up and down weights; a chunk runs them (runExpertChunk).
+    let expertChunk =
+        { new IExpertChunk with
+            member _.Assign(slot, expert, n) =
+                backend.UploadIndices(dispatch.Gather.[slot], gatherIndices.[slot], n)
+                backend.UploadIndices(dispatch.Scatter.[slot], scatterIndices.[slot], n)
+                backend.GatherRows(expertInputs.[slot], ffnNormed, gatherIndices.[slot], n)
+                gateUpWeights.[slot] <- chunkLayer.GateUp.[expert]
+                gateUpRows.[slot] <- n
+                downWeights.[slot] <- chunkLayer.Down.[expert]
+                downRows.[slot] <- n
+            member _.Run used = runExpertChunk used }
+
+    /// The mixture of experts of ffnNormed into ffn: route every row on the host
+    /// (MoeRouting.selectBiased: sigmoid probabilities, top-k by probability plus the selection
+    /// bias, weights normalized and scaled), group the rows by expert (ExpertDispatch), run the
+    /// experts in chunks, then add each row's weighted outputs in rank order.
     let mixtureOfExperts (l: InklingLayer) (rows: int) =
         backend.MatMul(routerLogits, ffnNormed, rows, l.Router)
         let router = (routerLogits :?> CpuBuffer).Data
         let scale = if ic.ExpertWeightsScale = 0.0f || ic.ExpertWeightsScale = 1.0f then 1.0f else ic.ExpertWeightsScale
         for t in 0 .. rows - 1 do
-            for e in 0 .. experts - 1 do
-                let p = 1.0f / (1.0f + MathF.Exp(-router.[t * experts + e]))
-                router.[t * experts + e] <- p
-                selection.[e] <- p + l.RouterBias.[e]
-                taken.[e] <- false
-            // Top k by selection among the experts not taken yet (ties to the lower index, NaN
-            // below every number), in descending order: k distinct experts whatever the values.
-            for r in 0 .. k - 1 do
-                let mutable best = -1
-                for e in 0 .. experts - 1 do
-                    if not taken.[e] && (best < 0 || selection.[e] > selection.[best] || (Single.IsNaN selection.[best] && not (Single.IsNaN selection.[e]))) then
-                        best <- e
-                chosen.[t * k + r] <- best
-                taken.[best] <- true
-            let mutable sum = 0.0f
-            for r in 0 .. k - 1 do sum <- sum + router.[t * experts + chosen.[t * k + r]]
-            for r in 0 .. k - 1 do
-                chosenWeights.[t * k + r] <- router.[t * experts + chosen.[t * k + r]] / (sum + 1e-20f) * scale
-        // Counting sort of the (row, rank) pairs by expert; rows stay in order within an expert.
-        Array.Clear(start)
-        let total = rows * k
-        for i in 0 .. total - 1 do start.[chosen.[i] + 1] <- start.[chosen.[i] + 1] + 1
-        for e in 1 .. experts do start.[e] <- start.[e] + start.[e - 1]
-        for i in 0 .. total - 1 do
-            let e = chosen.[i]
-            routed.[start.[e]] <- i
-            start.[e] <- start.[e] + 1
+            MoeRouting.selectBiased
+                (Span(router, t * experts, experts)) (ReadOnlySpan l.RouterBias) scale (Span selection) (Span taken)
+                (Span(chosen, t * k, k)) (Span(chosenWeights, t * k, k))
         backend.Upload(chosenWeights, expertWeights, rows)
-        let mutable used = 0
-        let mutable firstEntry = 0
-        for e in 0 .. experts - 1 do
-            let last = start.[e]
-            let n = last - firstEntry
-            if n > 0 then
-                let gather = gatherHost.[used]
-                let scatter = scatterHost.[used]
-                for i in 0 .. n - 1 do
-                    let pair = routed.[firstEntry + i]
-                    gather.[i] <- pair / k
-                    scatter.[i] <- pair
-                backend.UploadIndices(gather, gatherIndices.[used], n)
-                backend.UploadIndices(scatter, scatterIndices.[used], n)
-                backend.GatherRows(expertInputs.[used], ffnNormed, gatherIndices.[used], n)
-                gateUpWeights.[used] <- l.GateUp.[e]
-                gateUpRows.[used] <- n
-                downWeights.[used] <- l.Down.[e]
-                downRows.[used] <- n
-                used <- used + 1
-                if used = k then
-                    runExpertChunk used
-                    used <- 0
-            firstEntry <- last
-        if used > 0 then runExpertChunk used
+        chunkLayer <- l
+        try dispatch.Run(chosen, rows, expertChunk)
+        finally chunkLayer <- Unchecked.defaultof<_>
         (ffn :?> CpuBuffer).Data.AsSpan(0, rows * dim).Clear()
         backend.AddWeightedRows(ffn, expertOutputs, expertWeights, k, rows)
 

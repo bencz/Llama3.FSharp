@@ -59,3 +59,31 @@ module MoeRouting =
             if normalize then
                 for i in 0 .. k - 1 do
                     weights.[i] <- float32 (float weights.[i] / selected)
+
+    /// Sigmoid routing with a selection bias (Inkling 2): each logit becomes its probability
+    /// 1 / (1 + exp(-x)) in place in <paramref name="logits"/>; the <c>experts.Length</c> experts
+    /// with the highest probability plus <paramref name="bias"/> are chosen, best first (ties to
+    /// the lower index, NaN below every number: k distinct experts whatever the values); each
+    /// weight is its probability over the sum of the chosen ones (plus 1e-20), times
+    /// <paramref name="scale"/>. <paramref name="selection"/> and <paramref name="taken"/> are
+    /// scratch of one entry per expert. Allocation-free; O(n*k).
+    let selectBiased (logits: Span<float32>) (bias: ReadOnlySpan<float32>) (scale: float32) (selection: Span<float32>) (taken: Span<bool>) (experts: Span<int>) (weights: Span<float32>) =
+        let k = experts.Length
+        let n = logits.Length
+        if k = 0 || k > n || weights.Length <> k || bias.Length < n || selection.Length < n || taken.Length < n then
+            invalidArg (nameof experts) $"Cannot route to %d{k} of %d{n} experts"
+        for e in 0 .. n - 1 do
+            let p = 1.0f / (1.0f + MathF.Exp(-logits.[e]))
+            logits.[e] <- p
+            selection.[e] <- p + bias.[e]
+            taken.[e] <- false
+        for r in 0 .. k - 1 do
+            let mutable best = -1
+            for e in 0 .. n - 1 do
+                if not taken.[e] && (best < 0 || selection.[e] > selection.[best] || (Single.IsNaN selection.[best] && not (Single.IsNaN selection.[e]))) then
+                    best <- e
+            experts.[r] <- best
+            taken.[best] <- true
+        let mutable sum = 0.0f
+        for r in 0 .. k - 1 do sum <- sum + logits.[experts.[r]]
+        for r in 0 .. k - 1 do weights.[r] <- logits.[experts.[r]] / (sum + 1e-20f) * scale

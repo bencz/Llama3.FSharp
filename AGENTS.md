@@ -30,9 +30,14 @@ STALE DOCUMENTATION IS NOT FINISHED. STALE DOCUMENTATION IS A BUG.**
 
 **DO NOT CREATE OR ADD ANYTHING WITHOUT THE USER'S EXPLICIT PRIOR AUTHORIZATION.**
 
-- Before adding any functionality, configuration, dependency (NuGet package included), file,
-  project, public API or architectural component, tell the user what you propose, explain its
-  purpose and impact, and wait for explicit confirmation.
+- Before adding any functionality, configuration, dependency (NuGet package included), project,
+  public API or architectural component, tell the user what you propose, explain its purpose and
+  impact, and wait for explicit confirmation.
+- Files, folders and modules inside an existing project need no approval when they reorganize or
+  share existing code (splitting a file by responsibility, a module that replaces duplicated code,
+  test fixtures that replace duplicated test code), including the public types another project
+  of the solution needs to share that code; they follow "Organization by responsibility" and the
+  documentation map is updated with them.
 - A specific addition explicitly requested or already confirmed by the user is authorized. Do not
   extend that authorization to other additions. A clear positive reaction to a proposal the user
   was shown approves exactly what was shown.

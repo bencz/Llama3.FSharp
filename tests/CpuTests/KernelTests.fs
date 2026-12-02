@@ -696,6 +696,71 @@ let ``MoE routing ignores NaN logits and never yields NaN weights`` () =
     Assert.True((oneWeight = [| 1.0f |]), $"normalized: %A{oneWeight}")
 
 
+/// Records, in order, what a dispatch hands to the device: each slot's expert with its gather and
+/// scatter entries, and each run.
+type private RecordingChunk(dispatch: ExpertDispatch) =
+    member val Events = Collections.Generic.List<string>()
+    interface IExpertChunk with
+        member this.Assign(slot, expert, n) =
+            this.Events.Add $"assign %d{slot} %d{expert} %A{Array.sub dispatch.Gather.[slot] 0 n} %A{Array.sub dispatch.Scatter.[slot] 0 n}"
+        member this.Run used = this.Events.Add $"run %d{used}"
+
+/// The events a dispatch must give: experts with entries in expert order, each the next slot with
+/// its entries (rows in order) and its rows, a run after every `ranks` slots and after the last.
+let private expectedEvents (chosen: int[]) (rows: int) (ranks: int) (experts: int) =
+    [ let mutable slot = 0
+      for e in 0 .. experts - 1 do
+          let entries = [| for i in 0 .. rows * ranks - 1 do if chosen.[i] = e then yield i |]
+          if entries.Length > 0 then
+              yield $"assign %d{slot} %d{e} %A{entries |> Array.map (fun i -> i / ranks)} %A{entries}"
+              slot <- slot + 1
+              if slot = ranks then
+                  yield $"run %d{ranks}"
+                  slot <- 0
+      if slot > 0 then yield $"run %d{slot}" ]
+
+/// The dispatch groups every (row, rank) entry by expert, rows in order within an expert, gives
+/// the experts with entries their slots in expert order, runs each chunk of `ranks` slots before
+/// the next is assigned and the last partial one (none after a whole last chunk), runs nothing for
+/// no rows, takes its full row count, resets its counts between steps, and refuses an expert
+/// outside the count, too many rows and too few chosen experts.
+[<Fact>]
+let ``expert dispatch groups entries by expert in chunks of slots`` () =
+    let rng = Random 21
+    let ranks, experts = 3, 11
+    let dispatch = ExpertDispatch(64, ranks, experts)
+    let check (chosen: int[]) (rows: int) =
+        let chunk = RecordingChunk dispatch
+        dispatch.Run(chosen, rows, chunk)
+        Assert.Equal<string list>(expectedEvents chosen rows ranks experts, List.ofSeq chunk.Events)
+    // Distinct experts per row, all 11 used (a partial last chunk).
+    let distinct rows (pool: int[]) = Array.init rows (fun _ -> pool |> Array.sortBy (fun _ -> rng.Next()) |> Array.take ranks) |> Array.concat
+    check (distinct 40 [| 0 .. experts - 1 |]) 40
+    // Six experts used: two whole chunks, no partial one; then a full step of 64 rows.
+    check (distinct 30 [| 1; 2; 4; 5; 7; 9 |]) 30
+    check (distinct 64 [| 0 .. experts - 1 |]) 64
+    check [||] 0
+    Assert.Throws<ArgumentOutOfRangeException>(fun () -> dispatch.Run([| 0; 1; experts |], 1, RecordingChunk dispatch)) |> ignore
+    Assert.Throws<ArgumentOutOfRangeException>(fun () -> dispatch.Run(Array.zeroCreate (65 * ranks), 65, RecordingChunk dispatch)) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> dispatch.Run([| 0; 1 |], 1, RecordingChunk dispatch)) |> ignore
+
+/// Sigmoid routing with a selection bias: probabilities in place, the bias deciding the order
+/// (not the weights), ties to the lower index, NaN below every number, weights normalized over
+/// the chosen and scaled.
+[<Fact>]
+let ``biased sigmoid routing chooses by probability plus bias and weighs by probability`` () =
+    let logits = [| 0.0f; 2.0f; nanf; -1.0f; 2.0f |]
+    let bias = [| 3.0f; 0.0f; 9.0f; 0.0f; 0.0f |]
+    let experts = Array.zeroCreate<int> 3
+    let weights = Array.zeroCreate<float32> 3
+    // Scratch left as a previous row would leave it: every expert taken, stale selections.
+    MoeRouting.selectBiased (Span logits) (ReadOnlySpan bias) 2.0f (Span(Array.create 5 99.0f)) (Span(Array.create 5 true)) (Span experts) (Span weights)
+    Assert.Equal<int[]>([| 0; 1; 4 |], experts)
+    let p x = 1.0f / (1.0f + MathF.Exp(-x))
+    Assert.Equal(p 2.0f, logits.[1])
+    let sum = p 0.0f + p 2.0f + p 2.0f
+    Assert.True((weights = [| p 0.0f / (sum + 1e-20f) * 2.0f; p 2.0f / (sum + 1e-20f) * 2.0f; p 2.0f / (sum + 1e-20f) * 2.0f |]), $"%A{weights}")
+
 /// Matrix products split over weight rows and, for narrow weights, over activation rows too: every
 /// output equals the single-row dot product, alone and next to a wide weight in one batch, with
 /// the exact and the integer paths.

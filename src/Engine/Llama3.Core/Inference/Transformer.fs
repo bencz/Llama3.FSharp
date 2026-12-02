@@ -258,8 +258,34 @@ type Transformer
         for j in 0 .. used - 1 do
             b.ScatterRows(m.RankOutputs, m.Output.[j], m.ScatterIndices.[j], m.DownRows.[j])
 
+    // The MoE FFN being dispatched (set around ExpertDispatch.Run by runMoe).
+    let mutable chunkBackend = Unchecked.defaultof<IComputeBackend>
+    let mutable chunkScratch = Unchecked.defaultof<MoeScratch>
+    let mutable chunkExperts = Unchecked.defaultof<DeviceMoe>
+    let mutable chunkInput = Unchecked.defaultof<IBuffer>
+
+    /// The transformer's side of an expert chunk: a slot gathers its expert's rows and takes its
+    /// gate, up and down weights; a chunk runs gate and up as one job, SwiGLU, down as one job,
+    /// and scatters to the (row, rank) entries.
+    let expertChunk =
+        { new IExpertChunk with
+            member _.Assign(slot, expert, n) =
+                let b = chunkBackend
+                let m = chunkScratch
+                b.UploadIndices(m.Dispatch.Gather.[slot], m.GatherIndices.[slot], n)
+                b.UploadIndices(m.Dispatch.Scatter.[slot], m.ScatterIndices.[slot], n)
+                b.GatherRows(m.Inputs.[slot], chunkInput, m.GatherIndices.[slot], n)
+                m.GateUpWeights.[2 * slot] <- chunkExperts.Gate.[expert]
+                m.GateUpWeights.[2 * slot + 1] <- chunkExperts.Up.[expert]
+                m.GateUpRows.[2 * slot] <- n
+                m.GateUpRows.[2 * slot + 1] <- n
+                m.DownWeights.[slot] <- chunkExperts.Down.[expert]
+                m.DownRows.[slot] <- n
+            member _.Run used = runExpertChunk chunkBackend chunkScratch used }
+
     /// Sparse FFN: route every row on the host (ExpertCount floats per row), group the rows by
-    /// expert, run the experts in chunks, then add the weighted expert outputs in rank order.
+    /// expert (ExpertDispatch), run the experts in chunks, then add the weighted expert outputs in
+    /// rank order.
     let runMoe (stage: LayerStage) (ws: Workspace) (moe: DeviceMoe) (batch: StepBatch) =
         let b = stage.FfnBackend
         let rows = batch.Rows
@@ -279,47 +305,17 @@ type Transformer
         for o in 0 .. observers.Count - 1 do
             for t in 0 .. rows - 1 do
                 observers.[o].OnExpertRouting(stage.Layer, batch.Positions.[t], Array.sub m.Experts (t * k) k, Array.sub m.Weights (t * k) k)
-        // Counting sort of the (row, rank) pairs by expert; rows stay in order within an expert.
-        let start = m.ExpertStart
-        Array.Clear(start)
-        let routed = rows * k
-        for i in 0 .. routed - 1 do
-            start.[m.Experts.[i] + 1] <- start.[m.Experts.[i] + 1] + 1
-        for e in 1 .. experts do
-            start.[e] <- start.[e] + start.[e - 1]
-        for i in 0 .. routed - 1 do
-            let e = m.Experts.[i]
-            // start.[e] is the cursor while filling; it ends at the next expert's first entry.
-            m.Routed.[start.[e]] <- i
-            start.[e] <- start.[e] + 1
         b.Upload(m.Weights, m.RankWeights, rows)
-        let mutable used = 0
-        let mutable first = 0
-        for e in 0 .. experts - 1 do
-            let last = start.[e]
-            let n = last - first
-            if n > 0 then
-                let gather = m.GatherHost.[used]
-                let scatter = m.ScatterHost.[used]
-                for i in 0 .. n - 1 do
-                    let pair = m.Routed.[first + i]
-                    gather.[i] <- pair / k
-                    scatter.[i] <- pair
-                b.UploadIndices(gather, m.GatherIndices.[used], n)
-                b.UploadIndices(scatter, m.ScatterIndices.[used], n)
-                b.GatherRows(m.Inputs.[used], ws.Xb, m.GatherIndices.[used], n)
-                m.GateUpWeights.[2 * used] <- moe.Gate.[e]
-                m.GateUpWeights.[2 * used + 1] <- moe.Up.[e]
-                m.GateUpRows.[2 * used] <- n
-                m.GateUpRows.[2 * used + 1] <- n
-                m.DownWeights.[used] <- moe.Down.[e]
-                m.DownRows.[used] <- n
-                used <- used + 1
-                if used = k then
-                    runExpertChunk b m used
-                    used <- 0
-            first <- last
-        if used > 0 then runExpertChunk b m used
+        chunkBackend <- b
+        chunkScratch <- m
+        chunkExperts <- moe
+        chunkInput <- ws.Xb
+        try m.Dispatch.Run(m.Experts, rows, expertChunk)
+        finally
+            chunkBackend <- Unchecked.defaultof<_>
+            chunkScratch <- Unchecked.defaultof<_>
+            chunkExperts <- Unchecked.defaultof<_>
+            chunkInput <- Unchecked.defaultof<_>
         b.AddWeightedRows(ws.X, m.RankOutputs, m.RankWeights, k, rows)
 
     let runFfn (stage: LayerStage) (ws: Workspace) (batch: StepBatch) =
@@ -345,42 +341,9 @@ type Transformer
     /// equal to its position + 1 and covered by its table, each row's slot the one its table gives
     /// for its position, and no slot written twice in the step.
     let validate (batch: StepBatch) =
-        let own = batch.Limits
-        let rows = batch.Rows
         if batch.CheckpointCount <> 0 then
             raise (ArgumentOutOfRangeException("CheckpointCount", batch.CheckpointCount, "This decoder has no recurrent state to checkpoint"))
-        if rows <= 0 || rows > limits.MaxRows || rows > own.MaxRows then
-            raise (ArgumentOutOfRangeException("Rows", rows, $"A step carries 1 to %d{min limits.MaxRows own.MaxRows} rows"))
-        let tableLength = batch.TableLength
-        if tableLength < 0 || tableLength > limits.MaxTableEntries || tableLength > own.MaxTableEntries then
-            raise (ArgumentOutOfRangeException("TableLength", tableLength, $"A step references 0 to %d{min limits.MaxTableEntries own.MaxTableEntries} table entries"))
-        for i in 0 .. tableLength - 1 do
-            if uint batch.Tables.[i] >= uint blocks then
-                raise (ArgumentOutOfRangeException("Tables", batch.Tables.[i], $"Block id outside the pool of %d{blocks}"))
-        writtenSlots.Clear()
-        for t in 0 .. rows - 1 do
-            let token = batch.Tokens.[t]
-            if uint token >= uint config.VocabSize then
-                raise (ArgumentOutOfRangeException("Tokens", token, $"Token outside vocabulary (%d{config.VocabSize})"))
-            let position = batch.Positions.[t]
-            let offset = batch.TableOffsets.[t]
-            if position < 0 || batch.Lengths.[t] <> position + 1 then
-                raise (ArgumentOutOfRangeException("Lengths", batch.Lengths.[t], $"Row %d{t}: the length must be the position + 1"))
-            if offset < 0 || int64 offset + int64 (position >>> blockShift) >= int64 tableLength then
-                raise (ArgumentOutOfRangeException("TableOffsets", offset, $"Row %d{t} attends beyond its block table"))
-            let slot = batch.Tables.[offset + (position >>> blockShift)] * blockSize + (position &&& (blockSize - 1))
-            if batch.Slots.[t] <> slot then
-                raise (ArgumentOutOfRangeException("Slots", batch.Slots.[t], $"Row %d{t}: its table puts position %d{position} in slot %d{slot}"))
-            if not (writtenSlots.Add slot) then
-                raise (ArgumentOutOfRangeException("Slots", slot, $"Row %d{t} writes a slot another row of the step writes"))
-        let samples = batch.SampleCount
-        if batch.Hidden && samples <> 0 then
-            raise (ArgumentOutOfRangeException("SampleCount", samples, "A step that gives hidden states samples nothing"))
-        if samples < 0 || samples > limits.MaxSamples || samples > own.MaxSamples then
-            raise (ArgumentOutOfRangeException("SampleCount", samples, $"A step samples 0 to %d{min limits.MaxSamples own.MaxSamples} rows"))
-        for i in 0 .. samples - 1 do
-            if uint batch.SampleRows.[i] >= uint rows then
-                raise (ArgumentOutOfRangeException("SampleRows", batch.SampleRows.[i], "Sampled row outside the step"))
+        StepValidation.common limits blocks blockSize config.VocabSize writtenSlots batch
 
     /// Per block written by the step, the row with the highest offset (its summary covers the
     /// block's offsets 0 .. that offset).

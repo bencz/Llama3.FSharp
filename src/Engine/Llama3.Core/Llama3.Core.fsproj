@@ -32,6 +32,9 @@
     <Compile Include="Loading/EncoderLoader.fs" />
     <Compile Include="Compute/Backend.fs" />
     <Compile Include="Inference/MoeRouting.fs" />
+    <Compile Include="Inference/ExpertDispatch.fs" />
+    <Compile Include="Inference/Step.fs" />
+    <Compile Include="Inference/Workspace.fs" />
     <Compile Include="Inference/Attention.fs" />
     <Compile Include="Inference/StepDecoder.fs" />
     <Compile Include="Inference/Transformer.fs" />
