@@ -25,6 +25,9 @@
     <Compile Include="Tokenization/UnigramTokenizer.fs" />
     <Compile Include="Protocol/JinjaValue.fs" />
     <Compile Include="Protocol/JinjaSyntax.fs" />
+    <Compile Include="Protocol/PyString.fs" />
+    <Compile Include="Protocol/JinjaOperations.fs" />
+    <Compile Include="Protocol/JinjaFilters.fs" />
     <Compile Include="Protocol/JinjaRuntime.fs" />
     <Compile Include="Protocol/ModelProtocol.fs" />
     <Compile Include="Sampling/Sampler.fs" />

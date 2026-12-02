@@ -134,14 +134,18 @@ The conversation format comes from the model itself: the Jinja source in
 `tokenizer.chat_template` is rendered exactly, the way Hugging Face's `apply_chat_template` renders
 it, and nothing about a model family is written in the code.
 
-### Jinja interpreter (`JinjaValue.fs`, `JinjaSyntax.fs`, `JinjaRuntime.fs`)
+### Jinja interpreter (`JinjaValue.fs`, `JinjaSyntax.fs`, `PyString.fs`, `JinjaOperations.fs`, `JinjaFilters.fs`, `JinjaRuntime.fs`)
 
-`Template.Parse` lexes and parses once; `Render(variables, now)` evaluates (thread-safe). The
-environment is Hugging Face's: `trim_blocks` and `lstrip_blocks` on, `keep_trailing_newline` off
-(one trailing newline dropped, `\r\n` and `\r` normalized), loop controls (`break`, `continue`), an
-immutable sandbox (lists and dicts cannot be mutated; only `namespace` attributes are assigned),
-`tojson` as `json.dumps` with `ensure_ascii` off (no HTML escaping; with it on, DEL and every
-non-ASCII character are escaped), and the globals
+`JinjaValue.fs` holds the values, `JinjaSyntax.fs` the lexer and parser, `PyString.fs` Python's
+string methods over provenance-tracking strings, `JinjaOperations.fs` the operations on values
+(arguments, indexing and slicing, attributes and methods, formatting, operators), `JinjaFilters.fs`
+the tests and filters, all stateless, and `JinjaRuntime.fs` the template: scopes, evaluation and
+statements. `Template.Parse` lexes and parses once; `Render(variables, now)` evaluates
+(thread-safe). The environment is Hugging Face's: `trim_blocks` and `lstrip_blocks` on,
+`keep_trailing_newline` off (one trailing newline dropped, `\r\n` and `\r` normalized), loop
+controls (`break`, `continue`), an immutable sandbox (lists and dicts cannot be mutated; only
+`namespace` attributes are assigned), `tojson` as `json.dumps` with `ensure_ascii` off (no HTML
+escaping; with it on, DEL and every non-ASCII character are escaped), and the globals
 `raise_exception` and `strftime_now`.
 
 - **Syntax:** output, statement and comment tags with `-` and `+` whitespace control, raw blocks
