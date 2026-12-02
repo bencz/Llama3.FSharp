@@ -86,14 +86,14 @@ module CpuKernels =
             | ValueSome q, GgmlType.Q6_K -> k.DotQ6_K(bytes, cols / 256, q) + outlierCorrection weight row q
             | _ -> dotDecoded k dtype bytes (x.Slice(0, cols)) scratch
 
-    /// Weight row <paramref name="row"/> against <paramref name="count"/> (1 .. RowsPerDot)
-    /// quantized activation rows xq[first ..], into results[0 .. count - 1]: one multi-row integer
-    /// dot (weights unpacked once), bit-identical to the single-row dots.
+    /// Q4_K or Q6_K weight row <paramref name="row"/> against <paramref name="count"/>
+    /// (1 .. RowsPerDot) quantized activation rows xq[first ..], into results[0 .. count - 1]: one
+    /// multi-row integer dot (weights unpacked once), bit-identical to the single-row dots (Q8_0
+    /// runs in panels, IWeightKernels.DotQ8_0Panel).
     let dotRowsQuantized (k: IWeightKernels) (weight: HostTensor) (row: int) (xq: QuantizedActivations[]) (first: int) (count: int) (results: Span<float32>) =
         let bytes = weight.RowSpan row
         let cols = weight.Columns
         match weight.Type with
-        | GgmlType.Q8_0 -> k.DotQ8_0Rows(bytes, cols / 32, xq, first, count, results)
         | GgmlType.Q4_K -> k.DotQ4_KRows(bytes, cols / 256, xq, first, count, results)
         | GgmlType.Q6_K -> k.DotQ6_KRows(bytes, cols / 256, xq, first, count, results)
         | other -> invalidArg (nameof weight) $"%A{other} has no integer multi-row dot"

@@ -199,9 +199,20 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
 - **CPU kernels:** every ISA available on the machine against exact references; single elements
   decoded alone equal the full decoder; dominant outliers leave their block (two comparable
   outliers in one block both leave) and the corrected integer dot follows the float dot on every ISA
-  and format; multi-row integer dots equal to the single-row dots bit for bit for every ISA, format,
-  row count and offset (Q8_0 rows with and without whole groups and with remaining blocks);
-  matrix products split over activation rows, with outliers planted in some rows, equal to the
+  and format; Q8_0 panels equal to the definition (each block's exact integer sum, then an FMA in
+  block order) bit for bit on every ISA, for 1 to 16 weight rows, 0 to 9 activation rows from an
+  offset, block counts around the chunks of 16 (0 to 50), packed and strided rows, weights of -128
+  and 127 against activations of +-127, writing nothing past their results, and the single-row dot
+  the same value; panels and dots refusing heights outside 1 to 16, short weights, short strides,
+  rows outside the activation array, short activations, short results and block counts whose byte
+  counts wrap in 32 bits, before writing anything; activation quantization equal to its definition
+  (half away from zero with exact ties, scales, the 16- and 32-element sums plain and scaled, with
+  outliers, NaN, infinity and blocks too small for a finite inverse scale); a batch of products over
+  distinct inputs (Q8_0, Q4_K and F32), quantized on the pool, then a larger one that grows the
+  quantized rows, equal to each input row's single-row dots; multi-row Q4_K and Q6_K dots equal to
+  the single-row dots bit for
+  bit for every ISA, row count and offset; matrix products split over activation rows, with outliers
+  planted in some rows, equal to the
   single-row dots; the exact path of Q8_0, Q4_K, Q6_K and F16 over more activation rows than a
   tile holds, on one thread (several tiles per chunk) and on four, equal to the single-row float
   dots bit for bit; every lane width of the half decoder (Vector, 128, 256 and 512 bits) equal to
@@ -791,9 +802,13 @@ all10, the message rows and the check of a reused mind; for the instruction-set 
 and NaN mask of half decoding (portable and AVX-512), the scale of int8 dots, the strict sign
 comparison (AVX2), the shift and the floor of AVX-512's sign bits and GELU, the mean of its
 LayerNorm, the second half of its half decoding, the divisor of the portable LayerNorm variance,
-the bias correction of the VNNI Q8_0 dot (also in its groups of 16 blocks, with the lanes each
-block pair takes), the lane each block takes in the AVX2 and NEON Q8_0 groups (NEON on ARM64), the
-scales of each row in a group, the blocks after the last group, the infinity mask and the subnormal
+the bias correction of the VNNI Q8_0 panel and of its 16-block chain, the block order of the
+chain's reduction, the accumulators carried across the panels' chunks (AVX-512 and AVX2), the
+second pass of the AVX2 panel, the sign of the x86 block term, the row offset of `chain4`'s
+remaining blocks, the ties, the sign mask and the second half's sum of the activation quantizer,
+the 32-bit wrap of the kernel guards, the row ranges of the parallel quantization and the input
+and row each quantized row comes from, the zero quantization of a block too small for its inverse
+scale, the infinity mask and the subnormal
 selection of the 256- and 128-bit half decoders, the rows of each tile of the exact path and its
 chunk size, the flush of the 512-bit Hamming byte sums and the rows of the portable one, for the
 signature index the tie rule, the skip at the threshold and the merge order, for the view's nearest

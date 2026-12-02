@@ -24,9 +24,10 @@ type TunedKernels(f32: IWeightKernels, q8_0: IWeightKernels, q4_K: IWeightKernel
         member _.DotQ6_K(row, superBlocks, xq) = q6_K.DotQ6_K(row, superBlocks, xq)
         // Multi-row dots use the same implementation as the single-row dot of their format, so a
         // row computes the same bits alone or in a batch.
-        member _.DotQ8_0Rows(row, blocks, xq, first, count, results) = q8_0.DotQ8_0Rows(row, blocks, xq, first, count, results)
         member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = q4_K.DotQ4_KRows(row, superBlocks, xq, first, count, results)
         member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = q6_K.DotQ6_KRows(row, superBlocks, xq, first, count, results)
+        member _.DotQ8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results) =
+            q8_0.DotQ8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results)
 
 /// Per-machine kernel selection by measurement. Instruction-set availability does not imply speed
 /// (512-bit VNNI loses to AVX2 on some client cores and wins on server cores), so each candidate
@@ -83,6 +84,9 @@ module Autotune =
     [<Sealed>]
     type private Sweep(data: byte[], rows: int, rowBytes: int, dtype: GgmlType, x: float32[], xq: QuantizedActivations) =
         let sinks = Array.zeroCreate<float32> (Numerics.divUp rows RowsPerChunk)
+        let one = [| xq |]
+        /// The panel outputs of each chunk (Q8_0 is swept in panels, as the backend runs it).
+        let panels = Array.zeroCreate<float32> (sinks.Length * KernelGuards.PanelRows)
         /// When the first chunk of the current run started (0 before it): a run is timed from
         /// there, so waiting for the pool's admission does not count.
         let mutable started = 0L
@@ -96,15 +100,24 @@ module Autotune =
                 Interlocked.CompareExchange(&started, Stopwatch.GetTimestamp(), 0L) |> ignore
                 let mutable s = 0.0f
                 let k = this.Kernels
-                for r in chunk * RowsPerChunk .. min rows ((chunk + 1) * RowsPerChunk) - 1 do
-                    let row = ReadOnlySpan<byte>(data, r * rowBytes, rowBytes)
-                    s <-
-                        s
-                        + match dtype with
-                          | GgmlType.Q8_0 -> k.DotQ8_0(row, Columns / 32, xq)
-                          | GgmlType.Q4_K -> k.DotQ4_K(row, Columns / 256, xq)
-                          | GgmlType.Q6_K -> k.DotQ6_K(row, Columns / 256, xq)
-                          | _ -> k.Vector.DotF32(Runtime.InteropServices.MemoryMarshal.Cast<byte, float32> row, ReadOnlySpan x)
+                let last = min rows ((chunk + 1) * RowsPerChunk)
+                if dtype = GgmlType.Q8_0 then
+                    let out = Span<float32>(panels, chunk * KernelGuards.PanelRows, KernelGuards.PanelRows)
+                    let mutable r = chunk * RowsPerChunk
+                    while r < last do
+                        let n = min KernelGuards.PanelRows (last - r)
+                        k.DotQ8_0Panel(ReadOnlySpan<byte>(data, r * rowBytes, n * rowBytes), rowBytes, n, Columns / 32, one, 0, 1, out)
+                        for j in 0 .. n - 1 do s <- s + out.[j]
+                        r <- r + n
+                else
+                    for r in chunk * RowsPerChunk .. last - 1 do
+                        let row = ReadOnlySpan<byte>(data, r * rowBytes, rowBytes)
+                        s <-
+                            s
+                            + match dtype with
+                              | GgmlType.Q4_K -> k.DotQ4_K(row, Columns / 256, xq)
+                              | GgmlType.Q6_K -> k.DotQ6_K(row, Columns / 256, xq)
+                              | _ -> k.Vector.DotF32(Runtime.InteropServices.MemoryMarshal.Cast<byte, float32> row, ReadOnlySpan x)
                 sinks.[chunk] <- s
 
     let private tune (threads: int) : IWeightKernels =

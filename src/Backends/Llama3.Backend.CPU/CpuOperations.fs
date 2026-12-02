@@ -115,6 +115,16 @@ type internal Scratch private () =
     [<ThreadStatic; DefaultValue>]
     static val mutable private results: float32[]
 
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private panel: float32[]
+
+    /// Results of one Q8_0 panel over <paramref name="rows"/> activation rows, grown in powers of two.
+    static member Panel(rows: int) =
+        let length = rows * KernelGuards.PanelRows
+        if isNull Scratch.panel || Scratch.panel.Length < length then
+            Scratch.panel <- Array.zeroCreate (int (System.Numerics.BitOperations.RoundUpToPowerOf2(uint length)))
+        Scratch.panel
+
     /// Results of one multi-row dot.
     static member Results() =
         if isNull Scratch.results then Scratch.results <- Array.zeroCreate KernelGuards.RowsPerDot
@@ -181,6 +191,13 @@ type CpuBackend(options: CpuOptions) =
     let mutable batchRows = Array.empty<int>
     /// First quantized row of each product's input (-1: float path).
     let mutable batchQuant = Array.empty<int>
+    /// For each quantized row of the current job: the product whose input holds it and its row
+    /// there (the rows of one input are consecutive).
+    let mutable quantProduct = Array.empty<int>
+    let mutable quantRow = Array.empty<int>
+    let mutable quantCount = 0
+    /// Chunks of the parallel quantization (each a contiguous range of rows).
+    let mutable quantChunks = 1
     let mutable busy = 0
 
     /// Inverse RoPE frequencies per (theta, head_dim, factors weight), computed once. A model has one
@@ -269,7 +286,40 @@ type CpuBackend(options: CpuOptions) =
         let xd = x.Data
         let od = o.Data
         let scratch = Span<float32>(Scratch.Get())
-        if q >= 0 then
+        if q >= 0 && w.Tensor.Type = GgmlType.Q8_0 then
+            // Q8_0 in panels: a tile of weight rows sized for half the L2 is swept by tiles of
+            // activation rows sized for half the L1, each in panels of PanelRows weight rows; every
+            // output is the panel's chain (the same bits whatever the tiles and the row count),
+            // plus the correction of the row's outliers.
+            let rowTile = activationTile xCols
+            // Whole panels per weight tile (a tile of wide rows can be shorter than a panel).
+            let weightTile = Numerics.alignUp (int64 (weightTileRows w.Tensor)) (int64 KernelGuards.PanelRows) |> int
+            let blocks = w.Tensor.Columns / 32
+            let rowBytes = w.Tensor.RowBytes
+            let panel = Span<float32>(Scratch.Panel rowTile)
+            let mutable r0 = c.Start
+            while r0 < c.End do
+                let r1 = min c.End (r0 + weightTile)
+                let mutable t0 = c.First
+                while t0 < c.Last do
+                    let t1 = min c.Last (t0 + rowTile)
+                    let n = t1 - t0
+                    let mutable p = r0
+                    while p < r1 do
+                        let wRows = min KernelGuards.PanelRows (r1 - p)
+                        kernels.DotQ8_0Panel(w.Tensor.RowsSpan(w.FirstRow + p, wRows), rowBytes, wRows, blocks, quantRows, q + t0, n, panel)
+                        for k in 0 .. n - 1 do
+                            let x = quantRows.[q + t0 + k]
+                            let at = (t0 + k) * oCols + p
+                            if x.OutlierCount = 0 then
+                                for j in 0 .. wRows - 1 do od.[at + j] <- panel.[k * KernelGuards.PanelRows + j]
+                            else
+                                for j in 0 .. wRows - 1 do
+                                    od.[at + j] <- panel.[k * KernelGuards.PanelRows + j] + CpuKernels.outlierCorrection w.Tensor (w.FirstRow + p + j) x
+                        p <- p + wRows
+                    t0 <- t1
+                r0 <- r1
+        elif q >= 0 then
             // Integer path, tiled: a tile of activation rows sized for half the L1 data cache is
             // swept by a tile of weight rows sized for half the L2, so both are read from cache;
             // within a tile, groups of up to RowsPerDot activation rows share each weight row's
@@ -329,6 +379,19 @@ type CpuBackend(options: CpuOptions) =
 
     let matMulJob = { new IChunkJob with member _.Execute i = runChunk chunks.[i] }
 
+    /// Quantizes rows [first, last) of the current job (see quantProduct).
+    let quantizeRows (first: int) (last: int) =
+        for slot in first .. last - 1 do
+            let x = batchInputs.[quantProduct.[slot]]
+            let width = (x :> IBuffer).Columns
+            quantRows.[slot].Quantize(ReadOnlySpan<float32>(x.Data, quantRow.[slot] * width, width), options.Outliers)
+
+    /// Chunk i of quantChunks quantizes its share of the job's rows.
+    let quantizeJob =
+        { new IChunkJob with
+            member _.Execute i =
+                quantizeRows (int (int64 quantCount * int64 i / int64 quantChunks)) (int (int64 quantCount * int64 (i + 1) / int64 quantChunks)) }
+
     /// Products over batchInputs/Outputs/Weights/Rows[0..n-1]. Every distinct input (by reference
     /// and row count) consumed by an integer kernel is quantized exactly once per row, then all
     /// weight rows of all products are scheduled as one balanced job.
@@ -349,6 +412,7 @@ type CpuBackend(options: CpuOptions) =
                 rowsOf o rows "outputs"
                 totalWork <- totalWork + int64 w.RowCount * int64 cols * int64 rows
         let mutable used = 0
+        let mutable quantElements = 0L
         for i in 0 .. n - 1 do
             batchQuant.[i] <- -1
             let rows = batchRows.[i]
@@ -363,16 +427,28 @@ type CpuBackend(options: CpuOptions) =
                     j <- j + 1
                 if batchQuant.[i] < 0 then
                     if quantRows.Length < used + rows then
-                        let grown = Array.zeroCreate<QuantizedActivations> (max (used + rows) (2 * quantRows.Length))
+                        let size = max (used + rows) (2 * quantRows.Length)
+                        let grown = Array.zeroCreate<QuantizedActivations> size
                         Array.blit quantRows 0 grown 0 quantRows.Length
                         quantRows <- grown
+                        Array.Resize(&quantProduct, size)
+                        Array.Resize(&quantRow, size)
                     for t in 0 .. rows - 1 do
                         let slot = used + t
                         if isNull (box quantRows.[slot]) || quantRows.[slot].Quants.Length < width then
                             quantRows.[slot] <- QuantizedActivations(max width 4096)
-                        quantRows.[slot].Quantize(ReadOnlySpan<float32>(x.Data, t * width, width), options.Outliers)
+                        quantProduct.[slot] <- i
+                        quantRow.[slot] <- t
+                        quantElements <- quantElements + int64 width
                     batchQuant.[i] <- used
                     used <- used + rows
+        // Every row is quantized on its own (the same bits whoever runs it): in parallel over
+        // contiguous ranges of rows once the job repays a fork.
+        quantCount <- used
+        if quantElements < parallelThreshold || threads = 1 then quantizeRows 0 used
+        else
+            quantChunks <- min used (2 * threads)
+            workers.Run(quantizeJob, quantChunks, threads)
         chunks.Clear()
         if totalWork < parallelThreshold || threads = 1 then
             for m in 0 .. n - 1 do
@@ -389,7 +465,11 @@ type CpuBackend(options: CpuOptions) =
                     let w = batchWeights.[m]
                     let wRows = w.RowCount
                     let share = max 1 (int (targetChunks * int64 wRows * int64 w.Tensor.Columns * int64 rows / totalWork))
-                    let size = max 8 (Numerics.divUp wRows share)
+                    // Q8_0 products with int8 activations run in panels: chunks of whole panels.
+                    let size =
+                        if batchQuant.[m] >= 0 && w.Tensor.Type = GgmlType.Q8_0 then
+                            Numerics.alignUp (int64 (max 8 (Numerics.divUp wRows share))) (int64 KernelGuards.PanelRows) |> int
+                        else max 8 (Numerics.divUp wRows share)
                     let rowChunks = Numerics.divUp wRows size
                     let rowSplits = min rows (max 1 (share / rowChunks))
                     let span = Numerics.divUp rows rowSplits

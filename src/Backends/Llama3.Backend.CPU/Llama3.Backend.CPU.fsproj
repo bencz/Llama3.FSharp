@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <Description>CPU backend: ISA-dispatched kernels (x86-64 AVX2 / AVX-512 VNNI, ARM64 NEON/DotProd, portable Vector&lt;T&gt;).</Description>
+    <Description>CPU backend: the compute backend on the host (tiled products, attention, worker pool, topology) over the Llama3.Simd kernels.</Description>
   </PropertyGroup>
 
   <ItemGroup>

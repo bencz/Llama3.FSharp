@@ -1,10 +1,7 @@
 namespace Llama3.Simd
 
 open System
-open System.Buffers.Binary
 open System.Numerics
-open System.Runtime.CompilerServices
-open System.Runtime.InteropServices
 
 /// Architecture-neutral weight kernels: exact scalar integer math for quantized rows. Also the
 /// oracle the ISA-specific weight kernels are tested against.
@@ -13,46 +10,19 @@ type PortableWeightKernels(vector: VectorKernels) =
 
     static member Half(row: ReadOnlySpan<byte>, o: int) = HalfLanes.scalar (uint16 row.[o] ||| (uint16 row.[o + 1] <<< 8))
 
-    /// Q8_0 against up to four activation rows (exact integer sums; each weight byte is read once).
-    static member inline private Q8Core
-        (row: ReadOnlySpan<byte>, blocks: int, x0: QuantizedActivations, x1: QuantizedActivations,
-         x2: QuantizedActivations, x3: QuantizedActivations, count: int) =
-        let xq0 = x0.Quants
-        let xq1 = x1.Quants
-        let xq2 = x2.Quants
-        let xq3 = x3.Quants
-        let xd0 = x0.Scales
-        let xd1 = x1.Scales
-        let xd2 = x2.Scales
-        let xd3 = x3.Scales
-        let mutable a0 = 0.0f
-        let mutable a1 = 0.0f
-        let mutable a2 = 0.0f
-        let mutable a3 = 0.0f
+    /// The Q8_0 dot of one weight row with one activation row: for every block in order, its exact
+    /// integer sum scaled by d_w * d_x and added with one fused multiply-add (the panel semantics).
+    static member Q8Chain(row: ReadOnlySpan<byte>, blocks: int, x: QuantizedActivations) =
+        let q = x.Quants
+        let d = x.Scales
+        let mutable acc = 0.0f
         for b in 0 .. blocks - 1 do
             let o = b * 34
-            let mutable i0 = 0
-            let mutable i1 = 0
-            let mutable i2 = 0
-            let mutable i3 = 0
+            let mutable sum = 0
             for i in 0 .. 31 do
-                let w = int (sbyte row.[o + 2 + i])
-                i0 <- i0 + w * int xq0.[b * 32 + i]
-                if count > 1 then
-                    i1 <- i1 + w * int xq1.[b * 32 + i]
-                if count > 2 then
-                    i2 <- i2 + w * int xq2.[b * 32 + i]
-                if count > 3 then
-                    i3 <- i3 + w * int xq3.[b * 32 + i]
-            let dw = PortableWeightKernels.Half(row, o)
-            a0 <- a0 + float32 i0 * dw * xd0.[b]
-            if count > 1 then
-                a1 <- a1 + float32 i1 * dw * xd1.[b]
-            if count > 2 then
-                a2 <- a2 + float32 i2 * dw * xd2.[b]
-            if count > 3 then
-                a3 <- a3 + float32 i3 * dw * xd3.[b]
-        struct (a0, a1, a2, a3)
+                sum <- sum + int (sbyte row.[o + 2 + i]) * int q.[b * 32 + i]
+            acc <- MathF.FusedMultiplyAdd(float32 sum, PortableWeightKernels.Half(row, o) * d.[b], acc)
+        acc
 
     /// Q4_K against up to four rows; nibbles, scales and mins are decoded once.
     static member inline private Q4Core
@@ -197,8 +167,7 @@ type PortableWeightKernels(vector: VectorKernels) =
 
     static member Q8_0(row: ReadOnlySpan<byte>, blocks: int, xq: QuantizedActivations) =
         KernelGuards.check row blocks 34 32 xq
-        let struct (r, _, _, _) = PortableWeightKernels.Q8Core(row, blocks, xq, xq, xq, xq, 1)
-        r
+        PortableWeightKernels.Q8Chain(row, blocks, xq)
 
     static member Q4_K(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations) =
         KernelGuards.check row superBlocks 144 256 xq
@@ -210,17 +179,11 @@ type PortableWeightKernels(vector: VectorKernels) =
         let struct (r, _, _, _) = PortableWeightKernels.Q6Core(row, superBlocks, xq, xq, xq, xq, 1)
         r
 
-    static member Q8_0Rows(row: ReadOnlySpan<byte>, blocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
-        let struct (x0, x1, x2, x3) = KernelGuards.rows row blocks 34 32 xq first count results
-        // One instance per row count: each is the shared body with a constant count, so no
-        // per-row branch remains in the hot loop.
-        let struct (r0, r1, r2, r3) =
-            match count with
-            | 4 -> PortableWeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 4)
-            | 3 -> PortableWeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 3)
-            | 2 -> PortableWeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 2)
-            | _ -> PortableWeightKernels.Q8Core(row, blocks, x0, x1, x2, x3, 1)
-        KernelGuards.store results count r0 r1 r2 r3
+    static member Q8_0Panel(weights: ReadOnlySpan<byte>, rowBytes: int, wRows: int, blocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
+        KernelGuards.panel weights rowBytes wRows blocks xq first count results
+        for i in 0 .. count - 1 do
+            for j in 0 .. wRows - 1 do
+                results.[i * KernelGuards.PanelRows + j] <- PortableWeightKernels.Q8Chain(weights.Slice(j * rowBytes), blocks, xq.[first + i])
 
     static member Q4_KRows(row: ReadOnlySpan<byte>, superBlocks: int, xq: QuantizedActivations[], first: int, count: int, results: Span<float32>) =
         let struct (x0, x1, x2, x3) = KernelGuards.rows row superBlocks 144 256 xq first count results
@@ -253,6 +216,7 @@ type PortableWeightKernels(vector: VectorKernels) =
         member _.DotQ8_0(row, blocks, xq) = PortableWeightKernels.Q8_0(row, blocks, xq)
         member _.DotQ4_K(row, superBlocks, xq) = PortableWeightKernels.Q4_K(row, superBlocks, xq)
         member _.DotQ6_K(row, superBlocks, xq) = PortableWeightKernels.Q6_K(row, superBlocks, xq)
-        member _.DotQ8_0Rows(row, blocks, xq, first, count, results) = PortableWeightKernels.Q8_0Rows(row, blocks, xq, first, count, results)
         member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = PortableWeightKernels.Q4_KRows(row, superBlocks, xq, first, count, results)
         member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = PortableWeightKernels.Q6_KRows(row, superBlocks, xq, first, count, results)
+        member _.DotQ8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results) =
+            PortableWeightKernels.Q8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results)

@@ -737,17 +737,58 @@ let ``matrix products split over activation rows equal the single-row dots`` (qu
     Assert.True((expected narrow = narrowOut), "narrow product in a batch")
     Assert.True((expected wide = wideOut), "wide product in a batch")
 
-/// Every ISA, format and row count: a multi-row integer dot equals the single-row dot of each of
-/// its rows bit for bit, over rows with several blocks and super-blocks.
+/// One batch of products over distinct inputs (two quantized formats and a float one), above the
+/// parallel threshold so the rows are quantized on the pool, then a larger batch that grows the
+/// backend's quantized rows: every output equals the single-row dot of its own input row.
+[<Fact>]
+let ``a batch over distinct inputs quantizes each input's own rows, also as it grows`` () =
+    let rng = Random 47
+    use backend = new CpuBackend({ CpuOptions.Default with Threads = 4 })
+    let b = backend :> IComputeBackend
+    let cols = 4096
+    let weights = [| randomTensor rng GgmlType.Q8_0 24 cols; randomTensor rng GgmlType.Q4_K 20 cols; randomTensor rng GgmlType.F32 9 cols |]
+    let loaded = weights |> Array.map b.LoadWeight
+    let scratch = Array.zeroCreate<float32> 512
+    let run (rows: int[]) =
+        let xs = rows |> Array.map (fun n -> randomVector rng (n * cols))
+        let inputs = Array.init 3 (fun i -> b.Allocate(rows.[i], cols))
+        let outputs = Array.init 3 (fun i -> b.Allocate(rows.[i], weights.[i].Rows))
+        try
+            for i in 0 .. 2 do b.Upload(xs.[i], inputs.[i], rows.[i])
+            b.MatMulBatch(inputs, outputs, rows, loaded)
+            for i in 0 .. 2 do
+                let w = weights.[i]
+                let got = Array.zeroCreate<float32> (rows.[i] * w.Rows)
+                b.Download(outputs.[i], got, rows.[i])
+                for t in 0 .. rows.[i] - 1 do
+                    let row = ReadOnlySpan<float32>(xs.[i], t * cols, cols)
+                    let xq =
+                        if w.Type = GgmlType.F32 then ValueNone
+                        else
+                            let q = QuantizedActivations(cols)
+                            q.Quantize(row, OutlierPolicy.Default)
+                            ValueSome q
+                    for r in 0 .. w.Rows - 1 do
+                        let expected = CpuKernels.dotRow backend.Kernels w r row xq (Span scratch)
+                        Assert.True(BitConverter.SingleToInt32Bits expected = BitConverter.SingleToInt32Bits got.[t * w.Rows + r],
+                                    $"%A{w.Type} input %d{i}, row %d{t}, output %d{r}: %g{got.[t * w.Rows + r]} vs %g{expected}")
+        finally
+            for x in inputs do x.Dispose()
+            for o in outputs do o.Dispose()
+    try
+        run [| 40; 23; 7 |]
+        run [| 90; 57; 11 |]
+    finally
+        for w in loaded do w.Dispose()
+
+/// Every ISA, K-quant format and row count: a multi-row integer dot equals the single-row dot of
+/// each of its rows bit for bit, over rows of several super-blocks.
 [<Fact>]
 let ``multi-row integer dots equal the single-row dots on every ISA`` () =
     let rng = Random 77
     for k in SimdKernels.availableWeights () do
-        // Q8_0 with 33 blocks (two groups of 16 and the odd block), 35 (groups, one pair, the odd
-        // block), 11 (pairs only), 3 (no group of eight or four) and 32 (whole groups only):
-        // every path of the AVX-512 core, and groups with and without remaining blocks in the
-        // AVX2 and NEON cores.
-        for dtype, cols in [ GgmlType.Q8_0, 1056; GgmlType.Q8_0, 1120; GgmlType.Q8_0, 352; GgmlType.Q8_0, 96; GgmlType.Q8_0, 1024; GgmlType.Q4_K, 1024; GgmlType.Q6_K, 1024 ] do
+        for dtype in [ GgmlType.Q4_K; GgmlType.Q6_K ] do
+            let cols = 1024
             let xs =
                 Array.init KernelGuards.RowsPerDot (fun _ ->
                     let q = QuantizedActivations(cols)
@@ -760,17 +801,189 @@ let ``multi-row integer dots equal the single-row dots on every ISA`` () =
                 for i in 0 .. xs.Length - 1 do
                     expected.[i] <-
                         match dtype with
-                        | GgmlType.Q8_0 -> k.DotQ8_0(row, cols / 32, xs.[i])
                         | GgmlType.Q4_K -> k.DotQ4_K(row, cols / 256, xs.[i])
                         | _ -> k.DotQ6_K(row, cols / 256, xs.[i])
                 for count in 1 .. KernelGuards.RowsPerDot do
                     for first in 0 .. KernelGuards.RowsPerDot - count do
                         let results = Array.zeroCreate<float32> count
                         match dtype with
-                        | GgmlType.Q8_0 -> k.DotQ8_0Rows(row, cols / 32, xs, first, count, Span results)
                         | GgmlType.Q4_K -> k.DotQ4_KRows(row, cols / 256, xs, first, count, Span results)
                         | _ -> k.DotQ6_KRows(row, cols / 256, xs, first, count, Span results)
                         Assert.True((results = expected.[first .. first + count - 1]), $"%A{k.Isa} %A{dtype} row %d{r}: %d{count} rows from %d{first}")
+
+/// The Q8_0 panel's definition, computed here from the bytes: from 0, for every block in order,
+/// fma(float(the exact integer sum of the block's 32 products), d_w * d_x, acc).
+let private q8Definition (weights: byte[]) (offset: int) (blocks: int) (x: QuantizedActivations) =
+    let mutable acc = 0.0f
+    for b in 0 .. blocks - 1 do
+        let o = offset + b * 34
+        let d = Numerics.halfToSingle (uint16 weights.[o] ||| (uint16 weights.[o + 1] <<< 8))
+        let mutable sum = 0
+        for i in 0 .. 31 do sum <- sum + int (sbyte weights.[o + 2 + i]) * int x.Quants.[b * 32 + i]
+        acc <- MathF.FusedMultiplyAdd(float32 sum, d * x.Scales.[b], acc)
+    acc
+
+/// Q8_0 weight rows of <paramref name="blocks"/> blocks, <paramref name="stride"/> bytes apart:
+/// random bytes over the whole int8 range, and rows built against the integer paths' limits
+/// (every weight -128, every weight 127, -128 and 127 alternating), with scales of both signs
+/// and zero.
+let private q8Rows (rng: Random) (rows: int) (blocks: int) (stride: int) =
+    let bytes = Array.zeroCreate<byte> (rows * stride)
+    rng.NextBytes bytes
+    for r in 0 .. rows - 1 do
+        for b in 0 .. blocks - 1 do
+            let o = r * stride + b * 34
+            let scale = if (r + b) % 7 = 6 then 0.0f else float32 (rng.NextDouble() * 0.02 - 0.01)
+            let h = Numerics.singleToHalfBits scale
+            bytes.[o] <- byte h
+            bytes.[o + 1] <- byte (h >>> 8)
+            for i in 0 .. 31 do
+                match r % 5 with
+                | 1 -> bytes.[o + 2 + i] <- 0x80uy
+                | 2 -> bytes.[o + 2 + i] <- 0x7Fuy
+                | 3 -> bytes.[o + 2 + i] <- (if i % 2 = 0 then 0x80uy else 0x7Fuy)
+                | _ -> ()
+    bytes
+
+/// Activation rows of <paramref name="cols"/> values: random rows, and rows that quantize to
+/// +-127 everywhere (constant magnitude, alternating sign), the extremes the integer paths meet.
+let private q8Activations (rng: Random) (count: int) (cols: int) =
+    Array.init count (fun i ->
+        let x =
+            match i % 4 with
+            | 1 -> Array.init cols (fun j -> if j % 2 = 0 then -3.0f else 3.0f)
+            | 2 -> Array.create cols -1.5f
+            | _ -> randomVector rng cols
+        let q = QuantizedActivations(cols)
+        q.Quantize(ReadOnlySpan x)
+        q)
+
+/// Every family's Q8_0 panel gives the definition's bits for every panel height (1 to 16 weight
+/// rows), every activation row count (0 to 9, so the AVX-512 groups of four and their remainders,
+/// and one row, which takes the decoding chains), activation rows taken from an offset, block
+/// counts around the chunks of 16 blocks, rows packed or a stride apart, and the int8 extremes;
+/// nothing past count * PanelRows results is written, and the single-row dot is the same value.
+[<Fact>]
+let ``Q8_0 panels give the definition's bits on every family, height, row count and block count`` () =
+    let rng = Random 61
+    let families = SimdKernels.availableWeights ()
+    for blocks in [ 0; 1; 2; 15; 16; 17; 31; 33; 50 ] do
+        let cols = blocks * 32
+        let xs = q8Activations rng 12 cols
+        for padding in [ 0; 6 ] do
+            let stride = blocks * 34 + padding
+            let weights = q8Rows rng KernelGuards.PanelRows blocks stride
+            let definition = Array.init xs.Length (fun i -> Array.init KernelGuards.PanelRows (fun j -> q8Definition weights (j * stride) blocks xs.[i]))
+            for k in families do
+                for j in 0 .. KernelGuards.PanelRows - 1 do
+                    for i in 0 .. xs.Length - 1 do
+                        let single = k.DotQ8_0(ReadOnlySpan(weights, j * stride, blocks * 34), blocks, xs.[i])
+                        Assert.True(BitConverter.SingleToInt32Bits single = BitConverter.SingleToInt32Bits definition.[i].[j],
+                                    $"%A{k.Isa} single dot, %d{blocks} blocks, row %d{j}, activation %d{i}: %g{single} vs %g{definition.[i].[j]}")
+                for wRows in 1 .. KernelGuards.PanelRows do
+                    let length = (wRows - 1) * stride + blocks * 34
+                    for count in 0 .. 9 do
+                        let first = (wRows + count) % 3
+                        let results = Array.create ((count + 1) * KernelGuards.PanelRows) Single.NaN
+                        k.DotQ8_0Panel(ReadOnlySpan(weights, 0, length), stride, wRows, blocks, xs, first, count, Span results)
+                        for i in 0 .. count - 1 do
+                            for j in 0 .. wRows - 1 do
+                                let got = results.[i * KernelGuards.PanelRows + j]
+                                let expected = definition.[first + i].[j]
+                                Assert.True(BitConverter.SingleToInt32Bits got = BitConverter.SingleToInt32Bits expected,
+                                            $"%A{k.Isa} panel of %d{wRows} rows, %d{count} activation rows from %d{first}, %d{blocks} blocks, stride %d{stride}: [%d{i}, %d{j}] %g{got} vs %g{expected}")
+                        for t in count * KernelGuards.PanelRows .. results.Length - 1 do
+                            Assert.True(Single.IsNaN results.[t], $"%A{k.Isa} panel wrote result %d{t} past %d{count} rows")
+
+/// Every family refuses a panel or a dot whose arguments do not hold what they claim, before it
+/// writes a result: heights outside 1 to 16, short weights, strides shorter than a row, rows
+/// outside the activation array, short activation rows, short results, negative and wrapping
+/// block counts (whose byte counts overflow 32 bits).
+[<Fact>]
+let ``Q8_0 panels and dots refuse arguments that do not hold their rows`` () =
+    let rng = Random 62
+    let blocks = 4
+    let stride = blocks * 34
+    let weights = q8Rows rng KernelGuards.PanelRows blocks stride
+    let xs = q8Activations rng 3 (blocks * 32)
+    let short = q8Activations rng 1 ((blocks - 1) * 32)
+    // 126322568 * 34 wraps to 16 in 32 bits, and * 32 to a negative count.
+    let wrapping = 126322568
+    for k in SimdKernels.availableWeights () do
+        let refused (what: string) (call: float32[] -> unit) =
+            let results = Array.create (4 * KernelGuards.PanelRows) Single.NaN
+            let e = Record.Exception(fun () -> call results)
+            Assert.True(e :? ArgumentException, $"%A{k.Isa}: %s{what} was accepted")
+            Assert.True(results |> Array.forall Single.IsNaN, $"%A{k.Isa}: %s{what} wrote results before refusing")
+        let panel (w: byte[]) length rowBytes wRows blocks (x: QuantizedActivations[]) first count (results: float32[]) =
+            k.DotQ8_0Panel(ReadOnlySpan(w, 0, length), rowBytes, wRows, blocks, x, first, count, Span results)
+        let all = weights.Length
+        refused "a panel of 0 rows" (fun r -> panel weights all stride 0 blocks xs 0 1 r)
+        refused "a panel of 17 rows" (fun r -> panel weights all stride 17 blocks xs 0 1 r)
+        refused "weights one byte short" (fun r -> panel weights (3 * stride + blocks * 34 - 1) stride 4 blocks xs 0 1 r)
+        refused "a stride shorter than a row" (fun r -> panel weights all (stride - 1) 2 blocks xs 0 1 r)
+        refused "a negative block count" (fun r -> panel weights all stride 2 -1 xs 0 1 r)
+        refused "a wrapping block count" (fun r -> panel weights all 16 1 wrapping xs 0 1 r)
+        refused "rows past the activation array" (fun r -> panel weights all stride 2 blocks xs 2 2 r)
+        refused "a negative first row" (fun r -> panel weights all stride 2 blocks xs -1 1 r)
+        refused "a negative row count" (fun r -> panel weights all stride 2 blocks xs 0 -1 r)
+        refused "a short activation row" (fun r -> panel weights all stride 2 blocks short 0 1 r)
+        refused "results for fewer rows" (fun r -> k.DotQ8_0Panel(ReadOnlySpan weights, stride, 2, blocks, xs, 0, 3, Span(r, 0, 3 * KernelGuards.PanelRows - 1)))
+        refused "a single dot over a wrapping block count" (fun _ -> k.DotQ8_0(ReadOnlySpan(weights, 0, 16), wrapping, xs.[0]) |> ignore)
+        refused "a single dot over a short row" (fun _ -> k.DotQ8_0(ReadOnlySpan(weights, 0, stride - 1), blocks, xs.[0]) |> ignore)
+        refused "a single dot over short activations" (fun _ -> k.DotQ8_0(ReadOnlySpan(weights, 0, stride), blocks, short.[0]) |> ignore)
+        // The K-quant dots share the check: 29826162 super-blocks wrap to 32 bytes in 32 bits.
+        refused "a Q4_K dot over a wrapping count" (fun _ -> k.DotQ4_K(ReadOnlySpan(weights, 0, 144), 29826162, xs.[0]) |> ignore)
+
+/// Activation quantization against its definition: each element is x * (127 / max|block|)
+/// rounded half away from zero (exact ties included), the scale is max|block| / 127, and every
+/// sum (16 and 32 elements, plain and scaled) is the recount of the quants; rows with outliers
+/// recount over the block that remains, and a block holding NaN or infinity quantizes to zero.
+[<Fact>]
+let ``activation quantization follows its definition, ties and sums included`` () =
+    let rng = Random 63
+    let check (x: float32[]) (policy: OutlierPolicy) (what: string) =
+        let q = QuantizedActivations(x.Length)
+        q.Quantize(ReadOnlySpan x, policy)
+        let kept = Array.copy x
+        for o in 0 .. q.OutlierCount - 1 do
+            Assert.Equal(x.[q.OutlierIndices.[o]], q.OutlierValues.[o])
+            kept.[q.OutlierIndices.[o]] <- 0.0f
+        for b in 0 .. x.Length / 32 - 1 do
+            let mutable amax = 0.0f
+            for i in 0 .. 31 do amax <- MathF.Max(amax, MathF.Abs kept.[b * 32 + i])
+            let d = amax / 127.0f
+            let inv = if d > 0.0f && Single.IsFinite(1.0f / d) then 1.0f / d else 0.0f
+            Assert.True(BitConverter.SingleToInt32Bits d = BitConverter.SingleToInt32Bits q.Scales.[b] || (Single.IsNaN d && Single.IsNaN q.Scales.[b]), $"%s{what}: scale of block %d{b}")
+            let mutable s0 = 0
+            let mutable s1 = 0
+            for i in 0 .. 31 do
+                let expected = int (MathF.Round(kept.[b * 32 + i] * inv, MidpointRounding.AwayFromZero))
+                Assert.True((expected = int q.Quants.[b * 32 + i]), $"%s{what}: element %d{b * 32 + i} (%g{kept.[b * 32 + i]}) gave %d{q.Quants.[b * 32 + i]}, %d{expected} expected")
+                if i < 16 then s0 <- s0 + expected else s1 <- s1 + expected
+            Assert.Equal(s0, q.Sums16.[2 * b])
+            Assert.Equal(s1, q.Sums16.[2 * b + 1])
+            Assert.Equal(s0 + s1, q.Sums32.[b])
+            Assert.Equal(q.Scales.[b] * float32 s0, q.ScaledSums16.[2 * b])
+            Assert.Equal(q.Scales.[b] * float32 s1, q.ScaledSums16.[2 * b + 1])
+            Assert.Equal(q.Scales.[b] * float32 (s0 + s1), q.ScaledSums32.[b])
+    for n in [ 32; 64; 96; 4096 ] do
+        check (randomVector rng n) OutlierPolicy.Off $"random %d{n}"
+        check (randomVector rng n) OutlierPolicy.Default $"random %d{n} with outliers"
+        // Halves times a block maximum of 127: every element lands on an exact tie or an integer.
+        let ties = Array.init n (fun i -> if i % 32 = 0 then 127.0f else float32 (rng.Next(-253, 254)) * 0.5f)
+        check ties OutlierPolicy.Off $"ties %d{n}"
+        let sink = randomVector rng n
+        sink.[n / 2] <- 400.0f
+        check sink OutlierPolicy.Default $"sink %d{n}"
+    // A block whose maximum is too small for a finite inverse scale, and one just above it (a
+    // subnormal scale with a finite inverse).
+    let tiny = Array.init 64 (fun i -> if i < 32 then float32 (i - 16) * 1e-39f else float32 (i - 48) * 2.5e-38f)
+    check tiny OutlierPolicy.Off "tiny blocks"
+    let special = Array.init 64 (fun i -> if i = 3 then Single.NaN elif i = 40 then Single.PositiveInfinity else float32 i)
+    let q = QuantizedActivations(64)
+    q.Quantize(ReadOnlySpan special)
+    for i in 0 .. 63 do Assert.Equal(0y, q.Quants.[i])
 
 /// The exact path of every decoded format, over more activation rows than one tile holds (one
 /// thread: a chunk of every row, so several tiles; four threads: rows split over chunks): each
