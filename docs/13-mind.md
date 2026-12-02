@@ -55,7 +55,7 @@ created at version 4; a mind of another version is refused at opening.
 | `Verify(cancellation)` | reads and verifies every committed record in one pass (checksums and lengths, and that each is a valid record of the format); the first problem as `Corrupt` or `InvalidRecord`, recorded as a `Verified` event; `OperationCanceledException`, recording nothing, when the token stops it between two records. Its cost grows with the journal: a maintenance tool |
 | `VerifyTail(cancellation)`, `VerifiedLsn` | verifies the committed records after `VerifiedLsn`, once each (they read back intact, are valid records of the format, and the table applied them), advancing `VerifiedLsn` record by record, so its cost is the records since the last call and a cancelled call resumes where it stopped; an invalid record ends the call: it is returned and recorded as a `Verified` event (none when nothing was verified), `VerifiedLsn` passes that record only, and the next call reports the next one; a call while another runs returns at once (the other advances `VerifiedLsn`); `OperationCanceledException` when the token stops it between two records (what it verified stays verified and is recorded); a damaged record stops it before that record, so each call reads it again; a replacement that closes a loop is reported when the table refused it at opening (the full `Verify` walks every chain); `VerifiedLsn` is kept in the table's snapshot, written again for it alone when it advanced. A conversation runs it in the background when it opens and after each turn |
 | `Table` | the episode table (section 6), readable from any thread |
-| `Snapshot(cancellation)`, `SnapshotDue` | commits and writes the table's snapshot (appends wait only for the commit and a copy of the table, O(rows) memory copied into rented buffers per chunk; the file is written without the mind's lock, under the snapshot lock that closing waits for (none is written after closing), a call while another write runs returns without writing (the next due snapshot, or closing, writes it), and a cancellation stops it between two chunks, leaving the last snapshot); whether the records since the last one are at least as many as the table's rows (and at least 65536), so snapshots taken when due cost O(1) per record |
+| `Snapshot(cancellation)`, `SnapshotDue` | commits and writes the table's snapshot (to a temporary file flushed to the device, then renamed, so a power cut leaves the new snapshot, the old one or none, never a name on bytes that never arrived; appends wait only for the commit and a copy of the table, O(rows) memory copied into rented buffers per chunk; the file is written without the mind's lock, under the snapshot lock that closing waits for (none is written after closing), a call while another write runs returns without writing (the next due snapshot, or closing, writes it), and a cancellation stops it between two chunks, leaving the last snapshot); whether the records since the last one are at least as many as the table's rows (and at least 65536), so snapshots taken when due cost O(1) per record |
 | `Events` | the mind's event log (section 9) |
 | `Path`, `User`, `Chat`, `LastLsn`, `DurableLsn`, `Recovery`, `Format`, `Replayed`, `Skipped` | identity, journal state, what opening read, the format on disk, the records applied to the table at opening and those it left out |
 
@@ -234,12 +234,12 @@ Shown chain is broken, rows, the LSN through which every record was verified, th
 record applied, a hash tying it to that record, the half-life, CRC-32 of the data, the LSN of the
 last Shown record applied, CRC-32 of the header) and the five columns whole. It is a cache: a copy
 of the table (`EpisodeTable.Capture`) taken under the mind's lock, written to a temporary file
-without it and renamed (of two writers, the later LSN stays). It is used only when both checksums
-hold, its half-life is the mind's, it is not ahead of the journal (nor its last Shown record or
-verified LSN ahead of its last record), the record it was made at hashes to its tie (rows always
-name such a record), and its rows are well formed (LSNs increasing, known flags, parents among the
-episodes, no loop of replacements, checked in one walk per chain); otherwise the table is built
-from every record.
+without it, flushed to the device and renamed (of two writers, the later LSN stays). It is used only
+when both checksums hold, its half-life is the mind's, it is not ahead of the journal (nor its last
+Shown record or verified LSN ahead of its last record), the record it was made at hashes to its tie
+(rows always name such a record), and its rows are well formed (LSNs increasing, known flags,
+parents among the episodes, no loop of replacements, checked in one walk per chain); otherwise the
+table is built from every record.
 
 ## 7. What turns showed (`Episodes/Shown.fs`)
 
@@ -393,25 +393,26 @@ turns), the duration and three numbers whose meaning depends on the kind:
 | `Restored` | tokens restored, 0 when restored else why not (1 damaged header, 2 foreign, 3 too long, 4 none), bytes of the file left out (a torn or damaged tail) |
 | `FirstToken` | the first token's position |
 | `Embedded` | episodes embedded (EmbeddingView), the view's prefix after; on the turn's path its turn is the message |
-| `EmbeddingFailed` | an episode's row, and 1 when its text could not be read (it has no passage), 0 when a file error stopped the catch-up |
+| `EmbeddingFailed` | an episode's row, and 1 when its text could not be read (it has no passage), 0 when a file error stopped the catch-up; its turn is the message when `EmbedEpisode` embeds it (the turn's), 0 elsewhere |
 | `Stopped` | why generation stopped (1 end of turn, 2 token limit, 3 context full, 4 cancelled, 5 halted by the hook between two tokens), the prompt's tokens, the tokens the conversation's session holds after the turn |
 | `Ended` | reply tokens, prompt tokens fed, the reply's LSN |
 | `SessionSaved` | tokens the file holds, positions written, 1 when the save failed (under the turn that saved, 0 on closing) |
 | `Committed` | the durable LSN |
 
-`events.bin` is a 64-byte header (magic `LLEVENT1`, version 1, record size 64, CRC-32 of bytes
-0..59 at 60) and 64-byte records: CRC-32 of bytes 4..63, kind (u16), a zero u16, the instant in Unix
-nanoseconds, the turn, the duration in nanoseconds, A, B, C, eight zero bytes. Records are written
-to the operating system as they come, never flushed to the device: a power cut may lose the last
-ones. Each record is one write with no buffer in the process: a crash of the process loses none
-and other readers see it at once. A write that fails (a full disk) turns the log to RAM only, as
-does a file that cannot be opened, read or written: the mind's work never fails for its telemetry.
-Records are appended whole, so a crash tears only the end: opening checks from the end back, cuts
-the records that are not intact and reads the last ones into a ring in RAM
+`events.bin` is a 64-byte header (magic `LLEVENT1`, version 1, record size 64, CRC-32 of bytes 0..59
+at 60) and 64-byte records: CRC-32 of bytes 4..63, kind (u16), a zero u16, the instant in Unix
+nanoseconds, the turn, the duration in nanoseconds (both clamped to the int64 range, about 292 years
+each way, exact inside it; the RAM ring holds the clamped values too), A, B, C, eight zero bytes.
+Records are written to the operating system as they come, never flushed to the device: a power cut
+may lose the last ones. Each record is one write with no buffer in the process: a crash of the
+process loses none and other readers see it at once. A write that fails (a full disk) turns the log
+to RAM only, as does a file that cannot be opened, read or written: the mind's work never fails for
+its telemetry. Records are appended whole, so a crash tears only the end: opening checks from the
+end back, cuts the records that are not intact and reads the last ones into a ring in RAM
 (`MindOptions.EventRing`, 1024 by default), whatever the file's length. A damaged record in the
 middle is skipped by reads and left out of the ring. A header torn while the log was created is
-written again; a file whose header is not an event log's is never written, and the log then lives
-in RAM only (`Persistent` false).
+written again; a file whose header is not an event log's is never written, and the log then lives in
+RAM only (`Persistent` false).
 
 | Member | Meaning |
 |---|---|

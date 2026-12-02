@@ -280,6 +280,10 @@ type Mind private (path: string, user: string, chat: string, claim: DirectoryCla
                         do
                             use stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1 <<< 16)
                             image.Write(stream, applied, tieValue, verified, cancellation)
+                            // On the device before the rename: a power cut cannot leave the snapshot's
+                            // name on bytes that never arrived (a damaged snapshot costs replaying
+                            // every record).
+                            stream.Flush true
                         File.Move(temporary, file, true)
                         Volatile.Write(&snapshotLsn, applied)
                         Volatile.Write(&snapshotVerified, verified)

@@ -366,10 +366,11 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
     /// appended to the log (each with its owner and signature in place before the count shows it),
     /// then writes its entry. An episode whose text cannot be read or gives no passage has none.
     /// Writer held.
-    member private this.Write(row: int, lsn: uint64) = this.Write(row, lsn, this.SpansOf lsn)
+    member private this.Write(row: int, lsn: uint64) = this.Write(row, lsn, 0UL, this.SpansOf lsn)
 
     /// Write with the episode's text and spans already split.
-    member private this.Write(row: int, lsn: uint64, split: struct (string * struct (int * int)[]) voption) =
+    /// Its events carry <paramref name="turn"/> (the turn's message, 0 outside a turn).
+    member private this.Write(row: int, lsn: uint64, turn: uint64, split: struct (string * struct (int * int)[]) voption) =
         let first = count
         let n =
             match split with
@@ -383,7 +384,7 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
                     index.Set(p, ReadOnlySpan signature)
                 spans.Length
             | ValueNone ->
-                mind.Event(EventKind.EmbeddingFailed, lsn, TimeSpan.Zero, int64 row, 1L, 0L)
+                mind.Event(EventKind.EmbeddingFailed, turn, TimeSpan.Zero, int64 row, 1L, 0L)
                 0
         // The records are in place: readers may take the passages.
         Volatile.Write(&count, first + n)
@@ -416,7 +417,7 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
                 match text with
                 | ValueSome t when (embedder.EmbeddingTokens t).Length - specials > max 1 (budget - specials) -> false
                 | _ ->
-                    this.Write(row, lsn, (match text with ValueSome t -> ValueSome(struct (t, this.Split t)) | ValueNone -> ValueNone))
+                    this.Write(row, lsn, lsn, (match text with ValueSome t -> ValueSome(struct (t, this.Split t)) | ValueNone -> ValueNone))
                     mind.Event(EventKind.Embedded, lsn, Diagnostics.Stopwatch.GetElapsedTime started, 1L, int64 prefix, 0L)
                     true)
 
@@ -447,7 +448,7 @@ type EmbeddingView private (directory: string, key: Fingerprint, mind: Mind, emb
                             true
                         with :? IOException ->
                             // A file error stops the catch-up; the next one tries again.
-                            mind.Event(EventKind.EmbeddingFailed, lsn, TimeSpan.Zero, int64 row, 0L, 0L)
+                            mind.Event(EventKind.EmbeddingFailed, 0UL, TimeSpan.Zero, int64 row, 0L, 0L)
                             reraise ()
                     else true)
             row <- row + 1

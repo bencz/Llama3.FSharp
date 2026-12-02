@@ -275,7 +275,8 @@ module internal SegmentFiles =
         | :? UnauthorizedAccessException -> ValueNone
 
     /// Writes the index of a sealed segment. It is a cache: streamed in pooled blocks to a temporary
-    /// file and renamed, without flushing (a lost or torn index is rebuilt). A failure to write it,
+    /// file, flushed to the device and renamed (the directory is not flushed; a lost index is
+    /// rebuilt). A failure to write it,
     /// including a journal disposed meanwhile, is not an error: the next opening walks the segment.
     let writeIndex (path: string) (handle: SafeFileHandle) (firstLsn: uint64) (table: OffsetTable) (length: int64) =
         let temporary = path + "." + Guid.NewGuid().ToString "N" + ".tmp"
@@ -303,6 +304,9 @@ module internal SegmentFiles =
                         JournalFormat.writeIndexHeader (Span header) firstLsn (uint64 count) length (crc.GetCurrentHashAsUInt32()) (uint32 lastOffset) lastHead
                         stream.Position <- 0L
                         stream.Write(header, 0, header.Length)
+                        // On the device before the rename: a power cut cannot leave the name on
+                        // bytes that never arrived.
+                        stream.Flush true
                     finally
                         ArrayPool<byte>.Shared.Return buffer
                     File.Move(temporary, path, true)

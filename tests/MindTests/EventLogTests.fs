@@ -46,6 +46,33 @@ let ``events round-trip through the file and the ring`` () =
         Assert.Equal<MindEvent[]>([| for i in 0 .. 10 -> event i |], log.ReadAll())
         Assert.Equal(64L * 12L, FileInfo(fileOf dir).Length))
 
+/// Instants and durations past what int64 nanoseconds hold (about 292 years each way) are
+/// recorded clamped to the nearest end instead of failing the record; the ends themselves are
+/// exact, and the ring holds what the file holds.
+[<Fact>]
+let ``instants and durations past the nanosecond range are clamped, never raised`` () =
+    inDirectory (fun dir ->
+        use log = EventLog.Open(dir, 8)
+        let epoch = Instant.FromUnixTimeTicks 0L
+        let at (ns: int64) = epoch.PlusNanoseconds ns
+        let cases =
+            [| { event 1 with At = Instant.FromUtc(2500, 1, 1, 0, 0) }, at Int64.MaxValue
+               { event 2 with At = Instant.FromUtc(1600, 1, 1, 0, 0) }, at Int64.MinValue
+               { event 3 with At = at Int64.MaxValue }, at Int64.MaxValue
+               { event 4 with At = (at Int64.MaxValue).PlusNanoseconds 1L }, at Int64.MaxValue
+               { event 5 with At = at Int64.MinValue }, at Int64.MinValue
+               { event 6 with At = (at Int64.MinValue).PlusNanoseconds -1L }, at Int64.MinValue
+               { event 7 with At = at (Int64.MaxValue - 1L) }, at (Int64.MaxValue - 1L) |]
+        for e, _ in cases do log.Record e
+        let long = { event 8 with Duration = Duration.FromDays 200000 }
+        log.Record long
+        let read = log.ReadAll()
+        Assert.Equal(cases.Length + 1, read.Length)
+        for k in 0 .. cases.Length - 1 do
+            Assert.Equal(snd cases.[k], read.[k].At)
+        Assert.Equal(Duration.FromNanoseconds Int64.MaxValue, read.[cases.Length].Duration)
+        Assert.Equal<MindEvent[]>(read.[read.Length - 8 ..], log.Recent 8))
+
 [<Fact>]
 let ``a torn tail is cut at the last intact record, whatever was torn`` () =
     inDirectory (fun dir ->

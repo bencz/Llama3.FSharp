@@ -84,12 +84,26 @@ module internal EventCodec =
         && BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 12) = uint32 Size
         && BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 60) = Crc32.HashToUInt32(src.Slice(0, 60))
 
+    /// <paramref name="d"/> in nanoseconds, clamped to the int64 range (about 292 years each way):
+    /// exact inside it, the nearest end past it.
+    let nanosecondsOf (d: Duration) =
+        if d >= Duration.FromNanoseconds Int64.MaxValue then Int64.MaxValue
+        elif d <= Duration.FromNanoseconds Int64.MinValue then Int64.MinValue
+        else d.ToInt64Nanoseconds()
+
+    /// The event as a record holds it: its instant (since the epoch) and duration clamped by
+    /// nanosecondsOf, so recording one never raises and the ring agrees with the file.
+    let normalize (e: MindEvent) =
+        { e with
+            At = Instant.FromUnixTimeTicks(0L).PlusNanoseconds(nanosecondsOf (e.At - Instant.FromUnixTimeTicks 0L))
+            Duration = Duration.FromNanoseconds(nanosecondsOf e.Duration) }
+
     let encode (dest: Span<byte>) (e: MindEvent) =
         dest.Slice(0, Size).Clear()
         BinaryPrimitives.WriteUInt16LittleEndian(dest.Slice 4, uint16 e.Kind)
-        BinaryPrimitives.WriteInt64LittleEndian(dest.Slice 8, (e.At - Instant.FromUnixTimeTicks 0L).ToInt64Nanoseconds())
+        BinaryPrimitives.WriteInt64LittleEndian(dest.Slice 8, nanosecondsOf (e.At - Instant.FromUnixTimeTicks 0L))
         BinaryPrimitives.WriteUInt64LittleEndian(dest.Slice 16, e.Turn)
-        BinaryPrimitives.WriteInt64LittleEndian(dest.Slice 24, e.Duration.ToInt64Nanoseconds())
+        BinaryPrimitives.WriteInt64LittleEndian(dest.Slice 24, nanosecondsOf e.Duration)
         BinaryPrimitives.WriteInt64LittleEndian(dest.Slice 32, e.A)
         BinaryPrimitives.WriteInt64LittleEndian(dest.Slice 40, e.B)
         BinaryPrimitives.WriteInt64LittleEndian(dest.Slice 48, e.C)
@@ -158,7 +172,7 @@ type EventLog private (path: string, stream0: FileStream option, ring: MindEvent
                     s.Dispose()
                     stream <- None
             | None -> ()
-            ring.[int (held % int64 ring.Length)] <- e
+            ring.[int (held % int64 ring.Length)] <- EventCodec.normalize e
             held <- held + 1L
             count <- count + 1L)
 

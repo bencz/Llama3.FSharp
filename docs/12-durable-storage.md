@@ -54,15 +54,16 @@ All integers are little endian.
   segment at opening (8 bytes per segment), tie the index to the segment's content: an index left
   from an earlier content of the same length does not match them. Written after the commit that
   makes a sealed segment's last record durable, outside the commit locks, streamed in pooled blocks
-  to a temporary file renamed without flushing; a failure to write it never fails the commit: an
-  index that is missing, damaged, does not describe its segment, or whose offsets are not a valid
-  chain (the first right after the header, increasing, aligned, ending at the last record) is
-  ignored and rebuilt from its segment. An index is protected against accidental damage and stale
-  content, not against forgery: when a read through an index finds damage, the segment is walked
-  once, and if the walk gives other offsets the table is replaced, the index rewritten (by the
-  reader that replaced it) and the read retried. Damage a scan's visitor meets while reading other
-  records is the visitor's: it never heals the segment being scanned. `Verify` follows each record
-  from the segment header on, so it is the authority.
+  to a temporary file flushed to the device and renamed (the directory is not flushed: after a power
+  cut the name holds the new index, the old one or none, never bytes that never arrived); a failure
+  to write it never fails the commit: an index that is missing, damaged, does not describe its
+  segment, or whose offsets are not a valid chain (the first right after the header, increasing,
+  aligned, ending at the last record) is ignored and rebuilt from its segment. An index is protected
+  against accidental damage and stale content, not against forgery: when a read through an index
+  finds damage, the segment is walked once, and if the walk gives other offsets the table is
+  replaced, the index rewritten (by the reader that replaced it) and the read retried. Damage a
+  scan's visitor meets while reading other records is the visitor's: it never heals the segment
+  being scanned. `Verify` follows each record from the segment header on, so it is the authority.
 - **Commit file** `commit`: two 32-byte slots written alternately, each at the start of its own 4
   KiB block (magic `LLJCMT01`, generation, committed LSN, CRC-32). The intact slot with the highest
   generation names the last LSN made durable; a slot torn by a crash leaves the other one.

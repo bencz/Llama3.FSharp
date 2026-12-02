@@ -676,15 +676,16 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   model that generated them), a run stopped while saying is completed, and another script, other
   replies, a ruler of another script or with other messages, a missing ruler (not created) and a
   repeated embedder are refused; the command line of `bench recall` and its refusals.
-- **Events:** events round-trip through the file and the RAM ring (reopened with another ring
-  size); a torn tail is cut at the last intact record whether it was cut inside a record, grown with
-  garbage, zeroed at the end or flipped in its last record, and appends continue right after it; a
-  header torn while the log was created is begun again; a damaged record in the middle is skipped
-  by reads and left out of the ring; a file that is not an event log (text, a short file, zeros) is
-  never written and the log stays in RAM, as does a log over a device that is always full and one
-  recorded after it closed, nothing raised; ranges read what the whole read gives (across chunk
-  boundaries, past the end) and another reader sees each record as soon as it is recorded; eight
-  concurrent writers leave every record whole and each writer's order.
+- **Events:** instants and durations past the int64 nanosecond range are recorded clamped to its
+  ends (the ends exact, the ring as the file); events round-trip through the file and the RAM ring
+  (reopened with another ring size); a torn tail is cut at the last intact record whether it was cut
+  inside a record, grown with garbage, zeroed at the end or flipped in its last record, and appends
+  continue right after it; a header torn while the log was created is begun again; a damaged record
+  in the middle is skipped by reads and left out of the ring; a file that is not an event log (text,
+  a short file, zeros) is never written and the log stays in RAM, as does a log over a device that
+  is always full and one recorded after it closed, nothing raised; ranges read what the whole read
+  gives (across chunk boundaries, past the end) and another reader sees each record as soon as it is
+  recorded; eight concurrent writers leave every record whole and each writer's order.
 - **Conversation:** opening and each turn verify what was committed since the last verification in
   the background (every record verified, a forged invalid record found and recorded), and after a
   turn the table's snapshot is written when due (70000 decisions, all verified); every message is
@@ -798,94 +799,95 @@ of an unknown pooling type. For the llama2.c tokenizer it covers the tie rule, t
 stale-candidate check, the first-id lookup of merges, the merges of the empty piece and the suffix
 hashes of the merge table. For text by Unicode data it covers the lookaheads of WB6 and SB8, the
 parity of regional indicators, the spaces rule of SB9, the two-stage lookup and the final jamo of
-Hangul folding. For `Llama3.Mind` it covers the nanoseconds of the episode instant, the UTF-8 check
-of episode text, the format version check when a mind opens, the missing-marker and version-0 rules,
-the removal of the marker's temporary file, the record check of `Verify`, the stop of `VerifyTail`
-at an invalid record and the upkeep's next call after it, the case rule of plain names, the view's
-tie to the mind and its not-ahead rule, the probe in the view key, the modification time in the
-fingerprint cache, the drop of a failed catch-up's pending records, the cache-miss rule of damaged
-view records, the closed state of views, the unknown-kind rule of catch-ups and the versions in the
-view key; the SIMD filters of the top-k scan, the log-sum-exp of deposits, the loop check of
-replacements, the replace-once rule (in replay and in verification), the path halving of chain
-links, the snapshot's tie to its journal, the rule that a snapshot's rows name a record, the loop
-check of loaded snapshots and of Verify, the no-commit rule of closing, the origin rules of the
-episode codec (a client of 1 to 255 printable bytes, a model of 16), the refusal of older minds, the
-speaker of an episode's header, the disjointness check of Shown records, the cut of a torn event
-tail, and in the conversation the restore before the first turn, the reply in the reopened dialogue,
-the turn and reply in the next Shown change, the removal of suppressed episodes (also pending ones),
-the scan of episodes said during a turn, the rebase of a broken chain, the unbuffered writes of the
-event log and the end of Pending at a reply; for the cost ruler the answer of a pending turn on
-resume, the rebuild of missing rows and of missing transcript lines, the cut of a torn line, the
-stop between turns, the resolution of relative dates, the session opened by the move, the start
-boundary of whole words and the all-groups rule; the stop codes of the stop event and the rule that
-a suppressed message is not pending; for the embedding view the read repair of damaged records, the
-tie of records to their episodes' payloads, the committed-only catch-up, the signature from the
-stored value, the rebuild of a lost signature file, the background catch-up of conversations, the
-serialization of embeddings on the model, the passages kept from a log cut short (to the start of
-its last run), the token-less passages left out, the check that the last passages and entries the
-headers vouch for are the mind's, the range and owner of an entry's passages, the headers written
-again at opening, an intact record of another mind (not damage) beginning the view again, the whole
-episode embedded again when its split changed, the embedder's own tokens counted once per passage,
-owners and signatures in place before the passage count, the repair of passages left behind, the
-owners of a whole run, the passages left behind never found, the joining of sentences, a surrogate
-pair kept whole, and the refusal of a conversation's own model as its embedder, the scale in its
-int8 scores, and the anchors of its calibration (the reply's value, the 90th percentile, the
-direction of message-reply pairs, the fixed seed, the reservoir, the rows ahead); for the recall
-measurement the tie rule of ranks, all10, the message rows and the check of a reused mind; for the
-instruction-set layer the infinity and NaN mask of half decoding (portable and AVX-512), the scale
-of int8 dots, the strict sign comparison (AVX2), the shift and the floor of AVX-512's sign bits and
-GELU, the mean of its LayerNorm, the second half of its half decoding, the divisor of the portable
-LayerNorm variance, the bias correction of the VNNI Q8_0 panel and of its 16-block chain, the block
-order of the chain's reduction, the accumulators carried across the panels' chunks (AVX-512 and
-AVX2), the second pass of the AVX2 panel, the sign of the x86 block term, the row offset of
-`chain4`'s remaining blocks, the ties, the sign mask and the second half's sum of the activation
-quantizer, the 32-bit wrap of the kernel guards, the row ranges of the parallel quantization and the
-input and row each quantized row comes from, the zero quantization of a block too small for its
-inverse scale, the infinity mask and the subnormal selection of the 256- and 128-bit half decoders,
-the rows of each tile of the exact path and its chunk size, the flush of the 512-bit Hamming byte
-sums and the rows of the portable one, for the signature index the tie rule, the skip at the
-threshold and the merge order, for the view's nearest passages the time window, for the view's
-readers the coverage check, the row set covered before its record (with the window widened) and the
-similarity of a row not covered, for the signature index the clearing of a row in a chunk never
-allocated, for KV session logs the segments kept by a save, the cut of the file, the hash check, the
-chain of positions, the chain of tokens and its seed, the state a failed save leaves, the segment
-holding a row and the hash over the tokens, the save after every turn and the catch of a failed one,
-the fourth row and the fused tail of `Gemm`, the normalization of the vector softmax, the head of
-the transposed keys in dense attention and the pairing of each family's weight and vector kernels;
-for the host pool one job at a time, the order of the queues, the move of a raised waiter, the exit
-of an interrupted one, the timed wait of a held-back head, the reservation, the participants limit,
-the counting of loans, their passing along a lock, the lending per tenure and the returning of
-`PriorityLock`, the stealing and the node preference of chunk claims, the allowed CPUs of the NUMA
-nodes and the bit of the affinity mask; for the encoder the step's rows in dense attention (also as
-the encoder passes them, and on the calling thread), the attention scale, the last row of a row
-chunk, the token-type row, the head of a cut text, the shape checks and the files of a split
-encoder; for the unigram tokenizer the merge of unknown tokens, the zero score of user-defined
-pieces, the longest character-map key, the unknown penalty, the split at user-defined pieces and its
-longest-first order, the prefix rule of the normalizer and the last of two equal pieces; for the
-Jinja interpreter the stability of reversed `sort` and `dictsort`, DEL under `ensure_ascii`, the
-sign, the negative limit, the letters of bases past 16, the doubled underscores and the underscore
-after a prefix of `int`, the exact int64 bound of a float's `int`, the underscores of `float`, the
-int64 bound of literals in every base, the underscores and the base's digits of radix literals, the
-leading zero of decimal literals, the digits and spaces of other scripts, the ASCII strip, the
-characters of a float, the base-0 leading zero, the repetition of nothing, the bound of string
-repetition, a boolean indent and the 32-bit bound of indents; for GGUF token ids their 32-bit bound,
-the 0xFFFFFFFF sentinel and a BOS outside the vocabulary; for the sampler the id in its ranks, -0 as
-+0, the heap's eviction of the worst rank, NaN in the argmax and in the weights, a row of NaN,
-infinite logits and the most likely tokens passing the pre-filter; for MoE routing the limit of
-infinite logits and its normalization; for loading the table capacity of a single sequence, the
-`Int32.MinValue` vocabulary, the key/value heads and the checked sizes of llama2.c headers and the
-row bound of host tensors; the pinned definition covers the chat-template rule and the file framing
-of fingerprints. For Inkling 2 it covers the attention window, the relative extent, the sink logit,
-the steering's forget term, the convolution history, the SiTU cap, the selection bias and the weight
-scale of the experts, the blocks of the loop's bank, the log scale of full-attention layers, the
-logit cap and the rows of one sequence in a step; in the sequence engine the state copies, each
-row's slot, waiting and preempting for state slots and the checkpoints planned per chunk (and their
-rows in the step), the count of open runs that tells waiting from failing; for `Llama3.Kv` the
-retention rule (wider and narrower), the retention after a prefix match, the registration rule
-(every boundary, and without the shared end), the plan given back by a truncate, by a park and by a
-release, and the planned rows; in the decoder the checkpoint's positions, its reads of the old
-history, the position a checkpoint slot keeps, checkpoints into a slot the step computes in, the
-slot position check and the distinct experts of the routing. A test added for an invariant names it.
+Hangul folding. For `Llama3.Mind` it covers the nanoseconds of the episode instant, the clamp of
+event instants, the UTF-8 check of episode text, the format version check when a mind opens, the
+missing-marker and version-0 rules, the removal of the marker's temporary file, the record check of
+`Verify`, the stop of `VerifyTail` at an invalid record and the upkeep's next call after it, the
+case rule of plain names, the view's tie to the mind and its not-ahead rule, the probe in the view
+key, the modification time in the fingerprint cache, the drop of a failed catch-up's pending
+records, the cache-miss rule of damaged view records, the closed state of views, the unknown-kind
+rule of catch-ups and the versions in the view key; the SIMD filters of the top-k scan, the
+log-sum-exp of deposits, the loop check of replacements, the replace-once rule (in replay and in
+verification), the path halving of chain links, the snapshot's tie to its journal, the rule that a
+snapshot's rows name a record, the loop check of loaded snapshots and of Verify, the no-commit rule
+of closing, the origin rules of the episode codec (a client of 1 to 255 printable bytes, a model of
+16), the refusal of older minds, the speaker of an episode's header, the disjointness check of Shown
+records, the cut of a torn event tail, and in the conversation the restore before the first turn,
+the reply in the reopened dialogue, the turn and reply in the next Shown change, the removal of
+suppressed episodes (also pending ones), the scan of episodes said during a turn, the rebase of a
+broken chain, the unbuffered writes of the event log and the end of Pending at a reply; for the cost
+ruler the answer of a pending turn on resume, the rebuild of missing rows and of missing transcript
+lines, the cut of a torn line, the stop between turns, the resolution of relative dates, the session
+opened by the move, the start boundary of whole words and the all-groups rule; the stop codes of the
+stop event and the rule that a suppressed message is not pending; for the embedding view the read
+repair of damaged records, the tie of records to their episodes' payloads, the committed-only
+catch-up, the signature from the stored value, the rebuild of a lost signature file, the background
+catch-up of conversations, the serialization of embeddings on the model, the passages kept from a
+log cut short (to the start of its last run), the token-less passages left out, the check that the
+last passages and entries the headers vouch for are the mind's, the range and owner of an entry's
+passages, the headers written again at opening, an intact record of another mind (not damage)
+beginning the view again, the whole episode embedded again when its split changed, the embedder's
+own tokens counted once per passage, owners and signatures in place before the passage count, the
+repair of passages left behind, the owners of a whole run, the passages left behind never found, the
+joining of sentences, a surrogate pair kept whole, and the refusal of a conversation's own model as
+its embedder, the scale in its int8 scores, and the anchors of its calibration (the reply's value,
+the 90th percentile, the direction of message-reply pairs, the fixed seed, the reservoir, the rows
+ahead); for the recall measurement the tie rule of ranks, all10, the message rows and the check of a
+reused mind; for the instruction-set layer the infinity and NaN mask of half decoding (portable and
+AVX-512), the scale of int8 dots, the strict sign comparison (AVX2), the shift and the floor of
+AVX-512's sign bits and GELU, the mean of its LayerNorm, the second half of its half decoding, the
+divisor of the portable LayerNorm variance, the bias correction of the VNNI Q8_0 panel and of its
+16-block chain, the block order of the chain's reduction, the accumulators carried across the
+panels' chunks (AVX-512 and AVX2), the second pass of the AVX2 panel, the sign of the x86 block
+term, the row offset of `chain4`'s remaining blocks, the ties, the sign mask and the second half's
+sum of the activation quantizer, the 32-bit wrap of the kernel guards, the row ranges of the
+parallel quantization and the input and row each quantized row comes from, the zero quantization of
+a block too small for its inverse scale, the infinity mask and the subnormal selection of the 256-
+and 128-bit half decoders, the rows of each tile of the exact path and its chunk size, the flush of
+the 512-bit Hamming byte sums and the rows of the portable one, for the signature index the tie
+rule, the skip at the threshold and the merge order, for the view's nearest passages the time
+window, for the view's readers the coverage check, the row set covered before its record (with the
+window widened) and the similarity of a row not covered, for the signature index the clearing of a
+row in a chunk never allocated, for KV session logs the segments kept by a save, the cut of the
+file, the hash check, the chain of positions, the chain of tokens and its seed, the state a failed
+save leaves, the segment holding a row and the hash over the tokens, the save after every turn and
+the catch of a failed one, the fourth row and the fused tail of `Gemm`, the normalization of the
+vector softmax, the head of the transposed keys in dense attention and the pairing of each family's
+weight and vector kernels; for the host pool one job at a time, the order of the queues, the move of
+a raised waiter, the exit of an interrupted one, the timed wait of a held-back head, the
+reservation, the participants limit, the counting of loans, their passing along a lock, the lending
+per tenure and the returning of `PriorityLock`, the stealing and the node preference of chunk
+claims, the allowed CPUs of the NUMA nodes and the bit of the affinity mask; for the encoder the
+step's rows in dense attention (also as the encoder passes them, and on the calling thread), the
+attention scale, the last row of a row chunk, the token-type row, the head of a cut text, the shape
+checks and the files of a split encoder; for the unigram tokenizer the merge of unknown tokens, the
+zero score of user-defined pieces, the longest character-map key, the unknown penalty, the split at
+user-defined pieces and its longest-first order, the prefix rule of the normalizer and the last of
+two equal pieces; for the Jinja interpreter the stability of reversed `sort` and `dictsort`, DEL
+under `ensure_ascii`, the sign, the negative limit, the letters of bases past 16, the doubled
+underscores and the underscore after a prefix of `int`, the exact int64 bound of a float's `int`,
+the underscores of `float`, the int64 bound of literals in every base, the underscores and the
+base's digits of radix literals, the leading zero of decimal literals, the digits and spaces of
+other scripts, the ASCII strip, the characters of a float, the base-0 leading zero, the repetition
+of nothing, the bound of string repetition, a boolean indent and the 32-bit bound of indents; for
+GGUF token ids their 32-bit bound, the 0xFFFFFFFF sentinel and a BOS outside the vocabulary; for the
+sampler the id in its ranks, -0 as +0, the heap's eviction of the worst rank, NaN in the argmax and
+in the weights, a row of NaN, infinite logits and the most likely tokens passing the pre-filter; for
+MoE routing the limit of infinite logits and its normalization; for loading the table capacity of a
+single sequence, the `Int32.MinValue` vocabulary, the key/value heads and the checked sizes of
+llama2.c headers and the row bound of host tensors; the pinned definition covers the chat-template
+rule and the file framing of fingerprints. For Inkling 2 it covers the attention window, the
+relative extent, the sink logit, the steering's forget term, the convolution history, the SiTU cap,
+the selection bias and the weight scale of the experts, the blocks of the loop's bank, the log scale
+of full-attention layers, the logit cap and the rows of one sequence in a step; in the sequence
+engine the state copies, each row's slot, waiting and preempting for state slots and the checkpoints
+planned per chunk (and their rows in the step), the count of open runs that tells waiting from
+failing; for `Llama3.Kv` the retention rule (wider and narrower), the retention after a prefix
+match, the registration rule (every boundary, and without the shared end), the plan given back by a
+truncate, by a park and by a release, and the planned rows; in the decoder the checkpoint's
+positions, its reads of the old history, the position a checkpoint slot keeps, checkpoints into a
+slot the step computes in, the slot position check and the distinct experts of the routing. A test
+added for an invariant names it.
 
 ## 6. ARM64
 
