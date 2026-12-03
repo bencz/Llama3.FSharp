@@ -32,6 +32,13 @@ type internal MatMul(kernels: IWeightKernels, workers: CpuWorkerPool, threads: i
     let mutable quantProduct = Array.empty<int>
     let mutable quantRow = Array.empty<int>
     let mutable quantCount = 0
+    /// The quantized rows of a job by what they quantize (input, rows, columns): products that
+    /// consume the same columns of the same rows share them, found in O(1) each.
+    let quantGroups =
+        Dictionary<struct (obj * int * int), int>(
+            { new IEqualityComparer<struct (obj * int * int)> with
+                member _.Equals(struct (a, ra, ca), struct (b, rb, cb)) = obj.ReferenceEquals(a, b) && ra = rb && ca = cb
+                member _.GetHashCode(struct (a, r, c)) = HashCode.Combine(Runtime.CompilerServices.RuntimeHelpers.GetHashCode a, r, c) })
     /// Chunks of the parallel quantization (each a contiguous range of rows).
     let mutable quantChunks = 1
 
@@ -167,9 +174,12 @@ type internal MatMul(kernels: IWeightKernels, workers: CpuWorkerPool, threads: i
     /// Quantizes rows [first, last) of the current job (see quantProduct).
     let quantizeRows (first: int) (last: int) =
         for slot in first .. last - 1 do
-            let x = batchInputs.[quantProduct.[slot]]
-            let width = (x :> IBuffer).Columns
-            quantRows.[slot].Quantize(ReadOnlySpan<float32>(x.Data, quantRow.[slot] * width, width), options.Outliers)
+            let product = quantProduct.[slot]
+            let x = batchInputs.[product]
+            // Only the columns the weight consumes: the row's other columns (stale data of a wider
+            // earlier use of the buffer) never move the outlier threshold.
+            let cols = batchWeights.[product].Tensor.Columns
+            quantRows.[slot].Quantize(ReadOnlySpan<float32>(x.Data, quantRow.[slot] * (x :> IBuffer).Columns, cols), options.Outliers)
 
     /// Chunk i of quantChunks quantizes its share of the job's rows.
     let quantizeJob =
@@ -177,9 +187,10 @@ type internal MatMul(kernels: IWeightKernels, workers: CpuWorkerPool, threads: i
             member _.Execute i =
                 quantizeRows (int (int64 quantCount * int64 i / int64 quantChunks)) (int (int64 quantCount * int64 (i + 1) / int64 quantChunks)) }
 
-    /// Products over batchInputs/Outputs/Weights/Rows[0..n-1]. Every distinct input (by reference
-    /// and row count) consumed by an integer kernel is quantized exactly once per row, then all
-    /// weight rows of all products are scheduled as one balanced job.
+    /// Products over batchInputs/Outputs/Weights/Rows[0..n-1]. Every distinct input (by reference,
+    /// row count and the columns its weight consumes) of an integer kernel is quantized exactly once
+    /// per row, from those columns only, then all weight rows of all products are scheduled as one
+    /// balanced job.
     let matMulBatch (n: int) =
         let mutable totalWork = 0L
         for i in 0 .. n - 1 do
@@ -198,19 +209,19 @@ type internal MatMul(kernels: IWeightKernels, workers: CpuWorkerPool, threads: i
                 totalWork <- totalWork + int64 w.RowCount * int64 cols * int64 rows
         let mutable used = 0
         let mutable quantElements = 0L
+        quantGroups.Clear()
         for i in 0 .. n - 1 do
             batchQuant.[i] <- -1
             let rows = batchRows.[i]
             let x = batchInputs.[i]
             if rows > 0 && options.QuantizedActivations && CpuKernels.usesQuantizedActivations batchWeights.[i].Tensor.Type then
-                let width = (x :> IBuffer).Columns
+                let width = batchWeights.[i].Tensor.Columns
                 if width % 32 <> 0 then
                     invalidOp $"Activations of length %d{width} cannot feed the integer kernels (multiple of 32 required)"
-                let mutable j = 0
-                while j < i && batchQuant.[i] < 0 do
-                    if obj.ReferenceEquals(batchInputs.[j], x) && batchRows.[j] = rows && batchQuant.[j] >= 0 then batchQuant.[i] <- batchQuant.[j]
-                    j <- j + 1
-                if batchQuant.[i] < 0 then
+                let key = struct (box x, rows, width)
+                let mutable shared = 0
+                if quantGroups.TryGetValue(key, &shared) then batchQuant.[i] <- shared
+                else
                     if quantRows.Length < used + rows then
                         let size = max (used + rows) (2 * quantRows.Length)
                         let grown = Array.zeroCreate<QuantizedActivations> size
@@ -226,6 +237,7 @@ type internal MatMul(kernels: IWeightKernels, workers: CpuWorkerPool, threads: i
                         quantRow.[slot] <- t
                         quantElements <- quantElements + int64 width
                     batchQuant.[i] <- used
+                    quantGroups.[key] <- used
                     used <- used + rows
         // Every row is quantized on its own (the same bits whoever runs it): in parallel over
         // contiguous ranges of rows once the job repays a fork.
@@ -271,6 +283,7 @@ type internal MatMul(kernels: IWeightKernels, workers: CpuWorkerPool, threads: i
         Array.Clear(batchInputs, 0, n)
         Array.Clear(batchOutputs, 0, n)
         Array.Clear(batchWeights, 0, n)
+        quantGroups.Clear()
 
     /// output = x * weight^T over the first <paramref name="rows"/> rows.
     member _.One(output: IBuffer, x: IBuffer, rows: int, weight: IWeight) =

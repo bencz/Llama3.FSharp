@@ -175,17 +175,22 @@ is not ahead of the mind and its last record still derives from the mind's recor
 `LoadedModel.SourceStamps` before and after they are read, else it raises `IOException` (the
 fingerprint would not name the content in memory). It comes from a cache under `root/%models/` when
 the files are unchanged, so a model's every byte is read again only when one of its files changes
-path, size or modification time. A file rewritten in place with the same size and modification time
-keeps its cached fingerprint: the cache trusts what the file system reports.
+path, size, modification time or sampled content. The stamps (`FileStamp`: size, modification time
+and the digest of a sample of the file, `FileStamp.SampleOf`: its size, its first and last MiB and
+sixteen 64 KiB regions spread evenly over it, the whole file up to 3 MiB) are taken when the model
+is loaded and compared on every use, so a file rewritten in place with the same size and time
+(weights quantized again, a copy that kept its time) is refused after loading and fingerprinted
+again when loaded again; a rewrite that leaves every sampled region as it was is not seen.
 
 One cache file per list of files, named by the SHA-256 of the full paths' UTF-16 code units: magic
-`LLMODFP2`, file count, then per file its path (the count of its UTF-16 code units and the units, so
+`LLMODFP3`, file count, then per file its path (the count of its UTF-16 code units and the units, so
 every path, a lone surrogate included, is kept exactly), size and modification time (UTC ticks), the
-fingerprint, and CRC-32 of everything before. A cache file that is missing, damaged or describes
-other files is recomputed; one that cannot be written is not an error. It is written through
-`Durable.writeThrough` without a flush to the device (its checksum refuses a torn file), and the
-temporary files a crash left for that cache file are removed before each write. Nothing is cached
-when the files change while they are read.
+digest of the loaded stamps' samples (XxHash128), the fingerprint, and CRC-32 of everything before.
+A cache file that is missing, damaged or describes other files is recomputed; one that cannot be
+written is not an error. It is written through `Durable.writeThrough` without a flush to the device
+(its checksum refuses a torn file), and the temporary files a crash left for that cache file are
+removed before each write. Files that change while they are read raise `IOException`, and nothing is
+cached.
 
 ## 6. Decisions, the episode table and recall (`Episodes/Decision.fs`, `Episodes/EpisodeTable.fs`, `Episodes/RecordRules.fs`, `Episodes/Recall.fs`)
 

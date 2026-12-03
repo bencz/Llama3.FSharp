@@ -192,16 +192,18 @@ BF16 rows are widened with a 16-bit shift and use a vector float dot.
 
 ## 4. Kernel selection (`Kernels/Autotune.fs`)
 
-With `CpuOptions.Isa = None` (the default) each format gets the fastest implementation measured on
-this machine: every candidate sweeps a synthetic weight set larger than typical last-level caches
-(32 MiB per format, rows of 4096 columns) with the real number of threads on the worker pool; the
-cost is the best of three runs after a warm-up. Candidates within 10% of the fastest are resolved
-by a fixed preference (AVX-512 VNNI, AVX2, NEON, portable), so the choice does not flip on noise.
-Q8_0 is swept through the panel with one activation row (16 weight rows per call), the path of
-decoding. Results are cached per thread count for the process. The portable path competes only
-when no vector instruction set exists. `TunedKernels` routes each format to its winner, the group
-sums of every group format to the winner on Q5_K rows; its `Vector` is the span kernels of the
-family that won the F32 dot.
+With `CpuOptions.Isa = None` (the default) a measurement chooses only between families that give the
+same bits: Q8_0 and the group sums. Every candidate sweeps a synthetic weight set larger than
+typical last-level caches (32 MiB per format, rows of 4096 columns) with the real number of threads
+on the worker pool; the cost is the best of three runs after a warm-up. Candidates within 10% of the
+fastest are resolved by a fixed preference (AVX-512 VNNI, AVX2, NEON, portable), so the choice does
+not flip on noise. Q8_0 is swept through the panel with one activation row (16 weight rows per
+call), the path of decoding, and the group sums of every group format are timed on Q5_K rows. The
+float kernels (the span kernels of `Vector`), Q4_K and Q6_K sum in another order on each family, so
+they take the preferred family whatever the timing: a measurement that a loaded machine or another
+thread count could flip would otherwise change the values of the same run. Results are cached per
+thread count for the process. The portable path competes only when no vector instruction set exists.
+`TunedKernels` routes each format to its choice.
 
 ## 5. Worker pool (`Platform/CpuWorkerPool.fs`, `Platform/CpuPriority.fs`, `Platform/ChunkClaims.fs`, `Platform/PriorityLock.fs`)
 
@@ -317,7 +319,9 @@ the machine) and the split is a single range. Weight pages land on the node that
   and the exact path of a decoded format takes tiles of float activation rows filling half the L2
   and decodes each weight row once per tile. A weight row is therefore read from memory once per
   step and unpacked once per panel or group, and every output is the value a single row computes.
-  Each distinct input (by reference and row count) is quantized once per row. Jobs below a size
+  Each distinct input (by reference, row count and the columns its weight consumes, found in a
+  dictionary) is quantized once per row, from those columns only: what a wider buffer holds past
+  them (stale data of an earlier, wider use) never moves the outlier threshold. Jobs below a size
   threshold proportional to the thread count run on the calling thread; larger ones are split into
   about four chunks per thread, balanced across all products of a batch: over weight rows (never
   under 8 per chunk, whole panels for Q8_0) and, for narrow weights that give fewer chunks than

@@ -31,12 +31,14 @@ type TunedKernels(f32: IWeightKernels, q8_0: IWeightKernels, q4_K: IWeightKernel
         member _.DotQ8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results) =
             q8_0.DotQ8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results)
 
-/// Per-machine kernel selection by measurement. Instruction-set availability does not imply speed
-/// (512-bit VNNI loses to AVX2 on some client cores and wins on server cores), so each candidate
-/// runs the same work under decode-like conditions: a weight set larger than typical last-level
-/// caches, swept by the real number of threads. The cost is the best of a few runs; candidates
-/// within <c>Margin</c> of the fastest resolve by a fixed preference (widest vectors first), so
-/// the choice is stable across runs instead of flipping on noise.
+/// Per-machine kernel selection. A measurement may only choose between families that give the same
+/// bits (Q8_0 and the group sums): instruction-set availability does not imply speed (512-bit VNNI
+/// loses to AVX2 on some client cores and wins on server cores), so each candidate runs the same
+/// work under decode-like conditions (a weight set larger than typical last-level caches, swept by
+/// the real number of threads, the best of a few runs; within <c>Margin</c> of the fastest, a fixed
+/// preference, widest vectors first). The float kernels, Q4_K and Q6_K sum in another order on each
+/// family, so they take the preferred family whatever the timing: a choice that a loaded machine or
+/// another thread count could flip would change the values of the same run.
 module Autotune =
 
     [<Literal>]
@@ -71,24 +73,16 @@ module Autotune =
             bytes.[o + 1] <- byte (h >>> 8)
         match dtype with
         | GgmlType.Q8_0 -> for b in 0 .. bytes.Length / 34 - 1 do setHalf (b * 34) 0.01f
-        | GgmlType.Q4_K ->
-            for b in 0 .. bytes.Length / 144 - 1 do
-                setHalf (b * 144) 0.001f
-                setHalf (b * 144 + 2) 0.001f
-        | GgmlType.Q6_K -> for b in 0 .. bytes.Length / 210 - 1 do setHalf (b * 210 + 208) 0.001f
         | GgmlType.Q5_K ->
             for b in 0 .. bytes.Length / 176 - 1 do
                 setHalf (b * 176) 0.001f
                 setHalf (b * 176 + 2) 0.001f
-        | _ ->
-            // F32: replace the random bit patterns by finite values.
-            let floats = Runtime.InteropServices.MemoryMarshal.Cast<byte, float32>(Span<byte>(bytes))
-            for i in 0 .. floats.Length - 1 do floats.[i] <- float32 (i % 7) * 0.1f
+        | other -> invalidArg (nameof dtype) $"%A{other} is not timed (only formats whose families give the same bits are)"
         bytes, rows, rowBytes
 
     /// Sweeps every row of a synthetic matrix with one candidate on the pool.
     [<Sealed>]
-    type private Sweep(data: byte[], rows: int, rowBytes: int, dtype: GgmlType, x: float32[], xq: QuantizedActivations) =
+    type private Sweep(data: byte[], rows: int, rowBytes: int, dtype: GgmlType, xq: QuantizedActivations) =
         let sinks = Array.zeroCreate<float32> (Numerics.divUp rows RowsPerChunk)
         let one = [| xq |]
         /// The panel outputs of each chunk (Q8_0 is swept in panels, as the backend runs it).
@@ -116,15 +110,9 @@ module Autotune =
                         for j in 0 .. n - 1 do s <- s + out.[j]
                         r <- r + n
                 else
+                    // Q5_K rows: the group sums every group format shares.
                     for r in chunk * RowsPerChunk .. last - 1 do
-                        let row = ReadOnlySpan<byte>(data, r * rowBytes, rowBytes)
-                        s <-
-                            s
-                            + match dtype with
-                              | GgmlType.Q4_K -> k.DotQ4_K(row, Columns / 256, xq)
-                              | GgmlType.Q6_K -> k.DotQ6_K(row, Columns / 256, xq)
-                              | GgmlType.Q5_K -> GroupDots.dot k GroupFormat.Q5_K row (Columns / 256) xq
-                              | _ -> k.Vector.DotF32(Runtime.InteropServices.MemoryMarshal.Cast<byte, float32> row, ReadOnlySpan x)
+                        s <- s + GroupDots.dot k GroupFormat.Q5_K (ReadOnlySpan<byte>(data, r * rowBytes, rowBytes)) (Columns / 256) xq
                 sinks.[chunk] <- s
 
     let private tune (threads: int) : IWeightKernels =
@@ -145,9 +133,10 @@ module Autotune =
             let x = Array.init Columns (fun _ -> float32 (rng.NextDouble() * 2.0 - 1.0))
             let xq = QuantizedActivations(Columns)
             xq.Quantize(ReadOnlySpan x)
+            let preferred () = candidates |> List.minBy (fun k -> preference k.Isa)
             let select (dtype: GgmlType) =
                 let data, rows, rowBytes = synthetic dtype
-                let sweep = Sweep(data, rows, rowBytes, dtype, x, xq)
+                let sweep = Sweep(data, rows, rowBytes, dtype, xq)
                 let cost (k: IWeightKernels) =
                     sweep.Kernels <- k
                     pool.Run(sweep, sweep.Chunks, threads) // warm-up: pages, caches, JIT
@@ -163,7 +152,7 @@ module Autotune =
                 |> List.filter (fun (_, t) -> t <= fastest * Margin)
                 |> List.minBy (fun (k, _) -> preference k.Isa)
                 |> fst
-            TunedKernels(select GgmlType.F32, select GgmlType.Q8_0, select GgmlType.Q4_K, select GgmlType.Q6_K, select GgmlType.Q5_K) :> IWeightKernels
+            TunedKernels(preferred (), select GgmlType.Q8_0, preferred (), preferred (), select GgmlType.Q5_K) :> IWeightKernels
 
     let private cache = ConcurrentDictionary<int, Lazy<IWeightKernels>>()
 

@@ -286,43 +286,48 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   poisoned or, for RoPE, its inputs uploaded again before each call) are refused as reentrancy,
   every call that runs gives the bits it gives alone, and a refused or failed call (a buffer of no
   CPU backend) leaves the job state free, the next call giving the same bits; the relative attention
-  refuses rows without positions or table offsets. Every ISA available on the machine against exact
-  references; single elements decoded alone equal the full decoder; dominant outliers leave their
-  block (two comparable outliers in one block both leave) and the corrected integer dot follows the
-  float dot on every ISA and format; Q8_0 panels equal to the definition (each block's exact integer
-  sum, then an FMA in block order) bit for bit on every ISA, for 1 to 16 weight rows, 0 to 9
-  activation rows from an offset, block counts around the chunks of 16 (0 to 50), packed and strided
-  rows, weights of -128 and 127 against activations of +-127, writing nothing past their results,
-  and the single-row dot the same value; panels and dots refusing heights outside 1 to 16, short
-  weights, short strides, rows outside the activation array, short activations, short results and
-  block counts whose byte counts wrap in 32 bits, before writing anything; activation quantization
-  equal to its definition (half away from zero with exact ties, scales, the 16- and 32-element sums
-  plain and scaled, with outliers, NaN, infinity and blocks too small for a finite inverse scale); a
-  batch of products over distinct inputs (Q8_0, Q4_K and F32), quantized on the pool, then a larger
-  one that grows the quantized rows, equal to each input row's single-row dots; multi-row Q4_K and
-  Q6_K dots equal to the single-row dots bit for bit for every ISA, row count and offset; the group
-  formats: each a ggml type of the same geometry, the engine's unpacking equal to the reference
-  decoders bit for bit (random units, all zero and all one bits, whose NaN scales give NaN, its sign
-  the machine's) and every element decoded alone equal to its value in the row, the group sums of
-  every ISA exact (random values, +-127, zeros, tails of one to three groups below and past the
-  4-group and 16-group steps) with partial groups, short activations and short sums refused, every
-  ISA's dot equal to the documented chain computed in the test and within 1e-5 of the float64 dot of
-  the decoded weights, multi-row dots equal to the single-row dots without writing past their rows,
-  the backend's integer path (with two planted outliers) within 2% of the exact path, and short
-  rows, short activations, wrapping unit counts and short units refused; matrix products split over
-  activation rows, with outliers planted in some rows, equal to the single-row dots; the exact path
-  of Q8_0, Q4_K, Q6_K and F16 over more activation rows than a tile holds, on one thread (several
-  tiles per chunk) and on four, equal to the single-row float dots bit for bit; every lane width of
-  the half decoder (Vector, 128, 256 and 512 bits) equal to the scalar decoder for all 65536 halves;
-  Hamming distances over transposed eight-row blocks exact on every ISA (one word to 40, across the
-  byte sums' flush, zeros, ones and random bits) and wrong lengths refused before anything is
-  written; BF16 rows, the worker pool (thousands of back-to-back jobs, failure propagation), MoE
-  routing with NaN logits and with infinite ones (shared probability, normalized or not); the expert
-  dispatch (its ordered events against the definition: entries grouped by expert, rows in order,
-  slots in expert order, each chunk run before the next, a partial last chunk or none, no rows, a
-  full step, steps one after another; an expert outside the count, too many rows and too few chosen
-  experts refused) and the biased sigmoid routing (the bias ordering, ties, NaN, normalized and
-  scaled weights, over scratch a previous row left).
+  refuses rows without positions or table offsets. The autotuned kernels give the bits of the
+  preferred family for F32, Q4_K, Q6_K, Q8_0 and Q5_K products with 1, 3 and 4 threads (meaningful
+  where the CPU has more than one vector family); a product over a buffer wider than its weight,
+  whose other columns hold huge values and NaN while its own hold outliers, gives the bits of a
+  buffer of the weight's width, alone and in a batch with a full-width product in either order.
+  Every ISA available on the machine against exact references; single elements decoded alone equal
+  the full decoder; dominant outliers leave their block (two comparable outliers in one block both
+  leave) and the corrected integer dot follows the float dot on every ISA and format; Q8_0 panels
+  equal to the definition (each block's exact integer sum, then an FMA in block order) bit for bit
+  on every ISA, for 1 to 16 weight rows, 0 to 9 activation rows from an offset, block counts around
+  the chunks of 16 (0 to 50), packed and strided rows, weights of -128 and 127 against activations
+  of +-127, writing nothing past their results, and the single-row dot the same value; panels and
+  dots refusing heights outside 1 to 16, short weights, short strides, rows outside the activation
+  array, short activations, short results and block counts whose byte counts wrap in 32 bits, before
+  writing anything; activation quantization equal to its definition (half away from zero with exact
+  ties, scales, the 16- and 32-element sums plain and scaled, with outliers, NaN, infinity and
+  blocks too small for a finite inverse scale); a batch of products over distinct inputs (Q8_0, Q4_K
+  and F32), quantized on the pool, then a larger one that grows the quantized rows, equal to each
+  input row's single-row dots; multi-row Q4_K and Q6_K dots equal to the single-row dots bit for bit
+  for every ISA, row count and offset; the group formats: each a ggml type of the same geometry, the
+  engine's unpacking equal to the reference decoders bit for bit (random units, all zero and all one
+  bits, whose NaN scales give NaN, its sign the machine's) and every element decoded alone equal to
+  its value in the row, the group sums of every ISA exact (random values, +-127, zeros, tails of one
+  to three groups below and past the 4-group and 16-group steps) with partial groups, short
+  activations and short sums refused, every ISA's dot equal to the documented chain computed in the
+  test and within 1e-5 of the float64 dot of the decoded weights, multi-row dots equal to the
+  single-row dots without writing past their rows, the backend's integer path (with two planted
+  outliers) within 2% of the exact path, and short rows, short activations, wrapping unit counts and
+  short units refused; matrix products split over activation rows, with outliers planted in some
+  rows, equal to the single-row dots; the exact path of Q8_0, Q4_K, Q6_K and F16 over more
+  activation rows than a tile holds, on one thread (several tiles per chunk) and on four, equal to
+  the single-row float dots bit for bit; every lane width of the half decoder (Vector, 128, 256 and
+  512 bits) equal to the scalar decoder for all 65536 halves; Hamming distances over transposed
+  eight-row blocks exact on every ISA (one word to 40, across the byte sums' flush, zeros, ones and
+  random bits) and wrong lengths refused before anything is written; BF16 rows, the worker pool
+  (thousands of back-to-back jobs, failure propagation), MoE routing with NaN logits and with
+  infinite ones (shared probability, normalized or not); the expert dispatch (its ordered events
+  against the definition: entries grouped by expert, rows in order, slots in expert order, each
+  chunk run before the next, a partial last chunk or none, no rows, a full step, steps one after
+  another; an expert outside the count, too many rows and too few chosen experts refused) and the
+  biased sigmoid routing (the bias ordering, ties, NaN, normalized and scaled weights, over scratch
+  a previous row left).
 - **Host pool and admission:** callers of three priorities queued lowest first are admitted highest
   first; callers of one priority in arrival order, a caller that returns at once going behind them;
   a waiter whose priority is raised moves ahead, and an interrupted waiter leaves its queue and lets
@@ -855,22 +860,25 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   few, a body too short, a path matching every byte past the end of the file) are misses, never an
   exception; a leftover temporary of a cache is swept by its next write while another cache's stays;
   a model's fingerprint is computed once (a forged cached value proves the files are not read
-  again), kept for a file rewritten with the same size and time (documented), and recomputed for
-  another time, size, order or path; files changed since loading (another size, or the same size
-  with another time) are refused; every single-bit change of a cache file, every cut, and a
-  directory in its place still give the right fingerprint. Each tokenizer has its own view, caught
-  up exactly from the mind (uncommitted episodes excluded, more than one segment); switching
-  tokenizers leaves the first view byte for byte as it was and switching back reuses it; the same
-  metadata fingerprint with other merges gets another view; a deleted, damaged, commit-less or
-  garbage view, one ahead of its mind, and one derived from other text are rebuilt and read right. A
-  catch-up that fails midway (records committed before the failure, two pending at it) drops what it
-  did not commit and resumes to exact tokens; readers beside a catch-up get exact tokens; a view
-  stops a running catch-up when its mind closes and refuses to catch up once it is closed and the
-  reopened mind gives a new instance that goes on; the implementation and runtime versions change
-  the key; a view directory that cannot be read raises and is left as it was; a record of a kind the
-  format does not have stops a catch-up before it; one key gives one instance per mind, closed with
-  the mind; a damaged record in the middle of a sealed view segment is a cache miss that still gives
-  the right tokens.
+  again), recomputed for a file rewritten with the same size and time and for another time, size,
+  order or path; a file rewritten after loading with the same size and the loaded time is refused;
+  the sample changes with a byte in a file's first MiB, its last MiB outside the spread regions and
+  a spread region of an 8 MiB file, not with a byte between the regions, and with any byte of a file
+  up to 3 MiB (empty, exactly 3 MiB) but not of one byte more; files changed since loading (another
+  size, or the same size with another time) are refused; every single-bit change of a cache file,
+  every cut, and a directory in its place still give the right fingerprint. Each tokenizer has its
+  own view, caught up exactly from the mind (uncommitted episodes excluded, more than one segment);
+  switching tokenizers leaves the first view byte for byte as it was and switching back reuses it;
+  the same metadata fingerprint with other merges gets another view; a deleted, damaged, commit-less
+  or garbage view, one ahead of its mind, and one derived from other text are rebuilt and read
+  right. A catch-up that fails midway (records committed before the failure, two pending at it)
+  drops what it did not commit and resumes to exact tokens; readers beside a catch-up get exact
+  tokens; a view stops a running catch-up when its mind closes and refuses to catch up once it is
+  closed and the reopened mind gives a new instance that goes on; the implementation and runtime
+  versions change the key; a view directory that cannot be read raises and is left as it was; a
+  record of a kind the format does not have stops a catch-up before it; one key gives one instance
+  per mind, closed with the mind; a damaged record in the middle of a sealed view segment is a cache
+  miss that still gives the right tokens.
 - **KV bookkeeping:** a simulated device (`tests/KvTests/DeviceModel.fs`) stores in every KV slot
   and state slot the identity of what produced it (the whole token prefix, its namespace and extra
   key). Thousands of random operations (open, prefix hits, single and batched steps with one copy
@@ -930,94 +938,94 @@ it covers the nanoseconds of the episode instant, the loop and second-replacemen
 version check when a mind opens, the missing-marker and version-0 rules, the removal of the marker's
 temporary file, the record check of `Verify`, the stop of `VerifyTail` at an invalid record and the
 upkeep's next call after it, the case rule of plain names, the view's tie to the mind and its
-not-ahead rule, the probe in the view key, the modification time in the fingerprint cache, the drop
-of a failed catch-up's pending records, the cache-miss rule of damaged view records, the closed
-state of views, the unknown-kind rule of catch-ups and the versions in the view key; the SIMD
-filters of the top-k scan, the log-sum-exp of deposits, the loop check of replacements, the
-replace-once rule (in replay and in verification), the path halving of chain links, the snapshot's
-tie to its journal, the rule that a snapshot's rows name a record, the loop check of loaded
-snapshots and of Verify, the no-commit rule of closing, the origin rules of the episode codec (a
-client of 1 to 255 printable bytes, a model of 16), the refusal of older minds, the speaker of an
-episode's header, the disjointness check of Shown records, the cut of a torn event tail, and in the
-conversation the restore before the first turn, the reply in the reopened dialogue, the turn and
-reply in the next Shown change, the removal of suppressed episodes (also pending ones), the scan of
-episodes said during a turn, the rebase of a broken chain, the unbuffered writes of the event log
-and the end of Pending at a reply; for the cost ruler the answer of a pending turn on resume, the
-rebuild of missing rows and of missing transcript lines, the cut of a torn line, the stop between
-turns, the resolution of relative dates, the session opened by the move, the start boundary of whole
-words and the all-groups rule; the stop codes of the stop event and the rule that a suppressed
-message is not pending; for the embedding view the read repair of damaged records, the tie of
-records to their episodes' payloads, the committed-only catch-up, the signature from the stored
-value, the rebuild of a lost signature file, the background catch-up of conversations, the
-serialization of embeddings on the model, the passages kept from a log cut short (to the start of
-its last run), the token-less passages left out, the check that the last passages and entries the
-headers vouch for are the mind's, the range and owner of an entry's passages, the headers written
-again at opening, an intact record of another mind (not damage) beginning the view again, the whole
-episode embedded again when its split changed, the embedder's own tokens counted once per passage,
-owners and signatures in place before the passage count, the repair of passages left behind, the
-owners of a whole run, the passages left behind never found, the joining of sentences, a surrogate
-pair kept whole, and the refusal of a conversation's own model as its embedder, the scale in its
-int8 scores, and the anchors of its calibration (the reply's value, the 90th percentile, the
-direction of message-reply pairs, the fixed seed, the reservoir, the rows ahead); for the recall
-measurement the tie rule of ranks, all10, the message rows and the check of a reused mind; for the
-instruction-set layer the infinity and NaN mask of half decoding (portable and AVX-512), the scale
-of int8 dots, the strict sign comparison (AVX2), the shift and the floor of AVX-512's sign bits and
-GELU, the mean of its LayerNorm, the second half of its half decoding, the divisor of the portable
-LayerNorm variance, the bias correction of the VNNI Q8_0 panel and of its 16-block chain, the block
-order of the chain's reduction, the accumulators carried across the panels' chunks (AVX-512 and
-AVX2), the second pass of the AVX2 panel, the sign of the x86 block term, the row offset of
-`chain4`'s remaining blocks, the ties, the sign mask and the second half's sum of the activation
-quantizer, the 32-bit wrap of the kernel guards, the row ranges of the parallel quantization and the
-input and row each quantized row comes from, the zero quantization of a block too small for its
-inverse scale, the infinity mask and the subnormal selection of the 256- and 128-bit half decoders,
-the rows of each tile of the exact path and its chunk size, the flush of the 512-bit Hamming byte
-sums and the rows of the portable one, for the signature index the tie rule, the skip at the
-threshold and the merge order, for the view's nearest passages the time window, for the view's
-readers the coverage check, the row set covered before its record (with the window widened) and the
-similarity of a row not covered, for the signature index the clearing of a row in a chunk never
-allocated, for KV session logs the segments kept by a save, the cut of the file, the hash check, the
-chain of positions, the chain of tokens and its seed, the state a failed save leaves, the segment
-holding a row and the hash over the tokens, the save after every turn and the catch of a failed one,
-the fourth row and the fused tail of `Gemm`, the normalization of the vector softmax, the head of
-the transposed keys in dense attention and the pairing of each family's weight and vector kernels;
-for the host pool one job at a time, the order of the queues, the move of a raised waiter, the exit
-of an interrupted one, the timed wait of a held-back head, the reservation, the participants limit,
-the counting of loans, their passing along a lock, the lending per tenure and the returning of
-`PriorityLock`, the stealing and the node preference of chunk claims, the allowed CPUs of the NUMA
-nodes and the bit of the affinity mask; for the encoder the step's rows in dense attention (also as
-the encoder passes them, and on the calling thread), the attention scale, the last row of a row
-chunk, the token-type row, the head of a cut text, the shape checks and the files of a split
-encoder; for the unigram tokenizer the merge of unknown tokens, the zero score of user-defined
-pieces, the longest character-map key, the unknown penalty, the split at user-defined pieces and its
-longest-first order, the prefix rule of the normalizer and the last of two equal pieces; for the
-Jinja interpreter the stability of reversed `sort` and `dictsort`, DEL under `ensure_ascii`, the
-sign, the negative limit, the letters of bases past 16, the doubled underscores and the underscore
-after a prefix of `int`, the exact int64 bound of a float's `int`, the underscores of `float`, the
-int64 bound of literals in every base, the underscores and the base's digits of radix literals, the
-leading zero of decimal literals, the digits and spaces of other scripts, the ASCII strip, the
-characters of a float, the base-0 leading zero, the repetition of nothing, the bound of string
-repetition, a boolean indent and the 32-bit bound of indents; for GGUF token ids their 32-bit bound,
-the 0xFFFFFFFF sentinel and a BOS outside the vocabulary; for prompts the refusal of an empty one
-without BOS; for the sampler the id in its ranks, -0 as +0, the heap's eviction of the worst rank,
-NaN in the argmax and in the weights, a row of NaN, infinite logits and the most likely tokens
-passing the pre-filter; for MoE routing the limit of infinite logits and its normalization, the rows
-the dispatch gathers, its counts reset between steps, its last partial chunk and no empty one, its
-refusal of an unknown expert, NaN in the biased routing and its reset of the taken experts; for
-loading the table capacity of a single sequence, the `Int32.MinValue` vocabulary, the key/value
-heads and the checked sizes of llama2.c headers and the row bound of host tensors; the pinned
-definition covers the chat-template rule and the file framing of fingerprints. For Inkling 2 it
-covers the attention window, the relative extent, the sink logit, the steering's forget term, the
-convolution history, the SiTU cap, the selection bias and the weight scale of the experts, the
-blocks of the loop's bank, the log scale of full-attention layers, the logit cap and the rows of one
-sequence in a step; in the sequence engine the injection checked before it is appended, the state
-copies, each row's slot, waiting and preempting for state slots and the checkpoints planned per
-chunk (and their rows in the step), the count of open runs that tells waiting from failing; for
-`Llama3.Kv` the retention rule (wider and narrower), the retention after a prefix match, the
-registration rule (every boundary, and without the shared end), the plan given back by a truncate,
-by a park and by a release, and the planned rows; in the decoder the checkpoint's positions, its
-reads of the old history, the position a checkpoint slot keeps, checkpoints into a slot the step
-computes in, the slot position check and the distinct experts of the routing. A test added for an
-invariant names it.
+not-ahead rule, the probe in the view key, the modification time in the fingerprint cache, the
+sample's comparison, its last MiB, its spread regions and the stamp's sample, the drop of a failed
+catch-up's pending records, the cache-miss rule of damaged view records, the closed state of views,
+the unknown-kind rule of catch-ups and the versions in the view key; the SIMD filters of the top-k
+scan, the log-sum-exp of deposits, the loop check of replacements, the replace-once rule (in replay
+and in verification), the path halving of chain links, the snapshot's tie to its journal, the rule
+that a snapshot's rows name a record, the loop check of loaded snapshots and of Verify, the
+no-commit rule of closing, the origin rules of the episode codec (a client of 1 to 255 printable
+bytes, a model of 16), the refusal of older minds, the speaker of an episode's header, the
+disjointness check of Shown records, the cut of a torn event tail, and in the conversation the
+restore before the first turn, the reply in the reopened dialogue, the turn and reply in the next
+Shown change, the removal of suppressed episodes (also pending ones), the scan of episodes said
+during a turn, the rebase of a broken chain, the unbuffered writes of the event log and the end of
+Pending at a reply; for the cost ruler the answer of a pending turn on resume, the rebuild of
+missing rows and of missing transcript lines, the cut of a torn line, the stop between turns, the
+resolution of relative dates, the session opened by the move, the start boundary of whole words and
+the all-groups rule; the stop codes of the stop event and the rule that a suppressed message is not
+pending; for the embedding view the read repair of damaged records, the tie of records to their
+episodes' payloads, the committed-only catch-up, the signature from the stored value, the rebuild of
+a lost signature file, the background catch-up of conversations, the serialization of embeddings on
+the model, the passages kept from a log cut short (to the start of its last run), the token-less
+passages left out, the check that the last passages and entries the headers vouch for are the
+mind's, the range and owner of an entry's passages, the headers written again at opening, an intact
+record of another mind (not damage) beginning the view again, the whole episode embedded again when
+its split changed, the embedder's own tokens counted once per passage, owners and signatures in
+place before the passage count, the repair of passages left behind, the owners of a whole run, the
+passages left behind never found, the joining of sentences, a surrogate pair kept whole, and the
+refusal of a conversation's own model as its embedder, the scale in its int8 scores, and the anchors
+of its calibration (the reply's value, the 90th percentile, the direction of message-reply pairs,
+the fixed seed, the reservoir, the rows ahead); for the recall measurement the tie rule of ranks,
+all10, the message rows and the check of a reused mind; for the instruction-set layer the infinity
+and NaN mask of half decoding (portable and AVX-512), the scale of int8 dots, the strict sign
+comparison (AVX2), the shift and the floor of AVX-512's sign bits and GELU, the mean of its
+LayerNorm, the second half of its half decoding, the divisor of the portable LayerNorm variance, the
+bias correction of the VNNI Q8_0 panel and of its 16-block chain, the block order of the chain's
+reduction, the accumulators carried across the panels' chunks (AVX-512 and AVX2), the second pass of
+the AVX2 panel, the sign of the x86 block term, the row offset of `chain4`'s remaining blocks, the
+ties, the sign mask and the second half's sum of the activation quantizer, the 32-bit wrap of the
+kernel guards, the row ranges of the parallel quantization and the input and row each quantized row
+comes from, the zero quantization of a block too small for its inverse scale, the infinity mask and
+the subnormal selection of the 256- and 128-bit half decoders, the rows of each tile of the exact
+path and its chunk size, the flush of the 512-bit Hamming byte sums and the rows of the portable
+one, for the signature index the tie rule, the skip at the threshold and the merge order, for the
+view's nearest passages the time window, for the view's readers the coverage check, the row set
+covered before its record (with the window widened) and the similarity of a row not covered, for the
+signature index the clearing of a row in a chunk never allocated, for KV session logs the segments
+kept by a save, the cut of the file, the hash check, the chain of positions, the chain of tokens and
+its seed, the state a failed save leaves, the segment holding a row and the hash over the tokens,
+the save after every turn and the catch of a failed one, the fourth row and the fused tail of
+`Gemm`, the normalization of the vector softmax, the head of the transposed keys in dense attention
+and the pairing of each family's weight and vector kernels; for the host pool one job at a time, the
+order of the queues, the move of a raised waiter, the exit of an interrupted one, the timed wait of
+a held-back head, the reservation, the participants limit, the counting of loans, their passing
+along a lock, the lending per tenure and the returning of `PriorityLock`, the stealing and the node
+preference of chunk claims, the allowed CPUs of the NUMA nodes and the bit of the affinity mask; for
+the encoder the step's rows in dense attention (also as the encoder passes them, and on the calling
+thread), the attention scale, the last row of a row chunk, the token-type row, the head of a cut
+text, the shape checks and the files of a split encoder; for the unigram tokenizer the merge of
+unknown tokens, the zero score of user-defined pieces, the longest character-map key, the unknown
+penalty, the split at user-defined pieces and its longest-first order, the prefix rule of the
+normalizer and the last of two equal pieces; for the Jinja interpreter the stability of reversed
+`sort` and `dictsort`, DEL under `ensure_ascii`, the sign, the negative limit, the letters of bases
+past 16, the doubled underscores and the underscore after a prefix of `int`, the exact int64 bound
+of a float's `int`, the underscores of `float`, the int64 bound of literals in every base, the
+underscores and the base's digits of radix literals, the leading zero of decimal literals, the
+digits and spaces of other scripts, the ASCII strip, the characters of a float, the base-0 leading
+zero, the repetition of nothing, the bound of string repetition, a boolean indent and the 32-bit
+bound of indents; for GGUF token ids their 32-bit bound, the 0xFFFFFFFF sentinel and a BOS outside
+the vocabulary; for prompts the refusal of an empty one without BOS; for the sampler the id in its
+ranks, -0 as +0, the heap's eviction of the worst rank, NaN in the argmax and in the weights, a row
+of NaN, infinite logits and the most likely tokens passing the pre-filter; for MoE routing the limit
+of infinite logits and its normalization, the rows the dispatch gathers, its counts reset between
+steps, its last partial chunk and no empty one, its refusal of an unknown expert, NaN in the biased
+routing and its reset of the taken experts; for loading the table capacity of a single sequence, the
+`Int32.MinValue` vocabulary, the key/value heads and the checked sizes of llama2.c headers and the
+row bound of host tensors; the pinned definition covers the chat-template rule and the file framing
+of fingerprints. For Inkling 2 it covers the attention window, the relative extent, the sink logit,
+the steering's forget term, the convolution history, the SiTU cap, the selection bias and the weight
+scale of the experts, the blocks of the loop's bank, the log scale of full-attention layers, the
+logit cap and the rows of one sequence in a step; in the sequence engine the injection checked
+before it is appended, the state copies, each row's slot, waiting and preempting for state slots and
+the checkpoints planned per chunk (and their rows in the step), the count of open runs that tells
+waiting from failing; for `Llama3.Kv` the retention rule (wider and narrower), the retention after a
+prefix match, the registration rule (every boundary, and without the shared end), the plan given
+back by a truncate, by a park and by a release, and the planned rows; in the decoder the
+checkpoint's positions, its reads of the old history, the position a checkpoint slot keeps,
+checkpoints into a slot the step computes in, the slot position check and the distinct experts of
+the routing. A test added for an invariant names it.
 
 ## 6. ARM64
 
@@ -1052,11 +1060,11 @@ cheap CPU pod on the same volume. A Hugging Face token is taken from `HF_TOKEN` 
 ## 8. Deviation of the integer CPU path
 
 The int8 activation path is approximate by design. Qwen3's attention sink drives a few residual
-dimensions to thousands at position 0; without outlier handling they set block scales that round
-the rest of their blocks to zero, and the logits at position 0 deviate by tens of percent. The test
-on Qwen3-0.6B Q8_0 (autotuned kernels, default outlier policy) asserts a relative logit error below
-7% at every position, position 0 included; that position 0 deviates more than four times as much
-with `OutlierPolicy.Off`; and top-1 agreement with the exact path at all but one position. The
-remaining error varies slightly with the ISA the autotune picks. Greedy continuations can differ
-from the exact path where the exact path itself is nearly tied; `--exact-cpu` removes the
+dimensions to thousands at position 0; without outlier handling they set block scales that round the
+rest of their blocks to zero, and the logits at position 0 deviate by tens of percent. The test on
+Qwen3-0.6B Q8_0 (autotuned kernels, default outlier policy) asserts a relative logit error below 7%
+at every position, position 0 included; that position 0 deviates more than four times as much with
+`OutlierPolicy.Off`; and top-1 agreement with the exact path at all but one position. The remaining
+error depends on the preferred family of the machine's CPU, never on timing. Greedy continuations
+can differ from the exact path where the exact path itself is nearly tied; `--exact-cpu` removes the
 deviation.

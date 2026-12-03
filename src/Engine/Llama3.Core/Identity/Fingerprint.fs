@@ -38,16 +38,62 @@ type Fingerprint =
             | (true, high), (true, low) -> ValueSome { High = high; Low = low }
             | _ -> ValueNone
 
-/// What the file system reports about a file's content without reading it: its size and its last
-/// modification time (UTC ticks).
+/// What identifies a file's content cheaply: its size, its last modification time (UTC ticks) and
+/// the digest of a sample of its bytes (<see cref="FileStamp.SampleOf"/>), so a file rewritten in
+/// place with the same size and time (weights quantized again, a copy that kept its time) has
+/// another stamp unless every sampled region is unchanged.
 [<Struct>]
 type FileStamp =
     { Size: int64
-      WriteTicks: int64 }
+      WriteTicks: int64
+      Sample: Fingerprint }
 
+    /// Bytes of each sampled region at the ends of a file, and of the regions spread over it.
+    static member EndBytes = 1 <<< 20
+    static member SpreadBytes = 64 <<< 10
+    static member SpreadRegions = 16
+
+    /// The XxHash128 of the file's size, first and last MiB and sixteen 64 KiB regions at evenly
+    /// spread offsets (the whole file when it is no larger than those), so its cost does not grow
+    /// with the file: at most 3 MiB read.
+    static member SampleOf(path: string) : Fingerprint =
+        let hash = XxHash128()
+        let ends = FileStamp.EndBytes
+        let spread = FileStamp.SpreadBytes
+        let buffer = ArrayPool<byte>.Shared.Rent ends
+        try
+            use handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read ||| FileShare.Delete)
+            let size = RandomAccess.GetLength handle
+            let scratch = Array.zeroCreate<byte> 8
+            BinaryPrimitives.WriteInt64LittleEndian(Span scratch, size)
+            hash.Append(ReadOnlySpan scratch)
+            let region (offset: int64) (length: int) =
+                let span = Span(buffer, 0, length)
+                let mutable read = 0
+                while read < length do
+                    let n = RandomAccess.Read(handle, span.Slice read, offset + int64 read)
+                    if n = 0 then raise (IOException $"'%s{path}' ended while it was sampled")
+                    read <- read + n
+                hash.Append(Span<byte>.op_Implicit span)
+            if size <= int64 (2 * ends + FileStamp.SpreadRegions * spread) then
+                let mutable at = 0L
+                while at < size do
+                    let n = int (min (int64 ends) (size - at))
+                    region at n
+                    at <- at + int64 n
+            else
+                region 0L ends
+                for k in 0 .. FileStamp.SpreadRegions - 1 do
+                    region ((size - int64 spread) * int64 k / int64 (FileStamp.SpreadRegions - 1)) spread
+                region (size - int64 ends) ends
+            Fingerprint.Read(ReadOnlySpan(hash.GetCurrentHash()))
+        finally
+            ArrayPool<byte>.Shared.Return buffer
+
+    /// The file's stamp now (its sample read).
     static member Of(path: string) =
         let info = FileInfo path
-        { Size = info.Length; WriteTicks = info.LastWriteTimeUtc.Ticks }
+        { Size = info.Length; WriteTicks = info.LastWriteTimeUtc.Ticks; Sample = FileStamp.SampleOf path }
 
 /// Computing fingerprints.
 module Fingerprint =

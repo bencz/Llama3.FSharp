@@ -40,10 +40,10 @@ documented, tested and its gains measured. The specific rules:
   allocation test ([11](11-testing-and-validation.md)); a change to a hot path keeps it passing.
 - **SIMD through byrefs:** `Vector128/256/512.LoadUnsafe(ref ...)`, `MemoryMarshal` and `Unsafe`
   over byrefs (including byrefs into memory-mapped files); no `NativePtr` and no pointer types.
-  Kernels reach optimized code through tiered compilation (on-stack replacement for loops, then
-  tier 1 with dynamic PGO); the F# compiler does not emit
-  `MethodImplOptions.AggressiveOptimization`, so it is not used. The CPU kernels are warmed by the
-  autotune before a model runs.
+  Kernels reach optimized code through tiered compilation (on-stack replacement for loops, then tier
+  1 with dynamic PGO); the F# compiler does not emit `MethodImplOptions.AggressiveOptimization`, so
+  it is not used. The Q8_0 and group-format kernels are warmed by the autotune before a model runs
+  (the float, Q4_K and Q6_K kernels are not timed: they warm up on the first steps).
 - **Nothing sized for one machine:** thread counts, chunk counts, budgets and capacities are
   derived from the machine (topology, measured free memory, device properties) or configurable.
 - **Exactness:** numerical paths are tested against independent references; when a faster path

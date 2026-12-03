@@ -20,7 +20,7 @@ the GGUF magic goes to `loadGguf`; anything else must be a llama2.c checkpoint. 
 |---|---|
 | `Name`, `SourcePath` | `general.name` (or the file name) and the path |
 | `SourceFiles` | every file the weights and the tokenizer come from, full paths in order: the GGUF splits, or the llama2.c checkpoint and its tokenizer |
-| `SourceStamps` | the size and modification time of each source file (`FileStamp`), taken before the file is opened; loading raises `IOException` when a file no longer has its stamp at the end |
+| `SourceStamps` | the size, modification time and sampled content of each source file (`FileStamp`, at most 3 MiB read per file), taken before the file is opened; loading raises `IOException` when a file no longer has its stamp at the end |
 | `Model` | the `HostModel` (config, tensors per layer, embedding, classifier, RoPE factors) |
 | `Tokenizer` | an `ITokenizer` (byte-level BPE for GGUF, SentencePiece for llama2.c) |
 | `TokenizerFingerprint` | the tokenizer's fingerprint (section 7): GGUF tokenizer metadata, or the bytes of the llama2.c `tokenizer.bin` and the vocabulary size read of it (the file is read once, for both) |

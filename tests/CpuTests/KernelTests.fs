@@ -856,6 +856,78 @@ let ``matrix products split over activation rows equal the single-row dots`` (qu
     TestSupport.assertSameBits "narrow product in a batch" (expected narrow) narrowOut
     TestSupport.assertSameBits "wide product in a batch" (expected wide) wideOut
 
+/// The autotuned kernels give the bits of the preferred family (widest vectors available) for the
+/// formats whose families sum in different orders (F32, Q4_K, Q6_K), whatever the thread count:
+/// no measurement can change a value.
+[<Fact>]
+let ``autotuning never changes a value`` () =
+    let rng = Random 47
+    let preferred =
+        [ X86Avx512Vnni; X86Avx2; ArmNeon; Portable ]
+        |> List.find (fun isa -> SimdKernels.availableWeights () |> List.exists (fun k -> k.Isa = isa))
+    let x = randomVector rng (3 * 512)
+    let products (options: CpuOptions) =
+        use backend = new CpuBackend(options)
+        let b = backend :> IComputeBackend
+        use xb = b.Allocate(3, 512)
+        b.Upload(x, xb, 3)
+        [ for t in [ GgmlType.F32; GgmlType.Q4_K; GgmlType.Q6_K; GgmlType.Q8_0; GgmlType.Q5_K ] ->
+              use w = b.LoadWeight(randomTensor (Random(int t)) t 40 512)
+              use o = b.Allocate(3, 40)
+              b.MatMul(o, xb, 3, w)
+              let r = Array.zeroCreate<float32> 120
+              b.Download(o, r, 3)
+              t, r ]
+    let reference = products { CpuOptions.Default with Threads = 1; Isa = Some preferred }
+    for threads in [ 1; 3; 4 ] do
+        let tuned = products { CpuOptions.Default with Threads = threads }
+        for (t, expected), (_, actual) in List.zip reference tuned do
+            TestSupport.assertSameBits $"%A{t} with %d{threads} threads" expected actual
+
+/// Int8 activations are quantized from the columns the weight consumes only: a row in a wider buffer
+/// whose other columns hold stale data (huge values, NaN) gives the bits of the same row in a
+/// buffer of the weight's width, alone and in one batch with a product over the whole width.
+[<Fact>]
+let ``activations are quantized from the columns the weight consumes`` () =
+    let rng = Random 43
+    use backend = new CpuBackend({ CpuOptions.Default with Threads = 4; QuantizedActivations = true })
+    let b = backend :> IComputeBackend
+    let rows, cols, wide = 5, 512, 1024
+    let narrow = randomTensor rng GgmlType.Q8_0 64 cols
+    let full = randomTensor rng GgmlType.Q4_K 32 wide
+    let x = randomVector rng (rows * cols)
+    // An outlier in every row's consumed columns: stale data past them, if it moved the threshold,
+    // would turn its correction off.
+    for t in 0 .. rows - 1 do x.[t * cols + 7 + 31 * t] <- 80.0f
+    let stale =
+        Array.init (rows * wide) (fun i ->
+            let t, c = i / wide, i % wide
+            if c < cols then x.[t * cols + c] elif c % 7 = 0 then Single.NaN else 1e30f)
+    use tight = b.Allocate(rows, cols)
+    use wider = b.Allocate(rows, wide)
+    b.Upload(x, tight, rows)
+    b.Upload(stale, wider, rows)
+    use nw = b.LoadWeight narrow
+    use fw = b.LoadWeight full
+    let product (input: IBuffer) =
+        use o = b.Allocate(rows, 64)
+        b.MatMul(o, input, rows, nw)
+        let r = Array.zeroCreate<float32> (rows * 64)
+        b.Download(o, r, rows)
+        r
+    let expected = product tight
+    Assert.True(expected |> Array.forall Single.IsFinite)
+    TestSupport.assertSameBits "narrow product over a wider buffer" expected (product wider)
+    // Both orders: the full-width product's rows are quantized from its own columns, never shared.
+    for narrowFirst in [ true; false ] do
+        use o1 = b.Allocate(rows, 64)
+        use o2 = b.Allocate(rows, 32)
+        if narrowFirst then b.MatMulBatch([| wider; wider |], [| o1; o2 |], [| rows; rows |], [| nw; fw |])
+        else b.MatMulBatch([| wider; wider |], [| o2; o1 |], [| rows; rows |], [| fw; nw |])
+        let batched = Array.zeroCreate<float32> (rows * 64)
+        b.Download(o1, batched, rows)
+        TestSupport.assertSameBits $"narrow product next to a full-width one (narrow first: %b{narrowFirst})" expected batched
+
 /// One batch of products over distinct inputs (two quantized formats and a float one), above the
 /// parallel threshold so the rows are quantized on the pool, then a larger batch that grows the
 /// backend's quantized rows: every output equals the single-row dot of its own input row.
