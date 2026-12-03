@@ -58,6 +58,56 @@ type internal KernelSet(accelerator: Accelerator) =
     member val SummarizeKeys =
         lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, PoolArgs>(ElementwiseKernels.summarizeKeys)))
 
+/// The small host -> device copies of a step (token rows, indices, routing weights) through a
+/// page-locked ring: the host data is copied into the ring at once, so the caller may reuse its
+/// array as soon as the call returns, and the device copy is queued on the stream without waiting
+/// for the work ahead of it. A region of the ring is used again only after the stream was
+/// synchronized (a step that samples ends with one: the logits download), so a queued copy never
+/// reads bytes overwritten by a later one. When the ring is full the stream is synchronized first
+/// and the ring grows (up to MaxBytes), so the uploads of a step soon fit without waiting; a copy
+/// larger than MaxBytes is a synchronous copy of its own.
+[<Sealed>]
+type internal UploadRing(accelerator: Accelerator, stream: AcceleratorStream, initialBytes: int64) =
+    /// Copies start on 16-byte boundaries (the DMA engine's alignment).
+    [<Literal>]
+    let Alignment = 16L
+    let mutable ring = accelerator.AllocatePageLocked1D<byte>(initialBytes)
+    let mutable used = 0L
+
+    /// The most the ring grows to (default 256 MiB: far above the uploads of a step, token rows and
+    /// indices); a larger upload is a synchronous copy of its own.
+    member val MaxBytes = 256L * 1024L * 1024L with get, set
+
+    /// The stream was synchronized: every queued copy has read its bytes.
+    member _.Drained() = used <- 0L
+
+    /// Queues the copy of <paramref name="source"/> into <paramref name="target"/> (as many
+    /// elements).
+    member this.Copy<'T when 'T: unmanaged and 'T: struct and 'T: (new: unit -> 'T) and 'T :> ValueType>(source: ReadOnlySpan<'T>, target: ArrayView<'T>) =
+        let bytes = int64 source.Length * int64 (Runtime.CompilerServices.Unsafe.SizeOf<'T>())
+        if bytes > this.MaxBytes then
+            // Too large for the ring (a weight-sized upload): copied and waited for directly.
+            let direct = source
+            target.SubView(0L, int64 source.Length).CopyFromCPU(stream, &direct)
+            used <- 0L
+        elif bytes > 0L then
+            if used + bytes > ring.Length then
+                stream.Synchronize()
+                used <- 0L
+                // Filled between two synchronizations: the step's uploads outgrow it.
+                if ring.Length < this.MaxBytes then
+                    let size: int64 = min this.MaxBytes (max bytes (2L * ring.Length))
+                    let grown = accelerator.AllocatePageLocked1D<byte>(size)
+                    ring.Dispose()
+                    ring <- grown
+            Runtime.InteropServices.MemoryMarshal.AsBytes(source).CopyTo(ring.Span.Slice(int used, int bytes))
+            let staged = ring.ArrayView.SubView(used, bytes).Cast<'T>()
+            target.SubView(0L, int64 source.Length).CopyFrom(stream, &staged)
+            used <- (used + bytes + Alignment - 1L) &&& ~~~(Alignment - 1L)
+
+    interface IDisposable with
+        member _.Dispose() = ring.Dispose()
+
 /// Host -> device weight upload through two page-locked staging buffers. The host side may be a
 /// memory-mapped file of any size: rows are converted to the device layout chunk by chunk, and
 /// converting chunk i+1 (which also faults its pages in from disk) overlaps the DMA of chunk i.
@@ -125,6 +175,15 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
     /// never mutated: RopeSpec.Frequencies), uploaded by the first rotation that uses them.
     let ropeTables = Collections.Generic.Dictionary<float[], MemoryBuffer1D<float, Stride1D.Dense>>(HashIdentity.Reference)
     let uploader = new StagedUploader(accelerator, stream)
+    let ring =
+        try new UploadRing(accelerator, stream, 1L <<< 20)
+        with _ ->
+            accelerator.Dispose()
+            reraise ()
+    /// Waits for everything queued on the stream; the upload ring's regions are free again.
+    let synchronize () =
+        stream.Synchronize()
+        ring.Drained()
     /// The IQ tables (GpuLayout.gridWords), uploaded by the first group-format product, whether
     /// its weight was loaded or streamed into a slot.
     let mutable grids: MemoryBuffer1D<uint32, Stride1D.Dense> option = None
@@ -137,7 +196,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             try
                 table.View.CopyFromCPU(stream, GpuLayout.gridWords ())
                 // The source array is a temporary: the copy completes before it can be collected.
-                stream.Synchronize()
+                synchronize ()
             with _ ->
                 table.Dispose()
                 reraise ()
@@ -254,6 +313,8 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
     /// operations of models beyond IComputeBackend's (CudaInklingOperations).
     member internal _.Accelerator = accelerator
     member internal _.Stream = stream
+    /// The page-locked ring of the step's uploads.
+    member internal _.UploadRing = ring
     member internal _.Bind() = bind ()
     /// Built once: the profiler reads it at every phase boundary.
     member val private DisplayName = $"CUDA:%d{info.Index} %s{info.Name} (%s{info.Architecture})"
@@ -291,9 +352,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             OperationChecks.bufferRows destination rows "Upload"
             let n = elements rows destination.Columns
             if not (source.Length >= n) then fail ($"Upload of %d{rows} rows needs %d{n} values, got %d{source.Length}")
-            if n > 0 then
-                let span = ReadOnlySpan<float32>(source, 0, n)
-                (view destination).SubView(0L, int64 n).CopyFromCPU(stream, &span)
+            if n > 0 then ring.Copy(ReadOnlySpan<float32>(source, 0, n), view destination)
 
         member _.Download(source, destination, rows) =
             bind ()
@@ -303,14 +362,12 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             if n > 0 then
                 let span = Span<float32>(destination, 0, n)
                 (view source).SubView(0L, int64 n).CopyToCPU(stream, &span)
-            stream.Synchronize()
+            synchronize ()
 
         member _.UploadIndices(source, destination, count) =
             bind ()
             if not (count >= 0 && count <= destination.Length && count <= source.Length) then fail ($"Index upload of %d{count} into %d{destination.Length}")
-            if count > 0 then
-                let span = ReadOnlySpan<int>(source, 0, count)
-                (indices destination).SubView(0L, int64 count).CopyFromCPU(stream, &span)
+            if count > 0 then ring.Copy(ReadOnlySpan<int>(source, 0, count), indices destination)
 
         member _.LoadWeight(t) =
             bind ()
@@ -466,7 +523,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
                 if summary > 0L then
                     let summarySpan = Span<float32>(destination, int (int64 count * floats + int64 i * summary), int summary)
                     p.Summaries.SubView(int64 blocks.[i] * summary, summary).CopyToCPU(stream, &summarySpan)
-            stream.Synchronize()
+            synchronize ()
 
         member _.WriteBlocks(pool, blocks, count, source) =
             bind ()
@@ -480,7 +537,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
                 if summary > 0L then
                     let summarySpan = ReadOnlySpan<float32>(source, int (int64 count * floats + int64 i * summary), int summary)
                     p.Summaries.SubView(int64 blocks.[i] * summary, summary).CopyFromCPU(stream, &summarySpan)
-            stream.Synchronize()
+            synchronize ()
 
         member _.GatherRows(output, x, rowIndices, count) =
             bind ()
@@ -506,17 +563,18 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
 
         member _.Synchronize() =
             bind ()
-            stream.Synchronize()
+            synchronize ()
 
         member _.Dispose() =
             if not disposed then
                 disposed <- true
                 try
                     bind ()
-                    stream.Synchronize()
+                    synchronize ()
                 finally
                     try
                         (uploader :> IDisposable).Dispose()
+                        (ring :> IDisposable).Dispose()
                         grids |> Option.iter (fun g -> g.Dispose())
                         for t in ropeTables.Values do t.Dispose()
                     finally

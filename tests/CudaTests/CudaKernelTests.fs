@@ -326,6 +326,76 @@ type CudaKernelTests(fixture: GpuFixture) =
         for name, c, g in [ "rmsnorm", n1, n2; "headnorm", h1, h2; "swiglu", g1, g2; "add", a1, a2; "bias", b1, b2 ] do
             Assert.True(relativeError g c < 1e-5f, $"%s{name}: %g{relativeError g c}")
 
+    /// Uploads copy the host data before they return and queue the device copy without waiting:
+    /// one host array rewritten after every upload leaves each queued copy its own values, kernels
+    /// queued between them read the values uploaded before them, and more data than the upload ring
+    /// holds (it then waits once and starts again) or one upload larger than it (it grows) arrive
+    /// whole.
+    [<Fact>]
+    member _.``uploads never read the host array after they return`` () =
+        requireGpu fixture |> ignore
+        // A backend of its own: its upload ring has its first size (the shared one grew in other
+        // tests, and would never wrap here).
+        use platform = match CudaPlatform.TryCreate() with Ok p -> p | Error e -> failwith e
+        use own = platform.CreateBackend 0
+        // Kept at its first megabyte: the uploads below wrap it instead of growing it.
+        own.UploadRing.MaxBytes <- 1L <<< 20
+        let gpu = own :> IComputeBackend
+        let width = 1000
+        let count = 600 // 600 x 4 KB: more than the ring's first megabyte
+        let host = Array.zeroCreate<float32> width
+        let targets = Array.init count (fun _ -> gpu.Allocate(1, width))
+        let sums = Array.init count (fun _ -> gpu.Allocate(1, width))
+        // Work queued ahead keeps the copies waiting behind it while the host fills the ring past
+        // its end: a region used again before its copy ran would deliver the later values.
+        use busy = gpu.Allocate(1, 8 <<< 20)
+        try
+            let clock = Diagnostics.Stopwatch.StartNew()
+            for _ in 1 .. 300 do gpu.Add(busy, busy, 1)
+            let mutable firstUpload = TimeSpan.Zero
+            for i in 0 .. count - 1 do
+                for j in 0 .. width - 1 do host.[j] <- float32 (i * width + j)
+                gpu.Upload(host, targets.[i], 1)
+                if i = 0 then firstUpload <- clock.Elapsed
+                // sums[i] = target[i] + target[i]: queued after the upload, before the next one.
+                gpu.Upload(host, sums.[i], 1)
+                gpu.Add(sums.[i], targets.[i], 1)
+            gpu.Synchronize()
+            // The first upload did not wait for the kernels queued ahead of it.
+            Assert.True(firstUpload.TotalMilliseconds * 4.0 < clock.Elapsed.TotalMilliseconds,
+                        $"first upload returned at %.1f{firstUpload.TotalMilliseconds} ms of %.1f{clock.Elapsed.TotalMilliseconds} ms")
+            for i in 0 .. count - 1 do
+                let expected = Array.init width (fun j -> float32 (i * width + j))
+                Assert.Equal<float32[]>(expected, download gpu targets.[i])
+                Assert.Equal<float32[]>(expected |> Array.map (fun v -> v + v), download gpu sums.[i])
+            // One upload larger than the ring, which then grows to hold it.
+            own.UploadRing.MaxBytes <- 256L <<< 20
+            let big = Array.init (3 <<< 20) float32
+            use target = gpu.Allocate(1, big.Length)
+            gpu.Upload(big, target, 1)
+            Array.fill big 0 big.Length 0.0f
+            Assert.Equal<float32[]>(Array.init (3 <<< 20) float32, download gpu target)
+            // Larger than the ring ever grows: copied directly.
+            let huge = Array.init ((256 <<< 20) / 4 + 16) float32
+            use hugeTarget = gpu.Allocate(1, huge.Length)
+            gpu.Upload(huge, hugeTarget, 1)
+            Array.fill huge 0 huge.Length 0.0f
+            let back = download gpu hugeTarget
+            Assert.True(back |> Array.mapi (fun i v -> v = float32 i) |> Array.forall id)
+            // Indices too.
+            let ids = Array.init 5000 id
+            use idsBuffer = gpu.AllocateIndices 5000
+            gpu.UploadIndices(ids, idsBuffer, 5000)
+            Array.fill ids 0 ids.Length -1
+            use gathered = gpu.Allocate(5000, 1)
+            use source = gpu.Allocate(5000, 1)
+            gpu.Upload(Array.init 5000 float32, source, 5000)
+            gpu.GatherRows(gathered, source, idsBuffer, 5000)
+            Assert.Equal<float32[]>(Array.init 5000 float32, download gpu gathered)
+        finally
+            for b in targets do b.Dispose()
+            for b in sums do b.Dispose()
+
     /// RoPE on the GPU against a float64 rotation written here (not the CPU backend's): plain,
     /// with rope_freqs factors, linear and YaRN scaling, at positions up to 200000, where an angle
     /// in float32 loses its fractional turns.

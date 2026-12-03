@@ -366,18 +366,21 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
 - **GPU kernels:** against float64 or the CPU backend, over several rows per call: every storage
   format including BF16 and the fourteen group formats (rows of seven blocks for the 32-element
   ones), shapes with row tails, Q8_0 block tails, IQ4_NL rows shorter than a warp's eight blocks and
-  rows beyond shared memory; norms, bias, RoPE at per-row positions up to 200000 (both pairings,
-  plain, with rope_freqs factors, linear and YaRN) on the GPU and the CPU within 2e-6 of a float64
-  rotation written in the test; paged attention over shuffled block tables with rows of different
-  lengths, from 1 to 13002 positions, head sizes 48 to 256 (whole and partial warps of lanes), a row
-  alone equal bit for bit to the same row in a batch and over a copied block; KV writes; key
-  summaries against a host recount, and copied with their block; gather, scatter and rank-ordered
-  weighted rows; in the slow tier, a streamed layer of 2.4 GB staged in chunks of rows and copied
-  whole, its products (one across byte 2^31 of the staging memory) against float64; every Inkling 2
-  operation against the CPU's over the same inputs (the elementwise ones, the clips with and without
-  a scale and wider than a warp, row copies and clears, the short convolution with dynamic taps, a
-  resumed sequence and checkpoints from the step's rows, across the old history and before position
-  0, and the histories it leaves, the depth mixture over none and three stacked states, the relative
+  rows beyond shared memory; uploads that never read the host array after they return and never wait
+  for the kernels ahead (one array rewritten after each of 1200 uploads queued behind 300 large
+  kernels, on a backend whose ring wraps; an upload larger than the ring; one larger than the ring
+  ever grows; indices); norms, bias, RoPE at per-row positions up to 200000 (both pairings, plain,
+  with rope_freqs factors, linear and YaRN) on the GPU and the CPU within 2e-6 of a float64 rotation
+  written in the test; paged attention over shuffled block tables with rows of different lengths,
+  from 1 to 13002 positions, head sizes 48 to 256 (whole and partial warps of lanes), a row alone
+  equal bit for bit to the same row in a batch and over a copied block; KV writes; key summaries
+  against a host recount, and copied with their block; gather, scatter and rank-ordered weighted
+  rows; in the slow tier, a streamed layer of 2.4 GB staged in chunks of rows and copied whole, its
+  products (one across byte 2^31 of the staging memory) against float64; every Inkling 2 operation
+  against the CPU's over the same inputs (the elementwise ones, the clips with and without a scale
+  and wider than a warp, row copies and clears, the short convolution with dynamic taps, a resumed
+  sequence and checkpoints from the step's rows, across the old history and before position 0, and
+  the histories it leaves, the depth mixture over none and three stacked states, the relative
   attention without a window and with windows of 6 and 40 over positions across blocks and two tiles
   of the online softmax).
 - **Sequence engine:** conversations from many threads at once, at mixed priorities, give the
@@ -919,11 +922,12 @@ term, the multi-row dot's cleared results, the AVX2 group order and two-group ta
 reduction's 32-bit adds, the reference's Q3_K high bit, the element's sub-block index and the group
 sums' length check; on the GPU the rotated layouts, the Q3_K high bit, IQ1_M's scale, the sign
 parity, the IQ4 value packing, IQ4_NL's pieces per unit, the Q5_K layout, the IQ2_XXS aux word and
-the grid table of a GPU whose group weights are all streamed. For the KV bookkeeping it also covers
-the exclusive-tail fast path (disabled, or counting shared blocks), the chain check bounded by the
-last foreign entry (scanning the whole chain, or not recording foreign entries when sealing or
-repairing), and the engine's last resort over sessions of any priority. For Q4_1, Q5_1 and Q5_0 it
-covers Q5_1's fifth bit of the high half on the CPU and on the GPU, Q4_1's offsets on the CPU and
+the grid table of a GPU whose group weights are all streamed. On the GPU it also covers the upload
+ring used again without waiting and every upload sharing one region. For the KV bookkeeping it also
+covers the exclusive-tail fast path (disabled, or counting shared blocks), the chain check bounded
+by the last foreign entry (scanning the whole chain, or not recording foreign entries when sealing
+or repairing), and the engine's last resort over sessions of any priority. For Q4_1, Q5_1 and Q5_0
+it covers Q5_1's fifth bit of the high half on the CPU and on the GPU, Q4_1's offsets on the CPU and
 its minimum on the GPU, and Q5_0's offset of 16 in the conversion to Q8_0. For tensors past the
 largest managed array it covers the bounds and the disposal check of unmanaged storage, the
 allocator's threshold, the offsets of the synchronous and asynchronous reads, the loader owning what

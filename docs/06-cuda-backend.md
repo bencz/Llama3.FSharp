@@ -19,7 +19,8 @@
 | `Memory/GpuLayout.fs` | device storage layouts and the row converter |
 | `Memory/CudaMemory.fs` | `CudaBuffer` (rows x columns), `CudaIndexBuffer`, `CudaWeight` (owning or a view), `CudaKvPool` (one allocation, blocks contiguous; summaries in a second one) |
 | `Memory/WeightStreaming.fs` | `CudaStreamedLayerSource` |
-| `CudaOperations.fs` | `KernelSet`, `StagedUploader`, `CudaBackend` |
+| `CudaOperations.fs` | `KernelSet`, `UploadRing` (the step's small uploads), `StagedUploader` (weights), `CudaBackend` |
+| `AssemblyInfo.fs` | the backend's internals visible to `Llama3.CudaTests` (the upload ring's size) |
 | `CudaInklingOperations.fs` | `CudaConvolutionStates`, `CudaInklingOperations` (Inkling 2's `IInklingOperations`) |
 | `CudaPlatform.fs` | `CudaPlatform`: the ILGPU context and device discovery |
 
@@ -155,7 +156,14 @@ Every operation validates shapes on the host before launching (row counts agains
 against the device's grid rows per launch, row widths of matrix products and element-wise operands,
 F32 vectors for norms, RoPE frequency tables and magnitude, pool layers, head sizes, index counts;
 block copies are all validated before the first one); `Upload` and `Download` copy the first rows
-and require the host array to hold them, and uploads (also of index buffers) return once the host
-data is copied. Slots, block-table entries and row indices are not re-checked on the device: the
-transformer validates them for every step. Dispose is idempotent and frees the uploader, the IQ
-tables, the RoPE frequency tables and the accelerator even if synchronization fails.
+and require the host array to hold them, and uploads (also of index buffers) copy the host data into
+a page-locked ring (`UploadRing`) and queue the device copy on the stream without waiting for the
+work ahead of it, so the caller may reuse its array at once; within a step only downloads, block
+reads and writes, and `Synchronize` make the host wait (besides loading weights, streaming layers
+and the first upload of a RoPE or IQ table). A region of the ring is used again only after the
+stream was synchronized (a step that samples ends with the logits download); a full ring is waited
+for and then grows (up to 256 MiB), so a step's uploads soon fit without waiting, and an upload
+larger than that is a synchronous copy of its own. Slots, block-table entries and row indices are
+not re-checked on the device: the transformer validates them for every step. Dispose is idempotent
+and frees the uploader, the IQ tables, the RoPE frequency tables and the accelerator even if
+synchronization fails.
