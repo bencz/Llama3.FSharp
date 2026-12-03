@@ -234,34 +234,39 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   of texts and floats past int64 and of infinity, repetitions past the largest array or string
   (failing before allocating), indents past 32 bits, runaway recursion) fail with
   `TemplateException`, also on a thread with a small stack, and string building stays linear.
-- **CPU kernels:** every ISA available on the machine against exact references; single elements
-  decoded alone equal the full decoder; dominant outliers leave their block (two comparable outliers
-  in one block both leave) and the corrected integer dot follows the float dot on every ISA and
-  format; Q8_0 panels equal to the definition (each block's exact integer sum, then an FMA in block
-  order) bit for bit on every ISA, for 1 to 16 weight rows, 0 to 9 activation rows from an offset,
-  block counts around the chunks of 16 (0 to 50), packed and strided rows, weights of -128 and 127
-  against activations of +-127, writing nothing past their results, and the single-row dot the same
-  value; panels and dots refusing heights outside 1 to 16, short weights, short strides, rows
-  outside the activation array, short activations, short results and block counts whose byte counts
-  wrap in 32 bits, before writing anything; activation quantization equal to its definition (half
-  away from zero with exact ties, scales, the 16- and 32-element sums plain and scaled, with
-  outliers, NaN, infinity and blocks too small for a finite inverse scale); a batch of products over
-  distinct inputs (Q8_0, Q4_K and F32), quantized on the pool, then a larger one that grows the
-  quantized rows, equal to each input row's single-row dots; multi-row Q4_K and Q6_K dots equal to
-  the single-row dots bit for bit for every ISA, row count and offset; matrix products split over
-  activation rows, with outliers planted in some rows, equal to the single-row dots; the exact path
-  of Q8_0, Q4_K, Q6_K and F16 over more activation rows than a tile holds, on one thread (several
-  tiles per chunk) and on four, equal to the single-row float dots bit for bit; every lane width of
-  the half decoder (Vector, 128, 256 and 512 bits) equal to the scalar decoder for all 65536 halves;
-  Hamming distances over transposed eight-row blocks exact on every ISA (one word to 40, across the
-  byte sums' flush, zeros, ones and random bits) and wrong lengths refused before anything is
-  written; BF16 rows, the worker pool (thousands of back-to-back jobs, failure propagation), MoE
-  routing with NaN logits and with infinite ones (shared probability, normalized or not); the expert
-  dispatch (its ordered events against the definition: entries grouped by expert, rows in order,
-  slots in expert order, each chunk run before the next, a partial last chunk or none, no rows, a
-  full step, steps one after another; an expert outside the count, too many rows and too few chosen
-  experts refused) and the biased sigmoid routing (the bias ordering, ties, NaN, normalized and
-  scaled weights, over scratch a previous row left).
+- **CPU kernels:** two steps at once on one backend or `InklingOperations` (paged attention, RoPE,
+  the mixture over the depth, the relative attention, each call with its own inputs, and its outputs
+  poisoned or, for RoPE, its inputs uploaded again before each call) are refused as reentrancy,
+  every call that runs gives the bits it gives alone, and a refused or failed call (a buffer of no
+  CPU backend) leaves the job state free, the next call giving the same bits; the relative attention
+  refuses rows without positions or table offsets. Every ISA available on the machine against exact
+  references; single elements decoded alone equal the full decoder; dominant outliers leave their
+  block (two comparable outliers in one block both leave) and the corrected integer dot follows the
+  float dot on every ISA and format; Q8_0 panels equal to the definition (each block's exact integer
+  sum, then an FMA in block order) bit for bit on every ISA, for 1 to 16 weight rows, 0 to 9
+  activation rows from an offset, block counts around the chunks of 16 (0 to 50), packed and strided
+  rows, weights of -128 and 127 against activations of +-127, writing nothing past their results,
+  and the single-row dot the same value; panels and dots refusing heights outside 1 to 16, short
+  weights, short strides, rows outside the activation array, short activations, short results and
+  block counts whose byte counts wrap in 32 bits, before writing anything; activation quantization
+  equal to its definition (half away from zero with exact ties, scales, the 16- and 32-element sums
+  plain and scaled, with outliers, NaN, infinity and blocks too small for a finite inverse scale); a
+  batch of products over distinct inputs (Q8_0, Q4_K and F32), quantized on the pool, then a larger
+  one that grows the quantized rows, equal to each input row's single-row dots; multi-row Q4_K and
+  Q6_K dots equal to the single-row dots bit for bit for every ISA, row count and offset; matrix
+  products split over activation rows, with outliers planted in some rows, equal to the single-row
+  dots; the exact path of Q8_0, Q4_K, Q6_K and F16 over more activation rows than a tile holds, on
+  one thread (several tiles per chunk) and on four, equal to the single-row float dots bit for bit;
+  every lane width of the half decoder (Vector, 128, 256 and 512 bits) equal to the scalar decoder
+  for all 65536 halves; Hamming distances over transposed eight-row blocks exact on every ISA (one
+  word to 40, across the byte sums' flush, zeros, ones and random bits) and wrong lengths refused
+  before anything is written; BF16 rows, the worker pool (thousands of back-to-back jobs, failure
+  propagation), MoE routing with NaN logits and with infinite ones (shared probability, normalized
+  or not); the expert dispatch (its ordered events against the definition: entries grouped by
+  expert, rows in order, slots in expert order, each chunk run before the next, a partial last chunk
+  or none, no rows, a full step, steps one after another; an expert outside the count, too many rows
+  and too few chosen experts refused) and the biased sigmoid routing (the bias ordering, ties, NaN,
+  normalized and scaled weights, over scratch a previous row left).
 - **Host pool and admission:** callers of three priorities queued lowest first are admitted highest
   first; callers of one priority in arrival order, a caller that returns at once going behind them;
   a waiter whose priority is raised moves ahead, and an interrupted waiter leaves its queue and lets

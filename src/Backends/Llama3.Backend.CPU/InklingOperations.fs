@@ -1,6 +1,7 @@
 namespace Llama3.Backend.Cpu
 
 open System
+open System.Threading
 open Llama3.Core
 open Llama3.Simd
 
@@ -8,7 +9,9 @@ open Llama3.Simd
 /// weights. Every reduction of a row depends only on that row and its own sequence (its earlier
 /// rows in the step and its recurrent state), so a sequence computes the same values alone or in
 /// any batch. The costly ones (attention, the mixture over the depth) run on the host's worker
-/// pool; job state is set per call and nothing is allocated per call in steady state.
+/// pool; job state is set per call and nothing is allocated per call in steady state. Not
+/// reentrant, as the backend: MixDepth and RelativeAttention at once on one instance raise
+/// InvalidOperationException.
 [<Sealed>]
 type InklingOperations(backend: CpuBackend) =
     let threads = backend.Threads
@@ -17,6 +20,14 @@ type InklingOperations(backend: CpuBackend) =
     /// Below this many multiply-adds a job runs on the calling thread.
     let parallelThreshold = 32_768L * int64 threads
     let mutable ones = Array.empty<float32>
+    let mutable busy = 0
+
+    /// Claims the job state for one operation; paired with release in a finally block.
+    let claim () =
+        if Interlocked.Exchange(&busy, 1) = 1 then
+            invalidOp "InklingOperations is not reentrant: two steps are using it concurrently"
+
+    let release () = Volatile.Write(&busy, 0)
 
     // ---- attention job state ----
     let mutable attOutput = Unchecked.defaultof<CpuBuffer>
@@ -45,9 +56,17 @@ type InklingOperations(backend: CpuBackend) =
     let mutable mixQueryCount = 0
     let mutable mixScores = Array.empty<float32>
 
+    /// n ones (shared): a call works on its own reference, and a longer array replaces the shared
+    /// one only while that one is shorter, so it never shrinks under a race.
     let onesOf (n: int) =
-        if ones.Length < n then ones <- Array.create n 1.0f
-        ReadOnlySpan<float32>(ones, 0, n)
+        let mutable o = Volatile.Read(&ones)
+        if o.Length < n then
+            let longer = Array.create n 1.0f
+            let mutable seen = o
+            while seen.Length < n && not (obj.ReferenceEquals(Interlocked.CompareExchange(&ones, longer, seen), seen)) do
+                seen <- Volatile.Read(&ones)
+            o <- longer
+        ReadOnlySpan<float32>(o, 0, n)
 
     /// One (row, head) of the attention.
     let attentionHead (job: int) =
@@ -319,20 +338,21 @@ type InklingOperations(backend: CpuBackend) =
         let dim = current.Columns
         let q = CpuArgs.wholeF32 queries
         if q.Columns <> dim || q.Rows > outputs.Length then invalidArg (nameof queries) $"MixDepth: %d{q.Rows} queries of %d{q.Columns} for %d{outputs.Length} outputs of %d{dim}"
-        if count > states.Length then invalidArg (nameof count) "MixDepth: more states than given"
+        if count < 0 || count > states.Length then invalidArg (nameof count) "MixDepth: a count of states not negative and within those given"
         OperationChecks.bufferRowsColumns current rows dim "MixDepth"
         for j in 0 .. q.Rows - 1 do OperationChecks.bufferRowsColumns outputs.[j] rows dim "MixDepth"
         for s in 0 .. count - 1 do OperationChecks.bufferRowsColumns states.[s] rows dim "MixDepth"
-        if mixOutputs.Length < outputs.Length then mixOutputs <- Array.zeroCreate outputs.Length
-        if mixStates.Length < count then mixStates <- Array.zeroCreate count
-        for j in 0 .. q.Rows - 1 do mixOutputs.[j] <- CpuArgs.buffer outputs.[j]
-        for s in 0 .. count - 1 do mixStates.[s] <- CpuArgs.buffer states.[s]
-        if mixScores.Length < rows * (count + 1) then mixScores <- Array.zeroCreate (max (rows * (count + 1)) (2 * mixScores.Length))
-        mixCount <- count
-        mixCurrent <- CpuArgs.buffer current
-        mixQueries <- q
-        mixQueryCount <- q.Rows
+        claim ()
         try
+            if mixOutputs.Length < outputs.Length then mixOutputs <- Array.zeroCreate outputs.Length
+            if mixStates.Length < count then mixStates <- Array.zeroCreate count
+            for j in 0 .. q.Rows - 1 do mixOutputs.[j] <- CpuArgs.buffer outputs.[j]
+            for s in 0 .. count - 1 do mixStates.[s] <- CpuArgs.buffer states.[s]
+            if mixScores.Length < rows * (count + 1) then mixScores <- Array.zeroCreate (max (rows * (count + 1)) (2 * mixScores.Length))
+            mixCount <- count
+            mixCurrent <- CpuArgs.buffer current
+            mixQueries <- q
+            mixQueryCount <- q.Rows
             if int64 rows * int64 (count + 1) * int64 dim * int64 (2 * q.Rows) < parallelThreshold then
                 for t in 0 .. rows - 1 do mixRow t
             else workers.Run(mixJob, rows, threads)
@@ -341,6 +361,7 @@ type InklingOperations(backend: CpuBackend) =
             mixQueries <- Unchecked.defaultof<_>
             Array.Clear(mixOutputs)
             Array.Clear(mixStates)
+            release ()
 
     /// Causal attention with a learned relative bias, a sink and an optional window, over the
     /// paged keys and values of <paramref name="layer"/>: for row t (at positions[t]) and head h,
@@ -361,23 +382,26 @@ type InklingOperations(backend: CpuBackend) =
         OperationChecks.bufferRowsColumns sink rows heads "RelativeAttention"
         if heads % pool.KvHeads <> 0 then invalidArg (nameof heads) "RelativeAttention: query heads must be a multiple of KV heads"
         OperationChecks.kvLayer pool layer "RelativeAttention"
-        attOutput <- CpuArgs.buffer output
-        attQ <- CpuArgs.buffer q
-        attR <- CpuArgs.buffer r
-        attSink <- CpuArgs.buffer sink
-        attBias <- bias
-        attPool <- p
-        attLayer <- layer
-        attPositions <- positions
-        attOffsets <- CpuArgs.indices attention.TableOffsets
-        attTables <- CpuArgs.indices attention.Tables
-        attHeads <- heads
-        attKvHeads <- pool.KvHeads
-        attHeadDim <- headDim
-        attRelative <- relative
-        attExtent <- bias.Rows
-        attWindow <- window
+        if positions.Length < rows then invalidArg (nameof positions) "RelativeAttention: fewer positions than rows"
+        if attention.TableOffsets.Length < rows then invalidArg (nameof attention) "RelativeAttention: fewer table offsets than rows"
+        claim ()
         try
+            attOutput <- CpuArgs.buffer output
+            attQ <- CpuArgs.buffer q
+            attR <- CpuArgs.buffer r
+            attSink <- CpuArgs.buffer sink
+            attBias <- bias
+            attPool <- p
+            attLayer <- layer
+            attPositions <- positions
+            attOffsets <- CpuArgs.indices attention.TableOffsets
+            attTables <- CpuArgs.indices attention.Tables
+            attHeads <- heads
+            attKvHeads <- pool.KvHeads
+            attHeadDim <- headDim
+            attRelative <- relative
+            attExtent <- bias.Rows
+            attWindow <- window
             let mutable work = 0L
             for t in 0 .. rows - 1 do
                 work <- work + int64 (if window > 0 then min window (positions.[t] + 1) else positions.[t] + 1)
@@ -394,3 +418,4 @@ type InklingOperations(backend: CpuBackend) =
             attPositions <- Array.empty
             attOffsets <- Array.empty
             attTables <- Array.empty
+            release ()

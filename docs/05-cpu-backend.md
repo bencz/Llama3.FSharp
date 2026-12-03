@@ -314,5 +314,8 @@ the machine) and the split is a single range. Weight pages land on the node that
   also only the first `heads * headDim` columns of buffers that may be wider), and every output is
   computed alone, so the results do not depend on the thread count.
 - `MemoryInfo` reports `MemAvailable` and `MemTotal` from `/proc/meminfo` on Linux.
-- The backend is not reentrant: concurrent steps on one instance are detected and rejected. The
-  guard is a claim/release pair around the shared job state, so it allocates nothing.
+- The backend is not reentrant (its paged attention, RoPE and the operations that run jobs on the
+  pool), and neither is `InklingOperations` (`MixDepth`, `RelativeAttention`), each with its own
+  guard: concurrent steps on one instance are detected and rejected (`InvalidOperationException`).
+  The guard is a claim/release pair around the shared job state, taken before any of it is written
+  and released however the operation ends, so it allocates nothing.

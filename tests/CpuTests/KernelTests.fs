@@ -1206,3 +1206,125 @@ let ``dominant outliers leave their block and are added back in float`` () =
                 policyError <- policyError + abs (withPolicy - rest)
                 plainError <- plainError + abs (withoutPolicy - rest)
             Assert.True(policyError < 0.25 * plainError, $"%A{k.Isa} %A{dtype}: error %g{policyError} with the policy, %g{plainError} without")
+
+/// Runs each call of <paramref name="calls"/> on a thread of its own, over and over, until two
+/// overlap (at most 30 s): an overlap must be refused as reentrancy, every call that runs must give
+/// the bits it gives alone (its own inputs and outputs, poisoned before each call, so state mixed
+/// between them shows), and the job state must be free afterwards.
+let private refusesOverlap (what: string) (guard: string) (calls: (unit -> float32[])[]) =
+    let alone = calls |> Array.map (fun call -> call ())
+    let deadline = Diagnostics.Stopwatch.StartNew()
+    let mutable refused = 0
+    let failures = Collections.Concurrent.ConcurrentQueue<string>()
+    let worker (i: int) () =
+        while Threading.Volatile.Read(&refused) = 0 && deadline.Elapsed < TimeSpan.FromSeconds 30.0 && failures.IsEmpty do
+            try
+                let result = calls.[i] ()
+                if not (sameBits alone.[i] result) then failures.Enqueue $"%s{what}, call %d{i}: another result than alone"
+            with
+            | :? InvalidOperationException as e when e.Message.StartsWith(guard + " is not reentrant") -> Threading.Interlocked.Exchange(&refused, 1) |> ignore
+            | e -> failures.Enqueue $"%s{what}, call %d{i}: %O{e}"
+    Llama3.Tests.TestWaits.forTasks what [| for i in 0 .. calls.Length - 1 -> Threading.Tasks.Task.Run(worker i) |]
+    Assert.Empty failures
+    Assert.True((refused = 1), $"%s{what}: two calls never overlapped")
+    // The state was released: a call alone runs and still gives its bits.
+    assertSameBits $"%s{what} after the overlap" alone.[0] (calls.[0] ())
+    alone.[0]
+
+/// The backend and the Inkling 2 operations keep their job state per call: two steps at once on
+/// one instance are refused as reentrancy, a call that runs is never mixed with another, a refused
+/// or failed call leaves the state free, and the Inkling operations refuse rows without positions
+/// or table offsets.
+[<Fact>]
+let ``two steps at once on one backend are refused, never mixed`` () =
+    use backend = new CpuBackend({ CpuOptions.Default with Threads = 2; QuantizedActivations = false })
+    let b = backend :> IComputeBackend
+    let rng = Random 5
+    let random (n: int) = Array.init n (fun _ -> float32 (rng.NextDouble() - 0.5))
+    let upload (rows: int) (columns: int) =
+        let buffer = b.Allocate(rows, columns)
+        b.Upload(random (rows * columns), buffer, rows)
+        buffer
+    /// Every value of <paramref name="buffer"/> NaN, so a row an operation leaves unwritten shows.
+    let poison (buffer: IBuffer) = b.Upload(Array.create (buffer.Rows * buffer.Columns) Single.NaN, buffer, buffer.Rows)
+    let download (buffer: IBuffer) =
+        let values = Array.zeroCreate<float32> (buffer.Rows * buffer.Columns)
+        b.Download(buffer, values, buffer.Rows)
+        values
+    let indices (values: int[]) =
+        let i = b.AllocateIndices values.Length
+        b.UploadIndices(values, i, values.Length)
+        i
+    let ops = InklingOperations backend
+    // Inkling 2's mixture over the depth: 64 rows, 8 states of 256, its own inputs per call.
+    let rows, dim, count = 64, 256, 8
+    use queries = b.LoadWeight(HostTensor.OfSingles("q", [| int64 dim; 2L |], ReadOnlySpan(random (2 * dim))))
+    let mix () =
+        let outputs = Array.init 2 (fun _ -> upload rows dim)
+        let states = Array.init count (fun _ -> upload rows dim)
+        let current = upload rows dim
+        fun () ->
+            for o in outputs do poison o
+            ops.MixDepth(outputs, states, count, current, queries, rows)
+            Array.concat (outputs |> Array.map download)
+    let mixes = [| mix (); mix () |]
+    let mixAlone = refusesOverlap "MixDepth" "InklingOperations" mixes
+    // A pool of one block of 16 per row, filled, read by the attentions.
+    let kvHeads, headDim, heads = 2, 64, 4
+    use pool = b.CreateKvPool(rows, 16, 1, kvHeads, headDim, false)
+    let blockFloats = 2 * kvHeads * 16 * headDim
+    b.WriteBlocks(pool, Array.init rows id, rows, random (rows * blockFloats))
+    let tables = { TableOffsets = indices (Array.init rows id); Lengths = indices (Array.create rows 16); Tables = indices (Array.init rows id) }
+    let attention () =
+        let q, output = upload rows (heads * headDim), upload rows (heads * headDim)
+        fun () ->
+            poison output
+            b.Attention(output, q, rows, pool, 0, tables, { NumHeads = heads; NumKvHeads = kvHeads; HeadDim = headDim })
+            download output
+    refusesOverlap "Attention" "CpuBackend" [| attention (); attention () |] |> ignore
+    // RoPE in place: each call starts again from its own q and k at its own positions.
+    let rope (first: int) =
+        let q, k = b.Allocate(rows, heads * headDim), b.Allocate(rows, kvHeads * headDim)
+        let q0, k0 = random (rows * heads * headDim), random (rows * kvHeads * headDim)
+        let positions = indices (Array.init rows (fun t -> first + t))
+        let spec = { Mode = NeoX; Theta = 10000.0f; HeadDim = headDim; NumHeads = heads; NumKvHeads = kvHeads; FreqFactors = None }
+        fun () ->
+            b.Upload(q0, q, rows)
+            b.Upload(k0, k, rows)
+            b.Rope(q, k, rows, positions, spec)
+            Array.append (download q) (download k)
+    refusesOverlap "Rope" "CpuBackend" [| rope 0; rope 1000 |] |> ignore
+    // Inkling 2's relative attention: 4 heads, a relative bias of 8 distances by 4.
+    let relative, extent = 4, 8
+    use bias = b.LoadWeight(HostTensor.OfSingles("bias", [| int64 relative; int64 extent |], ReadOnlySpan(random (relative * extent))))
+    let relativeCall () =
+        let q, output = upload rows (heads * headDim), upload rows (heads * headDim)
+        let r, sink = upload rows (heads * relative), upload rows heads
+        let positions = Array.create rows 15
+        fun () ->
+            poison output
+            ops.RelativeAttention(output, q, r, sink, rows, pool, 0, tables, positions, heads, bias, 0)
+            download output
+    let calls = [| relativeCall (); relativeCall () |]
+    let relativeAlone = refusesOverlap "RelativeAttention" "InklingOperations" calls
+    // Rows without positions or table offsets are refused before any state is claimed.
+    let q, output = upload rows (heads * headDim), upload rows (heads * headDim)
+    let r, sink = upload rows (heads * relative), upload rows heads
+    Assert.Throws<ArgumentException>(fun () ->
+        ops.RelativeAttention(output, q, r, sink, rows, pool, 0, tables, Array.create (rows - 1) 15, heads, bias, 0)) |> ignore
+    Assert.Throws<ArgumentException>(fun () ->
+        ops.RelativeAttention(output, q, r, sink, rows, pool, 0, { tables with TableOffsets = indices [| 0 |] }, Array.create rows 15, heads, bias, 0))
+    |> ignore
+    // A buffer of no CPU backend fails after the claim: the state is released all the same.
+    let foreign rows columns =
+        { new IBuffer with
+            member _.Rows = rows
+            member _.Columns = columns
+            member _.Dispose() = () }
+    Assert.Throws<ArgumentException>(fun () ->
+        ops.RelativeAttention(foreign rows (heads * headDim), q, r, sink, rows, pool, 0, tables, Array.create rows 15, heads, bias, 0)) |> ignore
+    Assert.Throws<ArgumentException>(fun () ->
+        ops.MixDepth([| foreign rows dim; upload rows dim |], [| upload rows dim |], 1, upload rows dim, queries, rows)) |> ignore
+    assertSameBits "the relative attention after a failed call" relativeAlone (calls.[0] ())
+    assertSameBits "the mixture after a failed call" mixAlone (mixes.[0] ())
+    Assert.Throws<ArgumentException>(fun () -> ops.MixDepth([| upload rows dim |], [| upload rows dim |], -1, upload rows dim, queries, rows)) |> ignore

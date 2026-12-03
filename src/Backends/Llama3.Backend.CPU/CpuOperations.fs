@@ -49,7 +49,8 @@ type CpuBackend(options: CpuOptions) =
     let mutable attTables = Array.empty<int>
     let mutable attSpec = { NumHeads = 1; NumKvHeads = 1; HeadDim = 2 }
 
-    /// Claims the shared job state (batch arrays, attention fields) for one operation; paired with
+    /// Claims the shared job state (batch arrays, attention fields, RoPE's cos and sin rows and
+    /// frequency tables) for one operation; paired with
     /// <c>release</c> in a finally block at each call site, so no closure is allocated per call.
     let claim () =
         if Interlocked.Exchange(&busy, 1) = 1 then
@@ -271,21 +272,25 @@ type CpuBackend(options: CpuOptions) =
             let kb = CpuArgs.buffer k
             let pos = CpuArgs.indices positions
             OperationChecks.rope q k rows positions spec
-            let half = spec.HeadDim / 2
-            if ropeCos.Length < half then
-                ropeCos <- Array.zeroCreate half
-                ropeSin <- Array.zeroCreate half
-            let inverse = inverseFrequencies spec
-            for t in 0 .. rows - 1 do
-                let position = float32 pos.[t]
-                for j in 0 .. half - 1 do
-                    let angle = position * inverse.[j]
-                    ropeCos.[j] <- MathF.Cos angle
-                    ropeSin.[j] <- MathF.Sin angle
-                let cos = ReadOnlySpan<float32>(ropeCos, 0, half)
-                let sin = ReadOnlySpan<float32>(ropeSin, 0, half)
-                vector.Rope((qb.Row t).Slice(0, spec.NumHeads * spec.HeadDim), spec.NumHeads, spec.HeadDim, (spec.Mode = NeoX), cos, sin)
-                vector.Rope((kb.Row t).Slice(0, spec.NumKvHeads * spec.HeadDim), spec.NumKvHeads, spec.HeadDim, (spec.Mode = NeoX), cos, sin)
+            // The cos and sin rows and the frequency tables are shared job state.
+            claim ()
+            try
+                let half = spec.HeadDim / 2
+                if ropeCos.Length < half then
+                    ropeCos <- Array.zeroCreate half
+                    ropeSin <- Array.zeroCreate half
+                let inverse = inverseFrequencies spec
+                for t in 0 .. rows - 1 do
+                    let position = float32 pos.[t]
+                    for j in 0 .. half - 1 do
+                        let angle = position * inverse.[j]
+                        ropeCos.[j] <- MathF.Cos angle
+                        ropeSin.[j] <- MathF.Sin angle
+                    let cos = ReadOnlySpan<float32>(ropeCos, 0, half)
+                    let sin = ReadOnlySpan<float32>(ropeSin, 0, half)
+                    vector.Rope((qb.Row t).Slice(0, spec.NumHeads * spec.HeadDim), spec.NumHeads, spec.HeadDim, (spec.Mode = NeoX), cos, sin)
+                    vector.Rope((kb.Row t).Slice(0, spec.NumKvHeads * spec.HeadDim), spec.NumKvHeads, spec.HeadDim, (spec.Mode = NeoX), cos, sin)
+            finally release ()
 
         member _.WriteKv(pool, layer, k, v, rows, slots) =
             let p = CpuArgs.kvPool pool
