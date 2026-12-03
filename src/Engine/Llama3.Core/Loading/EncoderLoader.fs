@@ -70,13 +70,10 @@ module EncoderLoader =
         if gguf.TryGetBool "bert.attention.causal" = Some true then raise (NotSupportedException "A causal bert model is not an encoder")
         let resources = List<IDisposable>()
         try
-            let tensors = Dictionary<string, HostTensor>()
-            for file in files do
-                let mapped = new MappedFile(file.Path)
-                resources.Add mapped
-                mapped.Prefetch(0L, mapped.Length)
-                for info in file.Tensors do
-                    tensors.[info.Name] <- HostTensor(info.Name, info.Type, info.Shape, MappedStorage(mapped, info.FileOffset, info.SizeInBytes))
+            // Every tensor of every file (each name once: splitFilesStamped), mapped and prefetched.
+            let directory = files |> Array.mapi (fun i f -> f.Tensors |> Array.map (fun info -> info, i)) |> Array.concat
+            let options = { LoadOptions.Default with UseMmap = true; Populate = false }
+            let tensors = ModelLoader.readTensors files directory options Threading.CancellationToken.None resources
             let tensor name =
                 match tensors.TryGetValue name with
                 | true, t -> t

@@ -151,6 +151,29 @@ let ``a split model must be opened through its first part and needs every part``
         File.Delete(first.Replace("-00001-of-", "-00003-of-"))
         Assert.Throws<FileNotFoundException>(fun () -> ModelLoader.load first None LoadOptions.Default |> ignore) |> ignore)
 
+/// A tensor named in two parts of a split model is damage (llama.cpp refuses it too): opening the
+/// parts refuses it (the encoder's twin is in EncoderTests).
+[<Fact>]
+let ``a split model whose parts repeat a tensor is refused`` () =
+    inTempDirectory (fun dir ->
+        let model = ReferenceModel.synthetic 3 GgmlType.Q8_0 false
+        let first = writeModel dir "twice" model 2
+        let second = first.Replace("-00001-of-", "-00002-of-")
+        // The parts as written: the second rewritten with a tensor of the first appended.
+        let tensorsIn (path: string) =
+            let file = GgufFile.Open path
+            use handle = File.OpenHandle path
+            [ for info in file.Tensors -> info.Name, file.ReadTensor(handle, info) ]
+        let fromFirst = tensorsIn first
+        let repeated = List.head fromFirst
+        let own = tensorsIn second
+        let split = [ "split.no", U32 1u; "split.count", U32 2u; "split.tensors.count", U32(uint32 (fromFirst.Length + own.Length)) ]
+        writeFile second split (own @ [ repeated ])
+        for open' in [ (fun () -> ModelLoader.splitFilesStamped first |> ignore); (fun () -> ModelLoader.load first None LoadOptions.Default |> ignore) ] do
+            let e = Assert.Throws<InvalidDataException>(open')
+            Assert.Contains(fst repeated, e.Message)
+            Assert.Contains("more than one split file", e.Message))
+
 /// Raw GGUF prefix (magic, version, counts) for hand-made malformed files.
 let private header (w: BinaryWriter) (tensors: uint64) (kvs: uint64) =
     w.Write 0x46554747u

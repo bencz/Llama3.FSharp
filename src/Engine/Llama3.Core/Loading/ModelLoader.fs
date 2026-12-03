@@ -165,6 +165,12 @@ module ModelLoader =
                         if not (File.Exists part) then raise (FileNotFoundException($"Missing GGUF split %d{i + 1}/%d{count}: %s{part}", part))
                         stamps.[i] <- FileStamp.Of part
                         GgufFile.Open part)
+            // A tensor in two parts is damage (llama.cpp refuses it too; each file already refuses its
+            // own repeated names).
+            let names = HashSet<string>(files |> Array.sumBy _.Tensors.Length, StringComparer.Ordinal)
+            for f in files do
+                for info in f.Tensors do
+                    if not (names.Add info.Name) then raise (InvalidDataException $"Tensor '%s{info.Name}' appears in more than one split file")
             struct (files, stamps)
         | _ -> struct ([| first |], [| firstStamp |])
 
@@ -236,9 +242,44 @@ module ModelLoader =
         |> List.filter (fun t -> t >= 0 && t < tokenizer.VocabSize)
         |> Set.ofList
 
-    /// Loads a GGUF model (single or split). With mmap every tensor is a view of its file and the
-    /// kernel prefetches the files asynchronously; otherwise payloads are read with bounded
-    /// concurrency through asynchronous positional I/O.
+    /// The tensors of <paramref name="directory"/> (each with the index of its file in
+    /// <paramref name="files"/>; every name once, as splitFilesStamped ensures), by name: mapped
+    /// from the files (populated, or prefetched) when <paramref name="options"/> map them, else read
+    /// into memory with at most Concurrency reads in flight. The mappings it makes are added to
+    /// <paramref name="resources"/>, which the caller releases with the model (or on failure).
+    let internal readTensors
+        (files: GgufFile[]) (directory: (GgufTensorInfo * int)[]) (options: LoadOptions) (cancellation: CancellationToken)
+        (resources: List<IDisposable>) : Dictionary<string, HostTensor> =
+        if options.UseMmap then
+            let mapped = files |> Array.map (fun f -> let m = new MappedFile(f.Path) in resources.Add m; m)
+            for m in mapped do
+                if options.Populate then m.Populate options.Concurrency else m.Prefetch(0L, m.Length)
+            directory
+            |> Array.map (fun (info, file) ->
+                KeyValuePair(info.Name, HostTensor(info.Name, info.Type, info.Shape, MappedStorage(mapped.[file], info.FileOffset, info.SizeInBytes))))
+            |> Dictionary
+        else
+            let handles =
+                files |> Array.map (fun f ->
+                    let h = File.OpenHandle(f.Path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.RandomAccess ||| FileOptions.Asynchronous)
+                    resources.Add h
+                    h)
+            // FSharp.Core 11 Task.parallelLimit: bounded reads in flight, no blocked threads,
+            // input order preserved, siblings cancelled on the first failure.
+            let tensors =
+                directory
+                |> Seq.map (fun (info, file) -> fun (token: CancellationToken) -> files.[file].ReadTensorAsync(handles.[file], info, token))
+                |> Task.parallelLimit (max 1 options.Concurrency) cancellation
+                |> fun t -> t.GetAwaiter().GetResult()
+            // Handles are only needed while reading.
+            for h in handles do
+                h.Dispose()
+                resources.Remove h |> ignore
+            tensors |> Array.map (fun t -> KeyValuePair(t.Name, t)) |> Dictionary
+
+    /// Loads a GGUF model (single or split). With mmap every tensor is a view of its file, populated
+    /// or prefetched as <paramref name="options"/> say; otherwise payloads are read with bounded
+    /// concurrency through asynchronous positional I/O (readTensors).
     let loadGguf (path: string) (options: LoadOptions) (cancellation: CancellationToken) : LoadedModel =
         let struct (files, stamps) = splitFilesStamped path
         let gguf = files.[0]
@@ -254,33 +295,7 @@ module ModelLoader =
         let directory = tensorDirectory files config
         let resources = List<IDisposable>()
         try
-            let loaded =
-                if options.UseMmap then
-                    let mapped = files |> Array.map (fun f -> let m = new MappedFile(f.Path) in resources.Add m; m)
-                    for m in mapped do
-                        if options.Populate then m.Populate options.Concurrency else m.Prefetch(0L, m.Length)
-                    directory
-                    |> Array.map (fun (info, file) ->
-                        KeyValuePair(info.Name, HostTensor(info.Name, info.Type, info.Shape, MappedStorage(mapped.[file], info.FileOffset, info.SizeInBytes))))
-                    |> Dictionary
-                else
-                    let handles =
-                        files |> Array.map (fun f ->
-                            let h = File.OpenHandle(f.Path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.RandomAccess ||| FileOptions.Asynchronous)
-                            resources.Add h
-                            h)
-                    // FSharp.Core 11 Task.parallelLimit: bounded reads in flight, no blocked threads,
-                    // input order preserved, siblings cancelled on the first failure.
-                    let tensors =
-                        directory
-                        |> Seq.map (fun (info, file) -> fun (token: CancellationToken) -> files.[file].ReadTensorAsync(handles.[file], info, token))
-                        |> Task.parallelLimit (max 1 options.Concurrency) cancellation
-                        |> fun t -> t.GetAwaiter().GetResult()
-                    // Handles are only needed while reading.
-                    for h in handles do
-                        h.Dispose()
-                        resources.Remove h |> ignore
-                    tensors |> Array.map (fun t -> KeyValuePair(t.Name, t)) |> Dictionary
+            let loaded = readTensors files directory options cancellation resources
 
             /// Takes a tensor out of the loaded set, so converted originals become garbage immediately.
             let take name =

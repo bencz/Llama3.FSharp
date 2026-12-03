@@ -153,16 +153,16 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
 - **Loader:** the GGUF writer serializes synthetic models with a tokenizer and a ChatML-style
   template (generation prompt, reasoning, a thinking toggle) whose end of turn must be discovered,
   as single files and as three-way splits; mapped and buffered loading must give identical payloads
-  and the reference logits. Malformed files (huge strings or arrays, a string inside a sparse 3 GiB
-  file but longer than an array, bad alignment, unknown types, truncation, data past the end) must
-  be rejected. Per-layer counts (head counts, FFN and expert sizes) stored as uniform arrays load as
-  the scalars do, dense and MoE; arrays of another depth, empty ones, layers that differ and values
-  past 32 bits are refused. llama2.c headers with a vocabulary of `Int32.MinValue` or sizes past 64
-  bits (a layers' product that wraps to a small size included) or more key/value heads than heads
-  are refused as no checkpoint; a Q4_0 tensor whose Q8_0 form passes the 2 GiB limit (a sparse
-  mapped file) is refused before allocating; host tensors refuse rows past an int32 and empty ones;
-  a single sequence over a pool larger than its block table stops at the table's capacity, naming
-  it.
+  and the reference logits, and a split whose parts repeat a tensor is refused. Malformed files
+  (huge strings or arrays, a string inside a sparse 3 GiB file but longer than an array, bad
+  alignment, unknown types, truncation, data past the end) must be rejected. Per-layer counts (head
+  counts, FFN and expert sizes) stored as uniform arrays load as the scalars do, dense and MoE;
+  arrays of another depth, empty ones, layers that differ and values past 32 bits are refused.
+  llama2.c headers with a vocabulary of `Int32.MinValue` or sizes past 64 bits (a layers' product
+  that wraps to a small size included) or more key/value heads than heads are refused as no
+  checkpoint; a Q4_0 tensor whose Q8_0 form passes the 2 GiB limit (a sparse mapped file) is refused
+  before allocating; host tensors refuse rows past an int32 and empty ones; a single sequence over a
+  pool larger than its block table stops at the table's capacity, naming it.
 - **Seeded generator** (`KernelTests`): `SplitMix64` gives the reference sequence for seed 0, draws
   stay in their range and cover it evenly, a shuffle is a permutation, empty and overflowing ranges
   are refused, and a draw at the top of 2^64 (a seed found by inverting the output function) is
@@ -496,18 +496,18 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   decodes normal pieces with spaces and user-defined ones as they are. The synthetic encoder matches
   the float64 reference within 3e-6 for F32 and Q8_0 weights, CLS, mean and last pooling, with two
   token types, one stored as a vector and none, and within 2e-2 with int8 activations; an encoder
-  split in three files gives the bits of the whole one, `isEncoder` tells encoders from decoders,
-  llama2.c checkpoints and a file cut short, tensors whose shapes disagree with the metadata
-  (feed-forward width, embedding width, layer count) are refused, and the exact path matches the
-  reference on every family; an embedding is the same bits after longer and shorter texts, on one or
-  four threads and from 32 concurrent callers; a text past the positions is refused, or cut to its
-  first tokens and its SEP (also under a smaller `ContextLength`); tokens outside the vocabulary, an
-  empty token list and a context of 0 are refused; a disposed encoder refuses; CLS and SEP follow
-  the vocabulary's flags and llama.cpp's defaults without them; a causal model, another
-  architecture, no or rank pooling, heads that do not divide the width, no heads, a head count past
-  32 bits, a missing tensor, width, pooling or epsilon and a vocabulary of another size are refused;
-  an encoder's numerics follow its activation mode only with Q8_0 weights (int8 and float differ,
-  F32 agrees).
+  split in three files gives the bits of the whole one, one whose split files repeat a tensor is
+  refused, `isEncoder` tells encoders from decoders, llama2.c checkpoints and a file cut short,
+  tensors whose shapes disagree with the metadata (feed-forward width, embedding width, layer count)
+  are refused, and the exact path matches the reference on every family; an embedding is the same
+  bits after longer and shorter texts, on one or four threads and from 32 concurrent callers; a text
+  past the positions is refused, or cut to its first tokens and its SEP (also under a smaller
+  `ContextLength`); tokens outside the vocabulary, an empty token list and a context of 0 are
+  refused; a disposed encoder refuses; CLS and SEP follow the vocabulary's flags and llama.cpp's
+  defaults without them; a causal model, another architecture, no or rank pooling, heads that do not
+  divide the width, no heads, a head count past 32 bits, a missing tensor, width, pooling or epsilon
+  and a vocabulary of another size are refused; an encoder's numerics follow its activation mode
+  only with Q8_0 weights (int8 and float differ, F32 agrees).
 - **Embeddings:** a synthetic model written with an embedding model's metadata embeds four texts
   (English, accents and ideographs, one letter, a long one) as the float64 reference does, by the
   last token and by the mean, at unit length, its tokens the encoded text and the tokenizer's EOS;

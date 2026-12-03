@@ -633,6 +633,23 @@ let ``an encoder in split files is read whole, and only bert files are encoders`
             let expected = referenceEmbedding spec tensors (b.EmbeddingTokens t)
             Assert.True(Array.forall2 (fun (x: float32) e -> abs (float x - e) <= 3e-6) (b.Embed t) expected))
 
+/// A tensor named in two files of a split encoder is damage: the load is refused, not resolved by
+/// keeping one of them.
+[<Fact>]
+let ``an encoder whose split files repeat a tensor is refused`` () =
+    inTemp (fun dir ->
+        let first, tensors = writeEncoderParts dir "twice" EncoderSpec.Default [] [] 2
+        let second = first.Replace("-00001-of-", "-00002-of-")
+        let inFirst = (GgufFile.Open first).Tensors |> Array.map _.Name
+        let ownNames = (GgufFile.Open second).Tensors |> Array.map _.Name
+        let own = [ for n in ownNames -> n, tensors.[n] ]
+        let repeated = inFirst.[0], tensors.[inFirst.[0]]
+        let split = [ "split.no", U32 1u; "split.count", U32 2u; "split.tensors.count", U32(uint32 tensors.Count) ]
+        writeFile second split (own @ [ repeated ])
+        let e = Assert.Throws<InvalidDataException>(fun () -> EncoderLoader.load first |> ignore)
+        Assert.Contains(inFirst.[0], e.Message)
+        Assert.Contains("more than one split file", e.Message))
+
 [<Fact>]
 let ``tensors whose shapes disagree with the metadata are refused`` () =
     inTemp (fun dir ->

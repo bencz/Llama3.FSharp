@@ -52,7 +52,8 @@ type LoadOptions =
     { /// Map the files (llama.cpp default): zero-copy views, no 2 GiB tensor limit.
       UseMmap: bool
       /// With mmap: fault every page in at load time (llama.cpp MAP_POPULATE) instead of on first
-      /// use. Disable only when the weights will not be used for inference (planning).
+      /// use. Disabled (asynchronous readahead instead) for planning-only loads, whose weights are
+      /// not used, and for encoders, which read their weights as they embed.
       Populate: bool
       /// Reads in flight (buffered loading, or populating a mapping).
       Concurrency: int }

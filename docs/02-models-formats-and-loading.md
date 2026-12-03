@@ -46,8 +46,8 @@ and the parallelism used to populate a mapping).
   64 MiB chunks in parallel with `madvise(MADV_POPULATE_READ)`; kernels without it fall back to
   touching one byte per page. Decoding then never stalls on page faults, and the pages stay shared
   with the OS page cache (a second process or run maps them for free).
-- `Prefetch` asks for asynchronous readahead (`posix_madvise WILLNEED`); planning-only loads use it
-  instead of populating.
+- `Prefetch` asks for asynchronous readahead (`posix_madvise WILLNEED`); planning-only loads and
+  encoders use it instead of populating.
 
 ## 3. GGUF (`Formats/Gguf.fs`)
 
@@ -70,9 +70,10 @@ tensors have no such limit).
 
 ### Split files
 
-`ModelLoader.splitFilesStamped` follows llama.cpp's naming, `<prefix>-00001-of-0000N.gguf`, when
-the first file declares `split.count > 1`. Opening any other part, or missing a part, is an error.
-`tensorDirectory` locates every tensor the configuration needs across the parts.
+`ModelLoader.splitFilesStamped` follows llama.cpp's naming, `<prefix>-00001-of-0000N.gguf`, when the
+first file declares `split.count > 1`. Opening any other part, missing a part, or a tensor name in
+two parts (llama.cpp refuses it too) is an error. `tensorDirectory` locates every tensor the
+configuration needs across the parts.
 
 ### Configuration (`GgufConfig.configOf`)
 
@@ -193,13 +194,14 @@ and one `HostInklingLayer` per physical layer (`Tensors` lists its tensors), wit
 ### Encoders (`Model/EncoderModel.fs`, `Loading/EncoderLoader.fs`)
 
 `EncoderLoader.load path` reads a bidirectional encoder of GGUF architecture `bert` (BERT and
-XLM-RoBERTa conversions such as bge-m3) from its file or split files, its tensors mapped, into a
-`LoadedEncoder`: name, source files and stamps (checked again at the end, as for decoders), the
-`EncoderModel`, the tokenizer (`UnigramTokenizer`, vocabulary model `t5`, block 03), its
+XLM-RoBERTa conversions such as bge-m3) from its file or split files, its tensors mapped and
+prefetched (`UseMmap` without `Populate`, through the decoders' reader `ModelLoader.readTensors`),
+into a `LoadedEncoder`: name, source files and stamps (checked again at the end, as for decoders),
+the `EncoderModel`, the tokenizer (`UnigramTokenizer`, vocabulary model `t5`, block 03), its
 fingerprint, `AddBos` and `AddEos` (`tokenizer.ggml.add_bos_token`, default false, and
-`add_eos_token`, default true, as llama.cpp reads them for unigram vocabularies, when the
-vocabulary has the token) and the mappings. `EncoderLoader.isEncoder path` tells such
-a file apart (false for a file that is not GGUF, is cut short or is damaged).
+`add_eos_token`, default true, as llama.cpp reads them for unigram vocabularies, when the vocabulary
+has the token) and the mappings. `EncoderLoader.isEncoder path` tells such a file apart (false for a
+file that is not GGUF, is cut short or is damaged).
 
 | `EncoderConfig` field | GGUF key |
 |---|---|
