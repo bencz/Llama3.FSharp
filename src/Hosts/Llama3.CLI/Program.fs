@@ -105,6 +105,7 @@ let private runModel (a: CliArgs) (stdout: TextWriter) =
         for backend in model.Backends do eprintfn $"  backend: %s{backend}"
         if a.Profile then model.Profile <- Some(ForwardProfile())
         model.Info.ProtocolError |> Option.iter (fun e -> eprintfn $"  chat template unusable (raw completion only): %s{e}")
+        for ignored in model.Info.SamplingIgnored do eprintfn $"  model sampling metadata ignored: %s{ignored}"
         match a.Bench with
         | Some bench -> runBench model a bench
         | None ->

@@ -181,18 +181,27 @@ type GgufFile private (path: string, version: uint32, metadata: IReadOnlyDiction
                 GgufWire.invalid $"general.alignment must be a positive power of two, got %d{alignment}"
             let dataStart = Numerics.alignUp stream.Position alignment
             let fileLength = stream.Length
+            // Tensor data is laid out in directory order, each payload padded to the alignment:
+            // an offset elsewhere would alias another tensor's bytes or leave a hole.
+            let mutable expected = 0UL
             let tensors =
                 raw
                 |> Array.map (fun struct (name, shape, dtype, offset) ->
                     let elements =
                         try shape |> Array.fold (fun acc d -> Checked.(*) acc d) 1L
                         with :? OverflowException -> GgufWire.invalid $"Tensor '%s{name}' element count overflows"
+                    // Blocks never straddle two rows.
+                    if shape.[0] % int64 (GgmlTypes.blockSize dtype) <> 0L then
+                        GgufWire.invalid $"Tensor '%s{name}' has rows of %d{shape.[0]} values, not a multiple of the %d{GgmlTypes.blockSize dtype}-value blocks of %A{dtype}"
                     let bytes =
                         try GgmlTypes.rowBytes dtype elements
                         with :? ArgumentException as e -> GgufWire.invalid $"Tensor '%s{name}': %s{e.Message}"
                     if offset % uint64 alignment <> 0UL then GgufWire.invalid $"Tensor '%s{name}' offset %d{offset} is not aligned to %d{alignment}"
                     if offset > uint64 (fileLength - dataStart) || int64 offset + bytes > fileLength - dataStart then
                         GgufWire.invalid $"Tensor '%s{name}' (%d{bytes} bytes at %d{offset}) extends past the end of the file"
+                    if offset <> expected then
+                        GgufWire.invalid $"Tensor '%s{name}' starts at data offset %d{offset}, not %d{expected} where the tensor before it ends (data overlaps or leaves a hole)"
+                    expected <- uint64 (Numerics.alignUp (int64 offset + bytes) alignment)
                     { Name = name
                       Type = dtype
                       Shape = shape

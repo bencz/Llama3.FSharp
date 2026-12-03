@@ -30,6 +30,9 @@ type LoadedModel =
       StopTokens: Set<int>
       /// The model's recommended sampling (general.sampling.*), or the generic default.
       Sampling: SamplingSettings
+      /// general.sampling.* values that were invalid (each field kept its generic default), with
+      /// the reason.
+      SamplingIgnored: string list
       /// Memory mappings backing the tensors; dispose after every consumer of the weights.
       Resources: IDisposable list }
 

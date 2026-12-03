@@ -507,6 +507,7 @@ module Llama3 =
                           if t >= 0 && t < width then mask.[t >>> 6] <- mask.[t >>> 6] ||| (1UL <<< (t &&& 63))
                       mask
                   Sampling = loaded.Sampling
+                  SamplingIgnored = loaded.SamplingIgnored
                   Reasoning = loaded.Protocol |> Option.bind (fun p -> p.Reasoning)
                   Answer = loaded.Protocol |> Option.map (fun p -> p.Answer) |> Option.defaultValue Frame.Empty }
             let engine =

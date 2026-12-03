@@ -62,7 +62,9 @@ and arrays of each) and the tensor directory, and validates before allocating an
   count is rejected instead of exhausting memory);
 - at most 4 dimensions per tensor, checked element counts, only known `GgmlType`s;
 - `general.alignment` must be a positive power of two; every tensor offset must be aligned and its
-  data must lie inside the file;
+  data must lie inside the file; tensor data follows the directory's order, each payload padded to
+  the alignment (an offset elsewhere would alias another tensor or leave a hole, as llama.cpp
+  refuses too); a tensor's rows hold whole blocks of its type;
 - a metadata key or a tensor name written twice is refused (as llama.cpp does);
 - a string longer than the file or than an array can hold is refused;
 - a truncated header raises `InvalidDataException`, like every other format error, and so does a
@@ -126,11 +128,16 @@ boundaries. These are `InvalidOperationException`.
 
 ### Tensors
 
-Names follow llama.cpp: `token_embd.weight`, `output_norm.weight`, `output.weight` (absent when
-the classifier is tied to the embedding), `rope_freqs.weight`, and per layer `blk.N.attn_norm`,
-`attn_q/k/v/output`, optional `attn_q/k/v.bias`, optional `attn_q_norm`/`attn_k_norm`, `ffn_norm`,
-then either `ffn_gate/up/down` or the MoE set `ffn_gate_inp` (router) and
-`ffn_gate_exps/ffn_up_exps/ffn_down_exps` (three-dimensional, one slice per expert).
+Names follow llama.cpp: `token_embd.weight`, `output_norm.weight`, `output.weight` (absent when the
+classifier is tied to the embedding), and per layer `blk.N.attn_norm`, `attn_q/k/v/output`,
+`ffn_norm`, then either `ffn_gate/up/down` or the MoE set `ffn_gate_inp` (router) and
+`ffn_gate_exps/ffn_up_exps/ffn_down_exps` (three-dimensional, one slice per expert). Every
+architecture may carry `attn_q/k/v.bias`; `llama` adds `rope_freqs.weight`, `qwen3` and `qwen3moe`
+the per-head `attn_q_norm`/`attn_k_norm` (`GgufConfig.tensorNames`, the tensors llama.cpp creates
+for each that the forward pass applies). A file holding any tensor its architecture has no use for
+(a bias the forward pass does not apply, a correction of another architecture, a layer past the
+last) is refused with `InvalidDataException` naming it, instead of loading a model that skips a
+weight.
 
 Inkling 2 adds `token_embd_norm` and `output_res_query`, and per layer: `attn_norm` (window
 layers) or `attn_q/k/v_inp_norm` (full-attention layers), `attn_q/k/v/output`, `attn_gate`,

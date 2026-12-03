@@ -138,6 +138,7 @@ module ModelLoader =
           // llama3.cu stops when the model emits BOS (=1), which delimits stories.
           StopTokens = Set.singleton 1
           Sampling = SamplingSettings.Default
+          SamplingIgnored = []
           Resources = [] }
 
     // ------------------------------------------------------------------------------------------
@@ -319,6 +320,12 @@ module ModelLoader =
         // Inkling's logits are its unpadded vocabulary: a tokenizer of another size is not its own.
         if config.Architecture = Inkling2 && itok.VocabSize <> config.VocabSize then
             raise (InvalidDataException $"Tokenizer has %d{itok.VocabSize} tokens for an unpadded vocabulary of %d{config.VocabSize}")
+        // Every tensor of the file is one the model uses: a bias or a correction the forward pass
+        // does not apply would otherwise be dropped silently.
+        let known = HashSet<string>(GgufConfig.tensorNames config, StringComparer.Ordinal)
+        let unknown = files |> Seq.collect _.Tensors |> Seq.map _.Name |> Seq.filter (known.Contains >> not) |> Seq.truncate 8 |> List.ofSeq
+        if not unknown.IsEmpty then
+            raise (InvalidDataException $"""%A{config.Architecture} has no use for tensor(s) %s{String.Join(", ", unknown)}""")
         let directory = tensorDirectory files config
         let resources = List<IDisposable>()
         try
@@ -453,7 +460,29 @@ module ModelLoader =
                     MinP = f "general.sampling.min_p" d.MinP
                     RepetitionPenalty = f "general.sampling.penalty_repeat" d.RepetitionPenalty
                     // llama.cpp's -1 is the whole context.
-                    RepetitionWindow = (match i "general.sampling.penalty_last_n" d.RepetitionWindow with n when n < 0 -> Int32.MaxValue | n -> n) }
+                    RepetitionWindow = (match i "general.sampling.penalty_last_n" d.RepetitionWindow with -1 -> Int32.MaxValue | n -> n) }
+            // An invalid value leaves its field at the generic default (fields are checked one by
+            // one), and is reported.
+            let sampling, samplingIgnored =
+                let d = SamplingSettings.Default
+                let problems = sampling.Problems
+                let invalid field = problems |> List.exists (fun (f, _) -> f = field)
+                { sampling with
+                    Temperature = (if invalid "Temperature" then d.Temperature else sampling.Temperature)
+                    TopK = (if invalid "TopK" then d.TopK else sampling.TopK)
+                    TopP = (if invalid "TopP" then d.TopP else sampling.TopP)
+                    MinP = (if invalid "MinP" then d.MinP else sampling.MinP)
+                    RepetitionPenalty = (if invalid "RepetitionPenalty" then d.RepetitionPenalty else sampling.RepetitionPenalty)
+                    RepetitionWindow = (if invalid "RepetitionWindow" then d.RepetitionWindow else sampling.RepetitionWindow) },
+                let key =
+                    function
+                    | "Temperature" -> "general.sampling.temp"
+                    | "TopK" -> "general.sampling.top_k"
+                    | "TopP" -> "general.sampling.top_p"
+                    | "MinP" -> "general.sampling.min_p"
+                    | "RepetitionPenalty" -> "general.sampling.penalty_repeat"
+                    | _ -> "general.sampling.penalty_last_n"
+                problems |> List.map (fun (field, reason) -> $"%s{key field} (%s{field}) %s{reason}")
             let addBos =
                 gguf.TryGetBool "tokenizer.ggml.add_bos_token"
                 |> Option.defaultValue (config.Architecture = Llama)
@@ -476,6 +505,7 @@ module ModelLoader =
                   | None -> NoPooling
               StopTokens = stopTokens
               Sampling = sampling
+              SamplingIgnored = samplingIgnored
               Resources = List.ofSeq resources }
         with _ ->
             for r in resources do r.Dispose()

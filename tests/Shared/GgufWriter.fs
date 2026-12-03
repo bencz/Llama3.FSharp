@@ -9,6 +9,7 @@ open Llama3.Core
 
 type MetaValue =
     | U32 of uint32
+    | I32 of int
     | F32 of float32
     | Bool of bool
     | Str of string
@@ -30,6 +31,9 @@ let private writeValue (w: BinaryWriter) (value: MetaValue) =
     match value with
     | U32 v ->
         w.Write 4u
+        w.Write v
+    | I32 v ->
+        w.Write 5u
         w.Write v
     | F32 v ->
         w.Write 6u
@@ -160,7 +164,13 @@ let private tensorsOf (model: HostModel) : (string * HostTensor) list =
 
 let private metadataOf (model: HostModel) : (string * MetaValue) list =
     let c = model.Config
-    let arch = if c.Moe.IsSome then "qwen3moe" else "qwen3"
+    let arch =
+        match c.Architecture with
+        | Llama | Llama2C -> "llama"
+        | Qwen2 -> "qwen2"
+        | Qwen3 -> "qwen3"
+        | Qwen3Moe -> "qwen3moe"
+        | Inkling2 -> invalidArg (nameof model) "Inkling 2 files are written by their own writer"
     let k (s: string) = $"%s{arch}.%s{s}"
     let tokens, kinds, merges = vocabulary c.VocabSize
     [ yield "general.architecture", Str arch
@@ -216,3 +226,10 @@ and writeModelWith (directory: string) (stem: string) (model: HostModel) (parts:
             let path = Path.Combine(directory, $"%s{stem}-%05d{i + 1}-of-%05d{parts}.gguf")
             writeFile path ((if i = 0 then metadata else []) @ split) chunk)
         Path.Combine(directory, $"%s{stem}-00001-of-%05d{parts}.gguf")
+
+/// writeModel (one file) with <paramref name="extra"/> tensors after the model's own: a file
+/// holding weights its architecture has no use for.
+let writeModelWithTensors (directory: string) (stem: string) (model: HostModel) (extra: (string * HostTensor) list) : string =
+    let path = Path.Combine(directory, $"%s{stem}.gguf")
+    writeFile path (metadataOf model) (tensorsOf model @ extra)
+    path

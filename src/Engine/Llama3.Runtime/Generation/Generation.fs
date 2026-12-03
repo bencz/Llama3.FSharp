@@ -131,6 +131,9 @@ type ModelInfo =
       StopMask: uint64[]
       /// The model's recommended sampling.
       Sampling: SamplingSettings
+      /// Invalid general.sampling.* values the model's sampling ignored (each field kept the
+      /// generic default), with the reason.
+      SamplingIgnored: string list
       /// The frame the model writes around its reasoning (from the chat template), if any.
       Reasoning: Frame option
       /// The frame the model writes around its answer (empty for most templates).

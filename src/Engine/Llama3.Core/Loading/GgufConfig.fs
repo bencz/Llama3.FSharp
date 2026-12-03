@@ -147,7 +147,8 @@ module internal GgufConfig =
           Inkling = inkling }
             .Validate()
 
-    /// Names of every tensor a model of this configuration may use, in load order.
+    /// Names of every tensor a model of this configuration may use, in load order. A file holding
+    /// any other tensor is refused (ModelLoader): a weight the forward pass would silently skip.
     let tensorNames (config: ModelConfig) =
         if config.Architecture = Inkling2 then
             [| yield "token_embd.weight"
@@ -168,13 +169,25 @@ module internal GgufConfig =
                        for g in [ "down"; "gain"; "forget" ] do
                            yield $"blk.%d{l}.loop_%s{c}_ctrl_%s{g}.weight" |]
         else
+        // Per architecture, as llama.cpp creates them (those the forward pass applies): q/k/v biases
+        // (optional) for all, Llama the rope_freqs correction, Qwen3 per-head q/k norms; a dense or
+        // a mixture FFN.
+        let arch = config.Architecture
+        let llama = arch = Llama || arch = Llama2C
         [| yield "token_embd.weight"
            yield "output_norm.weight"
            yield "output.weight"
-           yield "rope_freqs.weight"
+           if llama then yield "rope_freqs.weight"
            for l in 0 .. config.NumLayers - 1 do
-               for t in [ "attn_norm.weight"; "attn_q.weight"; "attn_k.weight"; "attn_v.weight"; "attn_output.weight"
-                          "attn_q.bias"; "attn_k.bias"; "attn_v.bias"; "attn_q_norm.weight"; "attn_k_norm.weight"
-                          "ffn_norm.weight"; "ffn_gate.weight"; "ffn_up.weight"; "ffn_down.weight"
-                          "ffn_gate_inp.weight"; "ffn_gate_exps.weight"; "ffn_up_exps.weight"; "ffn_down_exps.weight" ] do
+               for t in [ "attn_norm.weight"; "attn_q.weight"; "attn_k.weight"; "attn_v.weight"; "attn_output.weight"; "ffn_norm.weight" ] do
+                   yield $"blk.%d{l}.%s{t}"
+               for t in [ "attn_q.bias"; "attn_k.bias"; "attn_v.bias" ] do
+                   yield $"blk.%d{l}.%s{t}"
+               if arch = Qwen3 || arch = Qwen3Moe then
+                   for t in [ "attn_q_norm.weight"; "attn_k_norm.weight" ] do
+                       yield $"blk.%d{l}.%s{t}"
+               let ffn =
+                   if config.Moe.IsSome then [ "ffn_gate_inp.weight"; "ffn_gate_exps.weight"; "ffn_up_exps.weight"; "ffn_down_exps.weight" ]
+                   else [ "ffn_gate.weight"; "ffn_up.weight"; "ffn_down.weight" ]
+               for t in ffn do
                    yield $"blk.%d{l}.%s{t}" |]

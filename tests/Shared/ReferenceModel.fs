@@ -37,6 +37,12 @@ type SyntheticSpec =
 
 /// Builds a random model. Dims are multiples of 256 so every quantized format is legal.
 let syntheticWith (spec: SyntheticSpec) : HostModel =
+    // Only combinations a real architecture has: Llama (interleaved RoPE, correction factors, no
+    // q/k norms, dense), Qwen2 (biases, no norms), Qwen3 and Qwen3-MoE (norms, biases optional).
+    let llama = spec.FreqFactors || spec.RopeMode = Interleaved
+    if llama && (spec.RopeMode <> Interleaved || spec.QkNorm || spec.Moe) then
+        invalidArg (nameof spec) "a Llama spec has interleaved RoPE, no q/k norms and a dense FFN"
+    if spec.Moe && not spec.QkNorm then invalidArg (nameof spec) "a Qwen3-MoE spec has q/k norms"
     let rng = Random spec.Seed
     let dtype = spec.DType
     let dim, hidden, layers, heads, kvHeads, headDim, vocab = 256, 512, spec.Layers, 4, 2, 64, 384
@@ -44,7 +50,12 @@ let syntheticWith (spec: SyntheticSpec) : HostModel =
         if spec.Moe then Some { ExpertCount = 8; ExpertsPerToken = 2; ExpertHiddenDim = 256; NormalizeTopK = true }
         else None
     let config =
-        { Architecture = (if spec.Moe then Qwen3Moe else Qwen3)
+        { Architecture =
+            // The architecture whose tensors the spec writes (a GGUF of it holds no others).
+            if spec.Moe then Qwen3Moe
+            elif spec.FreqFactors || spec.RopeMode = Interleaved then Llama
+            elif spec.QkvBias && not spec.QkNorm then Qwen2
+            else Qwen3
           Dim = dim
           HiddenDim = hidden
           NumLayers = layers

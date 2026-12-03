@@ -26,6 +26,7 @@ module internal Decoding =
         if count = 0 then invalidArg "tokens" "At least one token must be fed"
         if settings.MaxNewTokens <= 0 then
             raise (ArgumentOutOfRangeException("MaxNewTokens", settings.MaxNewTokens, "must be positive"))
+        settings.Sampling.Validate()
         match settings.MaxTotalTokens with
         | Some m when m <= 0 -> raise (ArgumentOutOfRangeException("MaxTotalTokens", m, "must be positive"))
         | _ -> ()

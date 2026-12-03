@@ -710,6 +710,7 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
             raise (ContextOverflowException $"%d{job.Tokens.Length} tokens do not fit in a context of %d{capacity} tokens")
         if job.Settings.MaxNewTokens <= 0 then
             raise (ArgumentOutOfRangeException("MaxNewTokens", job.Settings.MaxNewTokens, "must be positive"))
+        job.Settings.Sampling.Validate()
         match job.Settings.MaxTotalTokens with
         | Some m when m <= 0 -> raise (ArgumentOutOfRangeException("MaxTotalTokens", m, "must be positive"))
         | _ -> ()

@@ -101,7 +101,7 @@ let loadCases () =
 [<Theory; MemberData(nameof loadCases)>]
 let ``GGUF models load identically through mmap, buffered reads and splits`` (moe: bool, parts: int, mmap: bool) =
     inTempDirectory (fun dir ->
-        let spec = { ReferenceModel.SyntheticSpec.Create(23, GgmlType.Q4_K, moe) with QkvBias = not moe; TiedClassifier = moe }
+        let spec = { ReferenceModel.SyntheticSpec.Create(23, GgmlType.Q4_K, moe) with QkvBias = not moe; QkNorm = moe; TiedClassifier = moe }
         let model = ReferenceModel.syntheticWith spec
         let path = writeModel dir "synthetic" model parts
         let loaded = ModelLoader.load path None { UseMmap = mmap; Populate = mmap; Concurrency = 3 }
@@ -217,6 +217,42 @@ let ``malformed GGUF files are rejected with InvalidDataException`` () =
         w.Write(uint64 Array.MaxLength + 1UL)
         w.BaseStream.SetLength(3L <<< 30))
 
+/// Writes a tensor directory of F32/Q8_0 tensors (name, shape, ggml type, data offset), pads to the
+/// 32-byte alignment and writes <paramref name="dataBytes"/> zero bytes of data.
+let private directory (w: BinaryWriter) (tensors: (string * uint64[] * uint32 * uint64) list) (dataBytes: int) =
+    header w (uint64 tensors.Length) 0UL
+    for name, shape, dtype, offset in tensors do
+        w.Write(uint64 name.Length)
+        w.Write(Encoding.ASCII.GetBytes name)
+        w.Write(uint32 shape.Length)
+        for d in shape do w.Write d
+        w.Write dtype
+        w.Write offset
+    while w.BaseStream.Position % 32L <> 0L do w.Write 0uy
+    w.Write(Array.zeroCreate<byte> dataBytes)
+
+[<Fact>]
+let ``tensor rows that split a block and tensor data out of order are rejected`` () =
+    // A Q8_0 tensor of rows of 48 values: 96 values make 3 whole blocks, but a row ends inside one.
+    malformedWith "split-block" "not a multiple" (fun w -> directory w [ "t", [| 48UL; 2UL |], 8u, 0UL ] 102)
+    // Two tensors over the same bytes.
+    malformedWith "overlap" "overlaps or leaves a hole" (fun w ->
+        directory w [ "a", [| 8UL |], 0u, 0UL; "b", [| 8UL |], 0u, 0UL ] 64)
+    // A gap between the end of one (32 bytes, aligned) and the start of the next.
+    malformedWith "hole" "overlaps or leaves a hole" (fun w ->
+        directory w [ "a", [| 8UL |], 0u, 0UL; "b", [| 8UL |], 0u, 64UL ] 96)
+    // Out of directory order.
+    malformedWith "order" "overlaps or leaves a hole" (fun w ->
+        directory w [ "a", [| 8UL |], 0u, 32UL; "b", [| 8UL |], 0u, 0UL ] 64)
+    // The same layout in order, with padding after an unaligned payload (12 bytes), is read.
+    inTempDirectory (fun dir ->
+        let path = Path.Combine(dir, "ordered.gguf")
+        do
+            use w = new BinaryWriter(File.Create path)
+            directory w [ "a", [| 3UL |], 0u, 0UL; "b", [| 8UL |], 0u, 32UL ] 64
+        let file = GgufFile.Open path
+        Assert.Equal(2, file.Tensors.Length))
+
 [<Fact>]
 let ``tensor data beyond the end of the file is rejected`` () =
     inTempDirectory (fun dir ->
@@ -244,6 +280,69 @@ let ``files are stamped before they are read, and a change after that is refused
             use s = new FileStream(paths.[2], FileMode.Append)
             s.WriteByte 0uy
         Assert.Throws<IOException>(fun () -> ModelLoader.ensureUnchanged paths restamped) |> ignore)
+
+/// Each architecture loads the tensors llama.cpp creates for it and no others: a weight the forward
+/// pass would skip (a bias it does not apply, a correction of another architecture) refuses the file.
+[<Fact>]
+let ``a file holding a tensor its architecture does not use is refused`` () =
+    inTempDirectory (fun dir ->
+        let spec = ReferenceModel.SyntheticSpec.Create(31, GgmlType.Q8_0, false)
+        let llama = ReferenceModel.syntheticWith { spec with RopeMode = Interleaved; FreqFactors = true; QkNorm = false }
+        let qwen2 = ReferenceModel.syntheticWith { spec with QkvBias = true; QkNorm = false }
+        let qwen3 = ReferenceModel.syntheticWith spec
+        let load (path: string) =
+            let loaded = ModelLoader.load path None LoadOptions.Default
+            for r in loaded.Resources do r.Dispose()
+            loaded.Model
+        // Each loads with what it holds: Llama's correction factors, Qwen2's biases, Qwen3's norms.
+        let l = load (writeModel dir "llama" llama 1)
+        Assert.Equal(Llama, l.Config.Architecture)
+        Assert.True(l.RopeFreqFactors.IsSome)
+        let q2 = load (writeModel dir "qwen2" qwen2 1)
+        Assert.Equal(Qwen2, q2.Config.Architecture)
+        Assert.True(q2.Layers.[0].Attention.Bq.IsSome)
+        Assert.True((load (writeModel dir "qwen3" qwen3 1)).Layers.[0].Attention.QNorm.IsSome)
+        // Qwen3 may carry q/k/v biases too (llama.cpp creates them for it).
+        let q3b = load (writeModel dir "qwen3-biases" (ReferenceModel.syntheticWith { spec with QkvBias = true }) 1)
+        Assert.Equal(Qwen3, q3b.Config.Architecture)
+        Assert.True(q3b.Layers.[0].Attention.Bq.IsSome && q3b.Layers.[0].Attention.QNorm.IsSome)
+        let vector (n: int) = HostTensor.OfSingles("extra", [| int64 n |], ReadOnlySpan(Array.create n 0.5f))
+        let refused (stem: string) (model: HostModel) (name: string) (size: int) =
+            let e = Assert.Throws<InvalidDataException>(fun () -> load (writeModelWithTensors dir stem model [ name, vector size ]) |> ignore)
+            Assert.Contains(name, e.Message)
+        let c = qwen3.Config
+        refused "llama-output-bias" llama "blk.0.attn_output.bias" c.Dim
+        refused "llama-ffn-bias" llama "blk.1.ffn_down.bias" c.Dim
+        refused "qwen3-rope-freqs" qwen3 "rope_freqs.weight" (c.HeadDim / 2)
+        refused "qwen3-output-bias" qwen3 "blk.0.attn_output.bias" c.Dim
+        refused "qwen2-norms" qwen2 "blk.2.attn_k_norm.weight" c.HeadDim
+        refused "dense-router" qwen3 "blk.0.ffn_gate_inp.weight" c.Dim
+        refused "past-the-last-layer" qwen3 $"blk.%d{c.NumLayers}.attn_norm.weight" c.Dim)
+
+[<Fact>]
+let ``invalid sampling metadata keeps the generic defaults and is reported`` () =
+    inTempDirectory (fun dir ->
+        let model = ReferenceModel.synthetic 33 GgmlType.Q8_0 false
+        let path =
+            writeModelWith dir "sampling" model 1
+                [ "general.sampling.temp", F32 Single.NaN
+                  "general.sampling.top_p", F32 2.0f
+                  "general.sampling.top_k", I32 7
+                  "general.sampling.min_p", F32 0.2f
+                  "general.sampling.penalty_last_n", I32 -2 ]
+        let loaded = ModelLoader.load path None LoadOptions.Default
+        for r in loaded.Resources do r.Dispose()
+        let d = SamplingSettings.Default
+        Assert.Equal({ d with TopK = 7; MinP = 0.2f }, loaded.Sampling)
+        Assert.Equal(3, loaded.SamplingIgnored.Length)
+        for key in [ "general.sampling.temp"; "general.sampling.top_p"; "general.sampling.penalty_last_n" ] do
+            Assert.Contains(loaded.SamplingIgnored, fun note -> note.StartsWith key)
+        // -1 is llama.cpp's whole context.
+        let whole = writeModelWith dir "whole" model 1 [ "general.sampling.penalty_last_n", I32 -1 ]
+        let loaded = ModelLoader.load whole None LoadOptions.Default
+        for r in loaded.Resources do r.Dispose()
+        Assert.Equal(Int32.MaxValue, loaded.Sampling.RepetitionWindow)
+        Assert.Empty loaded.SamplingIgnored)
 
 /// Per-layer integer keys may be one value or one per layer (as llama.cpp's get_key_or_arr reads
 /// them), for every architecture: uniform arrays load as the scalar would, arrays of another depth,

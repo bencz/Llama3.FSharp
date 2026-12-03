@@ -26,8 +26,8 @@ type SamplingSettings =
           RepetitionWindow = 64
           Seed = None }
 
-    /// The model-independent default (llama.cpp's sampler defaults); a model's own
-    /// recommendation comes from its general.sampling.* metadata.
+    /// The model-independent default (the values of llama.cpp's sampler defaults, applied in this
+    /// sampler's order); a model's own recommendation comes from its general.sampling.* metadata.
     static member Default =
         { SamplingSettings.Greedy with
             Temperature = 0.8f
@@ -35,14 +35,71 @@ type SamplingSettings =
             TopP = 0.95f
             MinP = 0.05f }
 
+    /// What is wrong with these settings, field by field (empty: valid). Each field is checked
+    /// alone: a temperature finite and not negative, top-k not negative, top-p in [0, 1] (0 keeps
+    /// the most likely token), min-p in
+    /// [0, 1], a repetition penalty finite and positive, a window not negative.
+    member s.Problems : (string * string) list =
+        [ if not (Single.IsFinite s.Temperature) || s.Temperature < 0.0f then
+              "Temperature", $"must be finite and not negative, got %g{s.Temperature}"
+          if s.TopK < 0 then "TopK", $"must not be negative, got %d{s.TopK}"
+          if not (s.TopP >= 0.0f && s.TopP <= 1.0f) then "TopP", $"must be in [0, 1], got %g{s.TopP}"
+          if not (s.MinP >= 0.0f && s.MinP <= 1.0f) then "MinP", $"must be in [0, 1], got %g{s.MinP}"
+          if not (Single.IsFinite s.RepetitionPenalty) || s.RepetitionPenalty <= 0.0f then
+              "RepetitionPenalty", $"must be finite and positive, got %g{s.RepetitionPenalty}"
+          if s.RepetitionWindow < 0 then "RepetitionWindow", $"must not be negative, got %d{s.RepetitionWindow}" ]
+
+    /// Raises ArgumentOutOfRangeException naming the first invalid field.
+    member s.Validate() =
+        match s.Problems with
+        | (field, reason) :: _ -> raise (ArgumentOutOfRangeException(field, reason))
+        | [] -> ()
+
 /// Stateful sampler (owns the RNG and scratch buffers; not thread-safe). Steady state allocates
 /// nothing per token: candidates are unique 64-bit ranks in a reused array, sorted as integers.
 /// NaN logits are never drawn; infinite ones take the softmax's limit (equally likely, the rest
-/// never); a row with no logit above -inf gives its argmax.
+/// never); a row with no logit above -inf gives its argmax. Settings are validated (Validate) when
+/// the sampler is made. The repetition penalty divides positive logits and multiplies negative ones
+/// of every distinct token in the last RepetitionWindow tokens of the history; the history given to
+/// Sample must extend the one given before (the sequence the sampler draws for), else the window is
+/// counted again.
 [<Sealed>]
 type Sampler(settings: SamplingSettings) =
+    do settings.Validate()
     let rng = match settings.Seed with Some s -> Random(s) | None -> Random()
-    let seen = HashSet<int>()
+    /// How often each token occurs in the penalty window history[first .. last - 1] of the
+    /// history being followed: each token enters and leaves once, so following a history costs
+    /// O(1) amortized per token, and applying the penalty O(distinct tokens in the window).
+    let counts = Dictionary<int, int>()
+    let mutable followed: IReadOnlyList<int> = Unchecked.defaultof<_>
+    let mutable first = 0
+    let mutable last = 0
+    /// history[last - 1] when it was counted: a list cut and grown again past its old length
+    /// between two draws shows here (and is counted again).
+    let mutable lastToken = 0
+
+    /// Brings the window counts up to <paramref name="history"/>, which extends the one followed
+    /// so far (a sampler draws for one sequence); another list, or a shorter one, starts again.
+    let follow (history: IReadOnlyList<int>) =
+        let count = history.Count
+        let start = if settings.RepetitionWindow >= count then 0 else count - settings.RepetitionWindow
+        if not (obj.ReferenceEquals(history, followed)) || count < last || (last > 0 && history.[last - 1] <> lastToken) then
+            counts.Clear()
+            followed <- history
+            first <- start
+            last <- start
+        for i in max last start .. count - 1 do
+            let t = history.[i]
+            let mutable c = 0
+            counts.[t] <- (if counts.TryGetValue(t, &c) then c + 1 else 1)
+        // Tokens that left the window (those added above never did: they are past start).
+        for i in first .. min last start - 1 do
+            let t = history.[i]
+            let c = counts.[t]
+            if c = 1 then counts.Remove t |> ignore else counts.[t] <- c - 1
+        first <- start
+        last <- count
+        if count > 0 then lastToken <- history.[count - 1]
     let heap = PriorityQueue<int, uint64>()
     /// Candidates as rank keys (rankOf): a plain ascending sort is descending logits, ties to the
     /// lower id; the id is the low 32 bits.
@@ -79,12 +136,10 @@ type Sampler(settings: SamplingSettings) =
 
     /// Samples the next token. <paramref name="logits"/> may be modified in place (penalties).
     member _.Sample(logits: float32[], history: IReadOnlyList<int>) : int =
-        if settings.RepetitionPenalty <> 1.0f && history.Count > 0 then
-            seen.Clear()
-            let start = max 0 (history.Count - settings.RepetitionWindow)
-            for i in start .. history.Count - 1 do
-                let t = history.[i]
-                if seen.Add t && t >= 0 && t < logits.Length then
+        if settings.RepetitionPenalty <> 1.0f && settings.RepetitionWindow > 0 then
+            follow history
+            for KeyValue(t, _) in counts do
+                if t >= 0 && t < logits.Length then
                     let l = logits.[t]
                     logits.[t] <- if l > 0.0f then l / settings.RepetitionPenalty else l * settings.RepetitionPenalty
 
@@ -96,8 +151,11 @@ type Sampler(settings: SamplingSettings) =
             for l in logits do
                 if l > maxLogit then maxLogit <- l
             let truncates = (settings.TopK > 0 && settings.TopK < n) || settings.TopP < 1.0f || settings.MinP > 0.0f
-            // A logit's unnormalized probability (NaN: none).
-            let inline weight (l: float32) = if Single.IsNaN l then 0.0 else exp (float ((l - maxLogit) * invT))
+            // A logit's unnormalized probability (NaN: none). The largest is 1 whatever the
+            // temperature: a temperature so small that 1 / T is infinite then gives the argmax
+            // (its ties equally likely) instead of 0 * inf.
+            let inline weight (l: float32) =
+                if Single.IsNaN l then 0.0 elif l = maxLogit then 1.0 else exp (float ((l - maxLogit) * invT))
             if Single.IsNegativeInfinity maxLogit then Sampler.Argmax(ReadOnlySpan logits)
             elif Single.IsPositiveInfinity maxLogit then
                 // The softmax's limit: the infinite logits are equally likely, the rest never.
@@ -128,7 +186,12 @@ type Sampler(settings: SamplingSettings) =
             else
                 ensure (if settings.TopK > 0 && settings.TopK < n then settings.TopK else n)
                 let mutable count = 0
-                if settings.TopK > 0 && settings.TopK < n then
+                // The mass top-p measures against: the top-k survivors' with top-k, else the whole
+                // distribution's (the pre-filter below drops only tokens that cannot reach the
+                // nucleus of the whole distribution, so it must not be measured on survivors).
+                let mutable nucleusMass = 0.0
+                let topK = settings.TopK > 0 && settings.TopK < n
+                if topK then
                     // Bounded heap of the best TopK ranks, the worst on top (priority: the rank
                     // complemented): O(n log k) instead of sorting the vocabulary. NaN logits are
                     // no candidates.
@@ -152,6 +215,7 @@ type Sampler(settings: SamplingSettings) =
                     // leave nothing).
                     let mutable z = 0.0
                     for l in logits do z <- z + weight l
+                    nucleusMass <- z
                     let cutoff = if settings.TopP < 1.0f then (1.0 - float settings.TopP) / float (n - 1) else 0.0
                     for i in 0 .. n - 1 do
                         if not (Single.IsNaN logits.[i]) && (logits.[i] = maxLogit || weight logits.[i] / z >= cutoff) then
@@ -162,9 +226,10 @@ type Sampler(settings: SamplingSettings) =
                 Array.Sort(order, 0, count)
                 let mutable sum = 0.0
                 for c in 0 .. count - 1 do
-                    let p = exp (float ((logits.[int (uint32 order.[c])] - maxLogit) * invT))
+                    let p = weight logits.[int (uint32 order.[c])]
                     probs.[c] <- p
                     sum <- sum + p
+                if topK then nucleusMass <- sum
                 let mutable keep = count
                 if settings.MinP > 0.0f then
                     let threshold = float settings.MinP * probs.[0]
@@ -174,7 +239,7 @@ type Sampler(settings: SamplingSettings) =
                 if settings.TopP < 1.0f then
                     let mutable cumulative = 0.0
                     let mutable k = 0
-                    let target = float settings.TopP * sum
+                    let target = float settings.TopP * nucleusMass
                     while k < keep && cumulative < target do
                         cumulative <- cumulative + probs.[k]
                         k <- k + 1

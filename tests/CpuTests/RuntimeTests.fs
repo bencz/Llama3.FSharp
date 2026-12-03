@@ -93,6 +93,87 @@ let ``repetition penalty demotes recent tokens`` () =
     let s = Sampler({ SamplingSettings.Greedy with RepetitionPenalty = 1.5f })
     Assert.Equal(1, s.Sample(Array.copy logits, List<int>([ 0 ])))
 
+[<Fact>]
+let ``top-p without top-k keeps the nucleus of the whole distribution`` () =
+    let empty = List<int>() :> IReadOnlyList<int>
+    // A 0.50, B 0.30, C 0.12, D 0.04 and twenty tokens of 0.002 (each below the pre-filter's
+    // cutoff 0.05 / 23): the nucleus of 0.95 is A to D (0.92 < 0.95 <= 0.96), measured against
+    // the whole distribution, not against what the pre-filter kept (0.96).
+    let probabilities = Array.append [| 0.5; 0.3; 0.12; 0.04 |] (Array.create 20 0.002)
+    let logits () = probabilities |> Array.map (log >> float32)
+    let s = Sampler({ SamplingSettings.Greedy with Temperature = 1.0f; TopP = 0.95f; Seed = Some 11 })
+    let draws = [| for _ in 1 .. 20000 -> s.Sample(logits (), empty) |] |> Array.countBy id |> Map.ofArray
+    Assert.Equal<int list>([ 0; 1; 2; 3 ], Map.keys draws |> List.ofSeq)
+    // D is drawn with probability 0.04 / 0.96 (833 expected).
+    Assert.True(draws.[3] > 600 && draws.[3] < 1100, $"%A{draws}")
+
+[<Fact>]
+let ``invalid sampling settings are refused and a tiny temperature is the argmax`` () =
+    let empty = List<int>() :> IReadOnlyList<int>
+    let g = SamplingSettings.Greedy
+    for settings, field in
+        [ { g with Temperature = Single.NaN }, "Temperature"
+          { g with Temperature = -0.5f }, "Temperature"
+          { g with Temperature = infinityf }, "Temperature"
+          { g with TopK = -1 }, "TopK"
+          { g with TopP = 1.5f }, "TopP"
+          { g with TopP = Single.NaN }, "TopP"
+          { g with MinP = -0.1f }, "MinP"
+          { g with MinP = 2.0f }, "MinP"
+          { g with RepetitionPenalty = 0.0f }, "RepetitionPenalty"
+          { g with RepetitionPenalty = -1.0f }, "RepetitionPenalty"
+          { g with RepetitionPenalty = Single.NaN }, "RepetitionPenalty"
+          { g with RepetitionWindow = -1 }, "RepetitionWindow" ] do
+        let e = Assert.Throws<ArgumentOutOfRangeException>(fun () -> Sampler settings |> ignore)
+        Assert.Equal(field, e.ParamName)
+        Assert.Equal<string list>([ field ], settings.Problems |> List.map fst)
+    for valid in [ g; SamplingSettings.Default; { g with TopP = 0.0f; MinP = 1.0f; TopK = 0 } ] do
+        Assert.Empty valid.Problems
+    // 1 / T is infinite: the most likely token, never the last one by default.
+    for settings in
+        [ { g with Temperature = 1e-40f }
+          { g with Temperature = 1e-40f; TopP = 0.9f }
+          { g with Temperature = 1e-40f; TopK = 2 } ] do
+        let s = Sampler({ settings with Seed = Some 3 })
+        for _ in 1 .. 50 do
+            Assert.Equal(1, s.Sample([| 1.0f; 3.0f; 2.0f; 0.5f |], empty))
+
+[<Fact>]
+let ``the repetition penalty follows a growing history like a fresh count of its window`` () =
+    let rng = Random 17
+    let vocab = 64
+    /// Penalized logits as a count of the whole window would give them.
+    let naive (logits: float32[]) (history: List<int>) (window: int) (penalty: float32) =
+        let start = if window >= history.Count then 0 else history.Count - window
+        for t in Seq.distinct (Seq.skip start history) do
+            let l = logits.[t]
+            logits.[t] <- if l > 0.0f then l / penalty else l * penalty
+        logits
+    for window in [ 1; 3; 17; 64; Int32.MaxValue ] do
+        let settings = { SamplingSettings.Greedy with RepetitionPenalty = 1.3f; RepetitionWindow = window }
+        let s = Sampler settings
+        let mutable history = List<int>()
+        for step in 1 .. 400 do
+            // Mostly one token at a time, sometimes several (a prompt, an injection), and now and
+            // then another history altogether (counted again).
+            if step % 97 = 0 then history <- List<int>(Seq.init (rng.Next 50) (fun _ -> rng.Next vocab))
+            // The same list cut short (a truncated sequence) and grown again, past its old length
+            // with a different last token.
+            if step % 61 = 0 && history.Count > 10 then
+                let cut = history.[history.Count - 1]
+                history.RemoveRange(history.Count - 7, 7)
+                for _ in 1 .. 7 do history.Add((cut + 1 + rng.Next(vocab - 1)) % vocab)
+            // Cut short and drawn from before it grows (a sequence truncated, then sampled).
+            if step % 43 = 0 && history.Count > 10 then history.RemoveRange(history.Count - 5, 5)
+            else
+                for _ in 1 .. (if rng.Next 10 = 0 then rng.Next(1, 40) else 1) do history.Add(rng.Next vocab)
+            let logits = Array.init vocab (fun _ -> float32 (rng.NextDouble() * 4.0 - 2.0))
+            let expected = naive (Array.copy logits) history window settings.RepetitionPenalty
+            // Greedy draws the argmax of the penalized logits, which Sample leaves in place.
+            let actual = Array.copy logits
+            Assert.Equal(Sampler.Argmax(ReadOnlySpan expected), s.Sample(actual, history))
+            Assert.True((expected = actual), $"window %d{window}, step %d{step}")
+
 // ------------------------------------------------------------------------------------------------
 // Scheduler
 // ------------------------------------------------------------------------------------------------

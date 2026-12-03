@@ -161,33 +161,45 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   as single files and as three-way splits; mapped and buffered loading must give identical payloads
   and the reference logits, and a split whose parts repeat a tensor is refused. Malformed files
   (huge strings or arrays, a string inside a sparse 3 GiB file but longer than an array, bad
-  alignment, unknown types, truncation, data past the end) must be rejected. Per-layer counts (head
-  counts, FFN and expert sizes) stored as uniform arrays load as the scalars do, dense and MoE;
-  arrays of another depth, empty ones, layers that differ and values past 32 bits are refused.
-  llama2.c headers with a vocabulary of `Int32.MinValue` or sizes past 64 bits (a layers' product
-  that wraps to a small size included) or more key/value heads than heads are refused as no
-  checkpoint; tensors past the largest managed array, from sparse files (rows marked at the start,
-  across byte 2^31 and at the end): read without mapping (synchronously, asynchronously and by
-  `readTensors`, which owns them) into unmanaged memory equal to the mapping and refusing reads once
-  freed, and a Q4_0 tensor converted to a Q8_0 one past the largest array, every checked row
-  decoding to the source's values; those reads failing (a file cut inside the payload after it was
-  opened, a cancelled read, a buffered load whose later read fails, which leaves the payload it
-completed among the resources); unmanaged storage reading what it holds and refusing ranges
-  outside it, a disposed storage and an empty one; host tensors refuse rows past an int32 and empty
-  ones; a single sequence over a pool larger than its block table stops at the table's capacity,
-  naming it.
+  alignment, unknown types, truncation, data past the end, rows that split a block, two tensors over
+  the same bytes, a hole between tensors, data out of the directory's order) must be rejected, and
+  data in order with padding after an unaligned payload is read. Synthetic Llama (correction
+  factors), Qwen2 (biases) and Qwen3 (q/k norms, with and without biases) files load with what they
+  hold; a tensor the architecture does not use (Llama output and FFN biases, Qwen3 rope_freqs and
+  output bias, Qwen2 norms, a router in a dense model, a layer past the last) refuses the file,
+  naming it. Per-layer counts (head counts, FFN and expert sizes) stored as uniform arrays load as
+  the scalars do, dense and MoE; arrays of another depth, empty ones, layers that differ and values
+  past 32 bits are refused. llama2.c headers with a vocabulary of `Int32.MinValue` or sizes past 64
+  bits (a layers' product that wraps to a small size included) or more key/value heads than heads
+  are refused as no checkpoint; tensors past the largest managed array, from sparse files (rows
+  marked at the start, across byte 2^31 and at the end): read without mapping (synchronously,
+  asynchronously and by `readTensors`, which owns them) into unmanaged memory equal to the mapping
+  and refusing reads once freed, and a Q4_0 tensor converted to a Q8_0 one past the largest array,
+  every checked row decoding to the source's values; those reads failing (a file cut inside the
+  payload after it was opened, a cancelled read, a buffered load whose later read fails, which
+  leaves the payload it completed among the resources); unmanaged storage reading what it holds and
+  refusing ranges outside it, a disposed storage and an empty one; host tensors refuse rows past an
+  int32 and empty ones; a single sequence over a pool larger than its block table stops at the
+  table's capacity, naming it.
 - **Seeded generator** (`KernelTests`): `SplitMix64` gives the reference sequence for seed 0, draws
   stay in their range and cover it evenly, a shuffle is a permutation, empty and overflowing ranges
   are refused, and a draw at the top of 2^64 (a seed found by inverting the output function) is
   rejected for every bound, the next one taken.
-- **Sampler** (`RuntimeTests`): greedy ties go to the lowest index and NaN ranks below every
-  number (an empty row refused); top-k 1 and top-p near 0 give the argmax; tied logits (300 of
-  them, two values) give the lowest id under top-k 1, top-k with a tiny top-p, a tiny top-p alone
-  and a top-k past the ties, for 20 seeds each (a lower admitted logit among them), a top-k boundary
-  among ties with a better logit last keeps the lowest tied ids, and -0 ties +0; NaN logits are
-  never drawn on any path (a row of them gives its argmax), infinite logits are drawn equally and
-  alone, and a top-p of 0 on a flat row keeps the most likely token; seeded runs repeat; the
-  repetition penalty demotes recent tokens.
+- **Sampler** (`RuntimeTests`): greedy ties go to the lowest index and NaN ranks below every number
+  (an empty row refused); top-k 1 and top-p near 0 give the argmax; tied logits (300 of them, two
+  values) give the lowest id under top-k 1, top-k with a tiny top-p, a tiny top-p alone and a top-k
+  past the ties, for 20 seeds each (a lower admitted logit among them), a top-k boundary among ties
+  with a better logit last keeps the lowest tied ids, and -0 ties +0; NaN logits are never drawn on
+  any path (a row of them gives its argmax), infinite logits are drawn equally and alone, and a
+  top-p of 0 on a flat row keeps the most likely token; seeded runs repeat; the repetition penalty
+  demotes recent tokens, and over growing histories (one token or several at a time, another history
+  now and then, the same list cut short and drawn from, cut and grown past its old length, windows
+  of 1 to the whole history) its penalized logits equal a fresh count of the window; top-p without
+  top-k keeps the nucleus of the whole distribution (a token the pre-filter keeps but a nucleus
+  measured on the survivors would drop is drawn at its rate); every invalid setting (NaN, infinite,
+  negative, out of range) is refused naming its field, and a temperature whose inverse is infinite
+  gives the argmax on every path; invalid `general.sampling.*` values keep the generic defaults and
+  are reported (`LoaderTests`).
 - **Tokenizer:** byte-level BPE ids identical to `llama-tokenize` (accents, CJK, emoji, digits,
   contractions, special tokens); special-token markup in user text is never a control token. The
   o200k pre-tokenizer (`inkling2`) gives the ids the model's own tokenizer (Hugging Face

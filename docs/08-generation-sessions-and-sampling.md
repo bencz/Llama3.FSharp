@@ -337,18 +337,37 @@ must not be changed by another process while it is restored (it is mapped).
 
 `SamplingSettings`: `Temperature` (0 = greedy argmax), `TopK` (0 = off), `TopP` (1 = off), `MinP`
 (relative to the most likely token; 0 = off), `RepetitionPenalty` over the last `RepetitionWindow`
-tokens (1 = off), `Seed`. `Greedy` and `Default` (the model-independent default, llama.cpp's:
-temperature 0.8, top-k 40, top-p 0.95, min-p 0.05) are predefined; a model's own recommendation
-comes from its metadata.
+tokens (1 = off), `Seed`. `Greedy` and `Default` (the model-independent default: temperature 0.8,
+top-k 40, top-p 0.95, min-p 0.05, the values of llama.cpp's defaults) are predefined; a model's own
+recommendation comes from its metadata (`general.sampling.*`; `penalty_last_n` -1 is the whole
+history). The steps run in this order: repetition penalty, temperature, top-k, then min-p and top-p
+on the top-k distribution (llama.cpp applies the temperature last, so its min-p and top-p see
+probabilities at temperature 1; vLLM applies min-p first, so its nucleus is measured on what min-p
+kept). `Problems` lists the invalid fields and `Validate` refuses them
+(`ArgumentOutOfRangeException` naming the field): a temperature that is not finite or is negative, a
+negative top-k, a top-p or min-p outside [0, 1] or NaN, a repetition penalty that is not finite and
+positive, a negative window. A sampler, a submitted job and a decoding run validate their settings;
+an invalid metadata value leaves its field at the generic default and is listed in `SamplingIgnored`
+by its key (the CLI prints it).
 
 - Greedy ties resolve to the lowest index (same as `llama3.cu`); NaN ranks below every number and
   -0 equals +0.
 - NaN logits are never drawn; infinite logits take the softmax's limit (they are equally likely,
-  the rest never); a row with no logit above -inf gives its argmax.
+  the rest never); a row with no logit above -inf gives its argmax. The most likely token weighs 1
+  whatever the temperature, so a temperature so small that 1 / T is infinite gives the argmax.
 - Plain temperature sampling makes two passes over the logits (normalizer, cumulative draw).
 - With truncation each candidate is one unique 64-bit rank (the logit's order-preserving bits, then
   the id), so ties go to the lower id on every path whatever the sort: top-k keeps the best ranks
   in a bounded heap (O(n log k), NaN logits excluded); otherwise tokens that cannot reach the
-  nucleus are filtered first (the most likely always pass, so a top-p of 0 keeps them); the ranks
-  are sorted, then min-p and top-p cut the list before the draw.
+  nucleus are filtered first (a probability below (1 - top-p) / (n - 1) of the whole distribution;
+  the most likely always pass, so a top-p of 0 keeps them); the ranks are sorted, then min-p and
+  top-p cut the list before the draw. Top-p measures its nucleus against the top-k survivors'
+  mass with top-k, and against the whole distribution's without (never against what the
+  pre-filter kept, which would shrink the nucleus).
+- The repetition penalty divides positive logits and multiplies negative ones of every distinct
+  token in the window. The sampler counts the window incrementally over the history it is given
+  (each token enters and leaves the count once), so a token costs O(1) amortized plus the
+  distinct tokens of the window, never the length of the history; a history that does not extend
+  the one given before (another list, a shorter one, or one whose last counted token changed) is
+  counted again.
 - Buffers are owned by the sampler and reused: steady-state sampling allocates nothing.
