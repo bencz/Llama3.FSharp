@@ -289,12 +289,33 @@ let private inklingReference =
            TopLogits = positions |> Array.map (fun p -> [| for v in p.GetProperty("top_logits").EnumerateArray() -> v.GetDouble() |]) })
 
 /// The exact CPU path matches the reference to float32 rounding; the int8-activation path keeps
-/// the top token and stays within its quantization error. Opt-in: 28 GB of weights.
-[<Theory; InlineData(false); InlineData(true)>]
-let ``Inkling-2-Mini matches the NumPy float64 reference`` (quantized: bool) =
+/// the top token and stays within its quantization error; on a GPU (whole, or with the experts
+/// that do not fit on the exact CPU path) the model matches it as the exact path does. Opt-in: 28 GB
+/// of weights.
+[<Theory; InlineData("cpu-exact"); InlineData("cpu-int8"); InlineData("gpu")>]
+let ``Inkling-2-Mini matches the NumPy float64 reference`` (configuration: string) =
     if Environment.GetEnvironmentVariable "LLAMA3_SLOW_TESTS" <> "1" then Assert.Skip "Set LLAMA3_SLOW_TESTS=1 to run"
     let path = requireModel (inkling2Mini ())
-    use model = Llama3.load { ModelOptions.Default with ExecutionMode = CpuOnly; QuantizedCpuActivations = quantized; ContextLength = Some 1024 } path
+    let quantized = configuration = "cpu-int8"
+    let options =
+        if configuration = "gpu" then
+            requireGpu ()
+            { ModelOptions.Default with ExecutionMode = GpuOnly; QuantizedCpuActivations = false; ContextLength = Some 1024 }
+        else { ModelOptions.Default with ExecutionMode = CpuOnly; QuantizedCpuActivations = quantized; ContextLength = Some 1024 }
+    if configuration = "gpu" then
+        // The hybrid split under a budget that holds the fixed part but not every expert (about
+        // 2.4 GiB fixed and 1 GiB of experts per layer at this context): Hybrid, each layer's
+        // experts on the GPU or the CPU, within the budget, with a note; refused without the
+        // fallback in GpuOnly.
+        let limited = { options with GpuMemoryLimitMB = Some 3000 }
+        let plan = Llama3.plan limited path
+        Assert.Equal(Hybrid, plan.Mode)
+        Assert.True(plan.Layers |> Array.exists (fun l -> l.Ffn = Llama3.Runtime.OnCpu), plan.Describe())
+        Assert.True(plan.GpuBytes.[0] <= plan.GpuBudgets.[0], plan.Describe())
+        Assert.Contains(plan.Notes, fun n -> n.Contains "run on the CPU")
+        Assert.Throws<InvalidOperationException>(fun () -> Llama3.plan { limited with UseCpuFallback = false } path |> ignore) |> ignore
+    use model = Llama3.load options path
+    if configuration = "gpu" then Assert.NotEqual(CpuOnly, model.Plan.Mode)
     let r = inklingReference.Value
     let all = model.Logits r.Tokens
     let tolerance = if quantized then 0.1 else 5e-3

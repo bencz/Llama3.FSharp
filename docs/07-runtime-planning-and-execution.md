@@ -64,10 +64,13 @@ Policies:
   requested), the whole model on the first resolved GPU whose budget holds what it needs
   (`inklingGpuBytes`: its weights in the device layout, a KV pool of one layer per visit, the
   convolution histories of every state slot and the activation buffers of a step), every layer
-  placed there; else the CPU, with a note giving each GPU's need and budget (an error without
-  `UseCpuFallback`); on the GPU the KV pool and the states live there whatever `KvCache` says, and
-  the operations' kernels compile at load (`CudaInklingOperations.Warm`). The context and pool as
-  below (`KvPoolTokens`, else one context).
+  placed there; when only the experts do not fit and the mode is Hybrid or the CPU fallback is
+  allowed, the hybrid split on the GPU with the largest budget that holds the rest: everything else
+  there, and each layer in order whose experts still fit, the others on the CPU (`HostExperts`, a
+  note gives the count); else the CPU, with a note giving each GPU's need and budget (an error
+  without `UseCpuFallback`); on the GPU the KV pool and the states live there whatever `KvCache`
+  says, and the operations' kernels compile at load (`CudaInklingOperations.Warm`). The context and
+  pool as below (`KvPoolTokens`, else one context).
 - **Hybrid, CpuCompute**: the classifier goes to the last GPU when it fits; GPUs take the longest
   suffix of whole layers that fits (`fillBackward`: the last GPU fills first), so the activation
   crosses PCIe once per step; the CPU runs the prefix.

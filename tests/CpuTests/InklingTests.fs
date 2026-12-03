@@ -54,7 +54,7 @@ let private loadedOf (dir: string) (looped: bool) = ModelLoader.load (written di
 /// up to 64 rows, <paramref name="slots"/> state slots.
 let private decoderOf (model: HostModel) (cpu: CpuBackend) (blockSize: int) (blocks: int) (slots: int) =
     let limits = { MaxRows = 64; MaxTableEntries = 256; MaxSamples = 64 }
-    new InklingDecoder(model, cpu, new InklingOperations(cpu), { Blocks = blocks; BlockSize = blockSize; KeySummaries = false }, limits, slots) :> IStepDecoder
+    new InklingDecoder(model, cpu, new InklingOperations(cpu), { Blocks = blocks; BlockSize = blockSize; KeySummaries = false }, limits, slots, ValueNone) :> IStepDecoder
 
 /// One sequence's part of a step: positions [first, first + count) of <paramref name="tokens"/>,
 /// its KV in <paramref name="table"/> (blocks of <paramref name="blockSize"/>), its state in
@@ -683,7 +683,7 @@ type private Served(dir: string, looped: bool, capacity: int, blocks: int, steps
     let execution =
         ExecutionEngine.CreateInkling(loaded.Model, plan, cpu, new InklingOperations(cpu), { Blocks = blocks; BlockSize = 4; KeySummaries = false },
                                       { MaxRows = steps; MaxTableEntries = steps * (capacity / 4); MaxSamples = steps }, slots,
-                                      Llama3.EngineNumerics.key cpu.Options.QuantizedActivations cpu.Options.Outliers)
+                                      Llama3.EngineNumerics.key cpu.Options.QuantizedActivations cpu.Options.Outliers, ValueNone)
     let engine = new SequenceEngine(execution, Array.empty)
     member _.Engine = engine
     interface IDisposable with
@@ -922,7 +922,7 @@ let ``the decoder on the GPU matches the float64 reference`` (looped: bool) =
             use gpu = platform.CreateBackend 0
             let ops = new Llama3.Backend.Cuda.CudaInklingOperations(gpu)
             let limits = { MaxRows = 64; MaxTableEntries = 256; MaxSamples = 64 }
-            use decoder = new InklingDecoder(loaded.Model, gpu, ops, { Blocks = 16; BlockSize = 4; KeySummaries = false }, limits, 2) :> IStepDecoder
+            use decoder = new InklingDecoder(loaded.Model, gpu, ops, { Blocks = 16; BlockSize = 4; KeySummaries = false }, limits, 2, ValueNone) :> IStepDecoder
             let g = goldens.Value.[looped]
             let whole = chunked decoder 4 [| 0 .. 15 |] 0 g.Tokens [ g.Tokens.Length ]
             for p in 0 .. g.Tokens.Length - 1 do
@@ -940,3 +940,38 @@ let ``the decoder on the GPU matches the float64 reference`` (looped: bool) =
         for p in 0 .. g.Tokens.Length - 1 do
             let worst = Array.map2 (fun (a: float32) b -> abs (float a - b)) logits.[p] g.Logits.[p] |> Array.max
             Assert.True(worst < 1e-3, $"facade, position %d{p}: %g{worst}"))
+
+let hostPatterns () =
+    let data = TheoryData<bool, bool>()
+    for looped in [ false; true ] do
+        for all in [ false; true ] do data.Add(looped, all)
+    data
+
+/// The hybrid split: the decoder on the GPU with the experts of every other layer (or of every
+/// layer) on the host's CPU backend matches the float64 reference at every position and computes
+/// the same bits however the sequence is split into steps.
+[<Theory; MemberData(nameof hostPatterns)>]
+let ``the decoder on the GPU with experts on the host matches the float64 reference`` (looped: bool, all: bool) =
+    match Llama3.Backend.Cuda.CudaPlatform.TryCreate() with
+    | Error reason -> skipUnavailable $"No CUDA device: %s{reason}"
+    | Ok platform ->
+    use platform = platform
+    inTemp (fun dir ->
+        let loaded = loadedOf dir looped
+        try
+            use gpu = platform.CreateBackend 0
+            use cpu = exactCpu ()
+            let hostExperts = { Backend = cpu; Ops = new InklingOperations(cpu); Layers = Array.init SyntheticInkling.layers (fun l -> all || l % 2 = 1) }
+            let limits = { MaxRows = 64; MaxTableEntries = 256; MaxSamples = 64 }
+            use decoder =
+                new InklingDecoder(loaded.Model, gpu, new Llama3.Backend.Cuda.CudaInklingOperations(gpu), { Blocks = 16; BlockSize = 4; KeySummaries = false },
+                                   limits, 2, ValueSome hostExperts) :> IStepDecoder
+            let g = goldens.Value.[looped]
+            let whole = chunked decoder 4 [| 0 .. 15 |] 0 g.Tokens [ g.Tokens.Length ]
+            for p in 0 .. g.Tokens.Length - 1 do
+                let worst = Array.map2 (fun (a: float32) b -> abs (float a - b)) whole.[p] g.Logits.[p] |> Array.max
+                Assert.True(worst < 1e-3, $"position %d{p}: %g{worst}")
+                Assert.Equal(argmax (Array.map float32 g.Logits.[p]), argmax whole.[p])
+            assertSame whole (chunked decoder 4 [| 0 .. 15 |] 1 g.Tokens [ 2; 7; 64 ]) "split into steps"
+        finally
+            for r in loaded.Resources do r.Dispose())

@@ -138,18 +138,21 @@ type ExecutionEngine private (plan: ExecutionPlan, decoder: IStepDecoder, transf
             for r in Seq.rev resources do r.Dispose()
             reraise ()
 
-    /// Inkling 2 on one backend: its decoder over <paramref name="ops"/> (which it owns), with one
-    /// KV pool layer per layer visit and <paramref name="stateSlots"/> recurrent state slots, keyed
-    /// by <paramref name="numerics"/>.
+    /// Inkling 2 on one backend: its decoder over <paramref name="ops"/>, with the experts of the
+    /// layers <paramref name="hostExperts"/> names on the host (the decoder owns both operations),
+    /// one KV pool layer per layer visit and <paramref name="stateSlots"/> recurrent state slots,
+    /// keyed by <paramref name="numerics"/>.
     static member CreateInkling(model: HostModel, plan: ExecutionPlan, backend: IComputeBackend, ops: IInklingOperations, kv: KvLayout, limits: StepLimits,
-                                stateSlots: int, numerics: uint64) =
+                                stateSlots: int, numerics: uint64, hostExperts: HostExperts voption) =
         if model.Inkling.IsNone then
             ops.Dispose()
+            hostExperts |> ValueOption.iter (fun h -> h.Ops.Dispose())
             invalidArg (nameof model) "Not an Inkling 2 model"
-        let decoder = new InklingDecoder(model, backend, ops, kv, limits, stateSlots)
+        let decoder = new InklingDecoder(model, backend, ops, kv, limits, stateSlots, hostExperts)
         try
             let kvLayers = Array.init decoder.Visits (fun v -> struct (backend, decoder.Pool, v))
-            new ExecutionEngine(plan, decoder, None, [ decoder :> IDisposable ], [ backend ], kvLayers, numerics)
+            let backends = match hostExperts with ValueSome h -> [ backend; h.Backend ] | ValueNone -> [ backend ]
+            new ExecutionEngine(plan, decoder, None, [ decoder :> IDisposable ], backends, kvLayers, numerics)
         with _ ->
             (decoder :> IDisposable).Dispose()
             reraise ()

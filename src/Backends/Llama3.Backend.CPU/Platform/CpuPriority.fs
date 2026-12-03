@@ -13,11 +13,46 @@ type CpuPriority =
     /// Work nobody waits for (catch-ups, studies).
     | Background = 2
 
+/// A manual-reset event that never allocates: a flag and Monitor waits on the signal itself, after
+/// a short spin. (ManualResetEventSlim creates its lock the first time a thread blocks on it: an
+/// allocation in the middle of a run when the pool first becomes contended.)
+[<Sealed; AllowNullLiteral>]
+type internal AdmissionSignal() =
+    let mutable signaled = false
+
+    member this.Set() =
+        Monitor.Enter this
+        try
+            signaled <- true
+            Monitor.PulseAll this
+        finally Monitor.Exit this
+
+    member this.Reset() =
+        Monitor.Enter this
+        try signaled <- false
+        finally Monitor.Exit this
+
+    /// Waits until set, or until <paramref name="milliseconds"/> pass (-1: no limit); whether set.
+    member this.Wait(milliseconds: int) =
+        let mutable spin = SpinWait()
+        while not (Volatile.Read &signaled) && not spin.NextSpinWillYield do spin.SpinOnce()
+        if Volatile.Read &signaled then true
+        else
+            Monitor.Enter this
+            try
+                if milliseconds < 0 then
+                    while not signaled do Monitor.Wait this |> ignore
+                elif not signaled then Monitor.Wait(this, milliseconds) |> ignore
+                signaled
+            finally Monitor.Exit this
+
+    member this.Wait() = this.Wait -1
+
 /// A thread waiting for admission to a pool: one per thread, reused (a thread waits for one
 /// admission at a time), linked into its level's FIFO queue.
 [<Sealed; AllowNullLiteral>]
 type internal AdmissionWaiter() =
-    member val Event = new ManualResetEventSlim(false)
+    member val Event = AdmissionSignal()
     member val Next: AdmissionWaiter = null with get, set
     member val Prev: AdmissionWaiter = null with get, set
     member val Level = 0 with get, set

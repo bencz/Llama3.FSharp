@@ -249,7 +249,11 @@ completed among the resources); unmanaged storage reading what it holds and refu
   `TemplateException`, also on a thread with a small stack, and string building stays linear.
 - **Inkling 2 on the GPU:** the decoder on a CUDA backend within 1e-3 of the float64 reference at
   every position of both synthetic models with the same top-1, the same bits whatever the split into
-  steps, and the facade planning the model whole on the GPU with the same logits.
+  steps, and the facade planning the model whole on the GPU with the same logits; the same with
+  the experts of every other layer, and of every layer, on the host's CPU backend. Inkling-2-Mini
+  against the NumPy reference also runs on a GPU, whole or with the experts that do not fit on the
+  exact CPU path, and is planned under a 3000 MB budget as the hybrid split (experts on the CPU,
+  the GPU's bytes within its budget, a note) and refused in GpuOnly without the CPU fallback.
 - **Inkling operations:** the short convolution called alone against its definition computed in
   the test (two sequences, one resuming from its slot's history, a checkpoint into a third slot,
   then every slot's history), a history past its slot refused, state slots copied, cleared and

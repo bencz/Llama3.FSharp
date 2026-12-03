@@ -261,21 +261,27 @@ module Llama3 =
         | Some s -> raise (ArgumentOutOfRangeException("StateSlots", s, "must be positive"))
         | None -> max 2 (plan.PoolTokens / options.KvBlockSize)
 
-    /// Device bytes Inkling 2 needs on one GPU: its weights in the device layout, a KV pool of one
-    /// layer per visit, the convolution histories of every state slot and the step's activation
-    /// buffers (bounded above: the decoder's float buffers at the step's rows, its index buffers
-    /// and block tables, the sampled rows' logits).
+    /// Device bytes Inkling 2 needs on one GPU, as the fixed part and each layer's experts: its
+    /// other weights in the device layout, a KV pool of one layer per visit, the convolution
+    /// histories of every state slot and the step's activation buffers (bounded above: the
+    /// decoder's float buffers at the step's rows, its index buffers and block tables, the sampled
+    /// rows' logits).
     let private inklingGpuBytes (model: HostModel) (poolTokens: int) (slots: int) (limits: StepLimits) =
         let c = model.Config
         let ic = c.Inkling.Value
         let moe = c.Moe.Value
+        let bytes (t: HostTensor) = Numerics.alignUp (Llama3.Backend.Cuda.GpuLayout.deviceBytes t) 512L
+        let layers = model.Inkling.Value.Layers
+        let experts = layers |> Array.map (fun l -> bytes l.GateUp + bytes l.Down)
         let weights =
-            [ for l in model.Inkling.Value.Layers do yield! l.Tensors
+            [ for l in layers do
+                  for t in l.Tensors do
+                      if not (obj.ReferenceEquals(t, l.GateUp) || obj.ReferenceEquals(t, l.Down)) then yield t
               yield model.Inkling.Value.TokenNorm
               yield model.Inkling.Value.OutputQuery
               yield model.OutputNorm
               yield model.Output ]
-            |> List.sumBy (fun t -> Numerics.alignUp (Llama3.Backend.Cuda.GpuLayout.deviceBytes t) 512L)
+            |> List.sumBy bytes
         let visits = int64 (ic.Visits c.NumLayers).Length
         let lags = int64 (ic.ConvLength - 1)
         let channels = int64 (2 * c.KvDim + 2 * c.Dim)
@@ -290,11 +296,13 @@ module Llama3 =
         let indices = int64 limits.MaxRows * (11L + 2L * int64 moe.ExpertsPerToken) + int64 limits.MaxTableEntries + int64 limits.MaxSamples
         let activations =
             int64 limits.MaxRows * (perRow + rank) * 4L + int64 limits.MaxSamples * int64 c.VocabSize * 4L + indices * 4L
-        weights + kv + states + activations
+        struct (weights + kv + states + activations, experts)
 
-    /// Inkling 2's plan: the whole model on the first resolved GPU whose budget holds it
-    /// (inklingGpuBytes), when the mode allows a GPU; else the CPU, with a note saying why. The
-    /// opened GPU, when used, is returned with the plan; the others are released.
+    /// Inkling 2's plan, when the mode allows a GPU: the whole model on the first resolved GPU whose
+    /// budget holds it (inklingGpuBytes); else, in Hybrid mode or with the CPU fallback, the hybrid
+    /// split on the GPU with the largest budget that holds the fixed part (each layer in order whose
+    /// experts still fit, the others on the CPU); else the CPU, with notes saying why. The chosen
+    /// GPU is returned with the plan; the others are released.
     let private inklingPlan (options: ModelOptions) (model: HostModel) (devices: DeviceManager) (slots: ExecutionPlan -> int) =
         if options.KvBlockSize <= 0 || options.KvBlockSize &&& (options.KvBlockSize - 1) <> 0 then
             raise (ArgumentOutOfRangeException("KvBlockSize", options.KvBlockSize, "must be a positive power of two"))
@@ -324,10 +332,25 @@ module Llama3 =
                 | Error e -> invalidOp e
             let candidate = cpuPlan []
             let limits = Scheduler.stepLimits options capacity
-            let needed = inklingGpuBytes model candidate.PoolTokens (slots candidate) limits
-            let mutable chosen = None
-            for d in gpus do
-                if chosen.IsNone then
+            let struct (fixedBytes, expertBytes) = inklingGpuBytes model candidate.PoolTokens (slots candidate) limits
+            let needed = fixedBytes + Array.sum expertBytes
+            // The hybrid split: the experts of the layers in order on the GPU while the budget holds
+            // them, the rest on the host (Hybrid mode, or GpuOnly with the CPU fallback).
+            let hybridAllowed = options.ExecutionMode = Hybrid || options.UseCpuFallback
+            let split (budget: int64) =
+                let mutable left = budget - fixedBytes
+                let onGpu =
+                    expertBytes |> Array.map (fun b ->
+                        if b <= left then
+                            left <- left - b
+                            true
+                        else false)
+                struct (onGpu, budget - left)
+            // Every resolved GPU's budget (each opened once to read its free memory); all of them
+            // released if one fails.
+            let opened = ResizeArray<GpuDevice * IComputeBackend * int64>()
+            try
+                for d in gpus do
                     let backend =
                         try Some(devices.OpenGpu d)
                         with ex when options.UseCpuFallback ->
@@ -335,29 +358,48 @@ module Llama3 =
                             None
                     match backend with
                     | Some b ->
-                        let free =
-                            try b.MemoryInfo |> Option.map (fun m -> m.Free) |> Option.defaultValue 0L
-                            with _ ->
-                                b.Dispose()
-                                reraise ()
-                        let budget = MemoryManager.gpuBudget free d.TotalMemory options.GpuReserveMB options.GpuMemoryLimitMB
-                        if needed <= budget then chosen <- Some(d, b, budget)
-                        else
-                            notes.Add $"Inkling 2 needs %s{MemoryManager.formatBytes needed} on %s{d.Name}, which has %s{MemoryManager.formatBytes budget}"
-                            b.Dispose()
+                        opened.Add((d, b, 0L))
+                        let free = b.MemoryInfo |> Option.map (fun m -> m.Free) |> Option.defaultValue 0L
+                        opened.[opened.Count - 1] <- (d, b, MemoryManager.gpuBudget free d.TotalMemory options.GpuReserveMB options.GpuMemoryLimitMB)
                     | None -> ()
+            with _ ->
+                for _, b, _ in opened do b.Dispose()
+                reraise ()
+            let opened = List.ofSeq opened
+            // The first GPU that holds the whole model; else, when allowed, the one whose budget
+            // keeps the most experts beside the fixed part.
+            let chosen =
+                match opened |> List.tryFind (fun (_, _, budget) -> needed <= budget) with
+                | Some(d, b, budget) -> Some(d, b, budget, Array.create expertBytes.Length true, needed)
+                | None ->
+                    let fitting = opened |> List.filter (fun (_, _, budget) -> fixedBytes <= budget)
+                    if hybridAllowed && not fitting.IsEmpty then
+                        let d, b, budget = fitting |> List.maxBy (fun (_, _, budget) -> budget)
+                        let struct (onGpu, used) = split budget
+                        let host = onGpu |> Array.filter not |> Array.length
+                        notes.Add $"the experts of %d{host} of %d{onGpu.Length} layers run on the CPU (%s{d.Name} has %s{MemoryManager.formatBytes budget}, the whole model needs %s{MemoryManager.formatBytes needed})"
+                        Some(d, b, budget, onGpu, used)
+                    else
+                        for d, _, budget in opened do
+                            notes.Add $"Inkling 2 needs %s{MemoryManager.formatBytes needed} on %s{d.Name}, which has %s{MemoryManager.formatBytes budget}"
+                        None
+            // Only the chosen GPU stays open.
+            for _, b, _ in opened do
+                match chosen with
+                | Some(_, kept, _, _, _) when obj.ReferenceEquals(kept, b) -> ()
+                | _ -> b.Dispose()
             match chosen with
-            | Some(d, b, budget) ->
+            | Some(d, b, budget, onGpu, used) ->
                 let plan =
                     { candidate with
-                        Mode = GpuOnly
+                        Mode = (if Array.forall id onGpu then GpuOnly else Hybrid)
                         Gpus = [ d ]
                         Layers =
                             Array.init model.Config.NumLayers (fun l ->
-                                { Layer = l; Attention = OnGpu 0; Ffn = OnGpu 0; Weights = Resident; KvCache = OnGpu 0 })
+                                { Layer = l; Attention = OnGpu 0; Ffn = (if onGpu.[l] then OnGpu 0 else OnCpu); Weights = Resident; KvCache = OnGpu 0 })
                         Output = OnGpu 0
                         GpuBudgets = [| budget |]
-                        GpuBytes = [| needed |]
+                        GpuBytes = [| used |]
                         Notes = List.ofSeq notes }
                 struct (plan, Some b)
             | None ->
@@ -391,9 +433,23 @@ module Llama3 =
                             with _ ->
                                 (ops :> IDisposable).Dispose()
                                 reraise ()
-                            ExecutionEngine.CreateInkling(
-                                model, plan, cuda, ops, kv, limits, stateSlotsFor options plan,
-                                Llama3.EngineNumerics.key false Llama3.Simd.OutlierPolicy.Off)
+                            let onHost = plan.Layers |> Array.map (fun l -> l.Ffn = OnCpu)
+                            let hostExperts =
+                                if Array.exists id onHost then
+                                    ValueSome { Backend = cpu; Ops = new Llama3.Backend.Cpu.InklingOperations(cpu); Layers = onHost }
+                                else ValueNone
+                            // The host's activation mode counts when an expert it runs takes int8 activations.
+                            let hostInt8 =
+                                model.Inkling.Value.Layers
+                                |> Array.mapi (fun i l ->
+                                    onHost.[i]
+                                    && (Llama3.Backend.Cpu.CpuKernels.usesQuantizedActivations l.GateUp.Type
+                                        || Llama3.Backend.Cpu.CpuKernels.usesQuantizedActivations l.Down.Type))
+                                |> Array.exists id
+                            let numerics =
+                                if hostInt8 then Llama3.EngineNumerics.key cpu.Options.QuantizedActivations cpu.Options.Outliers
+                                else Llama3.EngineNumerics.key false Llama3.Simd.OutlierPolicy.Off
+                            ExecutionEngine.CreateInkling(model, plan, cuda, ops, kv, limits, stateSlotsFor options plan, numerics, hostExperts)
                         | _ ->
                             let takesInt8 =
                                 model.Inkling.Value.Layers
@@ -402,7 +458,7 @@ module Llama3 =
                                 if takesInt8 then Llama3.EngineNumerics.key cpu.Options.QuantizedActivations cpu.Options.Outliers
                                 else Llama3.EngineNumerics.key false Llama3.Simd.OutlierPolicy.Off
                             ExecutionEngine.CreateInkling(
-                                model, plan, cpu, new Llama3.Backend.Cpu.InklingOperations(cpu), kv, limits, stateSlotsFor options plan, numerics)
+                                model, plan, cpu, new Llama3.Backend.Cpu.InklingOperations(cpu), kv, limits, stateSlotsFor options plan, numerics, ValueNone)
                     struct (plan, [| gpu |], cpu :> IComputeBackend, execution)
                 else
                 let prepared = prepare options model devices

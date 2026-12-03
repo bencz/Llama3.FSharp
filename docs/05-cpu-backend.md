@@ -229,24 +229,25 @@ waiting for admission does not count. The models of the host (the conversation's
 model, an encoder) therefore never start pools of their own that would oversubscribe the cores.
 
 Admission (several callers on one pool): one job runs at a time. A caller is admitted at once when
-nothing runs and nobody of its priority or a higher one waits; otherwise it joins the FIFO queue
-of its `CpuPriority` (`Interactive`, `Normal`, `Background`) and sleeps on its own event (one per
-thread, reused). A finishing job hands the pool directly to the head of the highest non-empty
-queue, so only that thread wakes and nobody overtakes a waiter of its own priority. After a job of
-priority p, lower priorities are held back for a short reservation (50 us by default, a
-constructor argument), so a turn's next kernel, which follows within microseconds, is not delayed
-by a background kernel. A held-back head sleeps on a timer past the reservation (at least a
-millisecond, so a turn's kernels run without it waking or spinning; a finishing job that still
-holds it back does not wake it) and then admits itself. A waiting thread decides in one critical section whether it was
-handed the pool, may take it, must wait out the reservation or must sleep, so no wake-up is
-lost. Between two Runs of a turn that pause longer than the reservation (sampling,
-host work), a background kernel may run, so a turn waits for at most one lower kernel per such
-pause. Admission allocates nothing in steady state; jobs of one chunk or one participant run on
-the calling thread without it. A chunk that runs a job on a pool whose job it is part of is
-refused (`InvalidOperationException`); a chunk must not run a job on another pool whose chunks may
-run a job on this one (not detected; the process has one pool). A waiter that leaves by an
-exception (an interrupted thread) gives back what was handed to it and lets the next waiter go.
-`Waiting priority` reports the callers queued at a priority.
+nothing runs and nobody of its priority or a higher one waits; otherwise it joins the FIFO queue of
+its `CpuPriority` (`Interactive`, `Normal`, `Background`) and sleeps on its own event
+(`AdmissionSignal`: a flag and a monitor wait after a short spin, which never allocates; one per
+thread, reused). A finishing job hands the pool directly to the head of the highest non-empty queue,
+so only that thread wakes and nobody overtakes a waiter of its own priority. After a job of priority
+p, lower priorities are held back for a short reservation (50 us by default, a constructor
+argument), so a turn's next kernel, which follows within microseconds, is not delayed by a
+background kernel. A held-back head sleeps on a timer past the reservation (at least a millisecond,
+so a turn's kernels run without it waking or spinning; a finishing job that still holds it back does
+not wake it) and then admits itself. A waiting thread decides in one critical section whether it was
+handed the pool, may take it, must wait out the reservation or must sleep, so no wake-up is lost.
+Between two Runs of a turn that pause longer than the reservation (sampling, host work), a
+background kernel may run, so a turn waits for at most one lower kernel per such pause. Admission
+allocates nothing in steady state; jobs of one chunk or one participant run on the calling thread
+without it. A chunk that runs a job on a pool whose job it is part of is refused
+(`InvalidOperationException`); a chunk must not run a job on another pool whose chunks may run a job
+on this one (not detected; the process has one pool). A waiter that leaves by an exception (an
+interrupted thread) gives back what was handed to it and lets the next waiter go. `Waiting priority`
+reports the callers queued at a priority.
 
 Each thread's priority is a `PriorityCell`, set for a scope by `CpuPriorityScope.Enter` (a struct
 whose disposal restores the previous cell: entering a cell allocates nothing; a cell is entered by

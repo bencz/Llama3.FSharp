@@ -31,6 +31,7 @@ type internal InklingLayer =
       FfnNorm: IWeight
       Router: IWeight
       RouterBias: float32[]
+      ExpertsOnHost: bool
       GateUp: IWeight[]
       Down: IWeight[]
       MessageQuery: IWeight voption
@@ -40,22 +41,110 @@ type internal InklingLayer =
       mutable Products: IBuffer[] * IBuffer[] * IWeight[]
       mutable SteeredProducts: IBuffer[] * IBuffer[] * IWeight[] }
 
-/// Inkling 2's decoder on one backend and its IInklingOperations (block 04): the embedding rows
-/// normalized; per layer visit the attention inputs mixed over the depth (learned queries over the
-/// normalized outputs of earlier residual blocks and the current stream), separate q/k/v inputs on
-/// full-attention layers, causal short convolutions on K, V and both outputs (input-dependent taps
-/// on K and V of full-attention layers) with a recurrent history per sequence, L2 clips of q, k and
-/// the relative queries, value RMS norms, attention with a learned relative bias by distance, a
-/// sink and a sliding window on window layers, q and the relative queries scaled by log position on
-/// full-attention layers, a sigmoid output gate; the residual stream restarted at every block's
-/// first layer; a sigmoid-routed mixture of experts (selection bias, normalized and scaled weights,
-/// SiTU); the loop variant's core layers run several passes, the later ones steered by messages
-/// mixed from the previous pass; the output mixed over the depth, normalized, classified and soft-
-/// capped. Each layer visit has its own KV layer and its own convolution history. Every reduction
-/// of a row depends only on that row and its sequence, so a sequence computes the same values alone
-/// or in any batch. Not thread-safe: one caller drives it.
+/// Where the experts of a layer run: a backend and its operations with what a chunk of experts
+/// needs (the gathered rows, the fused gate/up and down products, the scattered outputs), reading
+/// the normalized FFN input from <c>Input</c> and writing the weighted mixture to <c>Output</c>.
+/// The decoder's own device uses its stream's buffers; a host site has buffers of its own, which
+/// the decoder fills and reads back.
 [<Sealed>]
-type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOperations, kv: KvLayout, limits: StepLimits, stateSlots: int) =
+type internal ExpertSite
+    (backend: IComputeBackend, ops: IInklingOperations, input: IBuffer voption, output: IBuffer voption, rows: int, dim: int, hidden: int, k: int,
+     situBeta: float32, situLinearBeta: float32, track: IDisposable -> unit) =
+    let owned (d: 'T when 'T :> IDisposable) =
+        track d
+        d
+    let buffer columns = owned (backend.Allocate(rows, columns))
+    let input = match input with ValueSome b -> b | ValueNone -> buffer dim
+    let output = match output with ValueSome b -> b | ValueNone -> buffer dim
+    let expertOutputs = owned (backend.Allocate(rows * k, dim))
+    let expertWeights = buffer k
+    let inputs = Array.init k (fun _ -> buffer dim)
+    let gateUp = Array.init k (fun _ -> buffer (2 * hidden))
+    let activations = Array.init k (fun _ -> buffer hidden)
+    let results = Array.init k (fun _ -> buffer dim)
+    let gather = Array.init k (fun _ -> owned (backend.AllocateIndices rows))
+    let scatter = Array.init k (fun _ -> owned (backend.AllocateIndices rows))
+    let gateUpRows = Array.zeroCreate<int> k
+    let downRows = Array.zeroCreate<int> k
+    let gateUpWeights = Array.zeroCreate<IWeight> k
+    let downWeights = Array.zeroCreate<IWeight> k
+    let mutable dispatch = Unchecked.defaultof<ExpertDispatch>
+    let mutable layerGateUp = Array.empty<IWeight>
+    let mutable layerDown = Array.empty<IWeight>
+
+    /// One chunk of experts: gate/up as one job, SiTU, down as one job, then the outputs scattered
+    /// to the (row, rank) entries they serve.
+    let run (used: int) =
+        for j in used .. k - 1 do
+            gateUpRows.[j] <- 0
+            downRows.[j] <- 0
+        backend.MatMulBatch(inputs, gateUp, gateUpRows, gateUpWeights)
+        for j in 0 .. used - 1 do ops.Situ(activations.[j], gateUp.[j], downRows.[j], hidden, situBeta, situLinearBeta)
+        backend.MatMulBatch(activations, results, downRows, downWeights)
+        for j in 0 .. used - 1 do backend.ScatterRows(expertOutputs, results.[j], scatter.[j], downRows.[j])
+
+    /// A slot gathers its expert's rows and takes its fused gate/up and down weights.
+    let chunk =
+        { new IExpertChunk with
+            member _.Assign(slot, expert, n) =
+                backend.UploadIndices(dispatch.Gather.[slot], gather.[slot], n)
+                backend.UploadIndices(dispatch.Scatter.[slot], scatter.[slot], n)
+                backend.GatherRows(inputs.[slot], input, gather.[slot], n)
+                gateUpWeights.[slot] <- layerGateUp.[expert]
+                gateUpRows.[slot] <- n
+                downWeights.[slot] <- layerDown.[expert]
+                downRows.[slot] <- n
+            member _.Run used = run used }
+
+    member _.Backend = backend
+    member _.Input = input
+    member _.Output = output
+
+    /// The experts of <paramref name="chosen"/> (k per row, grouped by <paramref name="routing"/>)
+    /// over the first rows of Input, their outputs added in rank order with weights
+    /// <paramref name="chosenWeights"/> into Output.
+    member _.Mix(routing: ExpertDispatch, chosen: int[], chosenWeights: float32[], rows: int, layerGateUpWeights: IWeight[], layerDownWeights: IWeight[]) =
+        backend.Upload(chosenWeights, expertWeights, rows)
+        dispatch <- routing
+        layerGateUp <- layerGateUpWeights
+        layerDown <- layerDownWeights
+        try routing.Run(chosen, rows, chunk)
+        finally
+            dispatch <- Unchecked.defaultof<_>
+            layerGateUp <- Array.empty
+            layerDown <- Array.empty
+        ops.ClearRows(output, rows)
+        backend.AddWeightedRows(output, expertOutputs, expertWeights, k, rows)
+
+/// The experts that run on the host instead of the decoder's device: the host's backend and
+/// operations (the decoder owns the operations) and, per physical layer, whether its experts are
+/// there.
+type HostExperts =
+    { /// The host's backend (its owner releases it).
+      Backend: IComputeBackend
+      /// The host's operations (the decoder releases them).
+      Ops: IInklingOperations
+      /// Per physical layer: whether its experts run on the host.
+      Layers: bool[] }
+
+/// Inkling 2's decoder on one backend and its IInklingOperations, its experts there or on the host
+/// (block 04): the embedding rows normalized; per layer visit the attention inputs mixed over the
+/// depth (learned queries over the normalized outputs of earlier residual blocks and the current
+/// stream), separate q/k/v inputs on full-attention layers, causal short convolutions on K, V and
+/// both outputs (input-dependent taps on K and V of full-attention layers) with a recurrent history
+/// per sequence, L2 clips of q, k and the relative queries, value RMS norms, attention with a
+/// learned relative bias by distance, a sink and a sliding window on window layers, q and the
+/// relative queries scaled by log position on full-attention layers, a sigmoid output gate; the
+/// residual stream restarted at every block's first layer; a sigmoid-routed mixture of experts
+/// (selection bias, normalized and scaled weights, SiTU); the loop variant's core layers run
+/// several passes, the later ones steered by messages mixed from the previous pass; the output
+/// mixed over the depth, normalized, classified and soft- capped. Each layer visit has its own KV
+/// layer and its own convolution history. Every reduction of a row depends only on that row and its
+/// sequence, so a sequence computes the same values alone or in any batch. Not thread-safe: one
+/// caller drives it.
+[<Sealed>]
+type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOperations, kv: KvLayout, limits: StepLimits, stateSlots: int,
+                    hostExperts: HostExperts voption) =
     let limits = limits.Validate()
     let config = model.Config
     let ic = config.Inkling.Value
@@ -82,11 +171,16 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
         // The operations are the decoder's own: released here when the arguments are refused.
         let refuse (e: exn) =
             ops.Dispose()
+            hostExperts |> ValueOption.iter (fun h -> h.Ops.Dispose())
             raise e
         if stateSlots <= 0 then refuse (ArgumentException("Inkling 2 needs recurrent state slots", nameof stateSlots))
         if historyFloats > int64 Array.MaxLength then
             refuse (ArgumentException($"A state slot of %d{historyFloats} floats does not fit an array", nameof model))
         if kv.BlockSize <= 0 || kv.BlockSize &&& (kv.BlockSize - 1) <> 0 then refuse (ArgumentException("The block size is a power of two", nameof kv))
+        match hostExperts with
+        | ValueSome h when h.Layers.Length <> config.NumLayers ->
+            refuse (ArgumentException($"Host experts name %d{h.Layers.Length} layers of %d{config.NumLayers}", nameof hostExperts))
+        | _ -> ()
     let slotFloats = int historyFloats
     /// Per slot, the position its history ends before: the next position a sequence in it feeds.
     let nextPosition = Array.zeroCreate<int> stateSlots
@@ -95,8 +189,10 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
     let track (d: #IDisposable) =
         resources.Add d
         d
-    /// The operations are the decoder's own (released with it).
-    do track ops |> ignore
+    /// The operations are the decoder's own (released with it), the host's too.
+    do
+        track ops |> ignore
+        hostExperts |> ValueOption.iter (fun h -> track h.Ops |> ignore)
     /// The histories of every visit, per slot, on the backend.
     let states = track (ops.CreateStates(stateSlots, slotFloats))
 
@@ -115,8 +211,11 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
         |> Array.mapi (fun index l ->
             let swa = ic.SlidingWindow.[index]
             let opt (t: HostTensor option) = match t with Some t -> ValueSome(load t) | None -> ValueNone
-            let gateUp = load l.GateUp
-            let down = load l.Down
+            // The experts on the device, or on the host for a layer the host serves.
+            let onHost = match hostExperts with ValueSome h -> h.Layers.[index] | ValueNone -> false
+            let site = match hostExperts with ValueSome h when onHost -> h.Backend | _ -> backend
+            let gateUp = track (site.LoadWeight l.GateUp)
+            let down = track (site.LoadWeight l.Down)
             { Swa = swa
               Norms = (if swa then [| load l.Norm.Value |] else [| load l.QNorm.Value; load l.KNorm.Value; load l.VNorm.Value |])
               Wq = load l.Wq
@@ -140,8 +239,9 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
               FfnNorm = load l.FfnNorm
               Router = load l.Router
               RouterBias = (match l.RouterBias with Some b -> b.AsSingles().ToArray() | None -> Array.zeroCreate experts)
-              GateUp = Array.init experts (fun e -> track (backend.SliceRows(gateUp, e * 2 * hidden, 2 * hidden)))
-              Down = Array.init experts (fun e -> track (backend.SliceRows(down, e * dim, dim)))
+              ExpertsOnHost = onHost
+              GateUp = Array.init experts (fun e -> track (site.SliceRows(gateUp, e * 2 * hidden, 2 * hidden)))
+              Down = Array.init experts (fun e -> track (site.SliceRows(down, e * dim, dim)))
               MessageQuery = (match l.Loop with Some g -> ValueSome(load g.MessageQuery) | None -> ValueNone)
               ControlDown = (match l.Loop with Some g -> g.Down |> Array.map load | None -> Array.empty)
               ControlGain = (match l.Loop with Some g -> g.Gain |> Array.map load | None -> Array.empty)
@@ -180,12 +280,14 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
     let ffn = buffer dim
     let ffnNormed = buffer dim
     let routerLogits = buffer experts
-    let expertOutputs = track (backend.Allocate(rows' * k, dim))
-    let expertWeights = buffer k
-    let expertInputs = Array.init k (fun _ -> buffer dim)
-    let expertGateUp = Array.init k (fun _ -> buffer (2 * hidden))
-    let expertActivations = Array.init k (fun _ -> buffer hidden)
-    let expertResults = Array.init k (fun _ -> buffer dim)
+    let deviceExperts =
+        ExpertSite(backend, ops, ValueSome ffnNormed, ValueSome ffn, rows', dim, hidden, k, ic.SituBeta, ic.SituLinearBeta, fun d -> track d |> ignore)
+    let hostSite =
+        hostExperts
+        |> ValueOption.map (fun h ->
+            ExpertSite(h.Backend, h.Ops, ValueNone, ValueNone, rows', dim, hidden, k, ic.SituBeta, ic.SituLinearBeta, fun d -> track d |> ignore))
+    /// The FFN rows on their way to and from the host's experts.
+    let crossing = match hostExperts with ValueSome _ -> Array.zeroCreate<float32> (rows' * dim) | ValueNone -> Array.empty
     let controlNormed = buffer dim
     let messageNormed = buffer dim
     let joined = buffer (2 * dim)
@@ -208,8 +310,6 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
     let lengthsIndex = track (backend.AllocateIndices rows')
     let tablesIndex = track (backend.AllocateIndices limits.MaxTableEntries)
     let sampleIndex = track (backend.AllocateIndices limits.MaxSamples)
-    let gatherIndices = Array.init k (fun _ -> track (backend.AllocateIndices rows'))
-    let scatterIndices = Array.init k (fun _ -> track (backend.AllocateIndices rows'))
     let attention = { TableOffsets = offsetsIndex; Lengths = lengthsIndex; Tables = tablesIndex }
     let pool = track (backend.CreateKvPool(kv.Blocks, kv.BlockSize, visits.Length, kvHeads, headDim, false))
 
@@ -223,24 +323,13 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
     let chosenWeights = Array.zeroCreate<float32> (rows' * k)
     let selection = Array.zeroCreate<float32> experts
     let taken = Array.zeroCreate<bool> experts
-    let gateUpInputs = Array.zeroCreate<IBuffer> k
-    let gateUpOutputs = Array.zeroCreate<IBuffer> k
-    let gateUpRows = Array.zeroCreate<int> k
-    let gateUpWeights = Array.zeroCreate<IWeight> k
-    let downWeights = Array.zeroCreate<IWeight> k
-    let downRows = Array.zeroCreate<int> k
     let sampled = Array.zeroCreate<float32> (limits.MaxSamples * config.VocabSize)
     let rowLogits = Array.init limits.MaxSamples (fun _ -> Array.zeroCreate<float32> config.VocabSize)
     let pooled = Array.zeroCreate<float32> (rows' * dim)
     let productRows = Array.zeroCreate<int> 8
     let ffnTargets: IBuffer[] = [| ffn |]
     let outputTargets: IBuffer[] = [| outputMixed |]
-    let activationBuffers = expertActivations
-    let resultBuffers = expertResults
     do
-        for j in 0 .. k - 1 do
-            gateUpInputs.[j] <- expertInputs.[j]
-            gateUpOutputs.[j] <- expertGateUp.[j]
         // Each layer's attention products: q, k, v, the relative queries, the sinks and the gate
         // (and the convolution taps of a full-attention layer) from its normalized inputs.
         for l in layers do
@@ -332,34 +421,6 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
         ops.Tanh(forget, rows, dim)
         ops.Steer(current, message, forget, gain, rows)
 
-    /// Runs the experts of one chunk (gate/up as one job, then down as one job) and scatters their
-    /// outputs to the (row, rank) entries they serve.
-    let runExpertChunk (used: int) =
-        for j in used .. k - 1 do
-            gateUpRows.[j] <- 0
-            downRows.[j] <- 0
-        backend.MatMulBatch(gateUpInputs, gateUpOutputs, gateUpRows, gateUpWeights)
-        for j in 0 .. used - 1 do ops.Situ(expertActivations.[j], expertGateUp.[j], downRows.[j], hidden, ic.SituBeta, ic.SituLinearBeta)
-        backend.MatMulBatch(activationBuffers, resultBuffers, downRows, downWeights)
-        for j in 0 .. used - 1 do backend.ScatterRows(expertOutputs, expertResults.[j], scatterIndices.[j], downRows.[j])
-
-    // The layer whose experts are being dispatched (set around ExpertDispatch.Run).
-    let mutable chunkLayer = Unchecked.defaultof<InklingLayer>
-
-    /// Inkling's side of an expert chunk: a slot gathers its expert's rows and takes its fused
-    /// gate/up and down weights; a chunk runs them (runExpertChunk).
-    let expertChunk =
-        { new IExpertChunk with
-            member _.Assign(slot, expert, n) =
-                backend.UploadIndices(dispatch.Gather.[slot], gatherIndices.[slot], n)
-                backend.UploadIndices(dispatch.Scatter.[slot], scatterIndices.[slot], n)
-                backend.GatherRows(expertInputs.[slot], ffnNormed, gatherIndices.[slot], n)
-                gateUpWeights.[slot] <- chunkLayer.GateUp.[expert]
-                gateUpRows.[slot] <- n
-                downWeights.[slot] <- chunkLayer.Down.[expert]
-                downRows.[slot] <- n
-            member _.Run used = runExpertChunk used }
-
     /// The mixture of experts of ffnNormed into ffn: route every row on the host
     /// (MoeRouting.selectBiased: sigmoid probabilities, top-k by probability plus the selection
     /// bias, weights normalized and scaled), group the rows by expert (ExpertDispatch), run the
@@ -372,12 +433,15 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
             MoeRouting.selectBiased
                 (Span(router, t * experts, experts)) (ReadOnlySpan l.RouterBias) scale (Span selection) (Span taken)
                 (Span(chosen, t * k, k)) (Span(chosenWeights, t * k, k))
-        backend.Upload(chosenWeights, expertWeights, rows)
-        chunkLayer <- l
-        try dispatch.Run(chosen, rows, expertChunk)
-        finally chunkLayer <- Unchecked.defaultof<_>
-        ops.ClearRows(ffn, rows)
-        backend.AddWeightedRows(ffn, expertOutputs, expertWeights, k, rows)
+        match hostSite with
+        | ValueSome site when l.ExpertsOnHost ->
+            // The normalized rows go to the host, the weighted mixture comes back.
+            backend.Download(ffnNormed, crossing, rows)
+            site.Backend.Upload(crossing, site.Input, rows)
+            site.Mix(dispatch, chosen, chosenWeights, rows, l.GateUp, l.Down)
+            site.Backend.Download(site.Output, crossing, rows)
+            backend.Upload(crossing, ffn, rows)
+        | _ -> deviceExperts.Mix(dispatch, chosen, chosenWeights, rows, l.GateUp, l.Down)
 
     /// One layer visit: physical layer ip as KV and history layer visit, steered by messages when
     /// given (passes of the loop after the first).

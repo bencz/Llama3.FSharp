@@ -4,7 +4,8 @@
 > transformer runs a pipeline of stages over heterogeneous devices, MoE routing, the hooks for
 > introspection and profiling, and the step-decoder interface with Inkling 2's decoder.
 > Code: `src/Engine/Llama3.Core/{Compute,Inference}`, `src/Engine/Llama3.Runtime/Execution/InklingDecoder.fs`,
-> `src/Backends/Llama3.Backend.CPU/InklingOperations.fs`, `src/Backends/Llama3.Backend.CUDA/CudaInklingOperations.fs`.
+> `src/Backends/Llama3.Backend.CPU/InklingOperations.fs`,
+> `src/Backends/Llama3.Backend.CUDA/CudaInklingOperations.fs`.
 
 ## 1. The backend interface (`Compute/Backend.fs`, `Compute/KvBlockLayout.fs`, `Compute/OperationChecks.fs`)
 
@@ -211,7 +212,10 @@ operations as the backend's buffers. The CPU implements them (`InklingOperations
    (`exp_probs_b`; ties to the lower index), weights the chosen probabilities normalized to sum 1
    and multiplied by `ExpertWeightsScale`; the experts run as in section 3 with fused gate/up
    products and the SiTU activation (`Situ`: beta * tanh(g / beta) * sigmoid(g) * lb * tanh(up /
-   lb)). The output is convolved (the FFN output's history) and added to the stream.
+   lb)), each layer's experts at their site (`ExpertSite`: the decoder's device, or the host's
+   CPU backend and operations for the layers `HostExperts` names, whose normalized rows go down and
+   the weighted mixture comes back up). The output is convolved (the FFN output's history) and added to
+   the stream.
 7. In the loop, each pass after the first starts again from the stream before the core; before
    each core layer, four messages are mixed over the previous pass's blocks after its first and its
    output (`loop_msg_query`), and each of the q, k, v and FFN inputs is steered by its controller:
