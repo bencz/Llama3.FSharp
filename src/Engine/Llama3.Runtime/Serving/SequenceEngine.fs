@@ -508,7 +508,18 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
             run.Order <- admitted
             run.Started <- Stopwatch.GetTimestamp()
             running.[run.Level].Add run
-        | :? EngineCall as call -> call.Run()
+        | :? EngineCall as call ->
+            // Only calls and steps touch device blocks, and both land the copies listed so far
+            // first (a reservation outside a step, or a call's own, lists them). A copy that fails
+            // faults the engine; the call that was waiting learns why.
+            (try replayCopies ()
+             with ex ->
+                // The fault is recorded before the caller wakes: what it submits next is refused
+                // with it.
+                Volatile.Write(&faulted, ex)
+                call.Fail ex
+                reraise ())
+            call.Run()
         | _ -> ()
 
     let drain () =
@@ -525,9 +536,11 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
 
     /// Runs the composed step and hands its results to the runs; a failed step fails its runs.
     let execute (entries: int) (urgent: int) =
+        // Outside the step's failure handling: a copy that fails faults the engine, since the
+        // runs it belongs to need not be in this step.
+        replayCopies ()
         let ok =
             try
-                replayCopies ()
                 use _ = CpuPriorityScope.Enter cells.[urgent]
                 decoder.Step step |> ignore
                 true

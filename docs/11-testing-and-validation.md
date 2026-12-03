@@ -376,15 +376,18 @@ completed among the resources); unmanaged storage reading what it holds and refu
   a run abandoned while its hook holds the engine stops with the tokens sampled until then, a run
   cancelled before admission feeds nothing, a callback that raises abandons its run and the model
   goes on; a step whose products fail fails its run and drops its session, and the next run gives
-  the expected tokens; embeddings and generations on one model, from many threads, equal each alone
-  bit for bit; the logits of a sequence equal the forward pass's of an execution engine without a
-  sequence engine at every position bit for bit; the engine's thread allocates nothing between two
-  tokens of a decoding sequence (a window where no growing array doubles); an engine disposed while
-  a run's hook holds it fails every run not completed with `ObjectDisposedException` and admits
-  nothing; a conversation whose session gave its blocks back under pressure feeds again what it lost
-  without a file, and with one restores it and feeds only its new message; a session that went
-  another way than its file (an earlier message replaced) is not replaced by the file, and feeds
-  what it feeds without one.
+  the expected tokens; a copy listed by a call (a session resumed inside a sealed block) has landed
+  when the next call reads the block, and the sequence then continues like a fresh run; a block copy
+  that fails faults the engine, and the next run, or the next call (which never runs), fails with
+  its error and nothing more is admitted; embeddings and generations on one model, from many
+  threads, equal each alone bit for bit; the logits of a sequence equal the forward pass's of an
+  execution engine without a sequence engine at every position bit for bit; the engine's thread
+  allocates nothing between two tokens of a decoding sequence (a window where no growing array
+  doubles); an engine disposed while a run's hook holds it fails every run not completed with
+  `ObjectDisposedException` and admits nothing; a conversation whose session gave its blocks back
+  under pressure feeds again what it lost without a file, and with one restores it and feeds only
+  its new message; a session that went another way than its file (an earlier message replaced) is
+  not replaced by the file, and feeds what it feeds without one.
 - **Sessions:** on a synthetic GGUF with greedy decoding: an empty raw prompt is BOS alone, refused
   for a model without BOS; a turn cancelled before or during its prompt leaves the conversation as
   it was and the conversation then continues token for token like an uninterrupted one; interleaved

@@ -24,6 +24,8 @@ type FlakyBackend(inner: IComputeBackend) =
     /// WriteBlocks calls allowed before they fail.
     member val FailWritesAfter = Int32.MaxValue with get, set
     member val FailProducts = false with get, set
+    /// Whether block copies fail.
+    member val FailCopies = false with get, set
     /// Called on the engine's thread with the number of block reads before each one.
     member val OnRead: int -> unit = ignore with get, set
     /// Called on the engine's thread before each layer's KV write of a step.
@@ -60,7 +62,9 @@ type FlakyBackend(inner: IComputeBackend) =
             inner.WriteKv(pool, layer, k, v, rows, slots)
         member _.SummarizeKeys(pool, layer, slots, summaryRows, count) = inner.SummarizeKeys(pool, layer, slots, summaryRows, count)
         member _.Attention(output, q, rows, pool, layer, attention, spec) = inner.Attention(output, q, rows, pool, layer, attention, spec)
-        member _.CopyBlocks(pool, sources, destinations, count) = inner.CopyBlocks(pool, sources, destinations, count)
+        member this.CopyBlocks(pool, sources, destinations, count) =
+            if this.FailCopies then raise (IOException "the device went away")
+            inner.CopyBlocks(pool, sources, destinations, count)
         member this.ReadBlocks(pool, blocks, count, destination) =
             if reads >= this.FailReadsAfter then raise (IOException "the device went away")
             this.OnRead reads
@@ -365,6 +369,102 @@ let ``a sequence waits for the blocks a session restore holds instead of failing
     let outcome, tokens = finish waiting
     Assert.Equal(TokenLimit, outcome.StopReason)
     Assert.Equal<int[]>(expected, tokens)
+
+/// Inside an engine call: opens session <paramref name="session"/> (blocks of <paramref
+/// name="blockSize"/> tokens) again with its first <paramref name="kept"/> tokens followed by
+/// others (it diverges inside a sealed block) and reserves the rest, which lists a copy of that
+/// block. Returns the sequence, the block copied and its private copy.
+let private divergeInsideSealedBlock (engine: SequenceEngine) (blockSize: int) (session: string) (prompt: int[]) (kept: int) =
+    engine.Invoke(fun () ->
+        let m = engine.Manager
+        let tokens = Array.append prompt.[.. kept - 1] [| 297; 298; 299 |]
+        let s =
+            (m.Open
+                { Tokens = tokens
+                  Provenance = Array.create tokens.Length Llama3.Kv.Provenance.Prompt
+                  Salt = 1UL
+                  SaltOffset = 0
+                  ExtraKey = 0UL
+                  Session = ValueSome session
+                  Priority = int CpuPriority.Normal }).Value
+        Assert.Equal(kept, s.Computed)
+        let index = kept / blockSize
+        let old = s.Blocks.[index]
+        Assert.True(m.Reserve(s, tokens.Length - kept))
+        struct (s, old, s.Blocks.[index]))
+
+/// The data rows of blocks <paramref name="ids"/> on every pool, as ReadBlocks gives them.
+let private blockData (engine: SequenceEngine) (ids: int[]) =
+    engine.Invoke(fun () ->
+        let seen = Collections.Generic.HashSet<obj>(HashIdentity.Reference)
+        [| for struct (backend, pool, _) in engine.Execution.KvLayers do
+             if seen.Add(box pool) then
+               let data = pool.Layers * 2 * pool.KvHeads * pool.BlockSize * pool.HeadDim
+               let summaries = pool.Layers * pool.KvHeads * 2 * pool.HeadDim
+               let all = Array.zeroCreate<float32> (ids.Length * (data + summaries))
+               backend.ReadBlocks(pool, ids, ids.Length, all)
+               yield Array.init ids.Length (fun i -> all.[i * data .. (i + 1) * data - 1]) |])
+
+[<Fact>]
+let ``a copy a call lists lands before the next call reads the blocks`` () =
+    let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
+    use backend = new CpuBackend({ CpuOptions.Default with Threads = 2; QuantizedActivations = false })
+    use served = new Served(model, backend, 4, 16, 64, 8)
+    let engine = served.Engine
+    let prompt = Array.init 14 (fun i -> 2 + i)
+    feed engine "a" prompt |> ignore
+    // Positions 8 and 9 are kept of the sealed block 8..11: its private copy needs their rows.
+    let struct (s, old, copy) = divergeInsideSealedBlock engine 4 "a" prompt 10
+    Assert.NotEqual(old, copy)
+    for pool in blockData engine [| old; copy |] do
+        Assert.True(pool.[0] |> Array.exists (fun v -> v <> 0.0f))
+        Assert.True((pool.[0] = pool.[1]), "the private copy differs from the block it copies")
+    // The sequence then continues exactly: its next tokens are a fresh run's.
+    engine.Invoke(fun () -> engine.Manager.Release s)
+    let tokens = Array.append prompt.[.. 9] [| 297; 298; 299 |]
+    let _, expected =
+        use fresh = new Served(model, backend, 4, 16, 64, 8)
+        finish (fresh.Engine.Submit(jobOf tokens ValueNone (greedyOf 4) CpuPriority.Normal))
+    let _, resumed = finish (engine.Submit(jobOf tokens (ValueSome "a") (greedyOf 4) CpuPriority.Normal))
+    Assert.Equal<int[]>(expected, resumed)
+
+[<Fact>]
+let ``a block copy that fails faults the engine and fails what waits`` () =
+    let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
+    use cpu = new CpuBackend({ CpuOptions.Default with Threads = 2; QuantizedActivations = false })
+    let flaky = new FlakyBackend(cpu)
+    use served = new Served(model, flaky, 4, 16, 64, 8)
+    let engine = served.Engine
+    let prompt = Array.init 14 (fun i -> 2 + i)
+    feed engine "a" prompt |> ignore
+    flaky.FailCopies <- true
+    divergeInsideSealedBlock engine 4 "a" prompt 10 |> ignore
+    // The next step lands the copy first: the step's run fails with the copy's error, and the
+    // engine admits nothing more (the copy belonged to a sequence outside the step).
+    let waiting = engine.Submit(jobOf [| 5; 6; 7 |] ValueNone (greedyOf 4) CpuPriority.Normal)
+    let failure = Assert.ThrowsAny<exn>(fun () -> finish waiting |> ignore)
+    Assert.Contains("the device went away", failure.ToString())
+    Assert.ThrowsAny<exn>(fun () -> engine.Invoke(fun () -> ()) |> ignore) |> ignore
+
+[<Fact>]
+let ``a call that meets a failing block copy fails with its error`` () =
+    let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
+    use cpu = new CpuBackend({ CpuOptions.Default with Threads = 2; QuantizedActivations = false })
+    let flaky = new FlakyBackend(cpu)
+    use served = new Served(model, flaky, 4, 16, 64, 8)
+    let engine = served.Engine
+    let prompt = Array.init 14 (fun i -> 2 + i)
+    feed engine "a" prompt |> ignore
+    flaky.FailCopies <- true
+    divergeInsideSealedBlock engine 4 "a" prompt 10 |> ignore
+    // The next call lands the copy before it runs: it fails with the copy's error and never runs.
+    let mutable ran = false
+    let failure = Assert.ThrowsAny<exn>(fun () -> engine.Invoke(fun () -> ran <- true))
+    Assert.IsType<IOException>(failure) |> ignore
+    Assert.False ran
+    // The engine is faulted: what comes next is refused with that error.
+    let refused = Assert.Throws<InvalidOperationException>(fun () -> engine.Submit(jobOf [| 5 |] ValueNone (greedyOf 1) CpuPriority.Normal) |> ignore)
+    Assert.IsType<IOException>(refused.InnerException) |> ignore
 
 [<Fact>]
 let ``when equals hold the pool the oldest keeps its blocks`` () =

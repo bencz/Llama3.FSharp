@@ -42,15 +42,20 @@ pool holds for every sequence together.
   predecessor to it), so admitting never waits for the engine or another client; the engine's
   thread sleeps only when no work is queued or running, and a client wakes it.
 - **Steps:** each step carries, priority level by level (`CpuPriority`: `Interactive` first, then
-  `Normal`, then `Background`) and in admission order within a level, first the sequences with
-  one token to feed (decoding) and then chunks of the others (prefill), up to `StepTokens` rows; a
+  `Normal`, then `Background`) and in admission order within a level, first the sequences with one
+  token to feed (decoding) and then chunks of the others (prefill), up to `StepTokens` rows; a
   sequence whose last token is in the step is sampled from that row's logits (so the execution
   engine's steps must allow sampling every row: `MaxSamples` at least `MaxRows`). A step either
   returns logits or gives hidden states (embeddings): the most urgent level with work decides, and
   when it holds both kinds they take turns. The step's CPU kernels run at the priority of its most
-  urgent sequence. The copies the bookkeeping lists (copy-on-write) are replayed on every pool
-  before the step, and so are its recurrent state copies (resets, checkpoints, restores) on the
-  decoder.
+  urgent sequence. The copies the bookkeeping lists (copy-on-write) are replayed on every pool, and
+  its recurrent state copies (resets, restores from checkpoints, forks) on the decoder, before
+  anything touches device blocks: before each step and before each engine call (a reservation
+  outside a step, such as the one that ends a wait for blocks, or a call of its own, lists them). A
+  copy that fails faults the engine, since the copy may belong to a sequence outside the step: the
+  runs going on and the call that met the copy fail with its error, work still queued fails with
+  ObjectDisposedException, and what is submitted later is refused with InvalidOperationException
+  holding the error.
 - **Recurrent state:** with a decoder that has state slots, every sequence holds one (each row of
   the step carries its slot) and the checkpoints of the geometric retention (block 09; at most
   log2 of a context's blocks + 2). For each chunk of the step the engine plans, after reserving it,
