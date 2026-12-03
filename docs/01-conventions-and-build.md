@@ -80,6 +80,7 @@ documented, tested and its gains measured. The specific rules:
 | Slow | `LLAMA3_SLOW_TESTS=1` added | end to end on Qwen3-30B-A3B (about 19 GB) |
 | Strict | `LLAMA3_REQUIRE_ALL=1` added | a missing GPU or model fails the test instead of skipping it |
 | ARM64 | `tools/test-arm64.sh` | the CPU suite and the golden run on linux-arm64 under qemu |
+| RunPod | `tools/runpod.sh` | prepares a pod (SDK, build, models) and runs the suite on its GPUs |
 
 GGUF models are looked up in `~/models` or `$LLAMA3_MODELS_DIR`. See
 [11](11-testing-and-validation.md).

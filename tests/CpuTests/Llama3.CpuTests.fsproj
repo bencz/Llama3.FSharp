@@ -18,6 +18,7 @@
     <Compile Include="../Shared/SyntheticEncoder.fs" Link="SyntheticEncoder.fs" />
     <Compile Include="../Shared/SyntheticInkling.fs" Link="SyntheticInkling.fs" />
     <Compile Include="KernelTests.fs" />
+    <Compile Include="GroupFormatTests.fs" />
     <Compile Include="SimdTests.fs" />
     <Compile Include="EncoderTests.fs" />
     <Compile Include="FormatTests.fs" />

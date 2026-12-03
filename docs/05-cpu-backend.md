@@ -16,6 +16,7 @@
 | `Isa/` | `CpuIsa` (the families), `CpuFeatures` (`isSupported`, `detect`, `describe`, `all`) |
 | `Lanes/` | `HalfLanes` (IEEE half to single at every width), `Erfc` (the erfc polynomial over any width, GELU of one double) |
 | `Contracts/` | `VectorKernels` (span kernels), `IWeightKernels` (weight formats), `QuantizedActivations`, `OutlierPolicy`, `KernelGuards`, `Q4KScales` |
+| `Formats/` | `IqGridData` (the IQ lattice tables and IQ4 values), `GroupFormats` (`GroupFormat`, unit geometry, `unpack`), `GroupDots` (the group formats' dots on any family) |
 | `Portable/` | `PortableVectorKernels`, `PortableWeightKernels`: the reference implementations |
 | `X86/` | `Avx2VectorKernels`, `Avx2WeightKernels`, `Avx512VectorKernels`, `Avx512VnniWeightKernels` |
 | `Arm/` | `NeonVectorKernels`, `NeonWeightKernels` |
@@ -26,7 +27,7 @@
 | Folder | Content |
 |---|---|
 | `Platform/` | `CpuTopology` (physical cores, caches, NUMA nodes), `CpuAffinity` (pinning), `CpuPriority` (`CpuPriority`, `PriorityCell`, `CpuPriorityScope`, the admission queue and blocker interfaces), `ChunkClaims` (chunks by node), `CpuWorkerPool` (`IChunkJob`, the host's fork-join pool, admission by priority), `PriorityLock`, `HostMemory` (`/proc/meminfo`) |
-| `Kernels/` | `CpuKernels` (a row's dot by tensor format, exact or integer, the multi-row K-quant dots, the outlier correction, row decoding), `Scratch` (per-thread buffers), `Autotune` (`TunedKernels`), `MatMul` (the backend's matrix products), `EncoderKernels` (LayerNorm, GELU, dense attention) |
+| `Kernels/` | `CpuKernels` (a row's dot by tensor format, exact or integer, the multi-row K-quant and group dots, the outlier correction, row decoding), `Scratch` (per-thread buffers), `Autotune` (`TunedKernels`), `MatMul` (the backend's matrix products), `EncoderKernels` (LayerNorm, GELU, dense attention) |
 | `CpuOptions.fs` | `CpuOptions` |
 | `Buffers.fs` | `CpuBuffer`, `CpuIndexBuffer`, `CpuWeight`, `CpuKvPool`, and `CpuArgs` (the CPU types taken from the interfaces, shared by the backend and the Inkling 2 operations) |
 | `CpuOperations.fs` | `CpuBackend` (`IComputeBackend`): job claims, paged attention, RoPE, the element-wise operations and KV operations, delegating products to `MatMul` and the encoder kernels to `EncoderKernels` |
@@ -85,7 +86,8 @@ variants, AVX10, NEON, DotProd). Each family has two implementations, built once
   give -0 and NaN stays NaN. .NET exposes no native half conversion (no F16C, no FP16), so every
   family converts by bits at its own width.
 - `IWeightKernels`, the integer dots of the ggml weight formats: `DotQ8_0`, `DotQ4_K`, `DotQ6_K`,
-  the Q8_0 panel `DotQ8_0Panel` and the multi-row `DotQ4_KRows`, `DotQ6_KRows`, plus `Vector`, the
+  the Q8_0 panel `DotQ8_0Panel`, the multi-row `DotQ4_KRows`, `DotQ6_KRows` and `SumGroups16`
+  (the exact int8 sums of every group of 16, the core of the group formats), plus `Vector`, the
   family's `VectorKernels`. The quantized dots take weight rows as spans of raw ggml blocks
   (managed or memory-mapped) and validate the row and activation lengths before any unchecked
   vector load (`KernelGuards.check`, `KernelGuards.rows`, `KernelGuards.panel`), in 64-bit
@@ -126,11 +128,31 @@ multi-row dot dispatches to the instances with 2, 3 and 4, so a row computes the
 in a group. The autotuned kernels route a format's single-row, multi-row and panel dots to the same
 implementation.
 
+The group formats (`GroupFormat`: Q2_K, Q3_K, Q5_K, IQ4_NL, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S,
+IQ3_XXS, IQ3_S, IQ1_S, IQ1_M) share one engine instead of a kernel per format and family.
+`GroupFormats.unpack` decodes a unit (256 elements, a 32-element block for IQ4_NL) into int8
+values q with a float scale s and, for the formats with mins (Q2_K, Q5_K), an offset o per group of
+16, every element being s * q + o with the bits of its reference decoder (`GroupDequantize`): the
+IQ1 shift of 1/8 is folded into the integers (q = 8g +- 1, s = dl / 8, exact), the IQ2 and IQ3
+signs are applied branchlessly. `GroupDots.dot` unpacks a row 256 elements at a time (eight IQ4_NL
+blocks) into per-thread buffers, the family sums each group's products (`SumGroups16`) and the terms
+are added in one order shared by every family: for each group G of the row,
+acc = fma(s_G * dx_b, float(sum_G), acc), then with offsets acc = fma(o_G, ScaledSums16_G, acc), b
+being the group's activation block. Every family therefore gives the same bits, and `dotRows`
+(one weight row, up to `RowsPerDot` activation rows, unpacked once) gives each row its single-row
+bits. The families' `SumGroups16`: AVX2 moves the signs of q onto x (`vpsignb`), multiplies by |q|
+in pairs (`vpmaddubsw`, never saturated), widens (`vpmaddwd`) and reduces four groups with two
+`vphaddd` and one `vpermd`; AVX-512 VNNI makes four partial sums per group with one `vpdpbusd` per
+64 bytes (|q| against x signed by a mask), reduces a unit's 16 groups by a 4 x 4 transpose within
+each 128-bit lane (32-bit unpacks and adds, then 64-bit unpacks that move pairs and 32-bit adds)
+and one `vpermd`, and leaves fewer than 16 groups to AVX2; NEON takes one `SDOT` (or its widening
+fallback) per group and two rounds of `ADDP` per four groups; the portable family is scalar.
+
 ## 3. Quantized activations
 
-For Q8_0, Q4_K and Q6_K weights, activations are quantized once per input row to symmetric
-int8 in blocks of 32 (`QuantizedActivations`: quants, per-block scales, the sums of quants of every
-16-element group and of every block, and those sums pre-scaled). Each element is x * (127 /
+For Q8_0, Q4_K, Q6_K and the group formats, activations are quantized once per input row to
+symmetric int8 in blocks of 32 (`QuantizedActivations`: quants, per-block scales, the sums of quants
+of every 16-element group and of every block, and those sums pre-scaled). Each element is x * (127 /
 max|block|) rounded half away from zero; the quantizer is vectorized with `Vector128` (the
 maximum taken over the magnitudes' bit patterns, the rounding from the exact fraction left by
 truncation) and gives the scalar code's bits. A block whose maximum is too small for a finite
@@ -156,7 +178,8 @@ at least the dominance
 times the largest element of the block at or below that threshold, however many such elements the
 block holds. The block is quantized on what remains, the integer dot counts the outliers as zero,
 and `CpuKernels.outlierCorrection` adds each outlier times its single weight in float, decoded alone
-by `Dequantize.element` (one specialized decoder per format). Every path adds the correction to
+by `Dequantize.element` (one specialized decoder per format; a group format decodes the
+element's 32-element sub-block). Every path adds the correction to
 the integer dot in the same order, so a row gives the same bits alone or batched. The outlier arrays
 start small and grow only when a row needs more. The integer path then stays within a few percent of
 exact float; `OutlierPolicy.Off` disables it. `QuantizedActivations = false` (`--exact-cpu`) selects
@@ -175,9 +198,9 @@ cost is the best of three runs after a warm-up. Candidates within 10% of the fas
 by a fixed preference (AVX-512 VNNI, AVX2, NEON, portable), so the choice does not flip on noise.
 Q8_0 is swept through the panel with one activation row (16 weight rows per call), the path of
 decoding. Results are cached per thread count for the process. The portable path competes only
-when no vector instruction set exists. `TunedKernels` routes each format to its winner; its `Vector`
-is
-the span kernels of the family that won the F32 dot.
+when no vector instruction set exists. `TunedKernels` routes each format to its winner, the group
+sums of every group format to the winner on Q5_K rows; its `Vector` is the span kernels of the
+family that won the F32 dot.
 
 ## 5. Worker pool (`Platform/CpuWorkerPool.fs`, `Platform/CpuPriority.fs`, `Platform/ChunkClaims.fs`, `Platform/PriorityLock.fs`)
 
@@ -283,14 +306,14 @@ the machine) and the split is a single range. Weight pages land on the node that
   range, which is how MoE experts are sliced.
 - Activations are `CpuBuffer`s (rows x columns, row-major); index buffers are int arrays.
 - Matrix products over T rows: a chunk of weight rows is applied to its activation rows in cache
-  tiles (activation rows filling half the L1 data cache, weight rows filling half the L2, both
-  from `CpuTopology.dataCaches`). Within a tile, Q8_0 runs in panels of `PanelRows` weight rows
-  against the tile's activation rows (its weight tiles are rounded up to whole panels), Q4_K and
-  Q6_K run groups of up to four activation rows per weight row through the multi-row dots, and
-  the exact path of a decoded format takes tiles of float activation rows filling half the L2 and
-  decodes each weight row once per tile. A weight row is therefore read from memory once per step
-  and unpacked once per panel or group, and every output is the value a single row computes. Each
-  distinct input (by reference and row count) is quantized once per row. Jobs below a size
+  tiles (activation rows filling half the L1 data cache, weight rows filling half the L2, both from
+  `CpuTopology.dataCaches`). Within a tile, Q8_0 runs in panels of `PanelRows` weight rows against
+  the tile's activation rows (its weight tiles are rounded up to whole panels), Q4_K, Q6_K and the
+  group formats run groups of up to four activation rows per weight row through the multi-row dots,
+  and the exact path of a decoded format takes tiles of float activation rows filling half the L2
+  and decodes each weight row once per tile. A weight row is therefore read from memory once per
+  step and unpacked once per panel or group, and every output is the value a single row computes.
+  Each distinct input (by reference and row count) is quantized once per row. Jobs below a size
   threshold proportional to the thread count run on the calling thread; larger ones are split into
   about four chunks per thread, balanced across all products of a batch: over weight rows (never
   under 8 per chunk, whole panels for Q8_0) and, for narrow weights that give fewer chunks than

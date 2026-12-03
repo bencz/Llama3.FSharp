@@ -1,0 +1,148 @@
+{
+ "entries": [
+  {
+   "format": "Q2_K",
+   "file": "matrix/Qwen3-0.6B-Q2_K.gguf",
+   "tensor": "blk.0.attn_k.weight",
+   "columns": 1024,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "95c0b711e4e9862cc9e913433e3d208512467a6e05b15c1c105af422ac4f9c80",
+   "sum": 2.065145492553711
+  },
+  {
+   "format": "Q3_K",
+   "file": "matrix/Qwen3-0.6B-Q2_K.gguf",
+   "tensor": "blk.0.attn_output.weight",
+   "columns": 2048,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "53ba1f39f4f836b0a9f1736e7721d790b36a725461fd7fc34d52df06eb96e257",
+   "sum": -1.6445293426513672
+  },
+  {
+   "format": "Q5_K",
+   "file": "matrix/Qwen3-0.6B-Q3_K_M.gguf",
+   "tensor": "blk.0.attn_v.weight",
+   "columns": 1024,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "0084fb9e9d31dc43c21bfb59a0e59eac59bd60ab644f8e0a3cdade00abccd8cb",
+   "sum": -2.093935251235962
+  },
+  {
+   "format": "IQ4_NL",
+   "file": "matrix/Qwen3-0.6B-IQ4_NL.gguf",
+   "tensor": "blk.0.attn_k.weight",
+   "columns": 1024,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "9f371d99ee8d0dd72a2dcbaf0949c2fc22ca8d7e12d389403a6e0f513d95fe74",
+   "sum": 2.2456088066101074
+  },
+  {
+   "format": "IQ4_XS",
+   "file": "matrix/Qwen3-0.6B-IQ4_XS.gguf",
+   "tensor": "blk.0.attn_k.weight",
+   "columns": 1024,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "beee8c9cb38a6a443a3d332582603efc73a4c6edb5e63faee8f526e97fed346c",
+   "sum": 2.2433573603630066
+  },
+  {
+   "format": "IQ2_XXS",
+   "file": "matrix/Qwen3-0.6B-UD-IQ1_S.gguf",
+   "tensor": "blk.0.attn_k.weight",
+   "columns": 1024,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "c53023589ad075138c0a3aaada7ec7e761d4f3c2266c27c3af3ca4812d6cb83c",
+   "sum": 1.1734350323677063
+  },
+  {
+   "format": "IQ2_XS",
+   "file": "matrix2/Qwen3-0.6B-IQ2_XS.gguf",
+   "tensor": "blk.0.attn_k.weight",
+   "columns": 1024,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "af7a124c2f840d96f7f94ca241105e682a6706ae4e9270b1f45a68964792fe71",
+   "sum": 1.8055265843868256
+  },
+  {
+   "format": "IQ2_S",
+   "file": "matrix/Qwen3-0.6B-UD-IQ1_S.gguf",
+   "tensor": "blk.3.ffn_down.weight",
+   "columns": 3072,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "038f016a70c7f1e347c88ab26200759f97cd764cebf72ae84b13be2d9de54abf",
+   "sum": -1.8418302685022354
+  },
+  {
+   "format": "IQ3_XXS",
+   "file": "matrix/Qwen3-0.6B-UD-IQ1_S.gguf",
+   "tensor": "blk.0.attn_v.weight",
+   "columns": 1024,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "d9dbcd4132656d765a186c79491c8172fc5080ac9ee6ee7386d63e3ae0b77ef7",
+   "sum": -1.8776327967643738
+  },
+  {
+   "format": "IQ3_S",
+   "file": "matrix/Qwen3-0.6B-UD-IQ1_S.gguf",
+   "tensor": "blk.0.ffn_down.weight",
+   "columns": 3072,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "e5f7dd1c597fa9e2597f36243cb161bd31d889e1d90fe223f9c26910e3c72217",
+   "sum": 1.0147440433502197
+  },
+  {
+   "format": "IQ1_S",
+   "file": "matrix/Qwen3-0.6B-UD-IQ1_S.gguf",
+   "tensor": "blk.0.ffn_gate.weight",
+   "columns": 1024,
+   "rows": [
+    0,
+    3071
+   ],
+   "sha256": "65608aedd3c4b156d3dce62719c52089fb0f56bf3ac761400aa06adbc8f8404c",
+   "sum": -1.583322525024414
+  },
+  {
+   "format": "IQ1_M",
+   "file": "matrix/Qwen3-0.6B-UD-IQ1_S.gguf",
+   "tensor": "blk.8.attn_k.weight",
+   "columns": 1024,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "ea165f559fdf9c393f0f9d2bdbdc29b8507ed3528e929dcbc55eb34bec9ac305",
+   "sum": -1.390005111694336
+  }
+ ]
+}

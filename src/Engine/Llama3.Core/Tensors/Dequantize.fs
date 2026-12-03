@@ -90,14 +90,18 @@ module Dequantize =
             | _ -> (int (row.[ql + l + 32] >>> 4) ||| (((h >>> 6) &&& 3) <<< 4)) - 32
         readHalf row (o + 208) * float32 (sbyte row.[o + 192 + n * 8 + (l >>> 4) + 2 * k]) * float32 q
 
-    /// Decodes element <paramref name="index"/> of a quantized row (Q8_0, Q4_K or Q6_K) with the
-    /// arithmetic of the block decoders, without decoding the rest of its block.
+    /// Decodes element <paramref name="index"/> of a quantized row (Q8_0, Q4_K, Q6_K or a group
+    /// format) with the arithmetic of the block decoders, without decoding the rest of its block
+    /// (a group format decodes the element's 32-element sub-block).
     let element (dtype: GgmlType) (row: ReadOnlySpan<byte>) (index: int) : float32 =
         match dtype with
         | GgmlType.Q8_0 -> elementQ8_0 row index
         | GgmlType.Q4_K -> elementQ4_K row index
         | GgmlType.Q6_K -> elementQ6_K row index
-        | other -> raise (NotSupportedException $"Element decoding of %A{other} is not implemented")
+        | other ->
+            match GgmlTypes.groupFormat other with
+            | ValueSome f -> GroupDequantize.element f row index
+            | ValueNone -> raise (NotSupportedException $"Element decoding of %A{other} is not implemented")
 
     /// Decodes <paramref name="count"/> consecutive elements starting at a block boundary.
     let decode (dtype: GgmlType) (src: ReadOnlySpan<byte>) (dst: Span<float32>) =
@@ -122,7 +126,10 @@ module Dequantize =
                 | GgmlType.Q4_0 -> blockQ4_0 block out
                 | GgmlType.Q4_K -> blockQ4_K block out
                 | GgmlType.Q6_K -> blockQ6_K block out
-                | other -> raise (NotSupportedException $"Decoding %A{other} is not implemented")
+                | other ->
+                    match GgmlTypes.groupFormat other with
+                    | ValueSome f -> GroupDequantize.unit f block out
+                    | ValueNone -> raise (NotSupportedException $"Decoding %A{other} is not implemented")
 
     /// Decodes one row of a 2-D tensor (embedding lookup, tests).
     let row (tensor: HostTensor) (rowIndex: int) (dst: Span<float32>) =

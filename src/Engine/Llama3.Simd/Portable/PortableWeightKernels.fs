@@ -209,6 +209,15 @@ type PortableWeightKernels(vector: VectorKernels) =
             | _ -> PortableWeightKernels.Q6Core(row, superBlocks, x0, x1, x2, x3, 1)
         KernelGuards.store results count r0 r1 r2 r3
 
+    /// The group sums of IWeightKernels.SumGroups16, scalar.
+    static member SumGroups16(q: ReadOnlySpan<sbyte>, x: ReadOnlySpan<sbyte>, sums: Span<int>) =
+        let groups = KernelGuards.groups q x sums
+        for g in 0 .. groups - 1 do
+            let mutable sum = 0
+            for l in 16 * g .. 16 * g + 15 do
+                sum <- sum + int q.[l] * int x.[l]
+            sums.[g] <- sum
+
     interface IWeightKernels with
         member _.Isa = Portable
         member _.Description = $"portable (Vector<T> %d{Vector<byte>.Count * 8}-bit + scalar int8)"
@@ -218,5 +227,6 @@ type PortableWeightKernels(vector: VectorKernels) =
         member _.DotQ6_K(row, superBlocks, xq) = PortableWeightKernels.Q6_K(row, superBlocks, xq)
         member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = PortableWeightKernels.Q4_KRows(row, superBlocks, xq, first, count, results)
         member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = PortableWeightKernels.Q6_KRows(row, superBlocks, xq, first, count, results)
+        member _.SumGroups16(q, x, sums) = PortableWeightKernels.SumGroups16(q, x, sums)
         member _.DotQ8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results) =
             PortableWeightKernels.Q8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results)

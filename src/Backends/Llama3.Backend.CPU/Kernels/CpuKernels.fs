@@ -16,7 +16,7 @@ module CpuKernels =
     let usesQuantizedActivations (dtype: GgmlType) =
         match dtype with
         | GgmlType.Q8_0 | GgmlType.Q4_K | GgmlType.Q6_K -> true
-        | _ -> false
+        | _ -> (GgmlTypes.groupFormat dtype).IsSome
 
     /// Exact path: decode 256 elements at a time into scratch and dot with float activations.
     let dotDecoded (k: IWeightKernels) (dtype: GgmlType) (row: ReadOnlySpan<byte>) (x: ReadOnlySpan<float32>) (scratch: Span<float32>) =
@@ -84,9 +84,13 @@ module CpuKernels =
             | ValueSome q, GgmlType.Q8_0 -> k.DotQ8_0(bytes, cols / 32, q) + outlierCorrection weight row q
             | ValueSome q, GgmlType.Q4_K -> k.DotQ4_K(bytes, cols / 256, q) + outlierCorrection weight row q
             | ValueSome q, GgmlType.Q6_K -> k.DotQ6_K(bytes, cols / 256, q) + outlierCorrection weight row q
+            | ValueSome q, _ ->
+                match GgmlTypes.groupFormat dtype with
+                | ValueSome f -> GroupDots.dot k f bytes (cols / GroupFormats.unitElements f) q + outlierCorrection weight row q
+                | ValueNone -> dotDecoded k dtype bytes (x.Slice(0, cols)) scratch
             | _ -> dotDecoded k dtype bytes (x.Slice(0, cols)) scratch
 
-    /// Q4_K or Q6_K weight row <paramref name="row"/> against <paramref name="count"/>
+    /// Q4_K, Q6_K or group-format weight row <paramref name="row"/> against <paramref name="count"/>
     /// (1 .. RowsPerDot) quantized activation rows xq[first ..], into results[0 .. count - 1]: one
     /// multi-row integer dot (weights unpacked once), bit-identical to the single-row dots (Q8_0
     /// runs in panels, IWeightKernels.DotQ8_0Panel).
@@ -96,7 +100,10 @@ module CpuKernels =
         match weight.Type with
         | GgmlType.Q4_K -> k.DotQ4_KRows(bytes, cols / 256, xq, first, count, results)
         | GgmlType.Q6_K -> k.DotQ6_KRows(bytes, cols / 256, xq, first, count, results)
-        | other -> invalidArg (nameof weight) $"%A{other} has no integer multi-row dot"
+        | other ->
+            match GgmlTypes.groupFormat other with
+            | ValueSome f -> GroupDots.dotRows k f bytes (cols / GroupFormats.unitElements f) xq first count results
+            | ValueNone -> invalidArg (nameof weight) $"%A{other} has no integer multi-row dot"
         // Same addition as the single-row dot: integer dot + outlier correction.
         for i in 0 .. count - 1 do
             let x = xq.[first + i]

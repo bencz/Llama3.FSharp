@@ -188,6 +188,42 @@ module internal Avx2Q8 =
             acc <- MathF.FusedMultiplyAdd(f, s, acc)
         acc
 
+/// The group sums of the AVX2 family (IWeightKernels.SumGroups16): VPSIGNB moves the signs of q
+/// onto x, VPMADDUBSW multiplies |q| by them in pairs (at most 2 * 127 * 127, never saturated),
+/// VPMADDWD adds the pairs into four partial sums per group, and two VPHADDD reduce four groups
+/// at a time (two for a tail of 32 bytes).
+module internal Avx2Groups =
+    /// Lanes 0, 4, 1, 5 of the second VPHADDD hold groups g, g + 1, g + 2, g + 3.
+    let private order = Vector256.Create(0, 4, 1, 5, 2, 6, 3, 7)
+
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    let private partials (q: ReadOnlySpan<sbyte>) (x: ReadOnlySpan<sbyte>) (at: int) =
+        let a = Vector256.LoadUnsafe(&MemoryMarshal.GetReference q, unativeint at)
+        let b = Vector256.LoadUnsafe(&MemoryMarshal.GetReference x, unativeint at)
+        Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(Avx2.Abs a, Avx2.Sign(b, a)), Avx2Q8.ones16)
+
+    /// sums[g] for every group from <paramref name="first"/> on (the spans already validated).
+    let sumFrom (q: ReadOnlySpan<sbyte>) (x: ReadOnlySpan<sbyte>) (sums: Span<int>) (groups: int) (first: int) =
+        let mutable g = first
+        while g + 4 <= groups do
+            let h = Avx2.HorizontalAdd(partials q x (16 * g), partials q x (16 * g + 32))
+            Avx2.PermuteVar8x32(Avx2.HorizontalAdd(h, h), order).GetLower().StoreUnsafe(&MemoryMarshal.GetReference sums, unativeint g)
+            g <- g + 4
+        if g + 2 <= groups then
+            let h = Avx2.HorizontalAdd(partials q x (16 * g), Vector256<int>.Zero)
+            let h2 = Avx2.HorizontalAdd(h, h)
+            sums.[g] <- h2.GetElement 0
+            sums.[g + 1] <- h2.GetElement 4
+            g <- g + 2
+        if g < groups then
+            let mutable sum = 0
+            for l in 16 * g .. 16 * g + 15 do
+                sum <- sum + int q.[l] * int x.[l]
+            sums.[g] <- sum
+
+    let sum (q: ReadOnlySpan<sbyte>) (x: ReadOnlySpan<sbyte>) (sums: Span<int>) =
+        sumFrom q x sums (KernelGuards.groups q x sums) 0
+
 [<Sealed>]
 type Avx2WeightKernels(vector: VectorKernels) =
     static let ones16 = Avx2Q8.ones16
@@ -407,5 +443,6 @@ type Avx2WeightKernels(vector: VectorKernels) =
         member _.DotQ6_K(row, superBlocks, xq) = Avx2WeightKernels.Q6_K(row, superBlocks, xq)
         member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = Avx2WeightKernels.Q4_KRows(row, superBlocks, xq, first, count, results)
         member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = Avx2WeightKernels.Q6_KRows(row, superBlocks, xq, first, count, results)
+        member _.SumGroups16(q, x, sums) = Avx2Groups.sum q x sums
         member _.DotQ8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results) =
             Avx2WeightKernels.Q8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results)

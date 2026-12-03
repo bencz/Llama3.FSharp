@@ -10,6 +10,7 @@
     <Compile Include="Kernels/KernelArgs.fs" />
     <Compile Include="Kernels/DeviceMath.fs" />
     <Compile Include="Kernels/MatVecKernels.fs" />
+    <Compile Include="Kernels/GroupKernels.fs" />
     <Compile Include="Kernels/AttentionKernels.fs" />
     <Compile Include="Kernels/ElementwiseKernels.fs" />
     <Compile Include="Memory/GpuLayout.fs" />

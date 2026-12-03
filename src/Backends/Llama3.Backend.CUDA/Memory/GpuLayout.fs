@@ -2,20 +2,39 @@ namespace Llama3.Backend.Cuda
 
 open System
 open Llama3.Core
+open Llama3.Simd
 
 /// Device storage formats. Q8_0 (34 B) and Q6_K (210 B) blocks are padded to a multiple of
-/// 4 bytes at upload so kernels can read whole 32-bit words; every other format is stored as-is.
+/// 4 bytes at upload so kernels can read whole 32-bit words; F32, F16 and BF16 are stored as-is.
 ///   Q8_0 -> [d:f16][pad:2][qs:32]                       36 B
 ///   Q4_K -> [d:f16][dmin:f16][scales:8xu8][mins:8xu8][qs:128]   148 B  (6-bit scales unpacked)
 ///   Q6_K -> [ql:128][qh:64][scales:16][d:f16][pad:2]   212 B
+/// The group formats (GroupFormat) keep their bytes in a unit padded to whole words, so every u32
+/// field is aligned: those that open with their f16 scale (IQ4_NL, IQ2_XXS, IQ2_XS, IQ2_S,
+/// IQ3_XXS, IQ3_S, IQ1_S) move it after the rest; Q5_K unpacks its 6-bit scales and mins like
+/// Q4_K ([d][dmin][scales:8][mins:8][qh:32][qs:128], 180 B); Q2_K, Q3_K, IQ4_XS and IQ1_M stay as
+/// they are (Q3_K padded to 112 B). GroupKernels reads these layouts.
 module GpuLayout =
+
+    /// Bytes of a group format's unit on the device.
+    let groupUnitBytes (f: GroupFormat) =
+        match f with
+        | GroupFormat.Q5_K -> 180
+        | _ -> (GroupFormats.unitBytes f + 3) &&& ~~~3
+
+    /// Whether a group format's leading f16 scale moves after the rest of the unit.
+    let private rotated (f: GroupFormat) =
+        match f with
+        | GroupFormat.IQ4_NL | GroupFormat.IQ2_XXS | GroupFormat.IQ2_XS | GroupFormat.IQ2_S
+        | GroupFormat.IQ3_XXS | GroupFormat.IQ3_S | GroupFormat.IQ1_S -> true
+        | _ -> false
 
     let private paddedBlock (t: GgmlType) =
         match t with
         | GgmlType.Q8_0 -> Some 36
         | GgmlType.Q4_K -> Some 148
         | GgmlType.Q6_K -> Some 212
-        | _ -> None
+        | _ -> GgmlTypes.groupFormat t |> ValueOption.map groupUnitBytes |> ValueOption.toOption
 
     /// Bytes of one row on the device (rows are whole blocks, so padding is per row too).
     let deviceRowBytes (t: HostTensor) : int64 =
@@ -56,7 +75,48 @@ module GpuLayout =
                 src.Slice(b * 210, 210).CopyTo d
                 d.[210] <- 0uy
                 d.[211] <- 0uy
-        | _ -> src.CopyTo destination
+        | _ ->
+            match GgmlTypes.groupFormat dtype with
+            | ValueSome f ->
+                let bytes = GroupFormats.unitBytes f
+                let device = groupUnitBytes f
+                for u in 0 .. src.Length / bytes - 1 do
+                    let s = src.Slice(u * bytes, bytes)
+                    let d = destination.Slice(u * device, device)
+                    d.Clear()
+                    if f = GroupFormat.Q5_K then
+                        s.Slice(0, 4).CopyTo d
+                        let packed = s.Slice(4, 12)
+                        for j in 0 .. 7 do
+                            let struct (sc, m) = Dequantize.scaleMinK4 j packed
+                            d.[4 + j] <- byte sc
+                            d.[12 + j] <- byte m
+                        s.Slice(16, 160).CopyTo(d.Slice 20)
+                    elif rotated f then
+                        s.Slice(2).CopyTo d
+                        s.Slice(0, 2).CopyTo(d.Slice(bytes - 2))
+                    else s.CopyTo d
+            | ValueNone -> src.CopyTo destination
+
+    /// The tables of the IQ formats as GroupKernels reads them: the 16 IQ4 values (4 words), then
+    /// the IQ2_XXS, IQ2_XS and IQ2_S points (two words each), the IQ3_XXS and IQ3_S points (one
+    /// word) and the IQ1 points (two words), at the GroupKernels.Grid* offsets.
+    let gridWords () : uint32[] =
+        let words = Array.zeroCreate<uint32> GroupKernels.GridWords
+        for i in 0 .. 15 do
+            words.[GroupKernels.GridKValues + i / 4] <- words.[GroupKernels.GridKValues + i / 4] ||| (uint32 (byte IqGridData.Iq4nl.[i]) <<< (8 * (i % 4)))
+        let wide (at: int) (entries: uint64[]) =
+            for e in 0 .. entries.Length - 1 do
+                words.[at + 2 * e] <- uint32 entries.[e]
+                words.[at + 2 * e + 1] <- uint32 (entries.[e] >>> 32)
+        let narrow (at: int) (entries: uint32[]) = Array.blit entries 0 words at entries.Length
+        wide GroupKernels.GridIq2xxs IqGridData.Iq2xxs
+        wide GroupKernels.GridIq2xs IqGridData.Iq2xs
+        wide GroupKernels.GridIq2s IqGridData.Iq2s
+        narrow GroupKernels.GridIq3xxs IqGridData.Iq3xxs
+        narrow GroupKernels.GridIq3s IqGridData.Iq3s
+        wide GroupKernels.GridIq1s IqGridData.Iq1s
+        words
 
     /// Writes rows [firstRow, firstRow + rowCount) of <paramref name="t"/> in device layout. The
     /// source may be a memory-mapped file: pages are faulted in as the rows are read.

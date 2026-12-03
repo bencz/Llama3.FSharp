@@ -290,6 +290,41 @@ module internal Avx512Q8Panel =
         results.[2] <- a2
         results.[3] <- a3
 
+/// The group sums of the AVX-512 VNNI family (IWeightKernels.SumGroups16): per 64 bytes (four
+/// groups), |q| and x with the signs of q make one VPDPBUSD of four partial sums per group; four
+/// such vectors (a unit of 256) are reduced by a 4 x 4 transpose within each 128-bit lane (two
+/// rounds of unpacks and adds) and put in group order by one VPERMD. Fewer than 16 groups left go
+/// through the AVX2 sums.
+module internal Avx512Groups =
+    /// The reduced vector holds group 4c + k at lane 4k + c: lane i of the result reads lane
+    /// 4 * (i % 4) + i / 4.
+    let private order = Vector512.Create(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15)
+
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    let private partials (q: ReadOnlySpan<sbyte>) (x: ReadOnlySpan<sbyte>) (at: int) =
+        let a = Vector512.LoadUnsafe(&MemoryMarshal.GetReference q, unativeint at)
+        let b = Vector512.LoadUnsafe(&MemoryMarshal.GetReference x, unativeint at)
+        let signed = Vector512.ConditionalSelect(Vector512.LessThan(a, Vector512<sbyte>.Zero), -b, b)
+        AvxVnni.V512.MultiplyWideningAndAdd(Vector512<int>.Zero, Vector512.Abs(a).AsByte(), signed)
+
+    let sum (q: ReadOnlySpan<sbyte>) (x: ReadOnlySpan<sbyte>) (sums: Span<int>) =
+        let groups = KernelGuards.groups q x sums
+        let mutable g = 0
+        while g + 16 <= groups do
+            let at = 16 * g
+            let a = partials q x at
+            let b = partials q x (at + 64)
+            let c = partials q x (at + 128)
+            let d = partials q x (at + 192)
+            let u0 = Avx512F.UnpackLow(a, b) + Avx512F.UnpackHigh(a, b)
+            let u1 = Avx512F.UnpackLow(c, d) + Avx512F.UnpackHigh(c, d)
+            // The 64-bit unpacks only move pairs of sums; the addition is in 32 bits (a 64-bit one
+            // would carry from one sum into the next).
+            let r = Avx512F.UnpackLow(u0.AsInt64(), u1.AsInt64()).AsInt32() + Avx512F.UnpackHigh(u0.AsInt64(), u1.AsInt64()).AsInt32()
+            Avx512F.PermuteVar16x32(r, order).StoreUnsafe(&MemoryMarshal.GetReference sums, unativeint g)
+            g <- g + 16
+        Avx2Groups.sumFrom q x sums groups g
+
 /// x86-64 AVX-512 (F + BW) with VNNI kernels: VPDPBUSD multiplies 64 unsigned x signed byte pairs
 /// and accumulates groups of four into 16 int32 lanes in one instruction (replacing the
 /// VPMADDUBSW + VPMADDWD pair of the AVX2 path, at twice the width).
@@ -530,5 +565,6 @@ type Avx512VnniWeightKernels(vector: VectorKernels) =
         member _.DotQ6_K(row, superBlocks, xq) = Avx512VnniWeightKernels.Q6_K(row, superBlocks, xq)
         member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = Avx512VnniWeightKernels.Q4_KRows(row, superBlocks, xq, first, count, results)
         member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = Avx512VnniWeightKernels.Q6_KRows(row, superBlocks, xq, first, count, results)
+        member _.SumGroups16(q, x, sums) = Avx512Groups.sum q x sums
         member _.DotQ8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results) =
             Avx512VnniWeightKernels.Q8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results)

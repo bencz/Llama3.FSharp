@@ -170,8 +170,11 @@ separate `tokenizer.bin` next to the checkpoint (or the path given). Stop token:
   `Int32.MaxValue` columns and at most `Int32.MaxValue` rows), row access as spans (`RowSpan`,
   `RowsSpan`), `Bytes` for tensors under 2 GiB, `AsSingles` for F32.
 - `GgmlType` covers every type GGUF defines; `isKnown` is what the parser accepts, `isDecodable`
-  what can be converted to F32 (F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q6_K), `isNativeComputeType`
-  what the backends consume directly (F32, F16, BF16, Q8_0, Q4_K, Q6_K).
+  what can be converted to F32 (F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q6_K and the group formats),
+  `isNativeComputeType` what the backends consume directly (all of them but Q4_0).
+  `groupFormat` maps the group formats to `Llama3.Simd.GroupFormat`: Q2_K, Q3_K, Q5_K, IQ4_NL,
+  IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S and IQ1_M, which every backend decodes
+  with one shared description (block 05, section 2, and block 06).
 - `TensorConversion.toComputeFormat` keeps native types as they are, converts Q4_0 to Q8_0 exactly
   (the values `(q - 8) * d` are representable with the same scale; a result past the 2 GiB host
   tensor limit is refused like a widening to F32), decodes the other decodable
@@ -179,7 +182,12 @@ separate `tokenizer.bin` next to the checkpoint (or the path given). Stop token:
   biases, RoPE factors) are always F32.
 - `Dequantize` decodes every supported block format to float32 (K-quant scales follow ggml's
   `get_scale_min_k4`); `Dequantize.element` decodes a single element of a Q8_0, Q4_K or Q6_K row
-  with the same arithmetic as the block decoders.
+  with the same arithmetic as the block decoders. The group formats decode through
+  `GroupDequantize` (`Tensors/GroupDequantize.fs`): reference decoders that follow each format's
+  published dequantization step by step, one 32-element sub-block at a time (`subBlock`), so a unit
+  decodes as its eight sub-blocks and an element alone as its sub-block (`element`). The IQ formats
+  read the lattice tables of `Llama3.Simd.IqGridData`, the format constants ggml-common.h publishes;
+  the eighth sign bit of IQ2 and IQ3 is computed (the parity of the other seven).
 
 ## 6. Host model (`Model/HostModel.fs`)
 

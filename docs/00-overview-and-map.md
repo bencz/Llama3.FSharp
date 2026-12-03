@@ -66,14 +66,14 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 | `src/Engine/Llama3.Core` | numerics, mapped storage, tensors and dequantization, model config and host model, encoder model, GGUF, fingerprints, tokenizers (BPE, SentencePiece, unigram), text by Unicode data, Jinja interpreter and chat protocol, loading (decoders, encoders), sampler, device abstraction, the step-decoder interface, transformer | 02, 03, 04, 08 |
 | `src/Engine/Llama3.Kv` | block pool, chained hashing, sequences, sessions, recurrent state slots | 09 |
 | `src/Engine/Llama3.Runtime` | options, device manager, memory estimate and scheduler, execution engine, Inkling 2's decoder, the sequence engine (admission, batching, the KV pool, recurrent state), generation, chat sessions and sessions in files, public facade, embedders (`IEmbedder`, `EncoderEmbedder`) | 04, 07, 08 |
-| `src/Engine/Llama3.Simd` | ISA families and detection, lanes, span kernels and weight-format kernels per family (portable, x86, ARM), dispatch | 05 |
+| `src/Engine/Llama3.Simd` | ISA families and detection, lanes, span kernels and weight-format kernels per family (portable, x86, ARM), the group formats (IQ tables, unpacking, dots), dispatch | 05 |
 | `src/Engine/Llama3.Storage` | journal (segments, records, commit file, group commit, recovery), sealed 64-byte headers, directory claims, atomic file replacement | 12 |
 | `src/Mind/Llama3.Mind` | user and chat names, the mind's directory, claim and format marker, episodes, decisions and Shown records and their formats, the episode table, its snapshot and recall, model fingerprints, views (token, embedding by passages, the signature index), events, the conversation | 13 |
 | `src/Backends/Llama3.Backend.CPU` | CPU topology and worker pool, row dots by tensor format, autotune, CPU backend, encoder kernels, Inkling 2's operations | 04, 05 |
 | `src/Backends/Llama3.Backend.CUDA` | ILGPU kernels, device layouts, uploads and streaming, CUDA backend and platform | 06 |
 | `src/Hosts/Llama3.CLI` | command line; the cost ruler (`bench conversation`) | 10 |
 | `tests/` | CpuTests, CudaTests, KvTests, NumericalParityTests, StorageTests, MindTests, Shared | 11 |
-| `tools/` | NumPy float64 references for Qwen3, Inkling 2 and bidirectional encoders (bert), ARM64 test script, the Unicode data generator | 03, 11 |
+| `tools/` | NumPy float64 references for Qwen3, Inkling 2 and bidirectional encoders (bert), gguf-py decodings of the group formats, ARM64 test script, RunPod pod preparation, the Unicode data generator | 03, 11 |
 | `models/` | the llama2.c golden checkpoint and its tokenizer (GGUF models live outside the repository) | 02, 11 |
 
 ## 5. Documentation blocks

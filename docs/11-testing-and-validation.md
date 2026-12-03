@@ -1,8 +1,8 @@
 # Testing and validation
 
 > Block on how correctness is established: the test projects and what each checks, the independent
-> references they compare against, how GPUs and models are found, and the ARM64 run. Code: `tests/`,
-> `tools/`.
+> references they compare against, how GPUs and models are found, the ARM64 run and the RunPod
+> pods. Code: `tests/`, `tools/`.
 
 ## 1. Projects
 
@@ -69,6 +69,12 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
 - **float64 reference model** (`tests/Shared/ReferenceModel.fs`): synthetic dense and MoE models and
   a forward pass written from the model definition (pre-norm decoder, GQA, RoPE in both modes, QK
   norm, SwiGLU, softmax then top-k then renormalized MoE routing).
+- **gguf-py's dequantizers** (`tools/reference/group_formats_reference.py`, run with a llama.cpp
+  checkout): for each group format, the first and last rows of one real tensor of the Qwen3-0.6B
+  quantizations under `matrix/` and `matrix2/` dequantized by llama.cpp's NumPy code;
+  `tests/CpuTests/data/group_formats.json` keeps their SHA-256 and sums, which the reference
+  decoders must give. The IQ tables are compared with the checkout's `ggml-common.h`
+  (`$LLAMA3_LLAMACPP_DIR`, else a sibling `llama.cpp-v*` directory; skipped without one).
 - **NumPy float64 encoder reference** (`tools/reference/bert_reference.py`): a forward pass of GGUF
   `bert` encoders written from the Hugging Face BERT definition (exact erf GELU, CLS pooling), with
   qwen3_reference's GGUF reader (F32, F16 and Q8_0). For bge-m3 Q8_0 the engine must embed six
@@ -253,20 +259,29 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   plain and scaled, with outliers, NaN, infinity and blocks too small for a finite inverse scale); a
   batch of products over distinct inputs (Q8_0, Q4_K and F32), quantized on the pool, then a larger
   one that grows the quantized rows, equal to each input row's single-row dots; multi-row Q4_K and
-  Q6_K dots equal to the single-row dots bit for bit for every ISA, row count and offset; matrix
-  products split over activation rows, with outliers planted in some rows, equal to the single-row
-  dots; the exact path of Q8_0, Q4_K, Q6_K and F16 over more activation rows than a tile holds, on
-  one thread (several tiles per chunk) and on four, equal to the single-row float dots bit for bit;
-  every lane width of the half decoder (Vector, 128, 256 and 512 bits) equal to the scalar decoder
-  for all 65536 halves; Hamming distances over transposed eight-row blocks exact on every ISA (one
-  word to 40, across the byte sums' flush, zeros, ones and random bits) and wrong lengths refused
-  before anything is written; BF16 rows, the worker pool (thousands of back-to-back jobs, failure
-  propagation), MoE routing with NaN logits and with infinite ones (shared probability, normalized
-  or not); the expert dispatch (its ordered events against the definition: entries grouped by
-  expert, rows in order, slots in expert order, each chunk run before the next, a partial last chunk
-  or none, no rows, a full step, steps one after another; an expert outside the count, too many rows
-  and too few chosen experts refused) and the biased sigmoid routing (the bias ordering, ties, NaN,
-  normalized and scaled weights, over scratch a previous row left).
+  Q6_K dots equal to the single-row dots bit for bit for every ISA, row count and offset; the group
+  formats: each a ggml type of the same geometry, the engine's unpacking equal to the reference
+  decoders bit for bit (random units, all zero and all one bits, whose NaN scales give NaN, its sign
+  the machine's) and every element decoded alone equal to its value in the row, the group sums of
+  every ISA exact (random values, +-127, zeros, tails of one to three groups below and past the
+  4-group and 16-group steps) with partial groups, short activations and short sums refused, every
+  ISA's dot equal to the documented chain computed in the test and within 1e-5 of the float64 dot of
+  the decoded weights, multi-row dots equal to the single-row dots without writing past their rows,
+  the backend's integer path (with two planted outliers) within 2% of the exact path, and short
+  rows, short activations, wrapping unit counts and short units refused; matrix products split over
+  activation rows, with outliers planted in some rows, equal to the single-row dots; the exact path
+  of Q8_0, Q4_K, Q6_K and F16 over more activation rows than a tile holds, on one thread (several
+  tiles per chunk) and on four, equal to the single-row float dots bit for bit; every lane width of
+  the half decoder (Vector, 128, 256 and 512 bits) equal to the scalar decoder for all 65536 halves;
+  Hamming distances over transposed eight-row blocks exact on every ISA (one word to 40, across the
+  byte sums' flush, zeros, ones and random bits) and wrong lengths refused before anything is
+  written; BF16 rows, the worker pool (thousands of back-to-back jobs, failure propagation), MoE
+  routing with NaN logits and with infinite ones (shared probability, normalized or not); the expert
+  dispatch (its ordered events against the definition: entries grouped by expert, rows in order,
+  slots in expert order, each chunk run before the next, a partial last chunk or none, no rows, a
+  full step, steps one after another; an expert outside the count, too many rows and too few chosen
+  experts refused) and the biased sigmoid routing (the bias ordering, ties, NaN, normalized and
+  scaled weights, over scratch a previous row left).
 - **Host pool and admission:** callers of three priorities queued lowest first are admitted highest
   first; callers of one priority in arrival order, a caller that returns at once going behind them;
   a waiter whose priority is raised moves ahead, and an interrupted waiter leaves its queue and lets
@@ -289,14 +304,22 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   protocol deadlocks.
 - **CPU paths against each other** (NumericalParityTests): on Qwen3-0.6B Q8_0 the GPU matches the
   exact CPU path within 1e-3 relative error at every position, and the integer path stays within the
-  bound of section 7.
+  bound of section 8. Nine Qwen3-0.6B quantizations that together hold every group format (Q5_K_M,
+  IQ4_XS, IQ4_NL, Q3_K_M, Q2_K, IQ3_XXS, IQ2_M, IQ2_XS, UD-IQ1_S) go through the same three paths:
+  the GPU within 1e-3 of the exact path, the integer path within a bound per file of the exact
+  one with a least count of equal top-1 tokens, and the exact path's top-1 equal to the F32
+  reference's at a least share of positions, each bound set per file and lower for fewer bits (a
+  1-bit model amplifies the int8 rounding chaotically). The smallest GPU budget the planner
+  accepts for the Q2_K file streams every layer through the slots (no group-format weight
+  resident, the grid table uploaded by the first product) and matches the exact path within 1e-3.
 - **Steady state:** on the CPU (exact and integer paths, dense and MoE), forward passes with and
   without logits and chat sampling with a repetition penalty allocate nothing: one thread runs every
   chunk on the calling thread and, after a warm-up past the repetition window and the first
   attention on the worker pool, five consecutive windows of 64 steps must each allocate zero
   bytes.
-- **GPU kernels:** against float64 or the CPU backend, over several rows per call: six storage
-  formats including BF16, shapes with row tails, Q8_0 block tails and rows beyond shared memory;
+- **GPU kernels:** against float64 or the CPU backend, over several rows per call: every storage
+  format including BF16 and the twelve group formats, shapes with row tails, Q8_0 block tails,
+  IQ4_NL rows shorter than a warp's eight blocks and rows beyond shared memory;
   norms, bias, RoPE at per-row positions with and without factors; paged attention over shuffled
   block tables with rows of different lengths, from 1 to 13002 positions, head sizes 48 to 256
   (whole and partial warps of lanes), a row alone equal bit for bit to the same row in a batch and
@@ -819,11 +842,19 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
 ## 5. Deliberate-bug checks
 
 Core invariants are also verified by mutation: a deliberate bug is introduced into the code an
-invariant depends on, and the suite must fail. For `Llama3.Kv` this covers copy-on-write of
-registered blocks, the last prompt token never being covered by a prefix hit, namespaces and extra
-keys, the priority rule, the session budget, the parent registration checked by lookups, chain
-re-registration after eviction, orphan eviction, the order and credit rules of reclaim, trim tails
-passing blocks a live sequence holds, checkpoint release under pressure and the failure memo. For
+invariant depends on, and the suite must fail. For the group formats it covers the Q3_K high bit,
+the high bit of Q5_K's upper nibbles, the IQ sign parity, the IQ1 shift's sign, IQ2_S's high index
+bits, IQ1_M's spread scale, IQ4_XS's high scale bits, the offset and activation block of each dot
+term, the multi-row dot's cleared results, the AVX2 group order and two-group tail, the AVX-512
+reduction's 32-bit adds, the reference's Q3_K high bit, the element's sub-block index and the group
+sums' length check; on the GPU the rotated layouts, the Q3_K high bit, IQ1_M's scale, the sign
+parity, the IQ4 value packing, IQ4_NL's pieces per unit, the Q5_K layout, the IQ2_XXS aux word and
+the grid table of a GPU whose group weights are all streamed. For `Llama3.Kv` this covers
+copy-on-write of registered blocks, the last prompt token never being covered by a prefix hit,
+namespaces and extra keys, the priority rule, the session budget, the parent registration checked by
+lookups, chain re-registration after eviction, orphan eviction, the order and credit rules of
+reclaim, trim tails passing blocks a live sequence holds, checkpoint release under pressure and the
+failure memo. For
 `Llama3.Storage` it covers the record checksum on recovery, the validation of index offsets, the
 index tie to the last record, the writing of indexes by commits, healing through a walked table,
 visitor damage never healing, index write failures staying inside the index, the removal of
@@ -939,7 +970,27 @@ golden with `--cpu-isa neon` and `--cpu-isa portable`, then the CPU suite (ISA t
 Portable and NEON). Requirements: qemu-user-static with binfmt registered; models are mounted from
 `$LLAMA3_MODELS_DIR` when present.
 
-## 7. Deviation of the integer CPU path
+## 7. RunPod
+
+`tools/runpod.sh` prepares a RunPod pod whose network volume is mounted on `/workspace` and is run
+again on every new pod (it skips what is done). It prints the hardware (GPUs with compute capability
+and driver, the links between GPUs, the CPU topology and its instruction sets), installs the system
+packages and the .NET SDK (`DOTNET_CHANNEL`, default 11.0) into the volume with the NuGet cache,
+clones or updates the repository at `REF` (default `main`), builds it in Release and writes
+`/workspace/env.sh` (the SDK on `PATH`, `LLAMA3_MODELS_DIR`, `$L` the CLI). `MODELS` names the model
+sets to download from Hugging Face, resumed after an interruption and fetched again whole when the
+file changed upstream: `test` (every model the suite looks up), `bench` (dense Llama and Qwen3 from
+8B to 70B for large GPUs), `large` (Qwen3-235B-A22B Q4_K_M); `EXTRA` adds repository and path pairs.
+Before a `bench`, `large` or `EXTRA` file is downloaded its GGUF header is read over HTTP ranges (a
+server that does not answer ranges is refused), and a file whose architecture or tensor types the
+loader does not accept is skipped with the reason. Files converted or quantized on the reference
+machine (the F32 Qwen3-0.6B and three of its `matrix2` quantizations) are listed with the `rsync`
+command that copies them. `TESTS=fast` or `TESTS=slow` then runs the suite, with
+`LLAMA3_REQUIRE_ALL=1` when the pod has a GPU (`STRICT=0` turns it off), and writes its log under
+`/workspace/logs`. A Hugging Face token is taken from `HF_TOKEN` and kept only in `/root` for the
+run.
+
+## 8. Deviation of the integer CPU path
 
 The int8 activation path is approximate by design. Qwen3's attention sink drives a few residual
 dimensions to thousands at position 0; without outlier handling they set block scales that round

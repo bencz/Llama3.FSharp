@@ -48,7 +48,8 @@ type CudaKernelTests(fixture: GpuFixture) =
 
     static member MatVecCases: TheoryData<GgmlType, int, int> =
         let data = TheoryData<GgmlType, int, int>()
-        for t in [ GgmlType.F32; GgmlType.F16; GgmlType.BF16; GgmlType.Q8_0; GgmlType.Q4_K; GgmlType.Q6_K ] do
+        let groupTypes = Enum.GetValues<GgmlType>() |> Array.filter (fun t -> (GgmlTypes.groupFormat t).IsSome) |> List.ofArray
+        for t in [ GgmlType.F32; GgmlType.F16; GgmlType.BF16; GgmlType.Q8_0; GgmlType.Q4_K; GgmlType.Q6_K ] @ groupTypes do
             // Row counts that are not multiples of the 8 rows per group exercise the tail; 16384
             // columns exceed the shared-memory staging of x (global-memory kernels).
             for rows, cols in [ (37, 768); (130, 2560); (8, 256); (9, 16384) ] do
@@ -57,6 +58,8 @@ type CudaKernelTests(fixture: GpuFixture) =
         data.Add(GgmlType.Q8_0, 21, 288)
         data.Add(GgmlType.F16, 5, 290)
         data.Add(GgmlType.BF16, 5, 290)
+        // IQ4_NL rows of 7 blocks: fewer than the 8 blocks of 32 lanes, and not a multiple of 256.
+        data.Add(GgmlType.IQ4_NL, 11, 224)
         data
 
     /// The GPU refuses every invalid call of the shared contract with the exception the CPU raises,
@@ -91,6 +94,25 @@ type CudaKernelTests(fixture: GpuFixture) =
             let expected = referenceMatVec w xs.[t]
             let err = relativeError actual.[t * rows .. (t + 1) * rows - 1] expected
             Assert.True(err < 2e-5f, $"%A{dtype} %d{rows}x%d{cols} row %d{t}: relative error %g{err}")
+
+    /// A row range of a group-format weight (an MoE expert's slice) is a view at whole device
+    /// units: its product equals those rows of the full product's reference.
+    [<Fact>]
+    member _.``row slices of group-format weights match the float64 reference`` () =
+        let gpu = requireGpu fixture
+        let rng = Random 61
+        for t in Enum.GetValues<GgmlType>() |> Array.filter (fun t -> (GgmlTypes.groupFormat t).IsSome) do
+            let cols = if t = GgmlType.IQ4_NL then 224 else 512
+            let w = randomTensor rng t 40 cols
+            let x = randomVector rng cols
+            use weight = gpu.LoadWeight w
+            use slice = gpu.SliceRows(weight, 13, 9)
+            use xb = upload gpu 1 x
+            use out = gpu.Allocate(1, 9)
+            gpu.MatMul(out, xb, 1, slice)
+            let expected = (referenceMatVec w x).[13 .. 21]
+            let err = relativeError (download gpu out) expected
+            Assert.True(err < 2e-5f, $"%A{t}: relative error %g{err}")
 
     [<Fact>]
     member _.``row-wise norms, swiglu, add and bias match the CPU backend`` () =

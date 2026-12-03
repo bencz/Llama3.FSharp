@@ -162,6 +162,71 @@ let ``Qwen3 Q8_0: the integer CPU path stays close to the exact path at every po
     let agreement = Array.map2 (fun a b -> if argmax a = argmax b then 1 else 0) quantized exact |> Array.sum
     Assert.True(agreement >= r.Tokens.Length - 1, $"int8 top-1 agreement %d{agreement}/%d{r.Tokens.Length}")
 
+/// Qwen3-0.6B quantizations that together hold every group format (GroupFormat), each with the
+/// share of positions whose exact-path top-1 must equal the F32 reference's, the largest relative
+/// error of the int8 path against the exact one and the positions where their top-1 must agree.
+/// Measured, less one position (Q8_0 itself agrees with F32 at 16 of 18): fewer bits, less
+/// quality, and a model that poor (1-bit) amplifies the int8 rounding chaotically.
+let groupQuantizations () =
+    let data = TheoryData<string, float, float32, int>()
+    for file, quality, int8Error, int8Agreement in
+        [ "matrix/Qwen3-0.6B-Q5_K_M.gguf", 0.77, 0.05f, 17      // Q5_K
+          "matrix/Qwen3-0.6B-IQ4_XS.gguf", 0.77, 0.05f, 16      // IQ4_XS
+          "matrix/Qwen3-0.6B-IQ4_NL.gguf", 0.72, 0.05f, 17      // IQ4_NL
+          "matrix/Qwen3-0.6B-Q3_K_M.gguf", 0.66, 0.05f, 17      // Q3_K, Q4_K, Q5_K
+          "matrix/Qwen3-0.6B-Q2_K.gguf", 0.44, 0.08f, 17        // Q2_K, Q3_K
+          "matrix2/Qwen3-0.6B-IQ3_XXS.gguf", 0.5, 0.07f, 16     // IQ3_XXS, IQ3_S, IQ2_S
+          "matrix2/Qwen3-0.6B-IQ2_M.gguf", 0.38, 0.07f, 17      // IQ2_S, IQ3_S
+          "matrix2/Qwen3-0.6B-IQ2_XS.gguf", 0.27, 0.1f, 16      // IQ2_XS, Q2_K
+          "matrix/Qwen3-0.6B-UD-IQ1_S.gguf", 0.0, 0.6f, 9 ] do  // IQ1_S, IQ1_M, IQ2_XXS and five more
+        data.Add(file, quality, int8Error, int8Agreement)
+    data
+
+/// A model in group formats on every path: the GPU and the exact CPU path agree (same weights,
+/// float activations), the integer CPU path stays near the exact one, and the exact path's top-1
+/// agrees with the F32 reference at the share of positions the quantization's bits allow.
+[<Theory; MemberData(nameof groupQuantizations)>]
+let ``Qwen3 in group formats: GPU, integer and exact CPU paths agree`` (file: string, quality: float, int8Error: float32, int8Agreement: int) =
+    let path = requireModel (tryModel [ file ])
+    let r = reference.Value
+    let run options =
+        use model = load { options with ContextLength = Some 64 } path
+        model.Logits r.Tokens
+    let exact = run cpuExact
+    let quantized = run { ModelOptions.Default with ExecutionMode = CpuOnly }
+    let errors = Array.map2 relativeError quantized exact
+    Assert.True(Array.forall (fun e -> e < int8Error) errors, $"%s{file}: int8 vs exact per position: %A{errors}")
+    let matches = Array.map2 (fun a b -> if argmax a = argmax b then 1 else 0) quantized exact |> Array.sum
+    Assert.True(matches >= int8Agreement, $"%s{file}: int8 top-1 agreement %d{matches}/%d{r.Tokens.Length}")
+    let referenceTop = r.TopIds |> Array.map (fun ids -> ids.[0])
+    let measured = Array.map2 (fun (l: float32[]) top -> if argmax l = top then 1.0 else 0.0) exact referenceTop |> Array.average
+    Assert.True(measured >= quality, $"%s{file}: top-1 equal to F32's at %.2f{measured} of positions, %.2f{quality} expected")
+    if gpuAvailable.Value then
+        let gpu = run { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false }
+        for pos in 0 .. r.Tokens.Length - 1 do
+            Assert.True(relativeError gpu.[pos] exact.[pos] < 1e-3f, $"%s{file}: gpu vs exact @%d{pos}: %g{relativeError gpu.[pos] exact.[pos]}")
+
+/// A GPU that holds no group-format weight of its own (every layer streamed through the two slots,
+/// the classifier Q6_K) still computes group products: the smallest GPU budget the planner accepts
+/// for Qwen3-0.6B Q2_K streams every layer, and the logits match the exact CPU path.
+[<Fact>]
+let ``Qwen3 in group formats streams every layer through the GPU slots`` () =
+    let path = requireModel (tryModel [ "matrix/Qwen3-0.6B-Q2_K.gguf" ])
+    requireGpu ()
+    let options mb = { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false; ContextLength = Some 64; GpuMemoryLimitMB = Some mb }
+    let fits mb = try Some(Llama3.plan (options mb) path) with :? InvalidOperationException -> None
+    let mb = Seq.initInfinite id |> Seq.skip 64 |> Seq.find (fun mb -> (fits mb).IsSome || mb > 4096)
+    let plan = (fits mb).Value
+    Assert.True(plan.Layers |> Array.forall (fun l -> l.Weights = Llama3.Runtime.WeightResidency.Streamed), $"%d{mb} MB: %s{plan.Describe()}")
+    let r = reference.Value
+    let run o =
+        use model = load o path
+        model.Logits r.Tokens
+    let exact = run { cpuExact with ContextLength = Some 64 }
+    let streamed = run (options mb)
+    for pos in 0 .. r.Tokens.Length - 1 do
+        Assert.True(relativeError streamed.[pos] exact.[pos] < 1e-3f, $"streamed vs exact @%d{pos}: %g{relativeError streamed.[pos] exact.[pos]}")
+
 // ------------------------------------------------------------------------------------------------
 // Chat sessions: a session's keys and values, kept between turns, equal a full replay's
 // ------------------------------------------------------------------------------------------------

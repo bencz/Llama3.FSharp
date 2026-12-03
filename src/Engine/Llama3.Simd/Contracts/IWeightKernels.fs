@@ -30,3 +30,7 @@ type IWeightKernels =
     /// code). DotQ6_KRows is the same for Q6_K.
     abstract DotQ4_KRows: row: ReadOnlySpan<byte> * superBlocks: int * xq: QuantizedActivations[] * first: int * count: int * results: Span<float32> -> unit
     abstract DotQ6_KRows: row: ReadOnlySpan<byte> * superBlocks: int * xq: QuantizedActivations[] * first: int * count: int * results: Span<float32> -> unit
+    /// The exact integer dot of every group of 16: sums[g] = sum over l of q[16g + l] * x[16g + l]
+    /// for g below q.Length / 16 (q.Length a multiple of 16, x at least as long, room for the
+    /// sums). The int8 core of the group formats (GroupDots); q and x are never -128.
+    abstract SumGroups16: q: ReadOnlySpan<sbyte> * x: ReadOnlySpan<sbyte> * sums: Span<int> -> unit

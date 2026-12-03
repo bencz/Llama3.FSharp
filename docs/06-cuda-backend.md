@@ -12,6 +12,7 @@
 | `Kernels/KernelArgs.fs` | scalar argument structs passed by value (`RopeArgs`, `PoolArgs`, `AttentionArgs`) |
 | `Kernels/DeviceMath.fs` | hardware binary16 conversion, warp and group reductions, byte extraction |
 | `Kernels/MatVecKernels.fs` | matrix products per storage format, one activation row per grid row |
+| `Kernels/GroupKernels.fs` | matrix products of the group formats: per-format decoding of 8-element pieces, the IQ table offsets |
 | `Kernels/AttentionKernels.fs` | RMSNorm, per-head RMSNorm, paged grouped-query attention |
 | `Kernels/ElementwiseKernels.fs` | RoPE, SwiGLU, add, bias, KV writes, key summaries, gather, scatter, weighted rows |
 | `Memory/GpuLayout.fs` | device storage layouts and the row converter |
@@ -53,6 +54,13 @@ longer rows read it from global memory.
 | F16, BF16 | word kernel, two values per 32-bit word (BF16 widened by a shift or mask) |
 | Q8_0 | word kernel: 9 words per block, lanes `8i..8i+7` cover one block, 4 blocks per warp step |
 | Q4_K, Q6_K | row-pair kernels when the row fits in shared memory (each warp computes two rows from one activation fragment), word kernels otherwise |
+| group formats | group kernels (`GroupKernels`): the word kernels' launch and x staging; each lane decodes 8-element pieces (pieces lane, lane + 32, ...: one per lane of a 256-element unit, eight IQ4_NL blocks per 32 lanes) and adds scale x sum(q x) plus, for Q2_K and Q5_K, offset x sum(x) |
+
+The group kernels read the IQ lattices and the IQ4 values from one table of 8452 words
+(`GpuLayout.gridWords`: the 16 IQ4 values, then the IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1
+points at the `GroupKernels.Grid*` word offsets), uploaded by a backend's first group-format product
+(its weight loaded or streamed into a slot) and freed with the backend. The IQ2 and IQ3 sign bytes
+are computed from their 7-bit codes (the eighth bit is their parity).
 
 Device code converts unsigned integers to float through `int` (a direct conversion goes through
 float64 at a fraction of the throughput) and binary16 through the hardware converter.
@@ -90,6 +98,10 @@ Q8_0 (34-byte blocks) and Q6_K (210) are padded to multiples of 4 bytes so kerne
 | Q8_0 | `[d:f16][pad:2][qs:32]`, 36 bytes |
 | Q4_K | `[d:f16][dmin:f16][scales:8 x u8][mins:8 x u8][qs:128]`, 148 bytes |
 | Q6_K | `[ql:128][qh:64][scales:16][d:f16][pad:2]`, 212 bytes |
+| Q5_K | `[d:f16][dmin:f16][scales:8 x u8][mins:8 x u8][qh:32][qs:128]`, 180 bytes |
+| Q2_K, IQ4_XS, IQ1_M | unchanged (84, 136, 56 bytes) |
+| Q3_K | unchanged, padded to 112 bytes |
+| IQ4_NL, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S | the leading f16 scale moved after the rest, padded to whole words (20, 68, 76, 84, 100, 112, 52 bytes), so every 32-bit field is aligned |
 | F32, F16, BF16 | unchanged |
 
 Rows are whole blocks, so a row range of a weight (an MoE expert) is a contiguous, word-aligned

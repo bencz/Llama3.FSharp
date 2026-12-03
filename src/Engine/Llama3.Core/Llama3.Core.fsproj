@@ -11,6 +11,7 @@
     <Compile Include="Tensors/GgmlType.fs" />
     <Compile Include="Storage/MappedFile.fs" />
     <Compile Include="Tensors/HostTensor.fs" />
+    <Compile Include="Tensors/GroupDequantize.fs" />
     <Compile Include="Tensors/Dequantize.fs" />
     <Compile Include="Model/ModelConfig.fs" />
     <Compile Include="Model/HostModel.fs" />

@@ -11,7 +11,10 @@
     <Compile Include="Contracts/VectorKernels.fs" />
     <Compile Include="Contracts/QuantizedActivations.fs" />
     <Compile Include="Contracts/Q4KScales.fs" />
+    <Compile Include="Formats/IqGridData.fs" />
+    <Compile Include="Formats/GroupFormats.fs" />
     <Compile Include="Contracts/IWeightKernels.fs" />
+    <Compile Include="Formats/GroupDots.fs" />
     <Compile Include="Portable/PortableVectorKernels.fs" />
     <Compile Include="Portable/PortableWeightKernels.fs" />
     <Compile Include="X86/Avx2VectorKernels.fs" />

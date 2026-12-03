@@ -5,6 +5,7 @@ open ILGPU
 open ILGPU.Runtime
 open ILGPU.Runtime.Cuda
 open Llama3.Core
+open Llama3.Simd
 
 /// Static description of a CUDA device.
 type CudaDeviceInfo =
@@ -26,6 +27,10 @@ type internal KernelSet(accelerator: Accelerator) =
         lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>(MatVecKernels.matVecQ4KPairs)))
     member val MatVecQ6KPairs =
         lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>(MatVecKernels.matVecQ6KPairs)))
+    member val MatVecGroupsShared =
+        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>(GroupKernels.matVecShared)))
+    member val MatVecGroupsGlobal =
+        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>(GroupKernels.matVecGlobal)))
     member val MatVecWordsGlobal =
         lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>(MatVecKernels.matVecWordsGlobal)))
     member val RmsNorm =
@@ -125,6 +130,24 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             accelerator.Dispose()
             reraise ()
     let uploader = new StagedUploader(accelerator, stream)
+    /// The IQ tables (GpuLayout.gridWords), uploaded by the first group-format product, whether
+    /// its weight was loaded or streamed into a slot.
+    let mutable grids: MemoryBuffer1D<uint32, Stride1D.Dense> option = None
+
+    let gridTable () =
+        match grids with
+        | Some table -> table.View
+        | None ->
+            let table = accelerator.Allocate1D<uint32>(int64 GroupKernels.GridWords)
+            try
+                table.View.CopyFromCPU(stream, GpuLayout.gridWords ())
+                // The source array is a temporary: the copy completes before it can be collected.
+                stream.Synchronize()
+            with _ ->
+                table.Dispose()
+                reraise ()
+            grids <- Some table
+            table.View
     let mutable disposed = false
     /// Longest row (floats) whose activations fit in a group's shared memory.
     let sharedColumns = max 0 (accelerator.MaxSharedMemoryPerGroup / sizeof<float32>)
@@ -181,6 +204,17 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1))
             kernels.MatVecWordsGlobal.Value.Invoke(config, o, xv, cw.Words, outRows, cols, format, xs, os)
 
+    /// Group-format product (GroupKernels): format is the GroupFormat's code.
+    let matMulGroups (o: ArrayView<float32>) (xv: ArrayView<float32>) (cw: CudaWeight) (outRows: int) (cols: int) (rows: int) (xs: int) (os: int) (format: GroupFormat) =
+        let table = gridTable ()
+        let groups = min (Numerics.divUp outRows MatVecKernels.MatVecRowsPerGroup) strideGroups
+        if cols <= sharedColumns then
+            let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(cols))
+            kernels.MatVecGroupsShared.Value.Invoke(config, o, xv, cw.Words, table, outRows, cols, int format, xs, os)
+        else
+            let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1))
+            kernels.MatVecGroupsGlobal.Value.Invoke(config, o, xv, cw.Words, table, outRows, cols, int format, xs, os)
+
     /// K-quant product with two weight rows per warp (rows that fit in shared memory).
     let matMulPairs
         (kernel: Action<KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>)
@@ -215,7 +249,10 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             | GgmlType.Q6_K when cols <= sharedColumns -> matMulPairs kernels.MatVecQ6KPairs.Value o xv cw outRows cols rows xs os
             | GgmlType.Q4_K -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatQ4_K
             | GgmlType.Q6_K -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatQ6_K
-            | other -> raise (NotSupportedException $"CUDA matmul does not support %A{other} ('%s{w.Name}')")
+            | other ->
+                match GgmlTypes.groupFormat other with
+                | ValueSome f -> matMulGroups o xv cw outRows cols rows xs os f
+                | ValueNone -> raise (NotSupportedException $"CUDA matmul does not support %A{other} ('%s{w.Name}')")
 
     member _.Info = info
     /// Built once: the profiler reads it at every phase boundary.
@@ -279,6 +316,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             bind ()
             match t.Type with
             | GgmlType.F32 | GgmlType.F16 | GgmlType.BF16 | GgmlType.Q8_0 | GgmlType.Q4_K | GgmlType.Q6_K -> ()
+            | other when (GgmlTypes.groupFormat other).IsSome -> ()
             | other -> raise (NotSupportedException $"CUDA cannot hold '%s{t.Name}' in %A{other}; convert it on load")
             if (t.Type = GgmlType.F16 || t.Type = GgmlType.BF16) && t.Columns % 2 <> 0 then
                 raise (NotSupportedException $"'%s{t.Name}': half-precision rows need an even column count")
@@ -474,6 +512,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
                 finally
                     try
                         (uploader :> IDisposable).Dispose()
+                        grids |> Option.iter (fun g -> g.Dispose())
                         dummy.Dispose()
                     finally
                         accelerator.Dispose()

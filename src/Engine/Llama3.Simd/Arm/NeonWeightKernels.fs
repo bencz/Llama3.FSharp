@@ -174,6 +174,28 @@ module internal NeonQ8 =
             acc <- MathF.FusedMultiplyAdd(float32 (Vector128.Sum s), HalfLanes.scalar (uint16 row.[o] ||| (uint16 row.[o + 1] <<< 8)) * d.[b], acc)
         acc
 
+/// The group sums of the NEON family (IWeightKernels.SumGroups16): one SDOT per group (dot16;
+/// without DotProd its widening products) leaves four partial sums, and two rounds of ADDP put
+/// four groups' sums in one vector.
+module internal NeonGroups =
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    let private group (q: ReadOnlySpan<sbyte>) (x: ReadOnlySpan<sbyte>) (g: int) =
+        NeonQ8.dot16 Vector128<int>.Zero
+            (Vector128.LoadUnsafe(&MemoryMarshal.GetReference q, unativeint (16 * g)))
+            (Vector128.LoadUnsafe(&MemoryMarshal.GetReference x, unativeint (16 * g)))
+
+    let sum (q: ReadOnlySpan<sbyte>) (x: ReadOnlySpan<sbyte>) (sums: Span<int>) =
+        let groups = KernelGuards.groups q x sums
+        let mutable g = 0
+        while g + 4 <= groups do
+            let p01 = AdvSimd.Arm64.AddPairwise(group q x g, group q x (g + 1))
+            let p23 = AdvSimd.Arm64.AddPairwise(group q x (g + 2), group q x (g + 3))
+            AdvSimd.Arm64.AddPairwise(p01, p23).StoreUnsafe(&MemoryMarshal.GetReference sums, unativeint g)
+            g <- g + 4
+        while g < groups do
+            sums.[g] <- Vector128.Sum(group q x g)
+            g <- g + 1
+
 [<Sealed>]
 type NeonWeightKernels(vector: VectorKernels) =
     static let mask0F = Vector128.Create(0x0Fuy)
@@ -417,5 +439,6 @@ type NeonWeightKernels(vector: VectorKernels) =
         member _.DotQ6_K(row, superBlocks, xq) = NeonWeightKernels.Q6_K(row, superBlocks, xq)
         member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = NeonWeightKernels.Q4_KRows(row, superBlocks, xq, first, count, results)
         member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = NeonWeightKernels.Q6_KRows(row, superBlocks, xq, first, count, results)
+        member _.SumGroups16(q, x, sums) = NeonGroups.sum q x sums
         member _.DotQ8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results) =
             NeonWeightKernels.Q8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results)

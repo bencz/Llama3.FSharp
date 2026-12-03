@@ -53,6 +53,31 @@ let private writeHalf (bytes: byte[]) (offset: int) (v: float32) =
     bytes.[offset] <- byte h
     bytes.[offset + 1] <- byte (h >>> 8)
 
+/// Gives the unit of a group format at bytes[o ..] (otherwise random) scale fields that keep its
+/// values within about 1: d (and dmin) drawn below a bound that suits the format's range of q and
+/// sub-scales. IQ1_M's f16 scale is spread over the top nibbles of its four scale words.
+let saneGroupUnit (rng: Random) (f: Llama3.Simd.GroupFormat) (bytes: byte[]) (o: int) =
+    let draw (bound: float) = float32 (bound * (0.1 + 0.9 * rng.NextDouble()))
+    match f with
+    | Llama3.Simd.GroupFormat.Q2_K ->
+        writeHalf bytes (o + 80) (draw 0.02)
+        writeHalf bytes (o + 82) (draw 0.02)
+    | Llama3.Simd.GroupFormat.Q3_K -> writeHalf bytes (o + 108) (draw 0.008)
+    | Llama3.Simd.GroupFormat.Q5_K ->
+        writeHalf bytes o (draw 0.0005)
+        writeHalf bytes (o + 2) (draw 0.0005)
+    | Llama3.Simd.GroupFormat.IQ4_NL -> writeHalf bytes o (draw 0.008)
+    | Llama3.Simd.GroupFormat.IQ4_XS -> writeHalf bytes o (draw 0.0002)
+    | Llama3.Simd.GroupFormat.IQ2_XXS | Llama3.Simd.GroupFormat.IQ2_XS | Llama3.Simd.GroupFormat.IQ2_S -> writeHalf bytes o (draw 0.006)
+    | Llama3.Simd.GroupFormat.IQ3_XXS -> writeHalf bytes o (draw 0.002)
+    | Llama3.Simd.GroupFormat.IQ3_S -> writeHalf bytes o (draw 0.0005)
+    | Llama3.Simd.GroupFormat.IQ1_S -> writeHalf bytes o (draw 0.05)
+    | _ ->
+        let h = int (half (draw 0.05))
+        for i in 0 .. 3 do
+            let at = o + 48 + 2 * i + 1
+            bytes.[at] <- byte ((int bytes.[at] &&& 0x0F) ||| (((h >>> (4 * i)) &&& 0xF) <<< 4))
+
 /// Random tensor of the given format whose decoded values are well-scaled (|w| <= ~1).
 let randomTensor (rng: Random) (dtype: GgmlType) (rows: int) (cols: int) : HostTensor =
     let bytes = Array.zeroCreate<byte> (int (GgmlTypes.rowBytes dtype (int64 rows * int64 cols)))
@@ -85,7 +110,13 @@ let randomTensor (rng: Random) (dtype: GgmlType) (rows: int) (cols: int) : HostT
             let rounded = (bits + 0x7FFFu + ((bits >>> 16) &&& 1u)) >>> 16
             bytes.[2 * i] <- byte rounded
             bytes.[2 * i + 1] <- byte (rounded >>> 8)
-    | other -> failwith $"randomTensor: %A{other} not supported"
+    | other ->
+        match GgmlTypes.groupFormat other with
+        | ValueSome f ->
+            rng.NextBytes bytes
+            let unit = Llama3.Simd.GroupFormats.unitBytes f
+            for u in 0 .. bytes.Length / unit - 1 do saneGroupUnit rng f bytes (u * unit)
+        | ValueNone -> failwith $"randomTensor: %A{other} not supported"
     HostTensor($"random.%A{dtype}", dtype, [| int64 cols; int64 rows |], bytes)
 
 let randomVector (rng: Random) (n: int) = Array.init n (fun _ -> float32 (rng.NextDouble() * 2.0 - 1.0))

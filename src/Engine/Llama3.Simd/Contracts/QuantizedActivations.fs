@@ -224,6 +224,12 @@ module KernelGuards =
                 (if count > 2 then xq.[first + 2] else x0),
                 (if count > 3 then xq.[first + 3] else x0))
 
+    /// Validates the spans of IWeightKernels.SumGroups16 and returns the group count.
+    let groups (q: ReadOnlySpan<sbyte>) (x: ReadOnlySpan<sbyte>) (sums: Span<int>) =
+        if q.Length % 16 <> 0 || x.Length < q.Length || sums.Length < q.Length / 16 then
+            raise (ArgumentException $"Group sums need whole groups of 16 (got %d{q.Length} values), as many activations (got %d{x.Length}) and %d{q.Length / 16} sums (got %d{sums.Length})")
+        q.Length / 16
+
     /// Weight rows of a Q8_0 panel (the lanes of the widest family's accumulators).
     [<Literal>]
     let PanelRows = 16

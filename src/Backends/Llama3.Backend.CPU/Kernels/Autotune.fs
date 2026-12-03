@@ -9,14 +9,14 @@ open Llama3.Simd
 
 /// Routes every operation to the implementation selected for it on this machine.
 [<Sealed>]
-type TunedKernels(f32: IWeightKernels, q8_0: IWeightKernels, q4_K: IWeightKernels, q6_K: IWeightKernels) =
+type TunedKernels(f32: IWeightKernels, q8_0: IWeightKernels, q4_K: IWeightKernels, q6_K: IWeightKernels, groups: IWeightKernels) =
     let name (k: IWeightKernels) = sprintf "%A" k.Isa
 
     interface IWeightKernels with
         /// A tuned set mixes ISAs; this reports the one serving the Q4_K path (the most common format).
         member _.Isa = q4_K.Isa
         member _.Description =
-            $"autotuned (F32=%s{name f32}, Q8_0=%s{name q8_0}, Q4_K=%s{name q4_K}, Q6_K=%s{name q6_K}; %s{CpuFeatures.describe ()})"
+            $"autotuned (F32=%s{name f32}, Q8_0=%s{name q8_0}, Q4_K=%s{name q4_K}, Q6_K=%s{name q6_K}, groups=%s{name groups}; %s{CpuFeatures.describe ()})"
         /// The float kernels of the family that won the F32 dot.
         member _.Vector = f32.Vector
         member _.DotQ8_0(row, blocks, xq) = q8_0.DotQ8_0(row, blocks, xq)
@@ -26,6 +26,8 @@ type TunedKernels(f32: IWeightKernels, q8_0: IWeightKernels, q4_K: IWeightKernel
         // row computes the same bits alone or in a batch.
         member _.DotQ4_KRows(row, superBlocks, xq, first, count, results) = q4_K.DotQ4_KRows(row, superBlocks, xq, first, count, results)
         member _.DotQ6_KRows(row, superBlocks, xq, first, count, results) = q6_K.DotQ6_KRows(row, superBlocks, xq, first, count, results)
+        /// The group sums of every group format (GroupDots), chosen on Q5_K rows.
+        member _.SumGroups16(q, x, sums) = groups.SumGroups16(q, x, sums)
         member _.DotQ8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results) =
             q8_0.DotQ8_0Panel(weights, rowBytes, wRows, blocks, xq, first, count, results)
 
@@ -74,6 +76,10 @@ module Autotune =
                 setHalf (b * 144) 0.001f
                 setHalf (b * 144 + 2) 0.001f
         | GgmlType.Q6_K -> for b in 0 .. bytes.Length / 210 - 1 do setHalf (b * 210 + 208) 0.001f
+        | GgmlType.Q5_K ->
+            for b in 0 .. bytes.Length / 176 - 1 do
+                setHalf (b * 176) 0.001f
+                setHalf (b * 176 + 2) 0.001f
         | _ ->
             // F32: replace the random bit patterns by finite values.
             let floats = Runtime.InteropServices.MemoryMarshal.Cast<byte, float32>(Span<byte>(bytes))
@@ -117,6 +123,7 @@ module Autotune =
                             + match dtype with
                               | GgmlType.Q4_K -> k.DotQ4_K(row, Columns / 256, xq)
                               | GgmlType.Q6_K -> k.DotQ6_K(row, Columns / 256, xq)
+                              | GgmlType.Q5_K -> GroupDots.dot k GroupFormat.Q5_K row (Columns / 256) xq
                               | _ -> k.Vector.DotF32(Runtime.InteropServices.MemoryMarshal.Cast<byte, float32> row, ReadOnlySpan x)
                 sinks.[chunk] <- s
 
@@ -156,7 +163,7 @@ module Autotune =
                 |> List.filter (fun (_, t) -> t <= fastest * Margin)
                 |> List.minBy (fun (k, _) -> preference k.Isa)
                 |> fst
-            TunedKernels(select GgmlType.F32, select GgmlType.Q8_0, select GgmlType.Q4_K, select GgmlType.Q6_K) :> IWeightKernels
+            TunedKernels(select GgmlType.F32, select GgmlType.Q8_0, select GgmlType.Q4_K, select GgmlType.Q6_K, select GgmlType.Q5_K) :> IWeightKernels
 
     let private cache = ConcurrentDictionary<int, Lazy<IWeightKernels>>()
 
