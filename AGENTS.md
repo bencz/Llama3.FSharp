@@ -26,25 +26,16 @@ STALE DOCUMENTATION IS NOT FINISHED. STALE DOCUMENTATION IS A BUG.**
   reviewer checks that the documentation matches the code.
 - How documentation is written is in "Durable documentation" below.
 
-## Explicit user approval before any addition (HARD RULE)
+## Freedom to build, refactor and delete (HARD RULE)
 
-**DO NOT CREATE OR ADD ANYTHING WITHOUT THE USER'S EXPLICIT PRIOR AUTHORIZATION.**
-
-- Before adding any functionality, configuration, dependency (NuGet package included), project,
-  public API or architectural component, tell the user what you propose, explain its purpose and
-  impact, and wait for explicit confirmation.
-- Files, folders and modules inside an existing project need no approval when they reorganize or
-  share existing code (splitting a file by responsibility, a module that replaces duplicated code,
-  test fixtures that replace duplicated test code), including the public types another project
-  of the solution needs to share that code; they follow "Organization by responsibility" and the
-  documentation map is updated with them.
-- A specific addition explicitly requested or already confirmed by the user is authorized. Do not
-  extend that authorization to other additions. A clear positive reaction to a proposal the user
-  was shown approves exactly what was shown.
-- Do not invent requirements under the justification of best practices, security, production
-  readiness, optimization or UX. Propose them for approval before implementing them.
-- If a new decision is necessary and has not been authorized, stop that part of the work, ask and
-  wait.
+- Creating modules, files, folders, types and projects, splitting or merging them, rewriting
+  what is wrong, taking apart what does not make sense and deleting wrong or dead code are part of
+  the work: do them whenever the goal (correctness, performance, serving many users) asks for
+  them, following "Organization by responsibility" and updating the documentation map.
+- New external dependencies (NuGet packages, native libraries) are proposed to the user, with
+  their purpose and impact, before they are added.
+- Do not invent requirements outside the goals the user set; when a decision changes what the
+  user asked for, ask.
 
 ## Complete implementations (HARD RULE)
 
