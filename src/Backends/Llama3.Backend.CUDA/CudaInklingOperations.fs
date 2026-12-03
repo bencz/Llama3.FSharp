@@ -41,35 +41,44 @@ type CudaConvolutionStates(backend: CudaBackend, slots: int, floatsPerSlot: int)
 /// The Inkling kernels' launchers, compiled on first use.
 [<Sealed>]
 type internal InklingKernelSet(accelerator: Accelerator) =
-    member val RmsNorm =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>(AttentionKernels.rmsNorm)))
-    member val ScaleRows =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, int, int>(InklingKernels.scaleRows)))
-    member val SigmoidGate =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, int, int>(InklingKernels.sigmoidGate)))
-    member val Tanh = lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, int>(InklingKernels.tanh)))
-    member val Situ =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, int, float32, float32, int, int>(InklingKernels.situ)))
-    member val Concatenate =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int>(InklingKernels.concatenate)))
-    member val Steer =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int>(InklingKernels.steer)))
-    member val ClipHeads =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, int, int, float32, int>(InklingKernels.clipHeads)))
-    member val Convolve =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(
+    member val RmsNorm: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>(AttentionKernels.rmsNorm)))
+    member val ScaleRows: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, int, int>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index2D, ArrayView<float32>, ArrayView<float32>, int, int>(InklingKernels.scaleRows)))
+    member val SigmoidGate: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, int, int>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index2D, ArrayView<float32>, ArrayView<float32>, int, int>(InklingKernels.sigmoidGate)))
+    member val Tanh: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, int>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index2D, ArrayView<float32>, int>(InklingKernels.tanh)))
+    member val Situ: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, int, float32, float32, int, int>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index2D, ArrayView<float32>, ArrayView<float32>, int, float32, float32, int, int>(InklingKernels.situ)))
+    member val Concatenate: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int>(InklingKernels.concatenate)))
+    member val Steer: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int>(InklingKernels.steer)))
+    member val ClipHeads: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int, int, float32, int>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<float32>, int, int, float32, int>(InklingKernels.clipHeads)))
+    member val Convolve: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ConvolutionArgs>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
             Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ConvolutionArgs>(InklingKernels.convolve)))
-    member val Checkpoint =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(
+    member val Checkpoint: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ConvolutionArgs>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
             Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ConvolutionArgs>(InklingKernels.checkpoint)))
-    member val Remember =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(
+    member val Remember: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ConvolutionArgs>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
             Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ConvolutionArgs>(InklingKernels.remember)))
-    member val MixDepth =
-        lazy (accelerator.LoadStreamKernel(
+    member val MixDepth: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int, int>> =
+        lazy (accelerator.LoadKernel(
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int, int>(InklingKernels.mixDepth)))
-    member val RelativeAttention =
-        lazy (accelerator.LoadStreamKernel(
+    member val RelativeAttention: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, RelativeAttentionArgs>> =
+        lazy (accelerator.LoadKernel(
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, RelativeAttentionArgs>(InklingKernels.relativeAttention)))
 
 /// Inkling 2's operations on a CUDA device (IInklingOperations): the definitions of the CPU's
@@ -79,7 +88,7 @@ type internal InklingKernelSet(accelerator: Accelerator) =
 [<Sealed>]
 type CudaInklingOperations(backend: CudaBackend) =
     let accelerator = backend.Accelerator
-    let stream = backend.Stream
+    let stream: AcceleratorStream = backend.Stream
     let kernels = InklingKernelSet(accelerator)
     let ones = Dictionary<int, MemoryBuffer1D<float32, Stride1D.Dense>>()
     let mutable disposed = false
@@ -122,7 +131,7 @@ type CudaInklingOperations(backend: CudaBackend) =
         OperationChecks.bufferRowsColumns output rows n "PlainNorm"
         backend.Bind()
         if rows > 0 then
-            kernels.RmsNorm.Value.Invoke(
+            kernels.RmsNorm.Value.Invoke(stream,
                 KernelConfig(Index1D(rows), Index1D(AttentionKernels.ReductionGroupSize)), buffer output, buffer x, onesOf n, n, eps, n, output.Columns)
 
     member _.ScaleRows(x: IBuffer, rows: int, columns: int, factors: IBuffer) =
@@ -130,7 +139,7 @@ type CudaInklingOperations(backend: CudaBackend) =
         OperationChecks.bufferRows factors rows "ScaleRows"
         gridRows rows "ScaleRows"
         backend.Bind()
-        if rows > 0 && columns > 0 then kernels.ScaleRows.Value.Invoke(Index2D(columns, rows), buffer x, buffer factors, x.Columns, factors.Columns)
+        if rows > 0 && columns > 0 then kernels.ScaleRows.Value.Invoke(stream, Index2D(columns, rows), buffer x, buffer factors, x.Columns, factors.Columns)
 
     member _.ClipHeads(x: IBuffer, rows: int, heads: int, width: int, scale: IWeight voption, threshold: float32) =
         OperationChecks.bufferRowsColumns x rows (heads * width) "ClipHeads"
@@ -141,14 +150,14 @@ type CudaInklingOperations(backend: CudaBackend) =
             | ValueNone -> buffer x, 0
         backend.Bind()
         if rows > 0 && heads > 0 then
-            kernels.ClipHeads.Value.Invoke(KernelConfig(Index2D(heads, rows), Index2D(32, 1)), buffer x, s, has, width, threshold, x.Columns)
+            kernels.ClipHeads.Value.Invoke(stream, KernelConfig(Index2D(heads, rows), Index2D(32, 1)), buffer x, s, has, width, threshold, x.Columns)
 
     member _.SigmoidGate(x: IBuffer, gate: IBuffer, rows: int, columns: int) =
         OperationChecks.bufferRowsColumns x rows columns "SigmoidGate"
         OperationChecks.bufferRowsColumns gate rows columns "SigmoidGate"
         gridRows rows "SigmoidGate"
         backend.Bind()
-        if rows > 0 && columns > 0 then kernels.SigmoidGate.Value.Invoke(Index2D(columns, rows), buffer x, buffer gate, x.Columns, gate.Columns)
+        if rows > 0 && columns > 0 then kernels.SigmoidGate.Value.Invoke(stream, Index2D(columns, rows), buffer x, buffer gate, x.Columns, gate.Columns)
 
     member _.Situ(output: IBuffer, gateUp: IBuffer, rows: int, hidden: int, beta: float32, linearBeta: float32) =
         OperationChecks.bufferRowsColumns gateUp rows (2 * hidden) "Situ"
@@ -156,13 +165,13 @@ type CudaInklingOperations(backend: CudaBackend) =
         gridRows rows "Situ"
         backend.Bind()
         if rows > 0 && hidden > 0 then
-            kernels.Situ.Value.Invoke(Index2D(hidden, rows), buffer output, buffer gateUp, hidden, beta, linearBeta, output.Columns, gateUp.Columns)
+            kernels.Situ.Value.Invoke(stream, Index2D(hidden, rows), buffer output, buffer gateUp, hidden, beta, linearBeta, output.Columns, gateUp.Columns)
 
     member _.Tanh(x: IBuffer, rows: int, columns: int) =
         OperationChecks.bufferRowsColumns x rows columns "Tanh"
         gridRows rows "Tanh"
         backend.Bind()
-        if rows > 0 && columns > 0 then kernels.Tanh.Value.Invoke(Index2D(columns, rows), buffer x, x.Columns)
+        if rows > 0 && columns > 0 then kernels.Tanh.Value.Invoke(stream, Index2D(columns, rows), buffer x, x.Columns)
 
     member _.Concatenate(output: IBuffer, a: IBuffer, b: IBuffer, rows: int) =
         OperationChecks.bufferRowsColumns output rows (a.Columns + b.Columns) "Concatenate"
@@ -171,7 +180,7 @@ type CudaInklingOperations(backend: CudaBackend) =
         gridRows rows "Concatenate"
         backend.Bind()
         if rows > 0 then
-            kernels.Concatenate.Value.Invoke(
+            kernels.Concatenate.Value.Invoke(stream,
                 Index2D(a.Columns + b.Columns, rows), buffer output, buffer a, buffer b, a.Columns, output.Columns, a.Columns, b.Columns)
 
     member _.Steer(current: IBuffer, message: IBuffer, forget: IBuffer, gain: IBuffer, rows: int) =
@@ -182,7 +191,7 @@ type CudaInklingOperations(backend: CudaBackend) =
         OperationChecks.bufferRowsColumns current rows n "Steer"
         gridRows rows "Steer"
         backend.Bind()
-        if rows > 0 then kernels.Steer.Value.Invoke(Index2D(n, rows), buffer current, buffer message, buffer forget, buffer gain, n)
+        if rows > 0 then kernels.Steer.Value.Invoke(stream, Index2D(n, rows), buffer current, buffer message, buffer forget, buffer gain, n)
 
     member _.CopyRows(source: IBuffer, sourceRow: int, destination: IBuffer, destinationRow: int, rows: int) =
         OperationChecks.copyRows source sourceRow destination destinationRow rows
@@ -227,12 +236,12 @@ type CudaInklingOperations(backend: CudaBackend) =
             let norm = 1.0f / MathF.Sqrt(float32 ((if taps.IsSome then 2 else 1) * length + 1))
             let args = ConvolutionArgs(length, channels / heads, tapStride, input.Columns, output.Columns, history, stride, states.FloatsPerSlot, norm, rows)
             let slotView, positionView, firstView = indices slots, indices positions, indices first
-            kernels.Convolve.Value.Invoke(Index2D(channels, rows), buffer output, buffer input, w, tapView, bank.View, slotView, positionView, firstView, args)
+            kernels.Convolve.Value.Invoke(stream, Index2D(channels, rows), buffer output, buffer input, w, tapView, bank.View, slotView, positionView, firstView, args)
             // Checkpoints read the live histories before the sequences' are rewritten (stream order).
             if checkpointCount > 0 then
-                kernels.Checkpoint.Value.Invoke(
+                kernels.Checkpoint.Value.Invoke(stream,
                     Index2D(channels, checkpointCount), buffer input, bank.View, slotView, positionView, firstView, indices checkpointRows, indices checkpointSlots, args)
-            kernels.Remember.Value.Invoke(Index2D(channels, rows), buffer input, bank.View, slotView, positionView, firstView, args)
+            kernels.Remember.Value.Invoke(stream, Index2D(channels, rows), buffer input, bank.View, slotView, positionView, firstView, args)
 
     member _.MixDepth(outputs: IBuffer[], states: IBuffer, stride: int, count: int, current: IBuffer, queries: IWeight, rows: int) =
         let dim = current.Columns
@@ -248,7 +257,7 @@ type CudaInklingOperations(backend: CudaBackend) =
         backend.Bind()
         if rows > 0 then
             for j in 0 .. queries.Rows - 1 do
-                kernels.MixDepth.Value.Invoke(
+                kernels.MixDepth.Value.Invoke(stream,
                     KernelConfig(Index1D(rows), Index1D(AttentionKernels.ReductionGroupSize), SharedMemoryConfig.RequestDynamic<float32>(count + 1)),
                     outputViews.[j], stateView, currentView, q.SubView(int64 (j * dim), int64 dim), count, stride, dim, outputs.[j].Columns, current.Columns)
 
@@ -277,7 +286,7 @@ type CudaInklingOperations(backend: CudaBackend) =
                 RelativeAttentionArgs(p.Args layer, heads / pool.KvHeads, MathF.Sqrt(float32 headDim), q.Columns, output.Columns, r.Columns, sink.Columns,
                                       relative, relativeBias.Rows, window)
             let partials = (AttentionKernels.ReductionGroupSize / 32) * headDim
-            kernels.RelativeAttention.Value.Invoke(
+            kernels.RelativeAttention.Value.Invoke(stream,
                 KernelConfig(Index2D(heads, rows), Index2D(AttentionKernels.ReductionGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(partials)),
                 buffer output, buffer q, buffer r, buffer sink, bias, p.Data, indices positions, indices attention.TableOffsets, indices attention.Tables, args)
 

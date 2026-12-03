@@ -49,10 +49,10 @@ let private storiesOptions (name: string) =
     | "gpu" -> { o with ExecutionMode = GpuOnly; UseCpuFallback = false }
     | "hybrid-3-layers" -> { o with ExecutionMode = Hybrid; GpuLayers = Some 3; UseCpuFallback = false }
     | "gpu-kv-host" -> { o with ExecutionMode = GpuOnly; KvCache = HostMemory; UseCpuFallback = false }
-    // 66 MiB: classifier, the workspace (logits of a step's sampled rows included) and KV fit,
-    // layers do not -> all six layers stream through two slots.
-    | "gpu-streamed" -> { o with ExecutionMode = GpuOnly; GpuMemoryLimitMB = Some 66; UseCpuFallback = false }
-    | "hybrid-streamed" -> { o with ExecutionMode = Hybrid; Offload = StreamWeights; GpuMemoryLimitMB = Some 69; UseCpuFallback = false }
+    // 66 MiB with steps of 128 rows: classifier, the workspace (logits of a step's sampled rows
+    // included) and KV fit, layers do not -> all six layers stream through two slots.
+    | "gpu-streamed" -> { o with ExecutionMode = GpuOnly; GpuMemoryLimitMB = Some 66; UseCpuFallback = false; StepTokens = 128 }
+    | "hybrid-streamed" -> { o with ExecutionMode = Hybrid; Offload = StreamWeights; GpuMemoryLimitMB = Some 69; UseCpuFallback = false; StepTokens = 128 }
     | other -> failwith other
 
 [<Theory; MemberData(nameof storiesConfigurations)>]

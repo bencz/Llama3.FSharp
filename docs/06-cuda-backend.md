@@ -26,10 +26,12 @@
 
 ## 2. Platform and contexts
 
-`CudaPlatform.TryCreate` creates the ILGPU context (CUDA, algorithms library, optimization level
-O2) and enumerates devices; it returns `Error reason` instead of throwing when there is no driver or
-no device, and the runtime reports that reason. `CreateBackend index` opens one accelerator; the
-`CudaBackend` owns it and releases it if its own construction fails.
+`CudaPlatform.TryCreate` creates the ILGPU context (CUDA, algorithms library, optimization level O2)
+and enumerates devices; it returns `Error reason` instead of throwing when there is no driver or no
+device, and the runtime reports that reason. `CreateBackend index` opens one accelerator; the
+`CudaBackend` owns it and releases it if its own construction fails. Each backend runs on a
+non-blocking stream of its own (`CU_STREAM_NON_BLOCKING`, disposed before the accelerator): nothing
+else in the context orders it implicitly, as the legacy default stream would.
 
 CUDA contexts are per thread, so every backend operation first binds its accelerator when another
 one is current. Any number of accelerators (several GPUs, or several contexts on one GPU) can be
@@ -39,8 +41,10 @@ driven from one thread this way.
 
 Kernels are curried F# module functions bound with F# 11 direct delegates (`Action<...>(f)`), so the
 compiler checks every signature and the delegate targets the static method ILGPU compiles. They are
-loaded lazily (compiled on first use) by `KernelSet`; the execution engine runs one warm-up token so
-compilation never happens during generation.
+loaded lazily (compiled on first use) by `KernelSet` with `LoadKernel` and `LoadAutoGroupedKernel`,
+so every launch names the backend's stream (each launcher's type is written out: F# cannot infer it
+through the loaders' overloads); the execution engine runs one warm-up token so compilation never
+happens during generation.
 
 ### Matrix products
 
@@ -165,5 +169,5 @@ stream was synchronized (a step that samples ends with the logits download); a f
 for and then grows (up to 256 MiB), so a step's uploads soon fit without waiting, and an upload
 larger than that is a synchronous copy of its own. Slots, block-table entries and row indices are
 not re-checked on the device: the transformer validates them for every step. Dispose is idempotent
-and frees the uploader, the IQ tables, the RoPE frequency tables and the accelerator even if
-synchronization fails.
+and frees the uploader, the upload ring, the IQ tables, the RoPE frequency tables, the stream and
+the accelerator even if synchronization fails.

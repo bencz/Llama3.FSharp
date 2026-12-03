@@ -19,44 +19,63 @@ type CudaDeviceInfo =
 /// functions (F# 11 direct delegate construction): the compiler checks every signature and the
 /// delegate targets the static method itself, which is what ILGPU compiles.
 type internal KernelSet(accelerator: Accelerator) =
-    member val MatVecF32 =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int>(MatVecKernels.matVecF32)))
-    member val MatVecWordsShared =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>(MatVecKernels.matVecWordsShared)))
-    member val MatVecQ4KPairs =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>(MatVecKernels.matVecQ4KPairs)))
-    member val MatVecQ6KPairs =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>(MatVecKernels.matVecQ6KPairs)))
-    member val MatVecGroupsShared =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>(GroupKernels.matVecShared)))
-    member val MatVecGroupsGlobal =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>(GroupKernels.matVecGlobal)))
-    member val MatVecWordsGlobal =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>(MatVecKernels.matVecWordsGlobal)))
-    member val RmsNorm =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>(AttentionKernels.rmsNorm)))
-    member val HeadRmsNorm =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, int, float32, int>(AttentionKernels.headRmsNorm)))
-    member val Attention =
-        lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, AttentionArgs>(AttentionKernels.attention)))
-    member val Rope =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<float>, RopeArgs>(ElementwiseKernels.rope)))
-    member val SwiGlu =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index1D, ArrayView<float32>, ArrayView<float32>>(ElementwiseKernels.swiGlu)))
-    member val Add =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index1D, ArrayView<float32>, ArrayView<float32>>(ElementwiseKernels.add)))
-    member val AddBias =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index1D, ArrayView<float32>, ArrayView<float32>, int>(ElementwiseKernels.addBias)))
-    member val GatherRows =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, int, int>(ElementwiseKernels.gatherRows)))
-    member val ScatterRows =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, int, int>(ElementwiseKernels.scatterRows)))
-    member val AddWeightedRows =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int>(ElementwiseKernels.addWeightedRows)))
-    member val WriteKv =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, int, int, PoolArgs>(ElementwiseKernels.writeKv)))
-    member val SummarizeKeys =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, PoolArgs>(ElementwiseKernels.summarizeKeys)))
+    member val MatVecF32: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int>(MatVecKernels.matVecF32)))
+    member val MatVecWordsShared: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>(MatVecKernels.matVecWordsShared)))
+    member val MatVecQ4KPairs: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>(MatVecKernels.matVecQ4KPairs)))
+    member val MatVecQ6KPairs: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>(MatVecKernels.matVecQ6KPairs)))
+    member val MatVecGroupsShared: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>(GroupKernels.matVecShared)))
+    member val MatVecGroupsGlobal: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>(GroupKernels.matVecGlobal)))
+    member val MatVecWordsGlobal: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>(MatVecKernels.matVecWordsGlobal)))
+    member val RmsNorm: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>(AttentionKernels.rmsNorm)))
+    member val HeadRmsNorm: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int, float32, int>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<float32>, int, float32, int>(AttentionKernels.headRmsNorm)))
+    member val Attention: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, AttentionArgs>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, AttentionArgs>(AttentionKernels.attention)))
+    member val Rope: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<float>, RopeArgs>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<float>, RopeArgs>(ElementwiseKernels.rope)))
+    member val SwiGlu: Lazy<Action<AcceleratorStream, Index1D, ArrayView<float32>, ArrayView<float32>>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index1D, ArrayView<float32>, ArrayView<float32>>(ElementwiseKernels.swiGlu)))
+    member val Add: Lazy<Action<AcceleratorStream, Index1D, ArrayView<float32>, ArrayView<float32>>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index1D, ArrayView<float32>, ArrayView<float32>>(ElementwiseKernels.add)))
+    member val AddBias: Lazy<Action<AcceleratorStream, Index1D, ArrayView<float32>, ArrayView<float32>, int>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index1D, ArrayView<float32>, ArrayView<float32>, int>(ElementwiseKernels.addBias)))
+    member val GatherRows: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, int, int>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, int, int>(ElementwiseKernels.gatherRows)))
+    member val ScatterRows: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, int, int>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, int, int>(ElementwiseKernels.scatterRows)))
+    member val AddWeightedRows: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int>(ElementwiseKernels.addWeightedRows)))
+    member val WriteKv: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, int, int, PoolArgs>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, int, int, PoolArgs>(ElementwiseKernels.writeKv)))
+    member val SummarizeKeys: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, PoolArgs>> =
+        lazy (accelerator.LoadAutoGroupedKernel(
+            Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, PoolArgs>(ElementwiseKernels.summarizeKeys)))
 
 /// The small host -> device copies of a step (token rows, indices, routing weights) through a
 /// page-locked ring: the host data is copied into the ring at once, so the caller may reuse its
@@ -158,8 +177,9 @@ type internal StagedUploader(accelerator: Accelerator, stream: AcceleratorStream
     interface IDisposable with
         member this.Dispose() = this.Release()
 
-/// IComputeBackend over one CUDA device. Every operation is enqueued on the accelerator's default
-/// stream; downloads, weight uploads and Synchronize are the only points where the host waits.
+/// IComputeBackend over one CUDA device. Every operation is enqueued on the backend's own
+/// non-blocking stream; downloads, block reads and writes, weight uploads and Synchronize are the
+/// only points where the host waits.
 /// Kernels compile on first use, and the shared-memory limit and grid size come from the device.
 /// The backend owns the accelerator: it is released if construction fails, and on Dispose.
 [<Sealed>]
@@ -170,7 +190,15 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
     /// one GPU) the right one must be current before any driver call. Cheap when already bound.
     let bind () =
         if not (obj.ReferenceEquals(Accelerator.Current, accelerator)) then accelerator.Bind()
-    let stream = accelerator.DefaultStream
+    /// The backend's own stream, non-blocking: nothing else in the context orders it implicitly, as
+    /// the legacy default stream would.
+    let stream =
+        try
+            bind ()
+            accelerator.CreateStream(StreamFlags.CU_STREAM_NON_BLOCKING)
+        with _ ->
+            accelerator.Dispose()
+            reraise ()
     /// RoPE frequency tables on the device, keyed by the host array's identity (one per model,
     /// never mutated: RopeSpec.Frequencies), uploaded by the first rotation that uses them.
     let ropeTables = Collections.Generic.Dictionary<float[], MemoryBuffer1D<float, Stride1D.Dense>>(HashIdentity.Reference)
@@ -178,6 +206,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
     let ring =
         try new UploadRing(accelerator, stream, 1L <<< 20)
         with _ ->
+            stream.Dispose()
             accelerator.Dispose()
             reraise ()
     /// Waits for everything queued on the stream; the upload ring's regions are free again.
@@ -253,10 +282,10 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
         let groups = min (Numerics.divUp outRows MatVecKernels.MatVecRowsPerGroup) strideGroups
         if cols <= sharedColumns then
             let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(cols))
-            kernels.MatVecWordsShared.Value.Invoke(config, o, xv, cw.Words, outRows, cols, format, xs, os)
+            kernels.MatVecWordsShared.Value.Invoke(stream, config, o, xv, cw.Words, outRows, cols, format, xs, os)
         else
             let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1))
-            kernels.MatVecWordsGlobal.Value.Invoke(config, o, xv, cw.Words, outRows, cols, format, xs, os)
+            kernels.MatVecWordsGlobal.Value.Invoke(stream, config, o, xv, cw.Words, outRows, cols, format, xs, os)
 
     /// Group-format product (GroupKernels): format is the GroupFormat's code.
     let matMulGroups (o: ArrayView<float32>) (xv: ArrayView<float32>) (cw: CudaWeight) (outRows: int) (cols: int) (rows: int) (xs: int) (os: int) (format: GroupFormat) =
@@ -264,18 +293,18 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
         let groups = min (Numerics.divUp outRows MatVecKernels.MatVecRowsPerGroup) strideGroups
         if cols <= sharedColumns then
             let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(cols))
-            kernels.MatVecGroupsShared.Value.Invoke(config, o, xv, cw.Words, table, outRows, cols, int format, xs, os)
+            kernels.MatVecGroupsShared.Value.Invoke(stream, config, o, xv, cw.Words, table, outRows, cols, int format, xs, os)
         else
             let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1))
-            kernels.MatVecGroupsGlobal.Value.Invoke(config, o, xv, cw.Words, table, outRows, cols, int format, xs, os)
+            kernels.MatVecGroupsGlobal.Value.Invoke(stream, config, o, xv, cw.Words, table, outRows, cols, int format, xs, os)
 
     /// K-quant product with two weight rows per warp (rows that fit in shared memory).
     let matMulPairs
-        (kernel: Action<KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>)
+        (kernel: Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>)
         (o: ArrayView<float32>) (xv: ArrayView<float32>) (cw: CudaWeight) (outRows: int) (cols: int) (rows: int) (xs: int) (os: int) =
         let pairGroups = Numerics.divUp (Numerics.divUp outRows 2) MatVecKernels.MatVecRowsPerGroup
         let config = KernelConfig(Index2D(min pairGroups strideGroups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(cols))
-        kernel.Invoke(config, o, xv, cw.Words, outRows, cols, xs, os)
+        kernel.Invoke(stream, config, o, xv, cw.Words, outRows, cols, xs, os)
 
     /// output[t] = W x[t] for t below rows: Y of the grid is the activation row.
     let matMul (output: IBuffer) (x: IBuffer) (rows: int) (w: IWeight) =
@@ -295,7 +324,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             match w.Type with
             | GgmlType.F32 ->
                 let config = KernelConfig(Index2D(Numerics.divUp outRows MatVecKernels.MatVecRowsPerGroup, rows), Index2D(MatVecKernels.MatVecGroupSize, 1))
-                kernels.MatVecF32.Value.Invoke(config, o, xv, cw.Singles, outRows, cols, xs, os)
+                kernels.MatVecF32.Value.Invoke(stream, config, o, xv, cw.Singles, outRows, cols, xs, os)
             | GgmlType.F16 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatF16
             | GgmlType.BF16 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatBF16
             | GgmlType.Q8_0 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatQ8_0
@@ -400,7 +429,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             if not (output.Columns >= x.Columns) then fail ("RmsNorm: output rows shorter than input rows")
             requireVector w x.Columns "RmsNorm"
             if rows > 0 then
-                kernels.RmsNorm.Value.Invoke(
+                kernels.RmsNorm.Value.Invoke(stream,
                     KernelConfig(Index1D(rows), Index1D(AttentionKernels.ReductionGroupSize)),
                     view output, view x, (weight w).Singles, x.Columns, eps, x.Columns, output.Columns)
 
@@ -411,7 +440,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             if not (numHeads * headDim <= x.Columns) then fail ("HeadRmsNorm: heads exceed the row")
             requireVector w headDim "HeadRmsNorm"
             if rows > 0 then
-                kernels.HeadRmsNorm.Value.Invoke(KernelConfig(Index2D(numHeads, rows), Index2D(32, 1)), view x, (weight w).Singles, headDim, eps, x.Columns)
+                kernels.HeadRmsNorm.Value.Invoke(stream, KernelConfig(Index2D(numHeads, rows), Index2D(32, 1)), view x, (weight w).Singles, headDim, eps, x.Columns)
 
         member _.MatMul(output, x, rows, w) =
             bind ()
@@ -430,14 +459,14 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             OperationChecks.bufferRows other rows "Add"
             if not (other.Columns = target.Columns) then fail ("Add: operand rows differ in width")
             let n = elements rows target.Columns
-            if n > 0 then kernels.Add.Value.Invoke(Index1D(n), view target, view other)
+            if n > 0 then kernels.Add.Value.Invoke(stream, Index1D(n), view target, view other)
 
         member _.AddBias(target, rows, bias) =
             bind ()
             OperationChecks.bufferRows target rows "AddBias"
             if not (bias.Type = GgmlType.F32 && int64 bias.Rows * int64 bias.Columns >= int64 target.Columns) then fail ($"Bias '%s{bias.Name}' must be F32 and cover the rows")
             let n = elements rows target.Columns
-            if n > 0 then kernels.AddBias.Value.Invoke(Index1D(n), view target, (weight bias).Singles, target.Columns)
+            if n > 0 then kernels.AddBias.Value.Invoke(stream, Index1D(n), view target, (weight bias).Singles, target.Columns)
 
         member _.SwiGlu(gate, up, rows) =
             bind ()
@@ -445,7 +474,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             OperationChecks.bufferRows up rows "SwiGlu"
             if not (up.Columns = gate.Columns) then fail ("SwiGlu: gate and up rows differ in width")
             let n = elements rows gate.Columns
-            if n > 0 then kernels.SwiGlu.Value.Invoke(Index1D(n), view gate, view up)
+            if n > 0 then kernels.SwiGlu.Value.Invoke(stream, Index1D(n), view gate, view up)
 
         member _.Rope(q, k, rows, positions, spec) =
             bind ()
@@ -465,7 +494,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             let args =
                 RopeArgs(spec.NumHeads, spec.NumKvHeads, spec.HeadDim, spec.Magnitude, (if spec.Mode = NeoX then 1 else 0), q.Columns, k.Columns)
             let pairs = (spec.NumHeads + spec.NumKvHeads) * (spec.HeadDim / 2)
-            if rows > 0 then kernels.Rope.Value.Invoke(Index2D(pairs, rows), view q, view k, indices positions, table.View, args)
+            if rows > 0 then kernels.Rope.Value.Invoke(stream, Index2D(pairs, rows), view q, view k, indices positions, table.View, args)
 
         member _.WriteKv(pool, layer, k, v, rows, slots) =
             bind ()
@@ -474,7 +503,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             OperationChecks.writeKv pool layer k v rows slots
             let kvDim = pool.KvHeads * pool.HeadDim
             if rows > 0 then
-                kernels.WriteKv.Value.Invoke(Index2D(kvDim, rows), p.Data, view k, view v, indices slots, k.Columns, v.Columns, p.Args layer)
+                kernels.WriteKv.Value.Invoke(stream, Index2D(kvDim, rows), p.Data, view k, view v, indices slots, k.Columns, v.Columns, p.Args layer)
 
         member _.SummarizeKeys(pool, layer, slots, summaryRows, count) =
             bind ()
@@ -482,7 +511,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             let p = kvPool pool
             OperationChecks.summarizeKeys pool layer summaryRows count
             if count > 0 then
-                kernels.SummarizeKeys.Value.Invoke(
+                kernels.SummarizeKeys.Value.Invoke(stream,
                     Index2D(pool.KvHeads * pool.HeadDim, count), p.Data, p.Summaries, indices slots, indices summaryRows, p.Args layer)
 
         member _.Attention(output, q, rows, pool, layer, attention, spec) =
@@ -494,7 +523,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             if rows > 0 then
                 let args = AttentionArgs(p.Args layer, spec.KvMul, MathF.Sqrt(float32 spec.HeadDim), q.Columns, output.Columns)
                 let partials = (AttentionKernels.ReductionGroupSize / 32) * spec.HeadDim
-                kernels.Attention.Value.Invoke(
+                kernels.Attention.Value.Invoke(stream,
                     KernelConfig(Index2D(spec.NumHeads, rows), Index2D(AttentionKernels.ReductionGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(partials)),
                     view output, view q, p.Data, indices attention.TableOffsets, indices attention.Lengths, indices attention.Tables, args)
 
@@ -544,21 +573,21 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             gridRows count "GatherRows"
             OperationChecks.gatherRows output x rowIndices count
             if count > 0 then
-                kernels.GatherRows.Value.Invoke(Index2D(x.Columns, count), view output, view x, indices rowIndices, output.Columns, x.Columns)
+                kernels.GatherRows.Value.Invoke(stream, Index2D(x.Columns, count), view output, view x, indices rowIndices, output.Columns, x.Columns)
 
         member _.ScatterRows(output, x, rowIndices, count) =
             bind ()
             gridRows count "ScatterRows"
             OperationChecks.scatterRows output x rowIndices count
             if count > 0 then
-                kernels.ScatterRows.Value.Invoke(Index2D(x.Columns, count), view output, view x, indices rowIndices, output.Columns, x.Columns)
+                kernels.ScatterRows.Value.Invoke(stream, Index2D(x.Columns, count), view output, view x, indices rowIndices, output.Columns, x.Columns)
 
         member _.AddWeightedRows(target, x, weights, ranks, rows) =
             bind ()
             gridRows rows "AddWeightedRows"
             OperationChecks.addWeightedRows target x weights ranks rows
             if rows > 0 then
-                kernels.AddWeightedRows.Value.Invoke(
+                kernels.AddWeightedRows.Value.Invoke(stream,
                     Index2D(target.Columns, rows), view target, view x, view weights, ranks, target.Columns, x.Columns, weights.Columns)
 
         member _.Synchronize() =
@@ -578,4 +607,5 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
                         grids |> Option.iter (fun g -> g.Dispose())
                         for t in ropeTables.Values do t.Dispose()
                     finally
-                        accelerator.Dispose()
+                        try stream.Dispose()
+                        finally accelerator.Dispose()
