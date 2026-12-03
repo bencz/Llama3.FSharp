@@ -1255,17 +1255,17 @@ let ``two steps at once on one backend are refused, never mixed`` () =
         let i = b.AllocateIndices values.Length
         b.UploadIndices(values, i, values.Length)
         i
-    let ops = InklingOperations backend
+    use ops = new InklingOperations(backend)
     // Inkling 2's mixture over the depth: 64 rows, 8 states of 256, its own inputs per call.
     let rows, dim, count = 64, 256, 8
     use queries = b.LoadWeight(HostTensor.OfSingles("q", [| int64 dim; 2L |], ReadOnlySpan(random (2 * dim))))
     let mix () =
         let outputs = Array.init 2 (fun _ -> upload rows dim)
-        let states = Array.init count (fun _ -> upload rows dim)
+        let states = upload (count * rows) dim
         let current = upload rows dim
         fun () ->
             for o in outputs do poison o
-            ops.MixDepth(outputs, states, count, current, queries, rows)
+            ops.MixDepth(outputs, states, rows, count, current, queries, rows)
             Array.concat (outputs |> Array.map download)
     let mixes = [| mix (); mix () |]
     let mixAlone = refusesOverlap "MixDepth" "InklingOperations" mixes
@@ -1300,7 +1300,7 @@ let ``two steps at once on one backend are refused, never mixed`` () =
     let relativeCall () =
         let q, output = upload rows (heads * headDim), upload rows (heads * headDim)
         let r, sink = upload rows (heads * relative), upload rows heads
-        let positions = Array.create rows 15
+        let positions = indices (Array.create rows 15)
         fun () ->
             poison output
             ops.RelativeAttention(output, q, r, sink, rows, pool, 0, tables, positions, heads, bias, 0)
@@ -1311,9 +1311,9 @@ let ``two steps at once on one backend are refused, never mixed`` () =
     let q, output = upload rows (heads * headDim), upload rows (heads * headDim)
     let r, sink = upload rows (heads * relative), upload rows heads
     Assert.Throws<ArgumentException>(fun () ->
-        ops.RelativeAttention(output, q, r, sink, rows, pool, 0, tables, Array.create (rows - 1) 15, heads, bias, 0)) |> ignore
+        ops.RelativeAttention(output, q, r, sink, rows, pool, 0, tables, indices (Array.create (rows - 1) 15), heads, bias, 0)) |> ignore
     Assert.Throws<ArgumentException>(fun () ->
-        ops.RelativeAttention(output, q, r, sink, rows, pool, 0, { tables with TableOffsets = indices [| 0 |] }, Array.create rows 15, heads, bias, 0))
+        ops.RelativeAttention(output, q, r, sink, rows, pool, 0, { tables with TableOffsets = indices [| 0 |] }, indices (Array.create rows 15), heads, bias, 0))
     |> ignore
     // A buffer of no CPU backend fails after the claim: the state is released all the same.
     let foreign rows columns =
@@ -1322,9 +1322,12 @@ let ``two steps at once on one backend are refused, never mixed`` () =
             member _.Columns = columns
             member _.Dispose() = () }
     Assert.Throws<ArgumentException>(fun () ->
-        ops.RelativeAttention(foreign rows (heads * headDim), q, r, sink, rows, pool, 0, tables, Array.create rows 15, heads, bias, 0)) |> ignore
+        ops.RelativeAttention(foreign rows (heads * headDim), q, r, sink, rows, pool, 0, tables, indices (Array.create rows 15), heads, bias, 0)) |> ignore
     Assert.Throws<ArgumentException>(fun () ->
-        ops.MixDepth([| foreign rows dim; upload rows dim |], [| upload rows dim |], 1, upload rows dim, queries, rows)) |> ignore
+        ops.MixDepth([| foreign rows dim; upload rows dim |], upload rows dim, rows, 1, upload rows dim, queries, rows)) |> ignore
     assertSameBits "the relative attention after a failed call" relativeAlone (calls.[0] ())
     assertSameBits "the mixture after a failed call" mixAlone (mixes.[0] ())
-    Assert.Throws<ArgumentException>(fun () -> ops.MixDepth([| upload rows dim |], [| upload rows dim |], -1, upload rows dim, queries, rows)) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> ops.MixDepth([| upload rows dim |], upload rows dim, rows, -1, upload rows dim, queries, rows)) |> ignore
+    // States past the stack, or closer than a state's rows, are refused.
+    Assert.Throws<ArgumentException>(fun () -> ops.MixDepth([| upload rows dim |], upload rows dim, rows, 2, upload rows dim, queries, rows)) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> ops.MixDepth([| upload rows dim |], upload (2 * rows) dim, rows - 1, 2, upload rows dim, queries, rows)) |> ignore

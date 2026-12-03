@@ -114,3 +114,25 @@ module OperationChecks =
         bufferRows weights rows "AddWeightedRows"
         if ranks <= 0 || weights.Columns < ranks || x.Rows < rows * ranks || x.Columns < target.Columns then
             invalid "ranks" "AddWeightedRows: shapes do not match"
+
+    /// ShortConvolution's histories: at float <paramref name="history"/> of a slot of
+    /// <paramref name="floats"/>, <paramref name="lags"/> rows of <paramref name="channels"/>
+    /// values <paramref name="stride"/> apart fit the slot.
+    let convolutionHistory (floats: int) (history: int) (stride: int) (channels: int) (lags: int) =
+        if history < 0 || stride < channels || lags < 1
+           || int64 history + int64 (lags - 1) * int64 stride + int64 channels > int64 floats then
+            invalid "history" $"ShortConvolution: %d{lags} histories of %d{channels} at %d{history}, stride %d{stride}, pass a slot of %d{floats} floats"
+
+    /// CopyRows: both row ranges exist and the buffers are equally wide.
+    let copyRows (source: IBuffer) (sourceRow: int) (destination: IBuffer) (destinationRow: int) (rows: int) =
+        if source.Columns <> destination.Columns then invalid "destination" "CopyRows: buffers of different widths"
+        if rows < 0 || sourceRow < 0 || destinationRow < 0 || int64 sourceRow + int64 rows > int64 source.Rows
+           || int64 destinationRow + int64 rows > int64 destination.Rows then
+            outOfRange "rows" rows $"CopyRows: rows [%d{sourceRow}, +%d{rows}) to [%d{destinationRow}, +%d{rows}) of %d{source.Rows} and %d{destination.Rows}"
+
+    /// MixDepth's stacked states: <paramref name="count"/> states of <paramref name="rows"/> rows,
+    /// <paramref name="stride"/> rows apart, as wide as the stream.
+    let depthStates (states: IBuffer) (stride: int) (count: int) (rows: int) (dim: int) =
+        if states.Columns <> dim then invalid "states" $"MixDepth: states of %d{states.Columns} columns for a stream of %d{dim}"
+        if count < 0 || (count > 0 && (stride < rows || int64 (count - 1) * int64 stride + int64 rows > int64 states.Rows)) then
+            outOfRange "count" count $"MixDepth: %d{count} states of %d{rows} rows, %d{stride} apart, in %d{states.Rows} rows"

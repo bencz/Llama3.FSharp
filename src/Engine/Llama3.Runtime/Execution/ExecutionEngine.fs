@@ -143,7 +143,7 @@ type ExecutionEngine private (plan: ExecutionPlan, decoder: IStepDecoder, transf
     /// mode when a weight takes int8 activations.
     static member CreateInkling(model: HostModel, plan: ExecutionPlan, cpu: Llama3.Backend.Cpu.CpuBackend, kv: KvLayout, limits: StepLimits, stateSlots: int) =
         if model.Inkling.IsNone then invalidArg (nameof model) "Not an Inkling 2 model"
-        let decoder = new InklingDecoder(model, cpu, kv, limits, stateSlots)
+        let decoder = new InklingDecoder(model, cpu, new Llama3.Backend.Cpu.InklingOperations(cpu), kv, limits, stateSlots)
         try
             let takesInt8 =
                 model.Inkling.Value.Layers

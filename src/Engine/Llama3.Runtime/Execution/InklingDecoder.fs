@@ -4,7 +4,6 @@ open System
 open System.Collections.Generic
 open System.Numerics
 open Llama3.Core
-open Llama3.Backend.Cpu
 
 /// One physical Inkling 2 layer's weights on the device, and the products of its attention input
 /// (unsteered and steered: a steered window layer has three inputs).
@@ -41,29 +40,27 @@ type internal InklingLayer =
       mutable Products: IBuffer[] * IBuffer[] * IWeight[]
       mutable SteeredProducts: IBuffer[] * IBuffer[] * IWeight[] }
 
-/// Inkling 2's decoder on the CPU (block 04): the embedding rows normalized; per layer visit the
-/// attention inputs mixed over the depth (learned queries over the normalized outputs of earlier
-/// residual blocks and the current stream), separate q/k/v inputs on full-attention layers, causal
-/// short convolutions on K, V and both outputs (input-dependent taps on K and V of full-attention
-/// layers) with a recurrent history per sequence, L2 clips of q, k and the relative queries, value
-/// RMS norms, attention with a learned relative bias by distance, a sink and a sliding window on
-/// window layers, q and the relative queries scaled by log position on full-attention layers, a
-/// sigmoid output gate; the residual stream restarted at every block's first layer; a
-/// sigmoid-routed mixture of experts (selection bias, normalized and scaled weights, SiTU); the loop
-/// variant's core layers run several passes, the later ones steered by messages mixed from the
-/// previous pass; the output mixed over the depth, normalized, classified and soft-capped. Each
-/// layer visit has its own KV layer and its own convolution history. Every reduction of a row
-/// depends only on that row and its sequence, so a sequence computes the same values alone or in
-/// any batch. Not thread-safe: one caller drives it.
+/// Inkling 2's decoder on one backend and its IInklingOperations (block 04): the embedding rows
+/// normalized; per layer visit the attention inputs mixed over the depth (learned queries over the
+/// normalized outputs of earlier residual blocks and the current stream), separate q/k/v inputs on
+/// full-attention layers, causal short convolutions on K, V and both outputs (input-dependent taps
+/// on K and V of full-attention layers) with a recurrent history per sequence, L2 clips of q, k and
+/// the relative queries, value RMS norms, attention with a learned relative bias by distance, a
+/// sink and a sliding window on window layers, q and the relative queries scaled by log position on
+/// full-attention layers, a sigmoid output gate; the residual stream restarted at every block's
+/// first layer; a sigmoid-routed mixture of experts (selection bias, normalized and scaled weights,
+/// SiTU); the loop variant's core layers run several passes, the later ones steered by messages
+/// mixed from the previous pass; the output mixed over the depth, normalized, classified and soft-
+/// capped. Each layer visit has its own KV layer and its own convolution history. Every reduction
+/// of a row depends only on that row and its sequence, so a sequence computes the same values alone
+/// or in any batch. Not thread-safe: one caller drives it.
 [<Sealed>]
-type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: StepLimits, stateSlots: int) =
+type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOperations, kv: KvLayout, limits: StepLimits, stateSlots: int) =
     let limits = limits.Validate()
     let config = model.Config
     let ic = config.Inkling.Value
     let moe = config.Moe.Value
     let weights = model.Inkling.Value
-    let backend = cpu :> IComputeBackend
-    let ops = InklingOperations(cpu)
     let dim = config.Dim
     let heads = config.NumHeads
     let kvHeads = config.NumKvHeads
@@ -82,18 +79,15 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
     let channels = 2 * kvDim + 2 * dim
     let historyFloats = int64 visits.Length * int64 lags * int64 channels
     do
-        if stateSlots <= 0 then invalidArg (nameof stateSlots) "Inkling 2 needs recurrent state slots"
+        // The operations are the decoder's own: released here when the arguments are refused.
+        let refuse (e: exn) =
+            ops.Dispose()
+            raise e
+        if stateSlots <= 0 then refuse (ArgumentException("Inkling 2 needs recurrent state slots", nameof stateSlots))
         if historyFloats > int64 Array.MaxLength then
-            invalidArg (nameof model) $"A state slot of %d{historyFloats} floats does not fit an array"
-        if kv.BlockSize <= 0 || kv.BlockSize &&& (kv.BlockSize - 1) <> 0 then invalidArg (nameof kv) "The block size is a power of two"
+            refuse (ArgumentException($"A state slot of %d{historyFloats} floats does not fit an array", nameof model))
+        if kv.BlockSize <= 0 || kv.BlockSize &&& (kv.BlockSize - 1) <> 0 then refuse (ArgumentException("The block size is a power of two", nameof kv))
     let slotFloats = int historyFloats
-    /// One array per slot (any number of slots), allocated when the slot is first written: the
-    /// histories of every visit.
-    let states = Array.zeroCreate<float32[]> stateSlots
-    let slotOf (s: int) =
-        if isNull states.[s] then states.[s] <- Array.zeroCreate<float32> slotFloats
-        states.[s]
-    let checkpointStates = Array.zeroCreate<float32[]> limits.MaxRows
     /// Per slot, the position its history ends before: the next position a sequence in it feeds.
     let nextPosition = Array.zeroCreate<int> stateSlots
     let pushes = visits |> Array.filter (fun ip -> ip % ic.ResidualBlock = 0) |> Array.length
@@ -101,6 +95,10 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
     let track (d: #IDisposable) =
         resources.Add d
         d
+    /// The operations are the decoder's own (released with it).
+    do track ops |> ignore
+    /// The histories of every visit, per slot, on the backend.
+    let states = track (ops.CreateStates(stateSlots, slotFloats))
 
     // ---- weights (zero-copy views of the host tensors) ----
     let load (t: HostTensor) = track (backend.LoadWeight t)
@@ -161,7 +159,11 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
     let mixed = Array.init 3 (fun _ -> buffer dim)
     let normed = Array.init 3 (fun _ -> buffer dim)
     let messages = Array.init 4 (fun _ -> buffer dim)
-    let blocks = Array.init pushes (fun _ -> buffer dim)
+    /// The normalized outputs of the residual blocks the mixtures read, stacked: state s holds
+    /// rows [s * MaxRows, s * MaxRows + rows); in the loop, the bank keeps the previous pass's.
+    let depth = track (backend.Allocate(pushes * rows', dim))
+    let bank = track (backend.Allocate((if ic.Loop.IsSome then pushes else 1) * rows', dim))
+    let pushed = buffer dim
     let q = buffer qDim
     let kRaw = buffer kvDim
     let vRaw = buffer kvDim
@@ -196,6 +198,11 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
     let samples = buffer dim
     let logits = track (backend.Allocate(limits.MaxSamples, config.VocabSize))
     let positionsIndex = track (backend.AllocateIndices rows')
+    let firstIndex = track (backend.AllocateIndices rows')
+    let statesIndex = track (backend.AllocateIndices rows')
+    let checkpointRowsIndex = track (backend.AllocateIndices rows')
+    let checkpointSlotsIndex = track (backend.AllocateIndices rows')
+    let tauFactors = track (backend.Allocate(rows', 1))
     let slotsIndex = track (backend.AllocateIndices rows')
     let offsetsIndex = track (backend.AllocateIndices rows')
     let lengthsIndex = track (backend.AllocateIndices rows')
@@ -208,11 +215,9 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
 
     // ---- per-step host state ----
     let embedded = Array.zeroCreate<float32> (rows' * dim)
-    let positions = Array.zeroCreate<int> rows'
     let first = Array.zeroCreate<int> rows'
-    let historyOf = Array.zeroCreate<int> rows'
-    let stateOf = Array.zeroCreate<int> rows'
     let tau = Array.zeroCreate<float32> rows'
+    let router = Array.zeroCreate<float32> (rows' * experts)
     let dispatch = ExpertDispatch(rows', k, experts)
     let chosen = Array.zeroCreate<int> (rows' * k)
     let chosenWeights = Array.zeroCreate<float32> (rows' * k)
@@ -260,14 +265,10 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
     let writtenSlots = HashSet<int>()
     let sequenceStates = HashSet<int>()
     let checkpointSlotsSeen = HashSet<int>()
-    let blockStates = Array.zeroCreate<IBuffer> pushes
-    let bankStates = Array.zeroCreate<IBuffer> pushes
     let mutable blockCount = 0
-    let mutable nextBlock = 0
 
-    /// The first rows of source into destination (CPU buffers of one width).
-    let copy (source: IBuffer) (destination: IBuffer) (rows: int) =
-        Array.Copy((source :?> CpuBuffer).Data, (destination :?> CpuBuffer).Data, rows * source.Columns)
+    /// The first rows of source into destination (one width).
+    let copy (source: IBuffer) (destination: IBuffer) (rows: int) = ops.CopyRows(source, 0, destination, 0, rows)
 
     let release () =
         for r in Seq.rev resources do r.Dispose()
@@ -315,12 +316,8 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
 
     /// The convolution of one visit's channels [offset, offset + width) of input into output.
     let convolve (output: IBuffer) (input: IBuffer) (rows: int) (width: int) (weight: IWeight) (dynamic: IBuffer voption) (tapHeads: int) (visit: int) (offset: int) (batch: StepBatch) =
-        let visitBase = visit * lags * channels + offset
-        for t in 0 .. rows - 1 do
-            historyOf.[t] <- visitBase
-            stateOf.[t] <- batch.States.[t]
-        ops.ShortConvolution(output, input, rows, width, weight, dynamic, tapHeads, states, stateOf, historyOf, channels, positions, first,
-                             batch.CheckpointRows, checkpointStates, batch.CheckpointCount)
+        ops.ShortConvolution(output, input, rows, width, weight, dynamic, tapHeads, states, statesIndex, visit * lags * channels + offset, channels,
+                             positionsIndex, firstIndex, checkpointRowsIndex, checkpointSlotsIndex, batch.CheckpointCount)
 
     /// The loop's steering of <paramref name="current"/> by <paramref name="message"/> with
     /// controller c of layer l.
@@ -369,7 +366,7 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
     /// experts in chunks, then add each row's weighted outputs in rank order.
     let mixtureOfExperts (l: InklingLayer) (rows: int) =
         backend.MatMul(routerLogits, ffnNormed, rows, l.Router)
-        let router = (routerLogits :?> CpuBuffer).Data
+        backend.Download(routerLogits, router, rows)
         let scale = if ic.ExpertWeightsScale = 0.0f || ic.ExpertWeightsScale = 1.0f then 1.0f else ic.ExpertWeightsScale
         for t in 0 .. rows - 1 do
             MoeRouting.selectBiased
@@ -379,7 +376,7 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
         chunkLayer <- l
         try dispatch.Run(chosen, rows, expertChunk)
         finally chunkLayer <- Unchecked.defaultof<_>
-        (ffn :?> CpuBuffer).Data.AsSpan(0, rows * dim).Clear()
+        ops.ClearRows(ffn, rows)
         backend.AddWeightedRows(ffn, expertOutputs, expertWeights, k, rows)
 
     /// One layer visit: physical layer ip as KV and history layer visit, steered by messages when
@@ -393,7 +390,7 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
         // own controller, so a shared input is copied first.
         match l.AttentionQuery with
         | ValueNone -> ()
-        | ValueSome query -> ops.MixDepth(mixed, blockStates, blockCount, x, query, rows)
+        | ValueSome query -> ops.MixDepth(mixed, depth, rows', blockCount, x, query, rows)
         if steered then
             if l.Swa then
                 copy mixed.[0] mixed.[1] rows
@@ -416,26 +413,24 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
         backend.HeadRmsNorm(values, rows, ones, kvHeads, headDim, eps)
         ops.ClipHeads(relativeQ, rows, heads, relative, ValueSome l.RelativeClip, ic.RelativeClip)
         if not l.Swa then
-            ops.ScaleRows(q, rows, qDim, tau)
-            ops.ScaleRows(relativeQ, rows, heads * relative, tau)
+            ops.ScaleRows(q, rows, qDim, tauFactors)
+            ops.ScaleRows(relativeQ, rows, heads * relative, tauFactors)
         backend.WriteKv(pool, visit, keys, values, rows, slotsIndex)
-        ops.RelativeAttention(attended, q, relativeQ, sinks, rows, pool, visit, attention, positions, heads, l.RelativeBias, (if l.Swa then ic.Window else 0))
+        ops.RelativeAttention(attended, q, relativeQ, sinks, rows, pool, visit, attention, positionsIndex, heads, l.RelativeBias, (if l.Swa then ic.Window else 0))
         ops.SigmoidGate(attended, gate, rows, qDim)
         backend.MatMul(projected, attended, rows, l.Wo)
         convolve convolved projected rows dim l.AttentionConv ValueNone 1 visit (2 * kvDim) batch
         // The first layer of each residual block starts a new stream; the earlier one joins the
         // blocks the mixtures read (stored normalized).
         if ip % ic.ResidualBlock = 0 then
-            let b = blocks.[nextBlock]
-            nextBlock <- nextBlock + 1
-            ops.PlainNorm(b, saved, rows, 1e-6f)
-            blockStates.[blockCount] <- b
+            ops.PlainNorm(pushed, saved, rows, 1e-6f)
+            ops.CopyRows(pushed, 0, depth, blockCount * rows', rows)
             blockCount <- blockCount + 1
             copy convolved x rows
         else
             copy saved x rows
             backend.Add(x, convolved, rows)
-        ops.MixDepth(ffnTargets, blockStates, blockCount, x, l.FfnQuery, rows)
+        ops.MixDepth(ffnTargets, depth, rows', blockCount, x, l.FfnQuery, rows)
         if steered then steer l 3 ffn messages.[3] rows
         backend.RmsNorm(ffnNormed, ffn, rows, l.FfnNorm, eps)
         mixtureOfExperts l rows
@@ -445,14 +440,15 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
     let runStep (batch: StepBatch) =
         validate batch
         let rows = batch.Rows
-        // Slots are allocated on their first write; afterwards this only looks them up.
-        for t in 0 .. rows - 1 do slotOf batch.States.[t] |> ignore
-        for i in 0 .. batch.CheckpointCount - 1 do checkpointStates.[i] <- slotOf batch.CheckpointSlots.[i]
         for t in 0 .. rows - 1 do
-            positions.[t] <- batch.Positions.[t]
             first.[t] <- (if t > 0 && batch.States.[t - 1] = batch.States.[t] then first.[t - 1] else t)
-            tau.[t] <- 1.0f + ic.LogScaleAlpha * MathF.Log(MathF.Max(1.0f, float32 (positions.[t] + 1) / float32 ic.LogScaleFloor))
+            tau.[t] <- 1.0f + ic.LogScaleAlpha * MathF.Log(MathF.Max(1.0f, float32 (batch.Positions.[t] + 1) / float32 ic.LogScaleFloor))
         backend.UploadIndices(batch.Positions, positionsIndex, rows)
+        backend.UploadIndices(first, firstIndex, rows)
+        backend.UploadIndices(batch.States, statesIndex, rows)
+        backend.UploadIndices(batch.CheckpointRows, checkpointRowsIndex, batch.CheckpointCount)
+        backend.UploadIndices(batch.CheckpointSlots, checkpointSlotsIndex, batch.CheckpointCount)
+        backend.Upload(tau, tauFactors, rows)
         backend.UploadIndices(batch.Slots, slotsIndex, rows)
         backend.UploadIndices(batch.TableOffsets, offsetsIndex, rows)
         backend.UploadIndices(batch.Lengths, lengthsIndex, rows)
@@ -462,7 +458,6 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
         backend.Upload(embedded, saved, rows)
         backend.RmsNorm(x, saved, rows, tokenNorm, eps)
         blockCount <- 0
-        nextBlock <- 0
         let mutable visit = 0
         match ic.Loop with
         | None ->
@@ -476,17 +471,18 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
             copy x prelude rows
             let preludeBlocks = blockCount
             for pass in 0 .. loop.Passes - 1 do
-                let mutable bank = 0
+                let mutable banked = 0
                 if pass > 0 then
-                    // The bank of the previous pass: its blocks after its first, and its output.
+                    // The bank of the previous pass: its blocks after its first, and its output
+                    // (copied out: this pass's blocks take their places in the depth).
                     for b in preludeBlocks + 1 .. blockCount - 1 do
-                        bankStates.[bank] <- blockStates.[b]
-                        bank <- bank + 1
+                        ops.CopyRows(depth, b * rows', bank, banked * rows', rows)
+                        banked <- banked + 1
                     copy x bankOutput rows
                     copy prelude x rows
                     blockCount <- preludeBlocks
                 for ip in loop.Start .. loop.End - 1 do
-                    if pass > 0 then ops.MixDepth(messages, bankStates, bank, bankOutput, layers.[ip].MessageQuery.Value, rows)
+                    if pass > 0 then ops.MixDepth(messages, bank, rows', banked, bankOutput, layers.[ip].MessageQuery.Value, rows)
                     layer visit ip (pass > 0) batch
                     visit <- visit + 1
             for ip in loop.End .. config.NumLayers - 1 do
@@ -498,7 +494,7 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
             if t = rows - 1 || batch.States.[t + 1] <> batch.States.[t] then nextPosition.[batch.States.[t]] <- batch.Positions.[t] + 1
         for i in 0 .. batch.CheckpointCount - 1 do
             nextPosition.[batch.CheckpointSlots.[i]] <- batch.Positions.[batch.CheckpointRows.[i]] + 1
-        ops.MixDepth(outputTargets, blockStates, blockCount, x, outputQuery, rows)
+        ops.MixDepth(outputTargets, depth, rows', blockCount, x, outputQuery, rows)
         backend.RmsNorm(outputNormed, outputMixed, rows, outputNorm, eps)
         let count = batch.SampleCount
         if batch.Hidden then backend.Download(outputNormed, pooled, rows)
@@ -538,11 +534,11 @@ type InklingDecoder(model: HostModel, cpu: CpuBackend, kv: KvLayout, limits: Ste
                 if uint d >= uint stateSlots then raise (ArgumentOutOfRangeException(nameof destinations, d, "State slot outside the slots"))
                 match sources.[i] with
                 | -1 ->
-                    Array.Clear(slotOf d)
+                    states.Copy(-1, d)
                     nextPosition.[d] <- 0
                 | s when uint s < uint stateSlots ->
                     if s <> d then
-                        (slotOf s).AsSpan().CopyTo((slotOf d).AsSpan())
+                        states.Copy(s, d)
                         nextPosition.[d] <- nextPosition.[s]
                 | s -> raise (ArgumentOutOfRangeException(nameof sources, s, "State slot outside the slots"))
         member _.Step batch = runStep batch

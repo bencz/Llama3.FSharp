@@ -5,6 +5,34 @@ open System.Threading
 open Llama3.Core
 open Llama3.Simd
 
+/// The convolution histories of the CPU: one array per slot, allocated when the slot is first
+/// written (any number of slots costs nothing until used).
+[<Sealed>]
+type CpuConvolutionStates(slots: int, floatsPerSlot: int) =
+    do
+        if slots <= 0 then invalidArg (nameof slots) "Convolution states need slots"
+        if floatsPerSlot < 0 then invalidArg (nameof floatsPerSlot) "A slot holds no negative count of floats"
+    let states = Array.zeroCreate<float32[]> slots
+    let check (slot: int) =
+        if uint slot >= uint slots then raise (ArgumentOutOfRangeException(nameof slot, slot, "State slot outside the slots"))
+
+    /// Slot <paramref name="slot"/>'s histories (allocated on first use).
+    member _.Slot(slot: int) =
+        check slot
+        if isNull states.[slot] then states.[slot] <- Array.zeroCreate<float32> floatsPerSlot
+        states.[slot]
+
+    interface IConvolutionStates with
+        member _.Slots = slots
+        member _.FloatsPerSlot = floatsPerSlot
+        member this.Copy(source, destination) =
+            check destination
+            if source = -1 then Array.Clear(this.Slot destination)
+            else
+                check source
+                if source <> destination then (this.Slot source).AsSpan().CopyTo((this.Slot destination).AsSpan())
+        member _.Dispose() = ()
+
 /// The operations of Inkling 2's decoder on the CPU beyond IComputeBackend's, over CPU buffers and
 /// weights. Every reduction of a row depends only on that row and its own sequence (its earlier
 /// rows in the step and its recurrent state), so a sequence computes the same values alone or in
@@ -49,7 +77,8 @@ type InklingOperations(backend: CpuBackend) =
 
     // ---- depth mixture job state ----
     let mutable mixOutputs = Array.empty<CpuBuffer>
-    let mutable mixStates = Array.empty<CpuBuffer>
+    let mutable mixStates = Unchecked.defaultof<CpuBuffer>
+    let mutable mixStride = 0
     let mutable mixCount = 0
     let mutable mixCurrent = Unchecked.defaultof<CpuBuffer>
     let mutable mixQueries = Unchecked.defaultof<HostTensor>
@@ -122,13 +151,13 @@ type InklingOperations(backend: CpuBackend) =
         for j in 0 .. mixQueryCount - 1 do
             let q = queries.Slice(j * dim, dim)
             for s in 0 .. mixCount - 1 do
-                scores.[s] <- vector.DotF32(q, ReadOnlySpan<float32>(mixStates.[s].Data, t * dim, dim)) / root
+                scores.[s] <- vector.DotF32(q, ReadOnlySpan<float32>(mixStates.Data, (s * mixStride + t) * dim, dim)) / root
             scores.[mixCount] <- vector.DotF32(q, current) * inverse / root
             vector.Softmax scores
             let o = Span<float32>(mixOutputs.[j].Data, t * (mixOutputs.[j] :> IBuffer).Columns, dim)
             o.Clear()
             for s in 0 .. mixCount - 1 do
-                vector.Axpy(scores.[s], ReadOnlySpan<float32>(mixStates.[s].Data, t * dim, dim), o)
+                vector.Axpy(scores.[s], ReadOnlySpan<float32>(mixStates.Data, (s * mixStride + t) * dim, dim), o)
             vector.Axpy(scores.[mixCount] * inverse, current, o)
 
     let mixJob = { new IChunkJob with member _.Execute t = mixRow t }
@@ -145,11 +174,13 @@ type InklingOperations(backend: CpuBackend) =
             vector.RmsNorm((o.Row t).Slice(0, n), Span<float32>.op_Implicit (i.Row t), w, eps)
 
     /// The first <paramref name="columns"/> values of row t multiplied by factors[t].
-    member _.ScaleRows(x: IBuffer, rows: int, columns: int, factors: float32[]) =
+    member _.ScaleRows(x: IBuffer, rows: int, columns: int, factors: IBuffer) =
         OperationChecks.bufferRowsColumns x rows columns "ScaleRows"
+        OperationChecks.bufferRows factors rows "ScaleRows"
         let b = CpuArgs.buffer x
+        let fb = CpuArgs.buffer factors
         for t in 0 .. rows - 1 do
-            let f = factors.[t]
+            let f = fb.Data.[t * factors.Columns]
             let row = (b.Row t).Slice(0, columns)
             for i in 0 .. columns - 1 do row.[i] <- row.[i] * f
 
@@ -246,13 +277,13 @@ type InklingOperations(backend: CpuBackend) =
     /// input row t - l when it belongs to the row's sequence in this step (rows of a sequence are
     /// consecutive; first[t] is its first row), else the sequence's history: the last taps - 1
     /// inputs before its first row's position, history[j] for position p - (taps - 1) + j at
-    /// states[stateOf[t]][historyOf[t] + j * stride + c]; positions before 0 read 0. Afterwards each sequence's
-    /// history holds its last taps - 1 inputs, and each of the <paramref name="checkpointCount"/>
-    /// checkpoints (row checkpointRows[i], in the same layout in checkpointStates[i]) the history as
-    /// it stands after its row.
+    /// float history + j * stride + c of slot slots[t]; positions before 0 read 0. Afterwards each
+    /// sequence's history holds its last taps - 1 inputs, and each of the checkpointCount
+    /// checkpoints (row checkpointRows[i], into slot checkpointSlots[i] at the same place) the
+    /// history as it stands after its row (IInklingOperations.ShortConvolution).
     member _.ShortConvolution(output: IBuffer, input: IBuffer, rows: int, channels: int, weight: IWeight, taps: IBuffer voption, heads: int,
-                              states: float32[][], stateOf: int[], historyOf: int[], stride: int, positions: int[], first: int[],
-                              checkpointRows: int[], checkpointStates: float32[][], checkpointCount: int) =
+                              states: IConvolutionStates, slots: IIndexBuffer, history: int, stride: int, positions: IIndexBuffer, first: IIndexBuffer,
+                              checkpointRows: IIndexBuffer, checkpointSlots: IIndexBuffer, checkpointCount: int) =
         OperationChecks.bufferRowsColumns input rows channels "ShortConvolution"
         OperationChecks.bufferRowsColumns output rows channels "ShortConvolution"
         let w = CpuArgs.singles weight
@@ -262,6 +293,20 @@ type InklingOperations(backend: CpuBackend) =
         | ValueSome d -> OperationChecks.bufferRowsColumns d rows (heads * length) "ShortConvolution"
         | ValueNone -> ()
         if heads <= 0 || channels % heads <> 0 then invalidArg (nameof heads) $"ShortConvolution: %d{channels} channels in %d{heads} heads"
+        let bank =
+            match states with
+            | :? CpuConvolutionStates as c -> c
+            | other -> invalidArg (nameof states) $"Expected CPU convolution states, got %s{other.GetType().Name}"
+        OperationChecks.convolutionHistory states.FloatsPerSlot history stride channels (length - 1)
+        let slotOf = CpuArgs.indices slots
+        let positions = CpuArgs.indices positions
+        let first = CpuArgs.indices first
+        let checkpointRows = CpuArgs.indices checkpointRows
+        let checkpointSlots = CpuArgs.indices checkpointSlots
+        if slotOf.Length < rows || positions.Length < rows || first.Length < rows then
+            invalidArg (nameof slots) "ShortConvolution: fewer slots, positions or first rows than rows"
+        if checkpointCount < 0 || checkpointRows.Length < checkpointCount || checkpointSlots.Length < checkpointCount then
+            invalidArg (nameof checkpointCount) "ShortConvolution: fewer checkpoint rows or slots than checkpoints"
         let ib = CpuArgs.buffer input
         let ob = CpuArgs.buffer output
         let perHead = channels / heads
@@ -276,8 +321,7 @@ type InklingOperations(backend: CpuBackend) =
             let o = ob.Row t
             let p0 = positions.[f]
             let position = positions.[t]
-            let history = historyOf.[t]
-            let state = states.[stateOf.[t]]
+            let state = bank.Slot slotOf.[t]
             for c in 0 .. channels - 1 do
                 let tapBase = t * tapStride + (c / perHead) * length
                 let mutable sum = 0.0f
@@ -297,9 +341,8 @@ type InklingOperations(backend: CpuBackend) =
             let f = first.[r]
             let p0 = positions.[f]
             let pr = positions.[r]
-            let live = states.[stateOf.[r]]
-            let target = checkpointStates.[c]
-            let history = historyOf.[r]
+            let live = bank.Slot slotOf.[r]
+            let target = bank.Slot checkpointSlots.[c]
             for j in 0 .. lags - 1 do
                 let position = pr - lags + 1 + j
                 let at = history + j * stride
@@ -314,8 +357,7 @@ type InklingOperations(backend: CpuBackend) =
             let f = first.[t]
             let mutable last = t
             while last + 1 < rows && first.[last + 1] = f do last <- last + 1
-            let history = historyOf.[f]
-            let state = states.[stateOf.[f]]
+            let state = bank.Slot slotOf.[f]
             let p0 = positions.[f]
             let pLast = positions.[last]
             // Oldest first: each slot j takes the input of position pLast - lags + 1 + j, whose
@@ -334,20 +376,19 @@ type InklingOperations(backend: CpuBackend) =
     /// Attention of each query over the normalized states: stored (already normalized) blocks and
     /// the current stream (normalized here, eps 1e-6), for each of the queries ([queries x Dim]
     /// F32): out_j[t] = sum_s softmax_s(q_j . S_s / sqrt Dim) S_s, into outputs[j].
-    member _.MixDepth(outputs: IBuffer[], states: IBuffer[], count: int, current: IBuffer, queries: IWeight, rows: int) =
+    member _.MixDepth(outputs: IBuffer[], states: IBuffer, stride: int, count: int, current: IBuffer, queries: IWeight, rows: int) =
         let dim = current.Columns
         let q = CpuArgs.wholeF32 queries
         if q.Columns <> dim || q.Rows > outputs.Length then invalidArg (nameof queries) $"MixDepth: %d{q.Rows} queries of %d{q.Columns} for %d{outputs.Length} outputs of %d{dim}"
-        if count < 0 || count > states.Length then invalidArg (nameof count) "MixDepth: a count of states not negative and within those given"
+        OperationChecks.depthStates states stride count rows dim
         OperationChecks.bufferRowsColumns current rows dim "MixDepth"
         for j in 0 .. q.Rows - 1 do OperationChecks.bufferRowsColumns outputs.[j] rows dim "MixDepth"
-        for s in 0 .. count - 1 do OperationChecks.bufferRowsColumns states.[s] rows dim "MixDepth"
         claim ()
         try
             if mixOutputs.Length < outputs.Length then mixOutputs <- Array.zeroCreate outputs.Length
-            if mixStates.Length < count then mixStates <- Array.zeroCreate count
             for j in 0 .. q.Rows - 1 do mixOutputs.[j] <- CpuArgs.buffer outputs.[j]
-            for s in 0 .. count - 1 do mixStates.[s] <- CpuArgs.buffer states.[s]
+            mixStates <- CpuArgs.buffer states
+            mixStride <- stride
             if mixScores.Length < rows * (count + 1) then mixScores <- Array.zeroCreate (max (rows * (count + 1)) (2 * mixScores.Length))
             mixCount <- count
             mixCurrent <- CpuArgs.buffer current
@@ -360,7 +401,7 @@ type InklingOperations(backend: CpuBackend) =
             mixCurrent <- Unchecked.defaultof<_>
             mixQueries <- Unchecked.defaultof<_>
             Array.Clear(mixOutputs)
-            Array.Clear(mixStates)
+            mixStates <- Unchecked.defaultof<_>
             release ()
 
     /// Causal attention with a learned relative bias, a sink and an optional window, over the
@@ -371,8 +412,9 @@ type InklingOperations(backend: CpuBackend) =
     /// the output is the mix of the values. q [heads x headDim], r [heads x relative] and sink
     /// [heads] per row; relativeBias [extent x relative] F32.
     member _.RelativeAttention(output: IBuffer, q: IBuffer, r: IBuffer, sink: IBuffer, rows: int, pool: IKvPool, layer: int, attention: AttentionRows,
-                               positions: int[], heads: int, relativeBias: IWeight, window: int) =
+                               positions: IIndexBuffer, heads: int, relativeBias: IWeight, window: int) =
         let p = CpuArgs.kvPool pool
+        let positions = CpuArgs.indices positions
         let headDim = pool.HeadDim
         let bias = CpuArgs.wholeF32 relativeBias
         let relative = bias.Columns
@@ -419,3 +461,37 @@ type InklingOperations(backend: CpuBackend) =
             attOffsets <- Array.empty
             attTables <- Array.empty
             release ()
+
+    /// Rows [sourceRow, sourceRow + rows) of source copied to rows [destinationRow, ...) of
+    /// destination (same columns).
+    member _.CopyRows(source: IBuffer, sourceRow: int, destination: IBuffer, destinationRow: int, rows: int) =
+        OperationChecks.copyRows source sourceRow destination destinationRow rows
+        let n = source.Columns
+        Array.Copy((CpuArgs.buffer source).Data, sourceRow * n, (CpuArgs.buffer destination).Data, destinationRow * n, rows * n)
+
+    /// The first rows of x set to zero.
+    member _.ClearRows(x: IBuffer, rows: int) =
+        OperationChecks.bufferRows x rows "ClearRows"
+        (CpuArgs.buffer x).Data.AsSpan(0, rows * x.Columns).Clear()
+
+    interface IInklingOperations with
+        /// The CPU's operations hold nothing to release.
+        member _.Dispose() = ()
+        member this.PlainNorm(output, x, rows, eps) = this.PlainNorm(output, x, rows, eps)
+        member this.ScaleRows(x, rows, columns, factors) = this.ScaleRows(x, rows, columns, factors)
+        member this.ClipHeads(x, rows, heads, width, scale, threshold) = this.ClipHeads(x, rows, heads, width, scale, threshold)
+        member this.SigmoidGate(x, gate, rows, columns) = this.SigmoidGate(x, gate, rows, columns)
+        member this.Situ(output, gateUp, rows, hidden, beta, linearBeta) = this.Situ(output, gateUp, rows, hidden, beta, linearBeta)
+        member this.Tanh(x, rows, columns) = this.Tanh(x, rows, columns)
+        member this.Concatenate(output, a, b, rows) = this.Concatenate(output, a, b, rows)
+        member this.Steer(current, message, forget, gain, rows) = this.Steer(current, message, forget, gain, rows)
+        member this.CopyRows(source, sourceRow, destination, destinationRow, rows) = this.CopyRows(source, sourceRow, destination, destinationRow, rows)
+        member this.ClearRows(x, rows) = this.ClearRows(x, rows)
+        member _.CreateStates(slots, floatsPerSlot) = new CpuConvolutionStates(slots, floatsPerSlot) :> IConvolutionStates
+        member this.ShortConvolution(output, input, rows, channels, weight, taps, heads, states, slots, history, stride, positions, first,
+                                     checkpointRows, checkpointSlots, checkpointCount) =
+            this.ShortConvolution(output, input, rows, channels, weight, taps, heads, states, slots, history, stride, positions, first,
+                                  checkpointRows, checkpointSlots, checkpointCount)
+        member this.MixDepth(outputs, states, stride, count, current, queries, rows) = this.MixDepth(outputs, states, stride, count, current, queries, rows)
+        member this.RelativeAttention(output, q, r, sink, rows, pool, layer, attention, positions, heads, relativeBias, window) =
+            this.RelativeAttention(output, q, r, sink, rows, pool, layer, attention, positions, heads, relativeBias, window)

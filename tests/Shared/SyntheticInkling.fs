@@ -12,7 +12,7 @@ open Llama3.Tests.GgufWriter
 
 type InklingSpec =
     { Seed: int
-      /// The loop variant (inkling2_loop): layers [2, 4) run three passes.
+      /// The loop variant (inkling2_loop): layers [2, 6), two residual blocks, run three passes.
       Looped: bool
       /// Type of the large matrices (projections, experts, embedding, classifier).
       DType: GgmlType }
@@ -26,9 +26,9 @@ let window = 6
 let relativeExtent = 5
 let taps = 4
 let block = 2
-let layers = 6
-/// Full-attention layers 2 and 5, the others windowed.
-let pattern = [| true; true; false; true; true; false |]
+let layers = 8
+/// Full-attention layers 2, 5 and 7, the others windowed.
+let pattern = [| true; true; false; true; true; false; true; false |]
 let experts = 8
 let used = 2
 let hidden = 32
@@ -68,7 +68,7 @@ let private config (spec: InklingSpec) =
               SituBeta = 4.0f
               SituLinearBeta = 25.0f
               ExpertWeightsScale = 2.0f
-              Loop = (if spec.Looped then Some { Start = 2; End = 4; Passes = 3; GateRank = gateRank; Varying = false } else None) } }
+              Loop = (if spec.Looped then Some { Start = 2; End = 6; Passes = 3; GateRank = gateRank; Varying = false } else None) } }
         .Validate()
 
 /// The synthetic model in host memory.
@@ -90,7 +90,7 @@ let model (spec: InklingSpec) : HostModel =
     let layer (l: int) =
         let swa = pattern.[l]
         let n (s: string) = $"blk.%d{l}.%s{s}"
-        let inCore = spec.Looped && l >= 2 && l < 4
+        let inCore = spec.Looped && l >= 2 && l < 6
         { Norm = (if swa then Some(norm (n "attn_norm.weight")) else None)
           QNorm = (if swa then None else Some(norm (n "attn_q_inp_norm.weight")))
           KNorm = (if swa then None else Some(norm (n "attn_k_inp_norm.weight")))

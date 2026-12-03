@@ -43,15 +43,15 @@ summaries are exact even after a block is rewritten and no two rows race on one 
 (`StagingBytes`, `CreateStreamedSource`).
 
 `OperationChecks`, which every backend calls, checks the row counts of every operation on rows of a
-buffer and all the arguments of RoPE, KV writes, key summaries, attention, row gathers and
-scatters, weighted rows, block copies and block transfers to and from the host, so every backend
-refuses these calls the same way: an index, a count or a layer out of range, or a row or column
-count beyond a buffer's, raises `ArgumentOutOfRangeException`; a shape that does not fit the
-operation (rows too short for its heads, fewer positions, slots or table entries than rows), a host
-array too short, or a pool that lacks what the operation needs raises `ArgumentException`. The
-widths of the other row operations, a device's own limits (a CUDA grid, a head size the GPU kernel
-holds) and the values of indices (a slot inside the pool), which only the host reads, are checked
-by each backend.
+buffer and all the arguments of RoPE, KV writes, key summaries, attention, row gathers and scatters,
+weighted rows, block copies and block transfers to and from the host, and of Inkling's row copies,
+convolution histories and stacked depth states, so every backend refuses these calls the same way:
+an index, a count or a layer out of range, or a row or column count beyond a buffer's, raises
+`ArgumentOutOfRangeException`; a shape that does not fit the operation (rows too short for its
+heads, fewer positions, slots or table entries than rows), a host array too short, or a pool that
+lacks what the operation needs raises `ArgumentException`. The widths of the other row operations, a
+device's own limits (a CUDA grid, a head size the GPU kernel holds) and the values of indices (a
+slot inside the pool), which only the host reads, are checked by each backend.
 
 A new kind of device is added by implementing `IComputeBackend` (and optionally
 `IWeightStreaming`) and opening it from `DeviceManager`; the transformer and the scheduler do not
@@ -168,10 +168,17 @@ of a row's sequence as it stands after that row into a slot no row of the step c
 decoder refuses a step with `StepValidation.common` and checks what is its own (the transformer: no
 checkpoints; Inkling 2: the state slots and the checkpoints).
 
-### Inkling 2 (`Execution/InklingDecoder.fs`, `InklingOperations.fs`)
+### Inkling 2 (`Execution/InklingDecoder.fs`, `Compute/InklingOperations.fs`)
 
-`InklingDecoder` runs `inkling2` and `inkling2_loop` (block 02) on the CPU backend; there are no
-CUDA kernels for it, so the runtime plans it CPU-only (block 07). It has no RoPE. A step:
+`InklingDecoder` runs `inkling2` and `inkling2_loop` (block 02) on one backend and its
+`IInklingOperations` (`Compute/InklingOperations.fs`): the operations of the model beyond
+`IComputeBackend`'s (`PlainNorm`, `ScaleRows`, `ClipHeads`, `SigmoidGate`, `Situ`, `Tanh`,
+`Concatenate`, `Steer`, `CopyRows`, `ClearRows`, `ShortConvolution`, `MixDepth`,
+`RelativeAttention`) over that backend's buffers, weights, index buffers and KV pool, with the
+convolution histories in an `IConvolutionStates` it creates. Every per-row input of a step
+(positions, first rows of sequences, state slots, checkpoints, the log-position factors) reaches the
+operations as the backend's buffers. The CPU implements them (`InklingOperations`,
+`CpuConvolutionStates`), and the runtime plans Inkling CPU-only (block 07). It has no RoPE. A step:
 
 1. The embedding rows are decoded on the host and RMS-normalized (`token_embd_norm`).
 2. Each layer visit (the physical layers in order; in the loop variant the core layers
@@ -198,12 +205,12 @@ CUDA kernels for it, so the runtime plans it CPU-only (block 07). It has no RoPE
 5. The first layer of each residual block (`ResidualBlock` layers) restarts the stream from that
    output and stores the block's previous stream, normalized, for the depth mixtures; the other
    layers add it to the stream. The FFN input is the depth mixture of the FFN query, RMS-normalized.
-6. The mixture of experts: router logits on the CPU, then on the host (`MoeRouting.selectBiased`)
-   sigmoid probabilities, top-k by probability plus the selection bias (`exp_probs_b`; ties to the
-   lower index), weights the chosen probabilities normalized to sum 1 and multiplied by
-   `ExpertWeightsScale`; the experts run as in section 3 with fused gate/up products and the SiTU
-   activation (`Situ`: beta * tanh(g / beta) * sigmoid(g) * lb * tanh(up / lb)). The output is
-   convolved (the FFN output's history) and added to the stream.
+6. The mixture of experts: router logits on the backend, then on the host
+   (`MoeRouting.selectBiased`) sigmoid probabilities, top-k by probability plus the selection bias
+   (`exp_probs_b`; ties to the lower index), weights the chosen probabilities normalized to sum 1
+   and multiplied by `ExpertWeightsScale`; the experts run as in section 3 with fused gate/up
+   products and the SiTU activation (`Situ`: beta * tanh(g / beta) * sigmoid(g) * lb * tanh(up /
+   lb)). The output is convolved (the FFN output's history) and added to the stream.
 7. In the loop, each pass after the first starts again from the stream before the core; before
    each core layer, four messages are mixed over the previous pass's blocks after its first and its
    output (`loop_msg_query`), and each of the q, k, v and FFN inputs is steered by its controller:
@@ -217,11 +224,13 @@ The recurrent state of a slot is, per visit, the last `ConvLength - 1` inputs of
 convolutions (K, V, attention output, FFN output: 2 * kvDim + 2 * Dim channels) before a position
 the decoder keeps per slot (0 after a reset, copied with the slot); positions before 0 read 0, so a
 sequence that starts at position 0 does not depend on what its slot held. A step whose sequence
-starts at another position than its slot's is refused, so a state of another position never
-enters the model. After a step each sequence's slot holds its last inputs, and each checkpoint
-slot the inputs before the position after its row (taken from the step's rows and the slot's old
-history before that is overwritten). Each slot is one array of its own, allocated when first
-written. Every reduction of a row depends only on that row, its sequence's KV and its
+starts at another position than its slot's is refused, so a state of another position never enters
+the model. After a step each sequence's slot holds its last inputs, and each checkpoint slot the
+inputs before the position after its row (taken from the step's rows and the slot's old history
+before that is overwritten). The CPU's states keep one array per slot, allocated when first written.
+The depth mixtures read the stored blocks stacked in one buffer (block s at rows s * MaxRows
+onward); in the loop the previous pass's blocks are copied to a bank stack before the pass's own
+take their places. Every reduction of a row depends only on that row, its sequence's KV and its
 state, so a sequence computes the same bits alone, in any batch and in any split into steps. The
-decoder has no profile and takes no observers (the facade raises `NotSupportedException` for
-them, block 07). Not thread-safe: one caller (the engine thread) drives it.
+decoder has no profile and takes no observers (the facade raises `NotSupportedException` for them,
+block 07). Not thread-safe: one caller (the engine thread) drives it.

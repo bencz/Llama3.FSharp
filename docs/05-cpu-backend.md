@@ -31,7 +31,7 @@
 | `CpuOptions.fs` | `CpuOptions` |
 | `Buffers.fs` | `CpuBuffer`, `CpuIndexBuffer`, `CpuWeight`, `CpuKvPool`, and `CpuArgs` (the CPU types taken from the interfaces, shared by the backend and the Inkling 2 operations) |
 | `CpuOperations.fs` | `CpuBackend` (`IComputeBackend`): job claims, paged attention, RoPE, the element-wise operations and KV operations, delegating products to `MatMul` and the encoder kernels to `EncoderKernels` |
-| `InklingOperations.fs` | `InklingOperations`: the Inkling 2 operations on a `CpuBackend` |
+| `InklingOperations.fs` | `InklingOperations` (`IInklingOperations` on a `CpuBackend`), `CpuConvolutionStates` |
 
 ## 2. Instruction sets
 

@@ -54,7 +54,7 @@ let private loadedOf (dir: string) (looped: bool) = ModelLoader.load (written di
 /// up to 64 rows, <paramref name="slots"/> state slots.
 let private decoderOf (model: HostModel) (cpu: CpuBackend) (blockSize: int) (blocks: int) (slots: int) =
     let limits = { MaxRows = 64; MaxTableEntries = 256; MaxSamples = 64 }
-    new InklingDecoder(model, cpu, { Blocks = blocks; BlockSize = blockSize; KeySummaries = false }, limits, slots) :> IStepDecoder
+    new InklingDecoder(model, cpu, new InklingOperations(cpu), { Blocks = blocks; BlockSize = blockSize; KeySummaries = false }, limits, slots) :> IStepDecoder
 
 /// One sequence's part of a step: positions [first, first + count) of <paramref name="tokens"/>,
 /// its KV in <paramref name="table"/> (blocks of <paramref name="blockSize"/>), its state in
@@ -141,9 +141,9 @@ let ``the loader reads every hyper-parameter and tensor of the file`` (looped: b
             // The logits stop at the unpadded vocabulary; the classifier keeps its padding rows.
             Assert.Equal(SyntheticInkling.vocab, c.VocabSize)
             Assert.Equal(SyntheticInkling.paddedVocab, loaded.Model.Output.Rows)
-            // Layers 2 and 3 run three passes in the looped model.
+            // Layers 2 to 5 run three passes in the looped model.
             let visits = c.Inkling.Value.Visits SyntheticInkling.layers
-            Assert.Equal<int[]>((if looped then [| 0; 1; 2; 3; 2; 3; 2; 3; 4; 5 |] else [| 0 .. 5 |]), visits)
+            Assert.Equal<int[]>((if looped then [| 0; 1; 2; 3; 4; 5; 2; 3; 4; 5; 2; 3; 4; 5; 6; 7 |] else [| 0 .. 7 |]), visits)
             let actualLayers = loaded.Model.Inkling.Value.Layers
             for l in 0 .. SyntheticInkling.layers - 1 do
                 let a = actualLayers.[l].Tensors |> List.map (fun t -> t.Name, t.Shape, t.Bytes.ToArray())
@@ -193,8 +193,8 @@ let ``the loader refuses what it cannot run exactly`` () =
     // A single pass of a loop not trained for a varying number of passes.
     refuses true typeof<InvalidOperationException> "invalid loop core" (setKey "inkling2_loop.loop.count" (U32 1u))
     // Layers of different head counts, and a per-layer count of another depth.
-    refuses false typeof<NotSupportedException> "differs between layers" (setKey "inkling2.attention.head_count_kv" (I32s [| 2; 2; 2; 1; 2; 2 |]))
-    refuses false typeof<InvalidDataException> "5 values for 6 layers" (setKey "inkling2.attention.head_count_kv" (I32s [| 2; 2; 2; 2; 2 |]))
+    refuses false typeof<NotSupportedException> "differs between layers" (setKey "inkling2.attention.head_count_kv" (I32s [| 2; 2; 2; 1; 2; 2; 2; 2 |]))
+    refuses false typeof<InvalidDataException> "7 values for 8 layers" (setKey "inkling2.attention.head_count_kv" (I32s [| 2; 2; 2; 2; 2; 2; 2 |]))
     // A count past 32 bits is damage, not a window.
     refuses false typeof<InvalidDataException> "does not fit" (setKey "inkling2.attention.sliding_window" (U64((1UL <<< 32) + 6UL)))
     // Window layers of another head size, and multi-token-prediction layers.
@@ -225,7 +225,7 @@ let ``the loader refuses what it cannot run exactly`` () =
     refuses false typeof<InvalidOperationException> "logarithmic scale" (setKey "inkling2.attention.log_scale_alpha" (F32 -0.5f))
     // A loop core off the residual blocks, or past the layers.
     refuses true typeof<InvalidOperationException> "invalid loop core" (setKey "inkling2_loop.loop.start" (U32 3u))
-    refuses true typeof<InvalidOperationException> "invalid loop core" (setKey "inkling2_loop.loop.end" (U32 8u))
+    refuses true typeof<InvalidOperationException> "invalid loop core" (setKey "inkling2_loop.loop.end" (U32 10u))
     // The layer count and the width missing or past 32 bits, and a pooling type no file defines:
     // damage, not values.
     refuses false typeof<InvalidDataException> "inkling2.block_count" (dropKey "inkling2.block_count")
@@ -289,7 +289,7 @@ let ``the loader takes every encoding llama.cpp takes`` () =
             let loop = m.Config.Inkling.Value.Loop.Value
             Assert.True(loop.Varying)
             Assert.Equal(1, loop.Passes)
-            Assert.Equal<int[]>([| 0 .. 5 |], m.Config.Inkling.Value.Visits SyntheticInkling.layers)
+            Assert.Equal<int[]>([| 0 .. 7 |], m.Config.Inkling.Value.Visits SyntheticInkling.layers)
             use cpu = exactCpu ()
             use decoder = decoderOf m cpu 4 16 2
             let tokens = randomTokens 41 19
@@ -809,3 +809,98 @@ let ``a sequence no slot can be found for fails instead of waiting forever`` () 
         // The session that holds the slot is untouched and continues.
         let again = model.Engine.Submit { job (randomTokens 61 9) 2 CpuPriority.Interactive with Session = ValueSome "kept" }
         Assert.Equal(2, (tokensOf again).Length))
+
+/// The short convolution against its definition, computed here: two sequences (one starting at
+/// position 0, one resuming at position 5 from its slot's history), a checkpoint after the first
+/// sequence's second row into a third slot; then every slot's history. Also the row copies with
+/// offsets, the row clears and the state slots' copies, with what each refuses.
+[<Fact>]
+let ``the Inkling operations convolve, copy, clear and keep state slots as their contract says`` () =
+    use cpu = new CpuBackend({ CpuOptions.Default with Threads = 1 })
+    let b = cpu :> IComputeBackend
+    use ops = new InklingOperations(cpu) :> IInklingOperations
+    let rng = Random 17
+    let channels, taps = 4, 3
+    let lags = taps - 1
+    let stride = channels
+    let rows = 5
+    let positions = [| 0; 1; 2; 5; 6 |]
+    let first = [| 0; 0; 0; 3; 3 |]
+    let slots = [| 0; 0; 0; 1; 1 |]
+    let indices (values: int[]) =
+        let i = b.AllocateIndices(max 1 values.Length)
+        b.UploadIndices(values, i, values.Length)
+        i
+    let input = Array.init (rows * channels) (fun _ -> float32 (rng.NextDouble() - 0.5))
+    let w = Array.init (channels * taps) (fun _ -> float32 (rng.NextDouble() - 0.5))
+    use weight = b.LoadWeight(HostTensor.OfSingles("w", [| int64 taps; int64 channels |], ReadOnlySpan w))
+    use states = ops.CreateStates(3, lags * stride)
+    let bank = states :?> CpuConvolutionStates
+    // Sequence B's history: positions 3 and 4.
+    let resumed = Array.init (lags * stride) (fun _ -> float32 (rng.NextDouble() - 0.5))
+    resumed.CopyTo(bank.Slot 1, 0)
+    use x = b.Allocate(rows, channels)
+    b.Upload(input, x, rows)
+    use output = b.Allocate(rows, channels)
+    use slotIndex = indices slots
+    use positionIndex = indices positions
+    use firstIndex = indices first
+    use checkpointRows = indices [| 1 |]
+    use checkpointSlots = indices [| 2 |]
+    ops.ShortConvolution(output, x, rows, channels, weight, ValueNone, 1, states, slotIndex, 0, stride, positionIndex, firstIndex,
+                         checkpointRows, checkpointSlots, 1)
+    let actual = Array.zeroCreate<float32> (rows * channels)
+    b.Download(output, actual, rows)
+    let norm = 1.0f / MathF.Sqrt(float32 (taps + 1))
+    let u t c = input.[t * channels + c]
+    let expected =
+        Array.init (rows * channels) (fun i ->
+            let t, c = i / channels, i % channels
+            let f = first.[t]
+            let mutable sum = 0.0f
+            for l in 0 .. lags do
+                let value =
+                    if l <= t - f then u (t - l) c
+                    elif positions.[t] - l < 0 then 0.0f
+                    else resumed.[(positions.[t] - l - positions.[f] + lags) * stride + c]
+                sum <- sum + w.[c * taps + lags - l] * value
+            (u t c + sum) * norm)
+    assertSameBits "convolution" expected actual
+    // Histories: A's last two inputs (rows 1, 2), B's (rows 3, 4), the checkpoint's (rows 0, 1).
+    let history (rowsOf: int[]) = Array.concat [ for r in rowsOf -> input.[r * channels .. r * channels + channels - 1] ]
+    assertSameBits "slot 0" (history [| 1; 2 |]) (bank.Slot 0)
+    assertSameBits "slot 1" (history [| 3; 4 |]) (bank.Slot 1)
+    assertSameBits "checkpoint slot 2" (history [| 0; 1 |]) (bank.Slot 2)
+    // A history past its slot is refused before anything is written.
+    let before = Array.init 3 (fun i -> Array.copy (bank.Slot i))
+    Assert.Throws<ArgumentException>(fun () ->
+        ops.ShortConvolution(output, x, rows, channels, weight, ValueNone, 1, states, slotIndex, 1, stride, positionIndex, firstIndex,
+                             checkpointRows, checkpointSlots, 1)) |> ignore
+    for i in 0 .. 2 do assertSameBits $"slot %d{i} after a refusal" before.[i] (bank.Slot i)
+    let after = Array.zeroCreate<float32> (rows * channels)
+    b.Download(output, after, rows)
+    assertSameBits "output after a refusal" actual after
+    // State slots: a copy, a clear, a copy onto itself, slots outside refused.
+    states.Copy(0, 2)
+    assertSameBits "copied slot" (bank.Slot 0) (bank.Slot 2)
+    states.Copy(-1, 0)
+    assertSameBits "cleared slot" (Array.zeroCreate (lags * stride)) (bank.Slot 0)
+    states.Copy(1, 1)
+    assertSameBits "slot copied onto itself" (history [| 3; 4 |]) (bank.Slot 1)
+    for source, destination in [ 3, 0; 0, 3; -2, 0; 0, -1 ] do
+        Assert.Throws<ArgumentOutOfRangeException>(fun () -> states.Copy(source, destination)) |> ignore
+    // Row copies with offsets and row clears.
+    use target = b.Allocate(8, channels)
+    let poison = Array.create (8 * channels) Single.NaN
+    b.Upload(poison, target, 8)
+    ops.CopyRows(x, 2, target, 5, 3)
+    ops.ClearRows(target, 2)
+    let copied = Array.zeroCreate<float32> (8 * channels)
+    b.Download(target, copied, 8)
+    assertSameBits "cleared rows" (Array.zeroCreate (2 * channels)) copied.[0 .. 2 * channels - 1]
+    assertSameBits "untouched rows" (Array.create (3 * channels) Single.NaN) copied.[2 * channels .. 5 * channels - 1]
+    assertSameBits "copied rows" input.[2 * channels .. 5 * channels - 1] copied.[5 * channels ..]
+    use narrow = b.Allocate(8, channels - 1)
+    Assert.Throws<ArgumentException>(fun () -> ops.CopyRows(x, 0, narrow, 0, 1)) |> ignore
+    for sourceRow, destinationRow, count in [ 3, 0, 3; 0, 6, 3; -1, 0, 1; 0, 0, -1 ] do
+        Assert.Throws<ArgumentOutOfRangeException>(fun () -> ops.CopyRows(x, sourceRow, target, destinationRow, count)) |> ignore
