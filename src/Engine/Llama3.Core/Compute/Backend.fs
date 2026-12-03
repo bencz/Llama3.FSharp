@@ -108,6 +108,37 @@ type MemoryInfo =
       Total: int64
       AllocationGranularity: int64 }
 
+/// Raised by a backend that is recording (IRecorder) when an operation needs the host (a
+/// transfer, a wait, an allocation): nothing of the span was executed, and the recording is to be
+/// aborted (IRecorder.AbortRecording) and the span run as plain operations.
+type RecordingInterruptedException(message: string) =
+    inherit InvalidOperationException(message)
+
+/// A span of operations a backend recorded (a device graph): replaying it executes the same
+/// kernels with the same arguments over the same memory, in the order they were recorded, on the
+/// backend's queue.
+type IRecording =
+    inherit IDisposable
+    /// The recorder's generation when the span was recorded: a recording of an older generation
+    /// may read memory the backend has since replaced, and is never replayed.
+    abstract Generation: int
+    abstract Replay: unit -> unit
+
+/// Optional backend capability: record a span of operations once and replay it at every later
+/// step of the same shape. While recording, operations are recorded and not executed; one that
+/// needs the host raises RecordingInterruptedException before doing anything. The backend's calls
+/// come from one thread at a time, as every IComputeBackend call does.
+type IRecorder =
+    abstract BeginRecording: unit -> unit
+    /// Ends the recording and returns its span (not yet executed: replay it to run it).
+    abstract EndRecording: unit -> IRecording
+    /// Ends a recording that was interrupted or failed, discarding what it recorded and any state
+    /// the recorded operations left on the host side of the backend.
+    abstract AbortRecording: unit -> unit
+    /// Raised whenever the backend replaces memory that operations it executes may read (a buffer
+    /// it grows): recordings of earlier generations are stale.
+    abstract Generation: int
+
 /// The operations a device must provide to run the decoder over the T tokens (rows) of a step.
 /// All calls are enqueued in order on the device's compute stream; only <c>Download</c> and
 /// <c>Synchronize</c> block the caller. A single token is the case rows = 1 of the same kernels,
@@ -191,6 +222,8 @@ type IComputeBackend =
     /// row t (the routed experts of a MoE layer, added in rank order).
     abstract AddWeightedRows: target: IBuffer * x: IBuffer * weights: IBuffer * ranks: int * rows: int -> unit
     abstract Synchronize: unit -> unit
+    /// The backend's recording of spans of operations (device graphs), when it has one.
+    abstract Recorder: IRecorder voption
 
 /// Attention weights of one block on a device.
 type DeviceAttention =
@@ -280,6 +313,9 @@ module DeviceWeights =
 type ILayerSource =
     inherit IDisposable
     abstract Parts: (int * LayerPart)[]
+    /// Whether acquiring a part does no device work and returns the same weights every time (they
+    /// stay on the device between steps): a recorded span of operations may cover these parts.
+    abstract Resident: bool
     abstract AcquireAttention: layer: int -> DeviceAttention
     abstract AcquireFfn: layer: int -> DeviceFfn
 
@@ -334,6 +370,7 @@ type ResidentLayerSource(backend: IComputeBackend, parts: (int * HostLayer * Lay
 
     interface ILayerSource with
         member _.Parts = partList
+        member _.Resident = true
         member _.AcquireAttention(layer) = attention.[layer]
         member _.AcquireFfn(layer) = ffn.[layer]
         member _.Dispose() =

@@ -26,6 +26,7 @@
 | `KvBlockSize` (16) | tokens per KV block (a power of two) |
 | `StepTokens` (512) | rows of a forward step: decoding sequences and chunks of prompts share them |
 | `StepSequences` (128) | rows of a step whose logits are taken (decoding sequences, prompts' last tokens, scored rows; at most `StepTokens`): it sizes the logits buffers and, twice over, the step's block tables |
+| `DeviceGraphs` (32) | recordings (CUDA graphs) kept per run of layer parts a GPU computes with nothing for the host in between (`Transformer.RecordingsPerRegion`, block 04); 0 launches every kernel of every step |
 | `QuantizedCpuActivations` (true) | integer dot products on the CPU |
 | `QuantizedGpuActivations` (true) | integer dot products on the GPU for the weights that have an integer kernel (Q8_0, Q4_K, Q6_K), on devices with dp4a (compute capability 6.1 and later; others keep the float path, see [06](06-cuda-backend.md)) |
 | `ActivationOutliers` (`OutlierPolicy.Default`) | activation outliers kept in float on the integer paths of the CPU and the GPU (see [05](05-cpu-backend.md)) |

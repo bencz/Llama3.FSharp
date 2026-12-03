@@ -1,6 +1,7 @@
 namespace Llama3.Backend.Cuda
 
 open System
+open System.Runtime.InteropServices
 open ILGPU
 open ILGPU.Runtime
 open ILGPU.Runtime.Cuda
@@ -234,6 +235,22 @@ type internal StagedUploader(accelerator: Accelerator, stream: AcceleratorStream
     interface IDisposable with
         member this.Dispose() = this.Release()
 
+/// A span of a CUDA backend's stream captured into a graph (IRecording): replays launch the
+/// graph's executable instance on the stream it was captured from (launch), and Dispose destroys
+/// it once (destroy).
+[<Sealed>]
+type internal CudaRecording(exec: nativeint, generation: int, launch: nativeint -> unit, destroy: nativeint -> unit) =
+    let mutable alive = true
+    interface IRecording with
+        member _.Generation = generation
+        member _.Replay() =
+            if not alive then raise (ObjectDisposedException(nameof CudaRecording))
+            launch exec
+        member _.Dispose() =
+            if alive then
+                alive <- false
+                destroy exec
+
 /// IComputeBackend over one CUDA device. Every operation is enqueued on the backend's own
 /// non-blocking stream; downloads, block reads and writes, weight uploads, Synchronize and the
 /// growth of the quantized activation buffer are the only points where the host waits.
@@ -270,11 +287,19 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
     /// granularity (what the planner counts): what it handed out (buffers, weights, pools, slots)
     /// counts until the backend is disposed, its own buffers (the int8 rows) while they live.
     let mutable allocated = 0L
+    /// Whether the stream is being captured (IRecorder): operations are recorded, not executed.
+    let mutable recording = false
+    /// Raised whenever memory a recorded kernel may read is replaced (IRecorder.Generation).
+    let mutable generation = 0
+    /// Refuses, while recording, an operation that needs the host, before it does anything.
+    let interruptIfRecording (what: string) =
+        if recording then raise (RecordingInterruptedException $"%s{what} needs the host while the stream is recorded")
     /// Adds an allocation that succeeded (the backend's calls run on one thread at a time).
     let counted (bytes: int64) =
         allocated <- allocated + Numerics.alignUp (max 1L bytes) info.AllocationGranularity
     /// Waits for everything queued on the stream; the upload ring's regions are free again.
     let synchronize () =
+        interruptIfRecording "A wait for the stream"
         stream.Synchronize()
         ring.Drained()
     /// The IQ tables (GpuLayout.gridWords), uploaded by the first group-format product, whether
@@ -285,6 +310,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
         match grids with
         | Some table -> table.View
         | None ->
+            interruptIfRecording "The IQ tables' upload"
             let table = accelerator.Allocate1D<uint32>(int64 GroupKernels.GridWords)
             counted (4L * int64 GroupKernels.GridWords)
             try
@@ -415,6 +441,8 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
     let releaseQuantized () =
         match quantized with
         | ValueSome q ->
+            // Recorded products read the buffer this replaces.
+            generation <- generation + 1
             allocated <- allocated - Numerics.alignUp (max 1L q.LengthInBytes) info.AllocationGranularity
             q.Dispose()
             quantized <- ValueNone
@@ -534,6 +562,52 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
                 | ValueSome f -> matMulGroups o xv cw outRows cols rows xs os f
                 | ValueNone -> raise (NotSupportedException $"CUDA matmul does not support %A{other} ('%s{w.Name}')")
 
+    /// Captures the stream into CUDA graphs (CudaDriver): while recording, operations that need
+    /// the host raise RecordingInterruptedException before acting (interruptIfRecording).
+    let recorder =
+        { new IRecorder with
+            member _.BeginRecording() =
+                bind ()
+                if recording then invalidOp "A recording is already open on this backend"
+                match CudaDriver.beginCapture stream.StreamPtr with
+                | Ok() -> recording <- true
+                | Error e -> invalidOp e
+            member _.EndRecording() =
+                bind ()
+                if not recording then invalidOp "No recording is open on this backend"
+                // What the host remembers about quantized rows describes kernels not yet run.
+                forgetQuantized ()
+                // The capture ends (or fails to) before the backend stops refusing host work.
+                let ended = try CudaDriver.endCapture stream.StreamPtr finally recording <- false
+                match ended with
+                | Error e -> invalidOp e
+                | Ok graph ->
+                    let exec = CudaDriver.instantiate graph
+                    CudaDriver.destroyGraph graph |> ignore
+                    match exec with
+                    | Error e -> invalidOp e
+                    | Ok exec ->
+                        let launch (e: nativeint) =
+                            bind ()
+                            interruptIfRecording "A replay"
+                            match CudaDriver.launch e stream.StreamPtr with
+                            | Ok() -> ()
+                            | Error message -> invalidOp message
+                        let destroy (e: nativeint) =
+                            if not disposed then
+                                bind ()
+                                CudaDriver.destroyExec e |> ignore
+                        new CudaRecording(exec, generation, launch, destroy) :> IRecording
+            member _.AbortRecording() =
+                bind ()
+                if recording then
+                    recording <- false
+                    match CudaDriver.endCapture stream.StreamPtr with
+                    | Ok graph -> CudaDriver.destroyGraph graph |> ignore
+                    | Error _ -> ()
+                forgetQuantized ()
+            member _.Generation = generation }
+
     member _.Info = info
     /// The accelerator, its stream and the binding of its context to the calling thread, for the
     /// operations of models beyond IComputeBackend's (CudaInklingOperations).
@@ -547,6 +621,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
     /// as every allocation of this backend, for the operations built on it.
     member internal _.AllocateFloats(length: int64) =
         bind ()
+        interruptIfRecording "AllocateFloats"
         let buffer = accelerator.Allocate1D<float32>(length)
         counted (4L * length)
         buffer
@@ -554,6 +629,8 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
     /// multiprocessors times the groups each allows): the quantizer's spread; no product's resident
     /// wave exceeds it.
     member internal _.StrideGroups = strideGroups
+    /// Activations the int8 rows' buffer holds now (it grows past this for a larger product).
+    member internal _.QuantizedCapacity = quantizedCapacity
     /// Device bytes allocated (see allocated), each allocation rounded up to the granularity.
     member internal _.AllocatedBytes = allocated
     /// 32-bit words of shared memory a group may take on this device.
@@ -578,11 +655,14 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
     /// Frees the staging buffers used by LoadWeight (call once every resident weight is loaded).
     member _.ReleaseStaging() =
         bind ()
+        interruptIfRecording "ReleaseStaging"
         uploader.Release()
 
     interface IWeightStreaming with
         member _.StagingBytes(layers) = CudaStreamedLayerSource.RequiredDeviceBytes(layers, info.AllocationGranularity)
         member _.CreateStreamedSource(layers) =
+            bind ()
+            interruptIfRecording "CreateStreamedSource"
             let source = new CudaStreamedLayerSource(accelerator, stream, layers) :> ILayerSource
             allocated <- allocated + CudaStreamedLayerSource.RequiredDeviceBytes(layers |> Array.map snd, info.AllocationGranularity)
             source
@@ -593,10 +673,12 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
         member _.DeviceIndex = info.Index
         member _.MemoryInfo =
             bind ()
+            interruptIfRecording "MemoryInfo"
             Some { Free = accelerator.GetFreeMemory(); Total = info.TotalMemory; AllocationGranularity = info.AllocationGranularity }
 
         member _.Allocate(rows, columns) =
             bind ()
+            interruptIfRecording "Allocate"
             if rows <= 0 || columns <= 0 then invalidArg (nameof rows) $"A buffer needs positive sizes, got %d{rows} x %d{columns}"
             if int64 rows * int64 columns > int64 Int32.MaxValue then invalidArg (nameof rows) $"%d{rows} x %d{columns} values exceed one buffer"
             let buffer = accelerator.Allocate1D<float32>(int64 rows * int64 columns)
@@ -605,6 +687,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
 
         member _.AllocateIndices(length) =
             bind ()
+            interruptIfRecording "AllocateIndices"
             if length <= 0 then invalidArg (nameof length) "An index buffer needs a positive length"
             let buffer = accelerator.Allocate1D<int>(int64 length)
             counted (4L * int64 length)
@@ -612,6 +695,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
 
         member _.Upload(source, destination, rows) =
             bind ()
+            interruptIfRecording "Upload"
             OperationChecks.bufferRows destination rows "Upload"
             let n = elements rows destination.Columns
             if not (source.Length >= n) then fail ($"Upload of %d{rows} rows needs %d{n} values, got %d{source.Length}")
@@ -619,21 +703,32 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
 
         member _.Download(source, destination, rows) =
             bind ()
+            interruptIfRecording "Download"
             OperationChecks.bufferRows source rows "Download"
             let n = elements rows source.Columns
             if not (destination.Length >= n) then fail ($"Download of %d{rows} rows needs %d{n} values, got %d{destination.Length}")
             if n > 0 then
-                let span = Span<float32>(destination, 0, n)
-                (view source).SubView(0L, int64 n).CopyToCPU(stream, &span)
-            synchronize ()
+                // Through the driver from the buffer's address into the array, held in place until
+                // the copy is done: nothing allocated (ILGPU's copies to the host wrap the array).
+                let pinned = GCHandle.Alloc(destination, GCHandleType.Pinned)
+                try
+                    match CudaDriver.copyToHost (pinned.AddrOfPinnedObject()) (buffer source).Address (4L * int64 n) stream.StreamPtr with
+                    | Ok() -> ()
+                    | Error e -> invalidOp e
+                    synchronize ()
+                finally
+                    pinned.Free()
+            else synchronize ()
 
         member _.UploadIndices(source, destination, count) =
             bind ()
+            interruptIfRecording "UploadIndices"
             if not (count >= 0 && count <= destination.Length && count <= source.Length) then fail ($"Index upload of %d{count} into %d{destination.Length}")
             if count > 0 then ring.Copy(ReadOnlySpan<int>(source, 0, count), indices destination)
 
         member _.LoadWeight(t) =
             bind ()
+            interruptIfRecording "LoadWeight"
             checkLoadable t
             let buffer = accelerator.Allocate1D<byte>(GpuLayout.deviceBytes t)
             counted (GpuLayout.deviceBytes t)
@@ -646,6 +741,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
 
         member _.AllocateMany(shapes, indexLengths) =
             bind ()
+            interruptIfRecording "AllocateMany"
             OperationChecks.group shapes indexLengths
             let sizes = WeightPacking.groupSizes shapes indexLengths
             let struct (offsets, total) = WeightPacking.layout sizes
@@ -660,6 +756,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
 
         member _.LoadWeights(tensors) =
             bind ()
+            interruptIfRecording "LoadWeights"
             for t in tensors do checkLoadable t
             let struct (offsets, total) = WeightPacking.layout (tensors |> Array.map GpuLayout.deviceBytes)
             let buffer = accelerator.Allocate1D<byte>(max 1L total)
@@ -682,6 +779,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
 
         member _.CreateKvPool(blocks, blockSize, layers, kvHeads, headDim, keySummaries) =
             bind ()
+            interruptIfRecording "CreateKvPool"
             let pool = new CudaKvPool(accelerator, blocks, blockSize, layers, kvHeads, headDim, keySummaries)
             // Its keys and values, then its summaries: two allocations.
             counted pool.DataBytes
@@ -754,6 +852,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
                 match ropeTables.TryGetValue spec.Frequencies with
                 | true, t -> t
                 | _ ->
+                    interruptIfRecording "The RoPE table's upload"
                     let t = accelerator.Allocate1D<float>(int64 spec.Frequencies.Length)
                     counted (8L * int64 spec.Frequencies.Length)
                     try t.CopyFromCPU(stream, spec.Frequencies)
@@ -813,6 +912,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
 
         member _.ReadBlocks(pool, blocks, count, destination) =
             bind ()
+            interruptIfRecording "ReadBlocks"
             let p = kvPool pool
             let floats = p.BlockFloats
             let summary = if pool.HasKeySummaries then int64 p.SummaryFloats else 0L
@@ -827,6 +927,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
 
         member _.WriteBlocks(pool, blocks, count, source) =
             bind ()
+            interruptIfRecording "WriteBlocks"
             let p = kvPool pool
             let floats = p.BlockFloats
             let summary = if pool.HasKeySummaries then int64 p.SummaryFloats else 0L
@@ -864,6 +965,8 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
         member _.Synchronize() =
             bind ()
             synchronize ()
+
+        member _.Recorder = ValueSome recorder
 
         member _.Dispose() =
             if not disposed then

@@ -28,6 +28,7 @@
     <Compile Include="RuntimeTests.fs" />
     <Compile Include="LoaderTests.fs" />
     <Compile Include="SequenceEngineTests.fs" />
+    <Compile Include="RecordingTests.fs" />
     <Compile Include="SessionTests.fs" />
     <Compile Include="KvSessionTests.fs" />
     <Compile Include="ProtocolTests.fs" />

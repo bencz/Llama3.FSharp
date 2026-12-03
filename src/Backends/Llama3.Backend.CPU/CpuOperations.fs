@@ -424,4 +424,6 @@ type CpuBackend(options: CpuOptions) =
                     vector.Axpy(wb.Data.[t * weights.Columns + r], ReadOnlySpan<float32>(xb.Data, (t * ranks + r) * x.Columns, width), row)
 
         member _.Synchronize() = ()
+        // Host code runs as it is called: nothing to record.
+        member _.Recorder = ValueNone
         member _.Dispose() = ()

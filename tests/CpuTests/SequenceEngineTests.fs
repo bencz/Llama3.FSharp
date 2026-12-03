@@ -89,6 +89,7 @@ type FlakyBackend(inner: IComputeBackend) =
         member _.ScatterRows(output, x, indices, count) = inner.ScatterRows(output, x, indices, count)
         member _.AddWeightedRows(target, x, weights, ranks, rows) = inner.AddWeightedRows(target, x, weights, ranks, rows)
         member _.Synchronize() = inner.Synchronize()
+        member _.Recorder = inner.Recorder
     interface IDisposable with
         member _.Dispose() = ()
 

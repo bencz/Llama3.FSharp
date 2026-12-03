@@ -124,6 +124,8 @@ type CudaStreamedLayerSource(accelerator: Accelerator, computeStream: Accelerato
 
     interface ILayerSource with
         member _.Parts = [| for l in order do yield l, AttentionPart; yield l, FfnPart |]
+        // Acquiring a part pages its weights into a slot.
+        member _.Resident = false
 
         member _.AcquireAttention(layer) =
             bind ()

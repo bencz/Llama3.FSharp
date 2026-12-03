@@ -385,6 +385,29 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   chunk on the calling thread and, after a warm-up past the repetition window and the first
   attention on the worker pool, five consecutive windows of 64 steps must each allocate zero
   bytes.
+- **Recorded regions** (`RecordingTests`, over a CPU backend that records as a device queue does:
+  operations queued with copies of their array arguments, host operations refused while recording,
+  its generation, failures of its next recordings at their k-th operation and failures to start a
+  recording set by the test): synthetic dense models with one layer on the CPU (two regions, the
+  output in the second) and a MoE (each attention and the output alone) give, recording, the logits
+  of plain steps bit for bit, and the KV pools with their key summaries right after a prompt step
+  across a block boundary, over prompts in steps of several rows, decoding with and without logits,
+  steps of four rows sampling one and then all four, two sequences side by side over other block
+  tables and offsets in steps of one shape, and a mean-pooled embedding (steps of hidden states);
+  recordings that fail to start, are interrupted midway or fail otherwise are aborted and retried; a
+  shape whose recordings always fail gives up after three for good, the shapes outnumbering what the
+  table keeps included; a new generation drops the stale recordings (none replayed) and makes them
+  again; one recording per region evicts in turn and the shapes known stay within four times what
+  the recordings hold; lowering the limit keeps the most recently used, lowering it to none releases
+  them all, and a negative one is refused; a profile or an observer of hidden states runs plain. On
+  the GPU (`CudaKernelTests`): a recorded span (an int8 Q8_0 product, an F32 product, an addition)
+  runs nothing until replayed and then gives, replay after replay, the bits of direct launches; a
+  download or a wait while recording is refused and the aborted recording leaves the backend
+  working; a growth of the int8 rows raises the generation; a disposed recording refuses to replay;
+  engines of int8 Q4_K and F32 layers split between the GPU and the CPU give, recording CUDA graphs,
+  the bits of plain engines over the same steps, a growth of the int8 rows between two steps
+  included; four consecutive windows of eight replayed decoding steps each allocate nothing on the
+  host; streamed layers are never recorded (only the output stage).
 - **GPU kernels:** against float64 or the CPU backend, over several rows per call: every storage
   format including BF16 and the fourteen group formats (rows of seven blocks for the 32-element
   ones), shapes with row tails, Q8_0 block tails, IQ4_NL rows shorter than a warp's eight blocks and
@@ -440,7 +463,10 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   and checkpoints from the step's rows, across the old history and before position 0, and the
   histories it leaves, the depth mixture over none and three stacked states, the relative attention
   without a window and with windows of 6 and 40 over positions across blocks and two tiles of the
-  online softmax).
+  online softmax). The warm-up's sampled steps: an engine over a cache of two positions is created
+  (the steps that do not fit are skipped) and answers, `WarmStep` refuses no rows and rows past the
+  step limit or the cache, and a sequence fed after more warm-up steps gives the logits it gave
+  before, bit for bit.
 - **Sequence engine:** conversations from many threads at once, at mixed priorities, give the
   replies and fed tokens of each alone (the shared system prompt's blocks registered first); six
   conversations alive together in a pool of one context give each one's replies and feed more than

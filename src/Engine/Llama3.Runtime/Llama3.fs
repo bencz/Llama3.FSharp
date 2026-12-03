@@ -209,6 +209,7 @@ module Llama3 =
                 raise (ArgumentOutOfRangeException("KvBlockSize", options.KvBlockSize, "must be a positive power of two"))
             if options.StepTokens <= 0 then raise (ArgumentOutOfRangeException("StepTokens", options.StepTokens, "must be positive"))
             if options.StepSequences <= 0 then raise (ArgumentOutOfRangeException("StepSequences", options.StepSequences, "must be positive"))
+            if options.DeviceGraphs < 0 then raise (ArgumentOutOfRangeException("DeviceGraphs", options.DeviceGraphs, "cannot be negative"))
             let cpuOnlyRequest = not options.Devices.IsEmpty && options.Devices |> List.forall ((=) CPU)
             let options = if cpuOnlyRequest then { options with ExecutionMode = CpuOnly } else options
             let requested =
@@ -470,7 +471,9 @@ module Llama3 =
                 let cpu = devices.OpenCpu options :> IComputeBackend
                 owned <- cpu :: owned
                 let kv = { Blocks = plan.PoolTokens / options.KvBlockSize; BlockSize = options.KvBlockSize; KeySummaries = false }
-                struct (plan, gpus, cpu, ExecutionEngine.Create(model, plan, cpu, gpus, kv, Scheduler.stepLimits options plan.Capacity))
+                let engine = ExecutionEngine.Create(model, plan, cpu, gpus, kv, Scheduler.stepLimits options plan.Capacity)
+                engine.Transformer.RecordingsPerRegion <- options.DeviceGraphs
+                struct (plan, gpus, cpu, engine)
             // Upload staging is only needed while loading.
             for g in gpus do
                 match g with

@@ -1086,6 +1086,175 @@ type CudaKernelTests(fixture: GpuFixture) =
             gpu.CopyBlocks(gpuPool, [| 7 |], [| 8 |], 1)
             TestSupport.assertSameBits "copied block" (readBack gpu gpuPool [| 7 |]) (readBack gpu gpuPool [| 8 |])
 
+    /// CUDA graphs at the backend (IRecorder): a recorded span (an int8 Q8_0 product, an F32
+    /// product and an addition) runs nothing until replayed, then gives, replay after replay, the
+    /// bits the same operations give launched directly; an operation that needs the host while
+    /// recording is refused before it acts and the recording aborts, the backend unharmed; a
+    /// growth of the int8 rows raises the generation; a disposed recording refuses to replay.
+    [<Fact>]
+    member _.``recordings replay the bits of direct launches`` () =
+        let gpu = requireInt8 fixture Llama3.Simd.OutlierPolicy.Default
+        let recorder = gpu.Recorder.Value
+        let rng = Random 77
+        let rows, cols = 3, 512
+        let x = randomVector rng (rows * cols)
+        x.[7] <- 90.0f
+        use xb = upload gpu rows x
+        use q = gpu.LoadWeight(randomTensor rng GgmlType.Q8_0 64 cols)
+        use f = gpu.LoadWeight(randomTensor rng GgmlType.F32 64 cols)
+        use a = gpu.Allocate(rows, 64)
+        use b = gpu.Allocate(rows, 64)
+        let span () =
+            gpu.MatMul(a, xb, rows, q)
+            gpu.MatMul(b, xb, rows, f)
+            gpu.Add(a, b, rows)
+        let zero () =
+            gpu.Upload(Array.zeroCreate (rows * 64), a, rows)
+            gpu.Upload(Array.zeroCreate (rows * 64), b, rows)
+        span ()
+        let direct = download gpu a
+        zero ()
+        recorder.BeginRecording()
+        span ()
+        use recording = recorder.EndRecording()
+        Assert.True(download gpu a |> Array.forall (fun v -> v = 0.0f), "a recorded span ran before its replay")
+        for _ in 1 .. 3 do
+            zero ()
+            recording.Replay()
+            TestSupport.assertSameBits "replayed span" direct (download gpu a)
+        Assert.Equal(recorder.Generation, recording.Generation)
+        // A host operation while recording: refused, the recording aborted, the backend unharmed.
+        recorder.BeginRecording()
+        gpu.MatMul(a, xb, rows, q)
+        Assert.Throws<RecordingInterruptedException>(fun () -> download gpu a |> ignore) |> ignore
+        Assert.Throws<RecordingInterruptedException>(fun () -> gpu.Synchronize()) |> ignore
+        recorder.AbortRecording()
+        span ()
+        TestSupport.assertSameBits "after an aborted recording" direct (download gpu a)
+        // The int8 rows grow for a wider product: recordings of the old generation are stale.
+        let tall = int ((gpu :?> CudaBackend).QuantizedCapacity / 2048L) + 4
+        use big = gpu.Allocate(tall, 2048)
+        use bigW = gpu.LoadWeight(randomTensor rng GgmlType.Q8_0 8 2048)
+        use bigOut = gpu.Allocate(tall, 8)
+        let before = recorder.Generation
+        gpu.MatMul(bigOut, big, tall, bigW)
+        Assert.True(recorder.Generation > before, "the int8 rows grew without a new generation")
+        Assert.NotEqual(recorder.Generation, recording.Generation)
+        recording.Dispose()
+        Assert.Throws<ObjectDisposedException>(fun () -> recording.Replay()) |> ignore
+
+    /// Engines recording CUDA graphs give the bits of engines that launch every kernel: int8 Q4_K
+    /// and float F32 layers split between the GPU and the CPU (two recorded regions, the output in
+    /// the second), over prompts in steps of several rows (one across a block boundary), decoding
+    /// with and without logits and steps of four rows sampling one and then four; a growth of the int8 rows between two steps makes the recordings
+    /// stale, and they are made again; replayed decoding steps allocate nothing on the host;
+    /// streamed layers are never recorded.
+    [<Theory>]
+    [<InlineData(GgmlType.Q4_K); InlineData(GgmlType.F32)>]
+    member _.``recorded engines give the bits of plain ones`` (dtype: GgmlType) =
+        let gpu = requireInt8 fixture Llama3.Simd.OutlierPolicy.Default
+        let model = ReferenceModel.synthetic 53 dtype false
+        let limits = { MaxRows = 4; MaxTableEntries = 16; MaxSamples = 4 }
+        let planOf (weights: WeightResidency) =
+            { Mode = Llama3.Hybrid
+              Gpus = []
+              Capacity = 64
+              PoolTokens = 64
+              Layers = Array.init model.Config.NumLayers (fun i ->
+                  let at = if i = 1 then OnCpu else OnGpu 0
+                  { Layer = i; Attention = at; Ffn = at; Weights = (if i = 1 then Resident else weights); KvCache = at })
+              Output = OnGpu 0
+              GpuBudgets = Array.empty
+              GpuBytes = Array.empty
+              StagingBytes = 0L
+              Notes = [] }
+        let tokens = [| 5; 9; 2; 11; 7; 3; 14; 1; 8; 6 |]
+        /// Four rows at positions start .. start + 3, all sampled.
+        let sampledStep (t: Transformer) (rowTokens: int[]) (start: int) =
+            let b = StepBatch(t.Limits)
+            for r in 0 .. 3 do
+                b.Tokens.[r] <- rowTokens.[r]
+                b.Positions.[r] <- start + r
+                b.Slots.[r] <- start + r
+                b.TableOffsets.[r] <- 0
+                b.Lengths.[r] <- start + r + 1
+                b.SampleRows.[r] <- r
+            for i in 0 .. t.Blocks - 1 do b.Tables.[i] <- i
+            b.Rows <- 4
+            b.TableLength <- (start + 3) / t.BlockSize + 1
+            b.SampleCount <- 4
+            t.Step b |> ignore
+            [| for r in 0 .. 3 -> Array.copy (t.Logits r) |]
+        // A prompt whose last step of four rows crosses a block boundary, a prompt sampled at its
+        // end, decoding with and without logits, four rows sampling one and then all four.
+        let session (t: Transformer) (between: int -> unit) =
+            let out = ResizeArray<float32[]>()
+            let long = Array.init 18 (fun i -> tokens.[i % tokens.Length] + i % 3)
+            t.Prefill(long, 0, 2, 0, false) |> ignore
+            t.Prefill(long, 2, long.Length - 2, 2, false) |> ignore
+            out.Add(Array.copy (t.Prefill(tokens, 0, tokens.Length, 0, true)).Value)
+            for pos in tokens.Length .. tokens.Length + 13 do
+                between pos
+                match t.Forward(tokens.[pos % tokens.Length], pos, pos % 4 <> 3) with
+                | ValueSome logits -> out.Add(Array.copy logits)
+                | ValueNone -> ()
+            for _ in 1 .. 2 do
+                out.Add(Array.copy (t.Prefill(tokens, 0, 4, 0, true)).Value)
+            for k in 1 .. 3 do
+                out.AddRange(sampledStep t [| 3 + k; 12; 7; 9 + k |] 4)
+            out.ToArray()
+        let run (weights: WeightResidency) (recordings: int) (between: Transformer -> int -> unit) =
+            use engine = ExecutionEngine.Create(model, planOf weights, cpu, [| Some gpu |], { Blocks = 4; BlockSize = 16; KeySummaries = true }, limits)
+            let t = engine.Transformer
+            t.RecordingsPerRegion <- recordings
+            let logits = session t (between t)
+            struct (logits, t.RecordedRegions, t.Replays)
+        let struct (expected, _, _) = run Resident 0 (fun _ _ -> ())
+        let same (logits: float32[][]) =
+            Assert.Equal(expected.Length, logits.Length)
+            for i in 0 .. expected.Length - 1 do TestSupport.assertSameBits $"logits row %d{i}" expected.[i] logits.[i]
+        let struct (recorded, regions, replays) = run Resident 8 (fun _ _ -> ())
+        Assert.Equal<struct (int * int)[]>([| struct (0, 1); struct (4, 6) |], regions)
+        Assert.True(replays > 20L, $"%d{replays} replays")
+        same recorded
+        // The int8 rows grow mid-run (a wide product on the same backend): a new generation.
+        let recorder = gpu.Recorder.Value
+        let mutable generations = 0
+        let grow (t: Transformer) (pos: int) =
+            if pos = 16 then
+                let before = recorder.Generation
+                let tall = int ((gpu :?> CudaBackend).QuantizedCapacity / 2048L) + 4
+                use big = gpu.Allocate(tall, 2048)
+                use w = gpu.LoadWeight(randomTensor (Random pos) GgmlType.Q8_0 4 2048)
+                use o = gpu.Allocate(tall, 4)
+                gpu.MatMul(o, big, tall, w)
+                generations <- recorder.Generation - before
+                Assert.True(t.Recordings > 0)
+        let struct (afterGrowth, _, _) = run Resident 8 grow
+        same afterGrowth
+        if (gpu :?> CudaBackend).UsesInt8 dtype then Assert.True(generations > 0, "the int8 rows did not grow")
+        // Replayed decoding steps allocate nothing on the host.
+        do
+            use engine = ExecutionEngine.Create(model, planOf Resident, cpu, [| Some gpu |], { Blocks = 4; BlockSize = 16; KeySummaries = true }, limits)
+            let t = engine.Transformer
+            t.RecordingsPerRegion <- 8
+            t.Prefill(tokens, 0, tokens.Length, 0, false) |> ignore
+            for pos in tokens.Length .. tokens.Length + 3 do t.Forward(tokens.[pos % tokens.Length], pos, true) |> ignore
+            let replays = t.Replays
+            // Four consecutive windows of eight steps, each allocating nothing.
+            let windows =
+                [| for w in 0 .. 3 ->
+                       let first = tokens.Length + 4 + 8 * w
+                       let before = GC.GetAllocatedBytesForCurrentThread()
+                       for pos in first .. first + 7 do t.Forward(tokens.[pos % tokens.Length], pos, true) |> ignore
+                       GC.GetAllocatedBytesForCurrentThread() - before |]
+            Assert.True(t.Replays >= replays + 64L, $"%d{t.Replays - replays} replays in 32 steps")
+            Assert.True(windows |> Array.forall ((=) 0L), $"replayed steps allocated %A{windows} bytes per window of eight")
+        // Streamed GPU layers: only the output stage records.
+        let struct (streamed, streamedRegions, _) = run Streamed 8 (fun _ _ -> ())
+        Assert.Equal<struct (int * int)[]>([| struct (6, 6) |], streamedRegions)
+        same streamed
+
     /// The warm-up's sampled multi-row steps (Transformer.WarmStep): an engine on a split plan is
     /// created over a cache too small for them (two positions: the steps that do not fit are
     /// skipped) and answers there; WarmStep refuses no rows, rows past the step limit and rows

@@ -11,6 +11,9 @@ open Llama3.Core
 type CudaBuffer(rows: int, columns: int, view: ArrayView<float32>, owner: IDisposable option) =
     new(rows, columns, buffer: MemoryBuffer1D<float32, Stride1D.Dense>) = new CudaBuffer(rows, columns, buffer.View.AsContiguous(), Some(buffer :> IDisposable))
     member _.View: ArrayView<float32> = view
+    /// The device address of the view's first value, taken once (ILGPU's lookup allocates): what
+    /// copies through the driver read (CudaDriver.copyToHost).
+    member val Address: nativeint = view.LoadEffectiveAddressAsPtr()
     interface IBuffer with
         member _.Rows = rows
         member _.Columns = columns

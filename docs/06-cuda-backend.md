@@ -25,7 +25,7 @@
 | `AssemblyInfo.fs` | the backend's internals visible to `Llama3.CudaTests` (the upload ring's size) |
 | `CudaInklingOperations.fs` | `CudaConvolutionStates`, `CudaInklingOperations` (Inkling 2's `IInklingOperations`) |
 | `CudaPlatform.fs` | `CudaPlatform`: the ILGPU context and device discovery (each device's allocation granularity and dp4a) |
-| `Driver/CudaDriver.fs` | `CudaDriver`: the engine's own layer over the CUDA driver API for what ILGPU does not wrap (the driver library loaded once per platform, each entry point bound from it as a delegate with no process-wide import resolver, calls returning Result with the reason): `allocationGranularity` (a power of two) |
+| `Driver/CudaDriver.fs` | `CudaDriver`: the engine's own layer over the CUDA driver API for what ILGPU does not wrap (the driver library loaded once per platform, each entry point bound from it as a delegate with no process-wide import resolver, calls returning Result with the reason): `allocationGranularity` (a power of two); stream capture into graphs (`beginCapture` in the thread-local mode, `endCapture`, `instantiate`, `launch`, `destroyGraph`, `destroyExec`); `copyToHost` (an asynchronous copy from a device address to a host address) |
 
 ## 2. Platform and contexts
 
@@ -44,6 +44,26 @@ accelerator): nothing else in the context orders it implicitly, as the legacy de
 CUDA contexts are per thread, so every backend operation first binds its accelerator when another
 one is current. Any number of accelerators (several GPUs, or several contexts on one GPU) can be
 driven from one thread this way.
+
+The backend's `Recorder` captures its stream into CUDA graphs (block 04, recorded regions):
+`BeginRecording` starts a capture of the stream (thread-local mode: only the capturing thread is
+kept from calls a capture cannot hold, so no other thread is blocked; a recorded span touches one
+backend's stream alone), `EndRecording` ends it, instantiates the graph and returns a
+`CudaRecording` whose `Replay` launches the instance on the stream and whose `Dispose` destroys it
+(nothing once the backend is disposed). While capturing, every operation that needs the host (a wait
+for the stream, uploads and downloads, block reads and writes, allocations, weight loads, KV pool
+creation, a streamed source, the memory query, the release of the upload staging, the first upload
+of the IQ tables or of a RoPE table, the growth of the int8 rows, which waits) raises
+`RecordingInterruptedException` before acting (`interruptIfRecording`); `AbortRecording` ends the
+capture and drops its graph, and `EndRecording` stops refusing host work only once the capture has
+ended. Ending or aborting a recording forgets which rows the int8 products quantized (that note
+describes kernels not yet run). The generation rises whenever the int8 rows' buffer is replaced,
+which recorded products read. The instantiated graphs hold device memory the plan does not count: it
+comes out of the memory each GPU keeps free (`GpuReserveMB`). A download copies through the driver
+(`CudaDriver.copyToHost`) from the buffer's device address, taken once when the buffer is made
+(`CudaBuffer.Address`), into the array held in place until the stream is synchronized: nothing is
+allocated (ILGPU's copies to the host wrap the array in an object per call), so decoding steps
+allocate nothing on the host, replayed or not.
 
 ## 3. Kernels
 

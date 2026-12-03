@@ -11,8 +11,8 @@
 
 `IComputeBackend` is all the transformer knows about a device. Every operation acts on the first
 `rows` rows of its buffers: the tokens of the current step. A single token is the case rows = 1
-of the same code, and no kernel is chosen by the batch's shape, so a sequence computes the same
-bits alone or in any batch.
+of the same code, and a kernel a backend chooses by the batch's shape gives the same bits, so a
+sequence computes the same bits alone or in any batch.
 
 | Group | Members |
 |---|---|
@@ -22,6 +22,7 @@ bits alone or in any batch.
 | Paged KV | `WriteKv` (k and v of each row into the slot of that row), `SummarizeKeys`, `Attention` (grouped-query, `AttentionSpec`, rows described by `AttentionRows`), `CopyBlocks`, `ReadBlocks` and `WriteBlocks` (whole blocks to and from the host in the pool layout `[layer][K\|V][kv head][token][head dim]` float32, then the blocks' key summaries when the pool keeps them) |
 | Row movement | `GatherRows`, `ScatterRows`, `AddWeightedRows` (adds k weighted rows per target row, in rank order) |
 | Ordering | `Synchronize` (wait for queued device work) |
+| Recording | `Recorder` (`IRecorder voption`, ValueNone on the CPU): `BeginRecording`, `EndRecording` (an `IRecording`: `Replay`, `Generation`, `Dispose`), `AbortRecording` and `Generation` (raised when the backend replaces memory its operations read); while recording, operations are recorded and not executed, and one that needs the host (a transfer, a wait, an allocation) raises `RecordingInterruptedException` before acting |
 
 ### Paged KV pool
 
@@ -59,9 +60,10 @@ A new kind of device is added by implementing `IComputeBackend` (and optionally
 change.
 
 Weights reach a stage through an `ILayerSource` (`Parts`, `AcquireAttention layer`, `AcquireFfn
-layer`). `ResidentLayerSource` uploads the parts placed on one backend once, the tensors of each
-part together (`LoadWeights`: one allocation per part on a GPU), releasing everything already
-uploaded if an upload fails; a streamed source pages layers in on demand ([06](06-cuda-backend.md)).
+layer`, `Resident`: whether acquiring a part does no device work and returns the same weights).
+`ResidentLayerSource` uploads the parts placed on one backend once, the tensors of each part
+together (`LoadWeights`: one allocation per part on a GPU), releasing everything already uploaded if
+an upload fails; a streamed source pages layers in on demand ([06](06-cuda-backend.md)).
 `DeviceWeights` builds the device view of a layer (`DeviceAttention`, `DeviceFfn` with a
 `DenseBlock` or a `MoeBlock` whose experts are row slices of the stacked tensors).
 
@@ -101,14 +103,40 @@ covers min(Blocks, MaxTableEntries) blocks, `CacheCapacity` positions, and a pos
 refused at once), for a transformer no sequence engine (block 08) owns:
 `Prefill` feeds a token range in steps of up to `MaxRows` rows and returns the logits of the last
 token when asked; `WarmStep(rows)` runs one step of token 0 at positions 0 .. rows - 1 with the
-first `min(rows, MaxSamples)` rows sampled (an engine's warm-up of multi-row kernels). `Embed(tokens, pooling)` feeds a text from position 0 the same way, but the
-steps whose rows it pools give the final normalized hidden state of every row instead of logits
+first `min(rows, MaxSamples)` rows sampled (an engine's warm-up of multi-row kernels).
+`Embed(tokens, pooling)` feeds a text from position 0 the same way, but the steps whose rows it
+pools give the final normalized hidden state of every row instead of logits
 (the output stage normalizes the residual rows and downloads them; no gather, no classifier): the
 last token's for `LastPooling` (only the last step), or the mean of every token's for
 `MeanPooling` (summed in float64), scaled to unit length (a zero vector stays zero). A causal model
 refuses CLS pooling (its first token sees nothing after it), rank pooling (a reranker's score, not
 an embedding) and no pooling, and an empty token list. A step that fails leaves the engine giving
 logits again.
+
+### Recorded regions
+
+The step runs as parts in order: stage i's attention is part 2i, its FFN part 2i + 1, the output
+stage part 2 * stages. A part is recordable when its backend has a `Recorder`, its weights are
+`Resident` and it needs no host inside: the attention with its KV on its own backend, a dense FFN
+(a MoE routes on the host), the classifier over the sampled rows. The maximal runs of recordable
+parts on one backend are the regions (`RecordedRegions`: first and last part). With
+`RecordingsPerRegion` above 0 (0 when the transformer is built; `Llama3.load` sets it from
+`DeviceGraphs`, block 07, for transformer models), a region's inputs reach its workspace first (the
+step's indices when it holds an attention part, the residual stream, the sampled rows when it holds
+the output stage of a sampling step), then the recording of the step's shape replays in place of
+the region's operations. The shape is what changes them: the rows (when the region holds a layer
+part), the key summaries (an attention part) and the sampled rows (the output stage). A shape is
+recorded the second time a step has it (the first runs plain, which also loads every kernel the
+region uses): its operations are recorded, not executed, and the recording is replayed at once. A
+recording of an older `Generation` than its backend's is dropped and made again; a recording that
+fails to start, is interrupted or fails is aborted and the region runs as plain operations, and a
+shape whose recordings failed three times in a row runs plain for good. Beyond
+`RecordingsPerRegion`, the least recently used recording of the region is disposed; shapes without
+a recording and without a failed one are forgotten once the shapes outnumber four times what the
+recordings may hold. A replay runs the same operations over the same memory, so it gives the bits a
+plain step gives. Steps run plain while a profile is set or an observer captures hidden states.
+`Recordings` counts the recordings kept and `Replays` the replays so far; lowering
+`RecordingsPerRegion` disposes each region's least recently used recordings past it.
 
 `Step.fs` holds `KvLayout`, `StepLimits`, `StepBatch` and `StepValidation`; `Workspace.fs` the
 buffer groups (`BufferGroup`, `WorkspaceShapes`: the shapes of each group, which the memory estimate

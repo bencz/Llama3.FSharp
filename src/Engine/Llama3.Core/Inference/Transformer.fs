@@ -70,13 +70,39 @@ type ForwardProfile() =
         totals.Clear()
         tokens <- 0
 
+/// A run of consecutive parts of a step that one recording backend computes with nothing for the
+/// host in between (Transformer's parts: stage i's attention is part 2i, its FFN 2i + 1, the
+/// output stage part 2 * stages), First to Last inclusive.
+[<Struct; NoComparison; NoEquality>]
+type internal RecordedRegion =
+    { First: int
+      Last: int
+      Backend: IComputeBackend
+      Recorder: IRecorder
+      /// Whether the region holds a layer part (its operations depend on the step's rows) and an
+      /// attention part (it reads the step's indices and key summary rows).
+      HasLayers: bool
+      HasAttention: bool }
+
+/// What a transformer knows of one shape of one region: its recording (ValueNone until made, and
+/// after it was evicted or became stale), how often the shape was seen without one, how many of
+/// its recordings failed in a row (a shape whose recordings keep failing runs plain), and the step
+/// that last used it.
+[<Sealed; AllowNullLiteral>]
+type internal RegionShape() =
+    member val Recording: IRecording voption = ValueNone with get, set
+    member val Seen = 0 with get, set
+    member val Failures = 0 with get, set
+    member val LastUse = 0L with get, set
+
 /// The decoder over a heterogeneous pipeline of stages, one step at a time: the rows of a step
 /// (tokens of any number of sequences, decode and prefill mixed) run through every stage
 /// together. Activations stay on a device while consecutive stages run there; crossing a device
 /// boundary costs one rows x Dim transfer through host memory. Every reduction of a row depends
 /// only on that row and its own sequence, so a sequence computes the same values alone or in any
-/// batch (on every backend: no kernel is chosen by the batch's shape). Not thread-safe: one
-/// caller (the engine thread) drives it.
+/// batch (on every backend: a kernel chosen by the batch's shape gives the same bits). Runs of
+/// parts on a backend that records (IRecorder) are recorded once per shape and replayed after
+/// (RecordingsPerRegion). Not thread-safe: one caller (the engine thread) drives it.
 [<Sealed>]
 type Transformer
     (
@@ -131,6 +157,10 @@ type Transformer
     let mutable step = 0L
     let mutable profile: ForwardProfile option = None
     let mutable mark = 0L
+    /// The workspace holding the residual stream so far in the current step (ValueNone: host).
+    let mutable current: Workspace voption = ValueNone
+    /// Whether an observer of the current step captures hidden states.
+    let mutable captureHidden = false
 
     // A single sequence over the identity block table (block i holds positions i * BlockSize ..),
     // used by Forward and Prefill.
@@ -170,7 +200,78 @@ type Transformer
           NumKvHeads = config.NumKvHeads
           HeadDim = config.HeadDim }
 
+    /// The parts of a step: stage i's attention is part 2i, its FFN part 2i + 1, the output stage
+    /// part 2 * stages.Length.
+    let outputPart = 2 * stages.Length
+    let partBackend (p: int) =
+        if p = outputPart then output.Backend
+        elif p &&& 1 = 0 then stages.[p >>> 1].AttentionBackend
+        else stages.[p >>> 1].FfnBackend
+    /// Whether a part may be recorded: its backend records, its weights stay put, and it needs the
+    /// host nowhere inside (the attention with its KV on its own backend; a dense FFN, as a MoE
+    /// routes on the host; the classifier over sampled rows, uploaded before).
+    let recordable (p: int) =
+        (partBackend p).Recorder.IsSome
+        && (if p = outputPart then true
+            else
+                let s = stages.[p >>> 1]
+                if p &&& 1 = 0 then s.AttentionWeights.Resident && obj.ReferenceEquals(s.KvBackend, s.AttentionBackend)
+                else
+                    s.FfnWeights.Resident
+                    && (match (s.FfnWeights.AcquireFfn s.Layer).Block with
+                        | DenseBlock _ -> true
+                        | MoeBlock _ -> false))
+    /// The maximal runs of recordable parts on one backend, and for each part the run starting
+    /// there (-1: none).
+    let struct (regions, regionAt) =
+        let at = Array.create (outputPart + 1) -1
+        let list = ResizeArray<RecordedRegion>()
+        let mutable p = 0
+        while p <= outputPart do
+            if recordable p then
+                let b = partBackend p
+                let mutable q = p
+                while q < outputPart && recordable (q + 1) && obj.ReferenceEquals(partBackend (q + 1), b) do
+                    q <- q + 1
+                at.[p] <- list.Count
+                let lastLayer = min q (outputPart - 1)
+                let firstAttention = if p &&& 1 = 0 then p else p + 1
+                list.Add
+                    { First = p
+                      Last = q
+                      Backend = b
+                      Recorder = b.Recorder.Value
+                      HasLayers = p <= lastLayer
+                      HasAttention = firstAttention <= lastLayer }
+                p <- q + 1
+            else p <- p + 1
+        struct (list.ToArray(), at)
+    /// The shapes each region was seen in: (region, rows, key summaries, sampled rows in it).
+    let shapes = Dictionary<struct (int * int * int * int), RegionShape>()
+    /// Live recordings per region.
+    let recordedIn = Array.zeroCreate<int> regions.Length
+    let mutable recordingsPerRegion = 0
+    let mutable replays = 0L
+
+    let dropRecording (shape: RegionShape) (region: int) =
+        match shape.Recording with
+        | ValueSome r ->
+            r.Dispose()
+            shape.Recording <- ValueNone
+            recordedIn.[region] <- recordedIn.[region] - 1
+        | ValueNone -> ()
+
+    /// Drops the least recently used recording of a region.
+    let evictOldest (region: int) =
+        let mutable oldest: RegionShape = null
+        for KeyValue(struct (r, _, _, _), other) in shapes do
+            if r = region && other.Recording.IsSome && (isNull oldest || other.LastUse < oldest.LastUse) then
+                oldest <- other
+        if not (isNull oldest) then dropRecording oldest region
+
     let release () =
+        for KeyValue(struct (region, _, _, _), shape) in shapes do dropRecording shape region
+        shapes.Clear()
         for ws in workspaces.Values do (ws :> IDisposable).Dispose()
         workspaces.Clear()
 
@@ -354,6 +455,135 @@ type Transformer
                 summaryRows.[summaryCount] <- row
                 summaryCount <- summaryCount + 1
 
+    /// Part p of a step, run as plain operations (see outputPart).
+    let runPart (p: int) (batch: StepBatch) =
+        let stage = stages.[p >>> 1]
+        let rows = batch.Rows
+        if p &&& 1 = 0 then
+            let attention = workspace stage.AttentionBackend
+            prepare attention batch
+            transfer current attention rows
+            runAttention stage attention batch rope
+            lap ForwardPhase.Attention stage.AttentionBackend
+            current <- ValueSome attention
+        else
+            let ffn = workspace stage.FfnBackend
+            transfer current ffn rows
+            runFfn stage ffn batch
+            lap ForwardPhase.Ffn stage.FfnBackend
+            current <- ValueSome ffn
+            if captureHidden then
+                if hidden.Length < rows * config.Dim then hidden <- Array.zeroCreate (limits.MaxRows * config.Dim)
+                stage.FfnBackend.Download(ffn.X, hidden, rows)
+                for t in 0 .. rows - 1 do
+                    let copy = Array.sub hidden (t * config.Dim) config.Dim
+                    for o in 0 .. observers.Count - 1 do
+                        if observers.[o].CaptureHiddenStates then observers.[o].OnHiddenState(stage.Layer, batch.Positions.[t], copy)
+
+    /// Brings the residual stream to the output stage's workspace and uploads the sampled rows.
+    let prepareOutput (ws: Workspace) (batch: StepBatch) =
+        transfer current ws batch.Rows
+        current <- ValueSome ws
+        ws.Backend.UploadIndices(batch.SampleRows, ws.SampleRows, batch.SampleCount)
+
+    /// The classifier over the sampled rows, on the device.
+    let outputCore (ws: Workspace) (samples: int) =
+        let b = output.Backend
+        b.GatherRows(ws.Samples, ws.X, ws.SampleRows, samples)
+        b.RmsNorm(ws.Xb, ws.Samples, samples, output.Norm, config.NormEps)
+        b.MatMul(ws.Logits, ws.Xb, samples, output.Classifier)
+
+    /// Downloads the sampled logits and hands them to the observers.
+    let finishOutput (ws: Workspace) (batch: StepBatch) =
+        let b = output.Backend
+        let samples = batch.SampleCount
+        b.Download(ws.Logits, sampled, samples)
+        lap ForwardPhase.Output b
+        for i in 0 .. samples - 1 do
+            Array.Copy(sampled, i * config.VocabSize, rowLogits.[i], 0, config.VocabSize)
+            for o in 0 .. observers.Count - 1 do
+                observers.[o].OnLogits(batch.Positions.[batch.SampleRows.[i]], rowLogits.[i])
+
+    /// The operations of region r: its parts, then the classifier when the region holds the
+    /// output stage and the step samples (withOutput).
+    let regionBody (r: RecordedRegion) (batch: StepBatch) (withOutput: bool) =
+        for p in r.First .. min r.Last (outputPart - 1) do
+            runPart p batch
+        if withOutput then outputCore (workspace r.Backend) batch.SampleCount
+
+    /// Runs region r of the step: its inputs reach the region's workspace first (indices, the
+    /// residual stream, the sampled rows), then the recording of the step's shape replays; a shape
+    /// seen once before is recorded (its operations recorded, not executed) and replayed. A
+    /// recording older than the backend's generation is dropped; one interrupted or failed is
+    /// aborted and the region runs plain (a shape whose recordings failed three times in a row
+    /// runs plain from then on). Beyond RecordingsPerRegion, the least recently used recording of
+    /// the region goes.
+    let runRegion (index: int) (batch: StepBatch) (sampledOutput: bool) =
+        let r = regions.[index]
+        let ws = workspace r.Backend
+        // Only a region with an attention part reads the step's indices.
+        if r.HasAttention then prepare ws batch
+        let withOutput = r.Last = outputPart && sampledOutput
+        if withOutput then prepareOutput ws batch
+        else
+            transfer current ws batch.Rows
+            current <- ValueSome ws
+        // What changes the region's operations: the rows (layer parts), the key summaries
+        // (attention parts) and the sampled rows (the output stage).
+        let key =
+            struct (index,
+                    (if r.HasLayers then batch.Rows else 0),
+                    (if r.HasAttention then summaryCount else 0),
+                    (if withOutput then batch.SampleCount else 0))
+        let shape =
+            match shapes.TryGetValue key with
+            | true, existing -> existing
+            | _ ->
+                // Shapes seen without a recording and without a failed one are forgotten once the
+                // shapes outnumber what the recordings may hold four times over (a shape seen
+                // again starts over); a shape whose recordings failed is kept, so it gives up
+                // after three and never tries again.
+                if int64 shapes.Count >= 4L * int64 (max 1 recordingsPerRegion) * int64 regions.Length then
+                    let idle = [| for KeyValue(k, other) in shapes do if other.Recording.IsNone && other.Failures = 0 then yield k |]
+                    for k in idle do shapes.Remove k |> ignore
+                let created = RegionShape()
+                shapes.[key] <- created
+                created
+        shape.LastUse <- step
+        match shape.Recording with
+        | ValueSome recording when recording.Generation <> r.Recorder.Generation -> dropRecording shape index
+        | _ -> ()
+        match shape.Recording with
+        | ValueSome recording ->
+            recording.Replay()
+            replays <- replays + 1L
+        // A shape is recorded the second time a step has it: the first runs plain, which also
+        // loads every kernel the region uses before any recording.
+        | ValueNone when shape.Failures >= 3 || shape.Seen = 0 ->
+            shape.Seen <- shape.Seen + 1
+            regionBody r batch withOutput
+        | ValueNone ->
+            let recorded =
+                try
+                    r.Recorder.BeginRecording()
+                    regionBody r batch withOutput
+                    ValueSome(r.Recorder.EndRecording())
+                with _ ->
+                    r.Recorder.AbortRecording()
+                    ValueNone
+            match recorded with
+            | ValueSome recording ->
+                if recordedIn.[index] >= recordingsPerRegion then evictOldest index
+                shape.Recording <- ValueSome recording
+                shape.Failures <- 0
+                recordedIn.[index] <- recordedIn.[index] + 1
+                recording.Replay()
+                replays <- replays + 1L
+            | ValueNone ->
+                shape.Failures <- shape.Failures + 1
+                shape.Seen <- 1
+                regionBody r batch withOutput
+
     let runStep (batch: StepBatch) =
         validate batch
         step <- step + 1L
@@ -368,29 +598,25 @@ type Transformer
             p.Add(ForwardPhase.Embedding, "host", now - mark)
             mark <- now
         | None -> ()
-        let mutable captureHidden = false
+        captureHidden <- false
         for o in 0 .. observers.Count - 1 do
             if observers.[o].CaptureHiddenStates then captureHidden <- true
-        let mutable current = ValueNone
-        for i in 0 .. stages.Length - 1 do
-            let stage = stages.[i]
-            let attention = workspace stage.AttentionBackend
-            prepare attention batch
-            transfer current attention rows
-            runAttention stage attention batch rope
-            lap ForwardPhase.Attention stage.AttentionBackend
-            let ffn = workspace stage.FfnBackend
-            transfer (ValueSome attention) ffn rows
-            runFfn stage ffn batch
-            lap ForwardPhase.Ffn stage.FfnBackend
-            current <- ValueSome ffn
-            if captureHidden then
-                if hidden.Length < rows * config.Dim then hidden <- Array.zeroCreate (limits.MaxRows * config.Dim)
-                stage.FfnBackend.Download(ffn.X, hidden, rows)
-                for t in 0 .. rows - 1 do
-                    let copy = Array.sub hidden (t * config.Dim) config.Dim
-                    for o in 0 .. observers.Count - 1 do
-                        if observers.[o].CaptureHiddenStates then observers.[o].OnHiddenState(stage.Layer, batch.Positions.[t], copy)
+        // Recordings replay whole runs of parts: none while a profile times every phase or an
+        // observer reads the residual stream between layers.
+        let record = recordingsPerRegion > 0 && profile.IsNone && not captureHidden
+        let sampledOutput = batch.SampleCount > 0 && not batch.Hidden
+        current <- ValueNone
+        let mutable p = 0
+        let mutable outputDone = false
+        while p < outputPart do
+            let r = regionAt.[p]
+            if record && r >= 0 then
+                runRegion r batch sampledOutput
+                if regions.[r].Last = outputPart then outputDone <- true
+                p <- regions.[r].Last + 1
+            else
+                runPart p batch
+                p <- p + 1
         let samples = batch.SampleCount
         if batch.Hidden then
             // Every row's final normalized hidden state: no gather, no classifier.
@@ -402,18 +628,14 @@ type Transformer
             lap ForwardPhase.Output b
         elif samples > 0 then
             let ws = workspace output.Backend
-            transfer current ws rows
-            let b = output.Backend
-            b.UploadIndices(batch.SampleRows, ws.SampleRows, samples)
-            b.GatherRows(ws.Samples, ws.X, ws.SampleRows, samples)
-            b.RmsNorm(ws.Xb, ws.Samples, samples, output.Norm, config.NormEps)
-            b.MatMul(ws.Logits, ws.Xb, samples, output.Classifier)
-            b.Download(ws.Logits, sampled, samples)
-            lap ForwardPhase.Output b
-            for i in 0 .. samples - 1 do
-                Array.Copy(sampled, i * config.VocabSize, rowLogits.[i], 0, config.VocabSize)
-                for o in 0 .. observers.Count - 1 do
-                    observers.[o].OnLogits(batch.Positions.[batch.SampleRows.[i]], rowLogits.[i])
+            if not outputDone then
+                // The output stage alone may be a region of its own.
+                let r = regionAt.[outputPart]
+                if record && r >= 0 then runRegion r batch sampledOutput
+                else
+                    prepareOutput ws batch
+                    outputCore ws samples
+            finishOutput ws batch
         else
             match current with
             | ValueSome ws -> ws.Backend.Synchronize()
@@ -445,6 +667,27 @@ type Transformer
     member _.Blocks = blocks
     /// Positions a single sequence over the identity block table can reach.
     member _.CacheCapacity = capacity
+
+    /// Recordings kept per region of recordable parts (IRecorder; 0: steps run as plain
+    /// operations). Lowering it disposes each region's least recently used recordings past it. A shape of a region (rows, key
+    /// summaries, sampled rows) is recorded the second time a step has it.
+    member _.RecordingsPerRegion
+        with get () = recordingsPerRegion
+        and set (value: int) =
+            if value < 0 then raise (ArgumentOutOfRangeException(nameof value, value, "Recordings per region cannot be negative"))
+            recordingsPerRegion <- value
+            for region in 0 .. regions.Length - 1 do
+                while recordedIn.[region] > value do evictOldest region
+
+    /// The runs of recordable parts: (first part, last part), parts numbered as stage i's attention
+    /// 2i, its FFN 2i + 1, the output stage 2 * stages.
+    member _.RecordedRegions = regions |> Array.map (fun r -> struct (r.First, r.Last))
+    /// Recordings kept now.
+    member _.Recordings = Array.sum recordedIn
+    /// Replays so far.
+    member _.Replays = replays
+    /// Shapes of regions the transformer remembers (with or without a recording).
+    member internal _.ShapesKnown = shapes.Count
 
     /// Enables (Some) or disables (None) per-phase profiling.
     member _.Profile

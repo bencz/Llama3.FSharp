@@ -80,6 +80,7 @@ execution
   -t, --threads <n>         CPU threads                                    [physical cores]
       --exact-cpu           float CPU dot products (no int8 activation quantization)
       --exact-gpu           float GPU dot products (no int8 activation quantization)
+      --device-graphs <n>   CUDA graphs kept per run of GPU layers; 0: plain launches  [32]
       --cpu-isa <isa>       force CPU kernels: avx512 | avx2 | neon | portable         [autotuned]
       --no-cpu-fallback     fail instead of running on the CPU when the GPU is unusable
 
@@ -173,6 +174,7 @@ let parse (argv: string[]) : Result<Command, string> =
         | "--ctx" :: v :: rest -> next rest (Value.int "--ctx" 1 v) (fun n -> { a with Options = { o with ContextLength = Some n } })
         | "--step-tokens" :: v :: rest -> next rest (Value.int "--step-tokens" 1 v) (fun n -> { a with Options = { o with StepTokens = n } })
         | "--step-sequences" :: v :: rest -> next rest (Value.int "--step-sequences" 1 v) (fun n -> { a with Options = { o with StepSequences = n } })
+        | "--device-graphs" :: v :: rest -> next rest (Value.int "--device-graphs" 0 v) (fun n -> { a with Options = { o with DeviceGraphs = n } })
         | "--mode" :: v :: rest ->
             match v.ToLowerInvariant() with
             | "cpu" -> go rest { a with Options = { o with ExecutionMode = CpuOnly } }

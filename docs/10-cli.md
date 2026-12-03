@@ -50,6 +50,7 @@ $L bench conversation -m model.gguf --out ~/llama3-data/bench/run   # the cost r
 | | `--kv-cache gpu\|host` | `KvCache` |
 | | `-t, --threads <n>` | `CpuThreads` |
 | | `--exact-cpu`, `--exact-gpu`, `--cpu-isa avx512\|avx2\|neon\|portable` | `QuantizedCpuActivations = false`, `QuantizedGpuActivations = false`, `CpuIsa` |
+| | `--device-graphs <n>` | `DeviceGraphs` (0: plain launches) |
 | | `--no-cpu-fallback` | `UseCpuFallback = false` |
 | generation | `-n, --max-tokens <n>`, `--steps <n>` | `MaxNewTokens`, `MaxTotalTokens` |
 | | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--seed` | `SamplingSettings` fields |

@@ -110,6 +110,10 @@ type ModelOptions =
       /// stop one token short and scoring continues in the next step; beyond StepTokens it is
       /// StepTokens.
       StepSequences: int
+      /// Recordings kept per run of layer parts a GPU computes with nothing for the host in between
+      /// (CUDA graphs: Transformer.RecordingsPerRegion): a step of a shape seen before replays the
+      /// run's recording in one launch; 0 launches every kernel of every step.
+      DeviceGraphs: int
       /// CPU integer dot products for quantized weights (faster, slightly less precise).
       QuantizedCpuActivations: bool
       /// GPU integer products with int8 activations for the weights that have an integer kernel
@@ -145,6 +149,7 @@ type ModelOptions =
           KvBlockSize = 16
           StepTokens = 512
           StepSequences = 128
+          DeviceGraphs = 32
           QuantizedCpuActivations = true
           QuantizedGpuActivations = true
           ActivationOutliers = OutlierPolicy.Default
