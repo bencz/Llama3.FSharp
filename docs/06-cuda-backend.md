@@ -10,7 +10,7 @@
 | Path | Content |
 |---|---|
 | `Kernels/KernelArgs.fs` | scalar argument structs passed by value (`RopeArgs`, `PoolArgs`, `AttentionArgs`) |
-| `Kernels/DeviceMath.fs` | hardware binary16 conversion, warp and group reductions, byte extraction |
+| `Kernels/DeviceMath.fs` | hardware binary16 conversion, warp and group reductions (rounds written out: ILGPU keeps a loop over the shuffle distances as a loop), byte extraction |
 | `Kernels/DeviceIntrinsics.fs` | PTX instructions ILGPU does not expose, as inline assembly: `dp4a` (sm_61), `ballot` (`vote.sync.ballot.b32`) |
 | `Kernels/MatVecKernels.fs` | matrix products per storage format, one activation row per grid row |
 | `Kernels/QuantizedKernels.fs` | int8 activations: the row quantizer with the CPU's outlier rule, the dp4a Q8_0 product over passes of four activation rows |
@@ -73,25 +73,30 @@ product of a Q8_0 weight (`UsesInt8`) first quantizes the activation rows by the
 05), the threshold summed in the GPU's own order (an element at the threshold itself may fall on the
 other side): the row's root mean square gives the outlier threshold, then one warp per 32-element
 block takes the block's largest magnitude as bit patterns, moves the dominant elements above the
-threshold out (their bits in a per-block mask from `ballot`, their values in a dense row), scales
-the rest by max / 127 and rounds half away from zero, and packs four lanes' bytes per word into the
-quantized row (`QuantizedKernels.rowWords`: the packed int8, then the scales, then the masks; the
-outlier values in a row of their own). A few rows (decoding) spread their blocks over several groups
-per row, up to the grid-stride count; every group computes the row's threshold by the same sum in
-the same order. The product takes up to four activation rows per pass (`RowsPerPass`, the grid's
-second dimension), staged in dynamic shared memory when they fit and read from global memory
-otherwise: one warp per weight row, lanes `8i..8i+7` over one block and four blocks per step as in
-the word kernel, each lane loading its weight word once for every row of the pass and adding
-float(`dp4a`) times both scales, then the outliers among its four elements in element order times
-their single weight; a transposed reduction sums the four rows' accumulators in six shuffles, each
-row by the tree of a warp sum. Each row's accumulator goes through the same operations whatever the
-other rows of its pass, so a row gives the same bits alone or batched. The inner loop advances
-running indices and computes no row base or 64-bit product (Pascal emulates 64-bit multiplies); the
-mask and its bit index are unsigned, so the F# compiler, which reuses a local slot of one type
-across disjoint scopes, cannot give them the int slot whose address `dp4a`'s inline assembly takes
-(it lives in local memory). The quantized rows live in buffers of the backend grown to the largest
-product (the stream is synchronized before they are replaced); the products of one `MatMulBatch`
-over the same input, rows and columns quantize it once.
+threshold out (their bits in a per-block mask from `ballot`; their values stay in the float row),
+scales the rest by max / 127 and rounds half away from zero (the conversion to int truncates in one
+instruction where `XMath.Truncate` is emulated bit by bit), and packs four lanes' bytes per word
+into the quantized row (`QuantizedKernels.rowWords`: the packed int8, then the scales, then the
+masks). A few rows (decoding) spread their blocks over several groups per row, up to the grid-stride
+count; every group computes the row's threshold by the same sum in the same order. The product takes
+up to four activation rows per pass (`RowsPerPass`, the grid's second dimension), staged in dynamic
+shared memory when they fit and read from global memory otherwise: one warp per weight row, lanes
+`8i..8i+7` over one block and four blocks per step as in the word kernel, each lane loading its
+weight word once for every row of the pass and adding float(`dp4a`) times both scales. Outliers stay
+off that loop: the group first lists, per row of the pass, the blocks whose mask is set (in block
+order, compacted by a `ballot` and a population count, in shared memory: `listWords`, after the
+staged rows, or alone when the rows are read from global memory; a row width whose lists exceed the
+shared memory per group is refused), and after its loop each weight row walks only those blocks,
+lane l taking element l when its bit is set (its weight byte from the lane's word, loads coalesced,
+no divergent loop per step) and adding the outlier times its single weight; real activations hold a
+few outliers spread over many blocks (an attention sink), so a correction inside the loop would run
+in most steps. A transposed reduction sums the four rows' accumulators in six shuffles, each row by
+the tree of a warp sum. Each row's accumulator goes through the same operations whatever the other
+rows of its pass, so a row gives the same bits alone or batched. The inner loop advances running
+indices and computes no row base or 64-bit product (Pascal emulates 64-bit multiplies). The
+quantized rows live in a buffer of the backend grown to the largest product (the stream is
+synchronized before they are replaced); the products of one `MatMulBatch` over the same input, rows
+and columns quantize it once.
 
 The group kernels read the IQ lattices and the IQ4 values from one table of 8452 words
 (`GpuLayout.gridWords`: the 16 IQ4 values, then the IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1
@@ -194,11 +199,11 @@ and require the host array to hold them, and uploads (also of index buffers) cop
 a page-locked ring (`UploadRing`) and queue the device copy on the stream without waiting for the
 work ahead of it, so the caller may reuse its array at once; within a step only downloads, block
 reads and writes, and `Synchronize` make the host wait (besides loading weights, streaming layers,
-the first upload of a RoPE or IQ table and the growth of the quantized activation buffers). A region
+the first upload of a RoPE or IQ table and the growth of the quantized activation buffer). A region
 of the ring is used again only after the stream was synchronized (a step that samples ends with the
 logits download); a full ring is waited for and then grows (up to 256 MiB), so a step's uploads soon
 fit without waiting, and an upload larger than that is a synchronous copy of its own. Slots,
 block-table entries and row indices are not re-checked on the device: the transformer validates them
 for every step. Dispose is idempotent and frees the uploader, the upload ring, the IQ tables, the
-RoPE frequency tables, the quantized activation buffers, the stream and the accelerator even if
+RoPE frequency tables, the quantized activation buffer, the stream and the accelerator even if
 synchronization fails.

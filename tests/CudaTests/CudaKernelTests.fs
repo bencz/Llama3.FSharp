@@ -431,11 +431,27 @@ type CudaKernelTests(fixture: GpuFixture) =
             for t in [ GgmlType.F32; GgmlType.F16; GgmlType.Q4_K; GgmlType.Q6_K; GgmlType.IQ4_NL ] do
                 Assert.False(int8.UsesInt8 t)
 
+    /// A row so wide that a pass's outlier lists exceed the device's shared memory per group is
+    /// refused with its name, before anything is launched.
+    [<Fact>]
+    member _.``int8 products refuse rows whose outlier lists do not fit`` () =
+        requireInt8 fixture Llama3.Simd.OutlierPolicy.Default |> ignore
+        let own = fixture.Int8 Llama3.Simd.OutlierPolicy.Default
+        let gpu = own :> IComputeBackend
+        let cols = (own.SharedColumns / QuantizedKernels.RowsPerPass + 1) * 32
+        Assert.True(QuantizedKernels.listWords cols > own.SharedColumns)
+        let rng = Random 3
+        use wb = gpu.LoadWeight(randomTensor rng GgmlType.Q8_0 2 cols)
+        use xb = upload gpu 1 (randomVector rng cols)
+        use o = gpu.Allocate(1, 2)
+        let e = Assert.Throws<ArgumentException>(fun () -> gpu.MatMul(o, xb, 1, wb))
+        Assert.Contains("outlier lists", e.Message)
+
     /// One MatMulBatch mixing products as a layer does: three Q8_0 weights and an F16 one over one
     /// input (quantized once), a Q8_0 weight reading only the first half of that input's columns
     /// (its own quantization: the column count is part of what is shared), an output wider than
     /// its weight's rows (columns past them untouched), and a later product over a larger input
-    /// that grows the quantized buffers within the batch (on a backend of its own, at its first
+    /// that grows the quantized buffer within the batch (on a backend of its own, at its first
     /// size), then the first input again. Every product equals the same product alone, bit for
     /// bit, and the CPU's integer path within 1e-5.
     [<Fact>]
@@ -489,19 +505,21 @@ type CudaKernelTests(fixture: GpuFixture) =
             for l in loaded do l.Dispose()
 
     /// Rows built against the quantizer: four outliers in one lane's word and in two blocks (the
-    /// multi-bit correction), a block made only of outliers (nothing left to scale), NaN, infinity,
-    /// zeros and subnormals, under a policy that lets a whole block leave. NaN and infinity make
+    /// multi-bit correction), a block made only of outliers (nothing left to scale), an outlier in
+    /// every block (outlier lists longer than one ballot), NaN, infinity, zeros and subnormals, under
+    /// a policy that lets a whole block leave; at 14336 columns the batch is read from global memory
+    /// while a row alone is staged, and every row alone gives the batch's bits. NaN and infinity make
     /// their rows NaN on both devices and a zero row gives zeros; in a subnormal row the sum of
     /// squares underflows, the threshold is zero and every element leaves as an outlier, so both
     /// devices give the float product; every other row follows the CPU's integer path within 1e-5.
-    [<Fact>]
-    member _.``int8 activations handle dense outliers and special values as the CPU does`` () =
+    [<Theory; InlineData(2048); InlineData(14336)>]
+    member _.``int8 activations handle dense outliers and special values as the CPU does`` (cols: int) =
         let policy = { Llama3.Simd.OutlierPolicy.Default with Ratio = 2.0f }
         let gpu = requireInt8 fixture policy
         use cpuInt8 = cpuInt8Of policy
         let rng = Random 91
-        let cols, outRows = 1024, 200
-        let rows = 7
+        let outRows = 200
+        let rows = 8
         let x = randomVector rng (rows * cols)
         // Row 0: elements 0-3 (one lane's word) and 40-43 dominate.
         for e in [ 0; 1; 2; 3; 40; 41; 42; 43 ] do x.[e] <- (if e % 2 = 0 then 500.0f else -470.0f) + float32 e
@@ -511,6 +529,8 @@ type CudaKernelTests(fixture: GpuFixture) =
         x.[3 * cols + 300] <- Single.PositiveInfinity
         for e in 0 .. cols - 1 do x.[4 * cols + e] <- 0.0f
         for e in 0 .. cols - 1 do x.[5 * cols + e] <- float32 (rng.NextDouble() - 0.5) * 1e-39f
+        // Row 7: one dominant element in every block.
+        for b in 0 .. cols / 32 - 1 do x.[7 * cols + b * 32 + (b * 7) % 32] <- (if b % 2 = 0 then 120.0f else -110.0f)
         let w = randomTensor rng GgmlType.Q8_0 outRows cols
         let product (b: IComputeBackend) =
             use xb = upload b rows x
@@ -520,8 +540,14 @@ type CudaKernelTests(fixture: GpuFixture) =
             download b o
         let got = product gpu
         let expected = product cpuInt8
+        for t in 0 .. rows - 1 do
+            use one = upload gpu 1 x.[t * cols .. (t + 1) * cols - 1]
+            use wb = gpu.LoadWeight w
+            use o = gpu.Allocate(1, outRows)
+            gpu.MatMul(o, one, 1, wb)
+            TestSupport.assertSameBits $"row %d{t} alone" got.[t * outRows .. (t + 1) * outRows - 1] (download gpu o)
         let row (v: float32[]) t = v.[t * outRows .. (t + 1) * outRows - 1]
-        for t in [ 0; 1; 5; 6 ] do
+        for t in [ 0; 1; 5; 6; 7 ] do
             Assert.True(relativeError (row got t) (row expected t) < 1e-5f, $"row %d{t}: %g{relativeError (row got t) (row expected t)}")
         for t in [ 2; 3 ] do
             Assert.True(row expected t |> Array.forall Single.IsNaN, $"cpu row %d{t}")

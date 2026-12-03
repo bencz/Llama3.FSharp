@@ -273,12 +273,14 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   steps, and the facade planning the model whole on the GPU with the same logits on the float path;
   the same with the experts of every other layer, and of every layer, on the host's CPU backend. By
   default the facade's GPU (with dp4a) computes with int8 activations, named by the engine's
-  numerics key, within 1e-5 of the CPU's integer path; that key names the host's mode only when
-  experts it runs take int8 activations and the GPU's only when a product it computes does (experts
-  placed on the host excluded), each under its own policy. Inkling-2-Mini against the NumPy
-  reference also runs on a GPU on the float path, whole or with the experts that do not fit on the
-  exact CPU path, and is planned under a 3000 MB budget as the hybrid split (experts on the CPU, the
-  GPU's bytes within its budget, a note) and refused in GpuOnly without the CPU fallback.
+  numerics key, at every position within 1e-5 of the CPU's integer path on the plain model and 5e-2
+  on the looped one (whose integer path is itself more than the logits away from the exact one);
+  that key names the host's mode only when experts it runs take int8 activations and the GPU's only
+  when a product it computes does (experts placed on the host excluded), each under its own policy.
+  Inkling-2-Mini against the NumPy reference also runs on a GPU on the float path, whole or with the
+  experts that do not fit on the exact CPU path, and is planned under a 3000 MB budget as the hybrid
+  split (experts on the CPU, the GPU's bytes within its budget, a note) and refused in GpuOnly
+  without the CPU fallback.
 - **Inkling operations:** the short convolution called alone against its definition computed in
   the test (two sequences, one resuming from its slot's history, a checkpoint into a third slot,
   then every slot's history), a history past its slot refused, state slots copied, cleared and
@@ -385,25 +387,28 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   untouched, an input written again between two products quantized again, and the outlier rule
   bringing the outlier rows closer to the exact path than `OutlierPolicy.Off`; one `MatMulBatch` of
   three Q8_0 and one F16 product over one input, a Q8_0 product over the first half of its columns,
-  an output wider than its weight's rows and a larger input growing the quantized buffers within the
+  an output wider than its weight's rows and a larger input growing the quantized buffer within the
   batch, each product equal bit for bit to itself alone and within 1e-5 of the CPU's integer path;
-  rows of dense outliers (four in one lane's word, a block made only of outliers), NaN and infinity
-  (NaN rows on both devices), zeros and subnormals (the threshold underflows and every element
-  leaves as an outlier: the float product) against the CPU; dp4a required from compute capability
-  6.1, the exact backend never using int8; norms, bias, RoPE at per-row positions up to 200000 (both
-  pairings, plain, with rope_freqs factors, linear and YaRN) on the GPU and the CPU within 2e-6 of a
-  float64 rotation written in the test; paged attention over shuffled block tables with rows of
-  different lengths, from 1 to 13002 positions, head sizes 48 to 256 (whole and partial warps of
-  lanes), a row alone equal bit for bit to the same row in a batch and over a copied block; KV
-  writes; key summaries against a host recount, and copied with their block; gather, scatter and
-  rank-ordered weighted rows; in the slow tier, a streamed layer of 2.4 GB staged in chunks of rows
-  and copied whole, its products (one across byte 2^31 of the staging memory) against float64; every
-  Inkling 2 operation against the CPU's over the same inputs (the elementwise ones, the clips with
-  and without a scale and wider than a warp, row copies and clears, the short convolution with
-  dynamic taps, a resumed sequence and checkpoints from the step's rows, across the old history and
-  before position 0, and the histories it leaves, the depth mixture over none and three stacked
-  states, the relative attention without a window and with windows of 6 and 40 over positions across
-  blocks and two tiles of the online softmax).
+  rows of dense outliers at 2048 and 14336 columns (four in one lane's word, a block made only of
+  outliers, one in every block: outlier lists longer than one ballot; at 14336 columns the batch
+  read from global memory and each row alone staged, with the same bits), NaN and infinity (NaN rows
+  on both devices), zeros and subnormals (the threshold underflows and every element leaves as an
+  outlier: the float product) against the CPU; dp4a required from compute capability 6.1, the exact
+  backend never using int8; a row too wide for a pass's outlier lists in shared memory refused;
+  norms, bias, RoPE at per-row positions up to 200000 (both pairings, plain, with rope_freqs
+  factors, linear and YaRN) on the GPU and the CPU within 2e-6 of a float64 rotation written in the
+  test; paged attention over shuffled block tables with rows of different lengths, from 1 to 13002
+  positions, head sizes 48 to 256 (whole and partial warps of lanes), a row alone equal bit for bit
+  to the same row in a batch and over a copied block; KV writes; key summaries against a host
+  recount, and copied with their block; gather, scatter and rank-ordered weighted rows; in the slow
+  tier, a streamed layer of 2.4 GB staged in chunks of rows and copied whole, its products (one
+  across byte 2^31 of the staging memory) against float64; every Inkling 2 operation against the
+  CPU's over the same inputs (the elementwise ones, the clips with and without a scale and wider
+  than a warp, row copies and clears, the short convolution with dynamic taps, a resumed sequence
+  and checkpoints from the step's rows, across the old history and before position 0, and the
+  histories it leaves, the depth mixture over none and three stacked states, the relative attention
+  without a window and with windows of 6 and 40 over positions across blocks and two tiles of the
+  online softmax).
 - **Sequence engine:** conversations from many threads at once, at mixed priorities, give the
   replies and fed tokens of each alone (the shared system prompt's blocks registered first); six
   conversations alive together in a pool of one context give each one's replies and feed more than

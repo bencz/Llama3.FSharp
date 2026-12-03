@@ -56,7 +56,7 @@ CPU numbers are with the default autotuned int8 kernels on the physical cores.
 | Model | CPU | GPU | Notes |
 |---|---:|---:|---|
 | stories15M (F32) | 195 | **830** | identical text to `llama3.cu` in every mode; the default 50-token run in a fresh process, where warming up the sequence engine weighs (about 530 and 930 once warm) |
-| Qwen3-0.6B Q8_0 | 49.6 | **63.0** | GPU with int8 activations (the default): prompts at 183 tokens/s; 73.0 and 121 with `--exact-gpu` |
+| Qwen3-0.6B Q8_0 | 49.6 | **78.1** | GPU with int8 activations (the default): a 516-token prompt at 215 tokens/s; 76.7 and 113 with `--exact-gpu` |
 | Qwen3-4B-Instruct-2507 Q4_K_M | **14.4** | **19.8** | GPU with `--ctx 1024`, everything resident. At the default 4096 context, the f32 KV cache (1.15 GB) leaves 3 layers on the CPU: 18.8 |
 | Llama 3.2 3B Q4_K_M | n/a | 25.7 | `llama` arch, `rope_freqs`, Llama 3 template |
 | Qwen2.5-3B Q4_K_M | n/a | 24.7 | `qwen2` arch (QKV bias) |

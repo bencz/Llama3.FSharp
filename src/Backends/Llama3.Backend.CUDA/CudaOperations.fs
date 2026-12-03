@@ -43,15 +43,15 @@ type internal KernelSet(accelerator: Accelerator) =
     member val MatVecWordsGlobal: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>> =
         lazy (accelerator.LoadKernel(
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>(MatVecKernels.matVecWordsGlobal)))
-    member val QuantizeRows: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<int>, ArrayView<float32>, ArrayView<float32>, int, int, float32, float32>> =
+    member val QuantizeRows: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<int>, ArrayView<float32>, int, int, float32, float32>> =
         lazy (accelerator.LoadKernel(
-            Action<ArrayView<int>, ArrayView<float32>, ArrayView<float32>, int, int, float32, float32>(QuantizedKernels.quantizeRows)))
-    member val MatVecQ8_0Shared: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, ArrayView<int>, int, int, int, int>> =
+            Action<ArrayView<int>, ArrayView<float32>, int, int, float32, float32>(QuantizedKernels.quantizeRows)))
+    member val MatVecQ8_0Shared: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>> =
         lazy (accelerator.LoadKernel(
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ8_0Shared)))
-    member val MatVecQ8_0Global: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, ArrayView<int>, int, int, int, int>> =
+            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ8_0Shared)))
+    member val MatVecQ8_0Global: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>> =
         lazy (accelerator.LoadKernel(
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ8_0Global)))
+            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ8_0Global)))
     member val RmsNorm: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>> =
         lazy (accelerator.LoadKernel(
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>(AttentionKernels.rmsNorm)))
@@ -191,7 +191,7 @@ type internal StagedUploader(accelerator: Accelerator, stream: AcceleratorStream
 
 /// IComputeBackend over one CUDA device. Every operation is enqueued on the backend's own
 /// non-blocking stream; downloads, block reads and writes, weight uploads, Synchronize and the
-/// growth of the quantized activation buffers are the only points where the host waits.
+/// growth of the quantized activation buffer are the only points where the host waits.
 /// Kernels compile on first use, and the shared-memory limit and grid size come from the device.
 /// The backend owns the accelerator: it is released if construction fails, and on Dispose.
 [<Sealed>]
@@ -323,10 +323,10 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
     let int8Activations =
         let a = accelerator.Architecture
         if CudaBackend.HasDp4a(a.Major, a.Minor) then int8Requested else ValueNone
-    /// Quantized activation rows (QuantizedKernels' layout: the packed rows and the outlier values)
-    /// for up to quantizedCapacity activations, grown to the largest product (the stream is
-    /// synchronized first: queued products may read the old buffers).
-    let mutable quantized: struct (MemoryBuffer1D<int, Stride1D.Dense> * MemoryBuffer1D<float32, Stride1D.Dense>) voption = ValueNone
+    /// Quantized activation rows (QuantizedKernels' packed layout) for up to quantizedCapacity
+    /// activations, grown to the largest product (the stream is synchronized first: queued
+    /// products may read the old buffer).
+    let mutable quantized: MemoryBuffer1D<int, Stride1D.Dense> voption = ValueNone
     let mutable quantizedCapacity = 0L
     /// What the quantized rows hold within a MatMulBatch (input, rows, columns): products of one
     /// batch that read the same rows quantize them once. Compared field by field (generic
@@ -338,39 +338,40 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
 
     let releaseQuantized () =
         match quantized with
-        | ValueSome(struct (q, o)) ->
+        | ValueSome q ->
             q.Dispose()
-            o.Dispose()
             quantized <- ValueNone
             quantizedCapacity <- 0L
         | ValueNone -> ()
 
+    /// The quantized rows' buffer, grown to hold rows x cols activations.
+    let quantizedFor (rows: int) (cols: int) =
+        let elements = int64 rows * int64 cols
+        if elements > quantizedCapacity then
+            synchronize ()
+            releaseQuantized ()
+            let capacity = max elements (2L * quantizedCapacity)
+            quantized <- ValueSome(accelerator.Allocate1D<int>(capacity / 4L + capacity / 16L))
+            quantizedCapacity <- capacity
+        quantized.Value
+
+    /// Records that rows [0, rows) of x, cols wide, are quantized.
+    let quantizedAs (x: IBuffer) (rows: int) (cols: int) =
+        quantizedInput <- x
+        quantizedRows <- rows
+        quantizedCols <- cols
+
     /// Quantizes the first <paramref name="cols"/> columns of rows [0, rows) of x.
     let quantize (x: IBuffer) (rows: int) (cols: int) (policy: OutlierPolicy) =
         if not (obj.ReferenceEquals(quantizedInput, x) && quantizedRows = rows && quantizedCols = cols) then
-            let elements = int64 rows * int64 cols
-            if elements > quantizedCapacity then
-                synchronize ()
-                releaseQuantized ()
-                let capacity = max elements (2L * quantizedCapacity)
-                let packed = accelerator.Allocate1D<int>(capacity / 4L + capacity / 16L)
-                let values =
-                    try accelerator.Allocate1D<float32>(capacity)
-                    with _ ->
-                        packed.Dispose()
-                        reraise ()
-                quantized <- ValueSome(struct (packed, values))
-                quantizedCapacity <- capacity
-            let struct (q, o) = quantized.Value
+            let q = quantizedFor rows cols
             // Blocks spread over the device: a few rows (decoding) take groups per row up to the
             // grid-stride count, a step of many rows one group each.
             let perGroup = QuantizedKernels.QuantizeGroupSize / 32
             let spread = max 1 (min (Numerics.divUp (cols / 32) perGroup) (strideGroups / rows))
             let config = KernelConfig(Index2D(spread, rows), Index2D(QuantizedKernels.QuantizeGroupSize, 1))
-            kernels.QuantizeRows.Value.Invoke(stream, config, q.View.AsContiguous(), o.View.AsContiguous(), view x, cols, x.Columns, policy.Ratio, policy.Dominance)
-            quantizedInput <- x
-            quantizedRows <- rows
-            quantizedCols <- cols
+            kernels.QuantizeRows.Value.Invoke(stream, config, q.View.AsContiguous(), view x, cols, x.Columns, policy.Ratio, policy.Dominance)
+            quantizedAs x rows cols
 
     /// output[t] = W x[t] for t below rows: Y of the grid is the activation row.
     let matMul (output: IBuffer) (x: IBuffer) (rows: int) (w: IWeight) =
@@ -394,17 +395,24 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
             | GgmlType.F16 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatF16
             | GgmlType.BF16 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatBF16
             | GgmlType.Q8_0 when int8Activations.IsSome ->
-                quantize x rows cols int8Activations.Value
-                let struct (q, ov) = quantized.Value
+                let policy = int8Activations.Value
                 let groups = min (Numerics.divUp outRows MatVecKernels.MatVecRowsPerGroup) strideGroups
                 let staged = min rows QuantizedKernels.RowsPerPass * QuantizedKernels.rowWords cols
+                let group = Index2D(MatVecKernels.MatVecGroupSize, 1)
+                quantize x rows cols policy
+                let q = quantized.Value.View.AsContiguous()
                 let passes = Numerics.divUp rows QuantizedKernels.RowsPerPass
-                if staged <= sharedColumns then
-                    let config = KernelConfig(Index2D(groups, passes), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<int>(staged))
-                    kernels.MatVecQ8_0Shared.Value.Invoke(stream, config, o, q.View.AsContiguous(), ov.View.AsContiguous(), cw.Words.Cast<int>(), outRows, cols, rows, os)
+                // The quantized rows and the pass's outlier lists in shared memory when they fit,
+                // only the lists otherwise.
+                let lists = QuantizedKernels.listWords cols
+                if staged + lists <= sharedColumns then
+                    let config = KernelConfig(Index2D(groups, passes), group, SharedMemoryConfig.RequestDynamic<int>(staged + lists))
+                    kernels.MatVecQ8_0Shared.Value.Invoke(stream, config, o, q, xv, xs, cw.Words.Cast<int>(), outRows, cols, rows, os)
                 else
-                    let config = KernelConfig(Index2D(groups, passes), Index2D(MatVecKernels.MatVecGroupSize, 1))
-                    kernels.MatVecQ8_0Global.Value.Invoke(stream, config, o, q.View.AsContiguous(), ov.View.AsContiguous(), cw.Words.Cast<int>(), outRows, cols, rows, os)
+                    if lists > sharedColumns then
+                        fail $"'%s{w.Name}': the outlier lists of rows of %d{cols} columns exceed this device's shared memory per group"
+                    let config = KernelConfig(Index2D(groups, passes), group, SharedMemoryConfig.RequestDynamic<int>(lists))
+                    kernels.MatVecQ8_0Global.Value.Invoke(stream, config, o, q, xv, xs, cw.Words.Cast<int>(), outRows, cols, rows, os)
             | GgmlType.Q8_0 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatQ8_0
             | GgmlType.Q4_K when cols <= sharedColumns -> matMulPairs kernels.MatVecQ4KPairs.Value o xv cw outRows cols rows xs os
             | GgmlType.Q6_K when cols <= sharedColumns -> matMulPairs kernels.MatVecQ6KPairs.Value o xv cw outRows cols rows xs os
@@ -422,6 +430,8 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
     member internal _.Stream = stream
     /// The page-locked ring of the step's uploads.
     member internal _.UploadRing = ring
+    /// 32-bit words of shared memory a group may take on this device.
+    member internal _.SharedColumns = sharedColumns
     /// Whether a device of compute capability major.minor has dp4a (sm_61 and later), which the
     /// integer products need.
     static member HasDp4a(major: int, minor: int) = major > 6 || (major = 6 && minor >= 1)

@@ -17,22 +17,32 @@ module DeviceMath =
         let value: float32 = Half.op_Implicit half
         value
 
-    /// Butterfly reduction: every lane ends with the warp-wide sum.
+    /// Butterfly reduction: every lane ends with the warp-wide sum, pairs at distance 16, 8, 4, 2
+    /// and 1. Written out: ILGPU keeps a loop over the distances as a loop, a branch per round.
     let warpAllSum (value: float32) : float32 =
         let mutable s = value
-        let mutable mask = 16
-        while mask > 0 do
-            s <- s + Warp.ShuffleXor(s, mask)
-            mask <- mask >>> 1
+        s <- s + Warp.ShuffleXor(s, 16)
+        s <- s + Warp.ShuffleXor(s, 8)
+        s <- s + Warp.ShuffleXor(s, 4)
+        s <- s + Warp.ShuffleXor(s, 2)
+        s <- s + Warp.ShuffleXor(s, 1)
         s
 
+    /// One round of warpAllMax: the partner's value replaces this lane's when greater (a NaN never
+    /// replaces nor is replaced).
+    let inline private maxRound (s: float32) (distance: int) =
+        let other = Warp.ShuffleXor(s, distance)
+        if other > s then other else s
+
+    /// The largest value over the warp (written out as warpAllSum); every lane receives it when no
+    /// lane holds NaN (a NaN is never replaced nor replaces, so lanes may then disagree).
     let warpAllMax (value: float32) : float32 =
         let mutable s = value
-        let mutable mask = 16
-        while mask > 0 do
-            let other = Warp.ShuffleXor(s, mask)
-            if other > s then s <- other
-            mask <- mask >>> 1
+        s <- maxRound s 16
+        s <- maxRound s 8
+        s <- maxRound s 4
+        s <- maxRound s 2
+        s <- maxRound s 1
         s
 
     /// Group-wide sum; every thread receives the result. <paramref name="shared"/> needs 32 slots.
