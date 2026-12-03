@@ -43,14 +43,14 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   configurations: CPU, CPU portable kernels, GPU, hybrid 3+3, KV on the host, full streaming, mixed
   streaming. CPU and GPU logits must agree at every position.
 - **NumPy float64 reference** (`tools/reference/qwen3_reference.py`): a Qwen3 forward pass with its
-  own GGUF reader (F32 and Q8_0 weights) and Hugging Face semantics (`rotate_half`), sharing no
-  code with the engine. Its outputs are stored in `tests/NumericalParityTests/data` (with `--embed`
-  it regenerates its embedding file from that file's own texts and tokens): for
-  Qwen3-0.6B F32 the engine must match the top-1 token at every position and the top-10 logits
-  within 2e-3 on CPU, GPU and hybrid; for Qwen3-Embedding-0.6B Q8_0 (`--embed`: the last token's
-  normalized hidden state at unit length) the tokens of three texts (English, Portuguese, Chinese
-  with symbols) and every component within 1e-6 on the exact CPU path, 5e-3 with int8
-  activations and 1e-3 on GPU and hybrid.
+  own GGUF reader (F32 and Q8_0 weights) and Hugging Face semantics (`rotate_half`), sharing no code
+  with the engine. Its outputs are stored in `tests/NumericalParityTests/data` (with `--embed` it
+  regenerates its embedding file from that file's own texts and tokens): for Qwen3-0.6B F32 the
+  engine must match the top-1 token at every position and the top-10 logits within 2e-3 on CPU, GPU
+  and hybrid; for Qwen3-Embedding-0.6B Q8_0 (`--embed`: the last token's normalized hidden state at
+  unit length) the tokens of three texts (English, Portuguese, Chinese with symbols) and every
+  component within 1e-6 on the exact CPU path, 5e-3 with int8 activations, 1e-3 on GPU and hybrid
+  with float activations and 5e-3 on the GPU with int8 activations.
 - **NumPy float64 Inkling 2 reference** (`tools/reference/inkling2_reference.py`): the forward pass
   of `inkling2` and `inkling2_loop` written from the model definition, with qwen3_reference's GGUF
   reader (one expert sliced out of a stacked tensor at a time), sharing no code with the engine. For
@@ -270,11 +270,15 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   `TemplateException`, also on a thread with a small stack, and string building stays linear.
 - **Inkling 2 on the GPU:** the decoder on a CUDA backend within 1e-3 of the float64 reference at
   every position of both synthetic models with the same top-1, the same bits whatever the split into
-  steps, and the facade planning the model whole on the GPU with the same logits; the same with
-  the experts of every other layer, and of every layer, on the host's CPU backend. Inkling-2-Mini
-  against the NumPy reference also runs on a GPU, whole or with the experts that do not fit on the
-  exact CPU path, and is planned under a 3000 MB budget as the hybrid split (experts on the CPU,
-  the GPU's bytes within its budget, a note) and refused in GpuOnly without the CPU fallback.
+  steps, and the facade planning the model whole on the GPU with the same logits on the float path;
+  the same with the experts of every other layer, and of every layer, on the host's CPU backend. By
+  default the facade's GPU (with dp4a) computes with int8 activations, named by the engine's
+  numerics key, within 1e-5 of the CPU's integer path; that key names the host's mode only when
+  experts it runs take int8 activations and the GPU's only when a product it computes does (experts
+  placed on the host excluded), each under its own policy. Inkling-2-Mini against the NumPy
+  reference also runs on a GPU on the float path, whole or with the experts that do not fit on the
+  exact CPU path, and is planned under a 3000 MB budget as the hybrid split (experts on the CPU, the
+  GPU's bytes within its budget, a note) and refused in GpuOnly without the CPU fallback.
 - **Inkling operations:** the short convolution called alone against its definition computed in
   the test (two sequences, one resuming from its slot's history, a checkpoint into a third slot,
   then every slot's history), a history past its slot refused, state slots copied, cleared and
@@ -350,14 +354,19 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   protocol deadlocks.
 - **CPU paths against each other** (NumericalParityTests): on Qwen3-0.6B Q8_0 the GPU matches the
   exact CPU path within 1e-3 relative error at every position, and the integer path stays within the
-  bound of section 8. Nine Qwen3-0.6B quantizations that together hold every group format (Q5_K_M,
-  IQ4_XS, IQ4_NL, Q3_K_M, Q2_K, IQ3_XXS, IQ2_M, IQ2_XS, UD-IQ1_S) go through the same three paths:
-  the GPU within 1e-3 of the exact path, the integer path within a bound per file of the exact
-  one with a least count of equal top-1 tokens, and the exact path's top-1 equal to the F32
-  reference's at a least share of positions, each bound set per file and lower for fewer bits (a
-  1-bit model amplifies the int8 rounding chaotically). The smallest GPU budget the planner
-  accepts for the Q2_K file streams every layer through the slots (no group-format weight
-  resident, the grid table uploaded by the first product) and matches the exact path within 1e-3.
+  bound of section 8. With int8 activations on both devices, the GPU matches the CPU's integer path
+  within 1e-3 at position 0 (no attention over earlier positions), stays within 5e-2 of the exact
+  path at every position with a mean error below 1.25 times the CPU's integer path, and picks the
+  CPU's top-1 token; the engines' numerics keys of the GPU on the float and integer paths, the
+  integer CPU path and a split plan computing int8 on both differ, and the float GPU key equals the
+  exact CPU's. Nine Qwen3-0.6B quantizations that together hold every group format (Q5_K_M, IQ4_XS,
+  IQ4_NL, Q3_K_M, Q2_K, IQ3_XXS, IQ2_M, IQ2_XS, UD-IQ1_S) go through the same three paths: the GPU
+  within 1e-3 of the exact path, the integer path within a bound per file of the exact one with a
+  least count of equal top-1 tokens, and the exact path's top-1 equal to the F32 reference's at a
+  least share of positions, each bound set per file and lower for fewer bits (a 1-bit model
+  amplifies the int8 rounding chaotically). The smallest GPU budget the planner accepts for the Q2_K
+  file streams every layer through the slots (no group-format weight resident, the grid table
+  uploaded by the first product) and matches the exact path within 1e-3.
 - **Steady state:** on the CPU (exact and integer paths, dense and MoE), forward passes with and
   without logits and chat sampling with a repetition penalty allocate nothing: one thread runs every
   chunk on the calling thread and, after a warm-up past the repetition window and the first
@@ -369,20 +378,32 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   rows beyond shared memory; uploads that never read the host array after they return and never wait
   for the kernels ahead (one array rewritten after each of 1200 uploads queued behind 300 large
   kernels, on a backend whose ring wraps; an upload larger than the ring; one larger than the ring
-  ever grows; indices); norms, bias, RoPE at per-row positions up to 200000 (both pairings, plain,
-  with rope_freqs factors, linear and YaRN) on the GPU and the CPU within 2e-6 of a float64 rotation
-  written in the test; paged attention over shuffled block tables with rows of different lengths,
-  from 1 to 13002 positions, head sizes 48 to 256 (whole and partial warps of lanes), a row alone
-  equal bit for bit to the same row in a batch and over a copied block; KV writes; key summaries
-  against a host recount, and copied with their block; gather, scatter and rank-ordered weighted
-  rows; in the slow tier, a streamed layer of 2.4 GB staged in chunks of rows and copied whole, its
-  products (one across byte 2^31 of the staging memory) against float64; every Inkling 2 operation
-  against the CPU's over the same inputs (the elementwise ones, the clips with and without a scale
-  and wider than a warp, row copies and clears, the short convolution with dynamic taps, a resumed
-  sequence and checkpoints from the step's rows, across the old history and before position 0, and
-  the histories it leaves, the depth mixture over none and three stacked states, the relative
-  attention without a window and with windows of 6 and 40 over positions across blocks and two tiles
-  of the online softmax).
+  ever grows; indices); Q8_0 products with int8 activations (rows of 288, 4096 and 14336 columns,
+  the last beyond four rows' shared staging; nine rows, dominant outliers at every place of a
+  four-row pass) within 1e-5 of the CPU's integer path and 2e-2 of the exact one, every row alone
+  equal bit for bit to the same row in the batch, a short pass leaving the output rows after it
+  untouched, an input written again between two products quantized again, and the outlier rule
+  bringing the outlier rows closer to the exact path than `OutlierPolicy.Off`; one `MatMulBatch` of
+  three Q8_0 and one F16 product over one input, a Q8_0 product over the first half of its columns,
+  an output wider than its weight's rows and a larger input growing the quantized buffers within the
+  batch, each product equal bit for bit to itself alone and within 1e-5 of the CPU's integer path;
+  rows of dense outliers (four in one lane's word, a block made only of outliers), NaN and infinity
+  (NaN rows on both devices), zeros and subnormals (the threshold underflows and every element
+  leaves as an outlier: the float product) against the CPU; dp4a required from compute capability
+  6.1, the exact backend never using int8; norms, bias, RoPE at per-row positions up to 200000 (both
+  pairings, plain, with rope_freqs factors, linear and YaRN) on the GPU and the CPU within 2e-6 of a
+  float64 rotation written in the test; paged attention over shuffled block tables with rows of
+  different lengths, from 1 to 13002 positions, head sizes 48 to 256 (whole and partial warps of
+  lanes), a row alone equal bit for bit to the same row in a batch and over a copied block; KV
+  writes; key summaries against a host recount, and copied with their block; gather, scatter and
+  rank-ordered weighted rows; in the slow tier, a streamed layer of 2.4 GB staged in chunks of rows
+  and copied whole, its products (one across byte 2^31 of the staging memory) against float64; every
+  Inkling 2 operation against the CPU's over the same inputs (the elementwise ones, the clips with
+  and without a scale and wider than a warp, row copies and clears, the short convolution with
+  dynamic taps, a resumed sequence and checkpoints from the step's rows, across the old history and
+  before position 0, and the histories it leaves, the depth mixture over none and three stacked
+  states, the relative attention without a window and with windows of 6 and 40 over positions across
+  blocks and two tiles of the online softmax).
 - **Sequence engine:** conversations from many threads at once, at mixed priorities, give the
   replies and fed tokens of each alone (the shared system prompt's blocks registered first); six
   conversations alive together in a pool of one context give each one's replies and feed more than
@@ -638,27 +659,29 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   are `Foreign`, and so are keys and values of other engine numerics (int8 CPU activations instead
   of float: refused without touching the file, the next save writing it again from its header, the
   numerics key changing with the activation mode and the outlier policy and ignoring the policy
-  without int8 activations, one log synced by an engine of other numerics writing the file again
-  from its header and then refused by the first engine's numerics, F32 weights giving one numerics
-  under both modes), a sound header of another format version is `Foreign`, a flip in the numerics
-  field is `Damaged`, a context too short is `TooLong` (and a save after it keeps the segments the
-  conversation shares with the file), a missing file is `Missing`, another model's file is replaced
-  by a save; a refusal that passes the header (another model) leaves another conversation's session
-  in place; a conversation that never spoke saves and restores an empty session. A session restored
-  into an engine with key summaries from a session saved under another block size (in one segment,
-  or in segments of 1, 3 or 7 positions over two saves, crossing blocks) holds the uninterrupted
-  session's blocks bit for bit (data, zeros past the last token, summaries, in its table's order)
-  and computes the same logits after; on the GPU, a plan splitting the cache between GPU and CPU
-  (pool layers that are not the model's layers) and a CPU-only plan of another block size save the
-  same bytes, and the split plan restored holds the uninterrupted session's rows and summaries and
-  continues with its logits. Blocks written and read back through the host keep data and key
-  summaries bit for bit on the CPU, and on the GPU in any order and in the CPU's layout. A KV
-  block's layout tiles the block and its summaries in order with no gap or overlap, and bad sizes
-  are refused. The CPU and the GPU refuse every invalid call of `BackendContracts` (KV writes and
-  summaries, attention, RoPE, row gathers, scatters and weighted rows, block copies and transfers)
-  with the same exception and the message of the shared check (a later failure of the unchecked call
-  does not count), and accept every call at a limit (the last layer or block, a count equal to what
-  is listed, a host array of exactly the size needed).
+  without int8 activations, the GPU's int8 activations and policy keyed apart from the CPU's and
+  both together apart from either, the key without GPU int8 equal to the hash of its 16-byte layout,
+  one log synced by an engine of other numerics writing the file again from its header and then
+  refused by the first engine's numerics, F32 weights giving one numerics under both modes), a sound
+  header of another format version is `Foreign`, a flip in the numerics field is `Damaged`, a
+  context too short is `TooLong` (and a save after it keeps the segments the conversation shares
+  with the file), a missing file is `Missing`, another model's file is replaced by a save; a refusal
+  that passes the header (another model) leaves another conversation's session in place; a
+  conversation that never spoke saves and restores an empty session. A session restored into an
+  engine with key summaries from a session saved under another block size (in one segment, or in
+  segments of 1, 3 or 7 positions over two saves, crossing blocks) holds the uninterrupted session's
+  blocks bit for bit (data, zeros past the last token, summaries, in its table's order) and computes
+  the same logits after; on the GPU, a plan splitting the cache between GPU and CPU (pool layers
+  that are not the model's layers) and a CPU-only plan of another block size save the same bytes,
+  and the split plan restored holds the uninterrupted session's rows and summaries and continues
+  with its logits. Blocks written and read back through the host keep data and key summaries bit for
+  bit on the CPU, and on the GPU in any order and in the CPU's layout. A KV block's layout tiles the
+  block and its summaries in order with no gap or overlap, and bad sizes are refused. The CPU and
+  the GPU refuse every invalid call of `BackendContracts` (KV writes and summaries, attention, RoPE,
+  row gathers, scatters and weighted rows, block copies and transfers) with the same exception and
+  the message of the shared check (a later failure of the unchecked call does not count), and accept
+  every call at a limit (the last layer or block, a count equal to what is listed, a host array of
+  exactly the size needed).
 - **Fingerprints:** the definition is pinned (fixed inputs give fixed values). File fingerprints
   depend on contents and order only: equal under other names, equal at every parallelism, different
   for another order, a concatenation, an empty file added, every single flipped byte of a file of
@@ -1083,4 +1106,5 @@ at every position, position 0 included; that position 0 deviates more than four 
 `OutlierPolicy.Off`; and top-1 agreement with the exact path at all but one position. The remaining
 error depends on the preferred family of the machine's CPU, never on timing. Greedy continuations
 can differ from the exact path where the exact path itself is nearly tied; `--exact-cpu` removes the
-deviation.
+deviation. The GPU's int8 path (same quantizer and outlier rule) deviates by as much and
+`--exact-gpu` removes it.

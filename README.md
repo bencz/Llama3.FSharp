@@ -30,7 +30,7 @@ $L --devices
 ```
 
 Main options: `--mode cpu|gpu|hybrid`, `--gpus all|none|0,1,...`, `--gpu-layers N`, `--offload cpu|stream`, `--kv-cache gpu|host`,
-`--gpu-mem MB` and `--gpu-reserve MB` (per GPU), `--ctx N`, `-t N`, `--cpu-isa avx512|avx2|neon|portable`, `--exact-cpu`,
+`--gpu-mem MB` and `--gpu-reserve MB` (per GPU), `--ctx N`, `-t N`, `--cpu-isa avx512|avx2|neon|portable`, `--exact-cpu`, `--exact-gpu`,
 `--no-mmap` (+ `--load-concurrency N`), `--profile`, `--temp/--top-k/--top-p/--min-p/--repeat-penalty/--seed` (`--help` lists everything).
 Values are validated with the option's name, contradictory combinations are rejected, and `LLAMA3_DEBUG=1` prints stack traces.
 `--plan` only maps the file, so planning even the 18.5 GB MoE takes about 0.5 s. `--chat "first message"` opens the conversation with the prompt.
@@ -56,7 +56,7 @@ CPU numbers are with the default autotuned int8 kernels on the physical cores.
 | Model | CPU | GPU | Notes |
 |---|---:|---:|---|
 | stories15M (F32) | 195 | **830** | identical text to `llama3.cu` in every mode; the default 50-token run in a fresh process, where warming up the sequence engine weighs (about 530 and 930 once warm) |
-| Qwen3-0.6B Q8_0 | 49.6 | **81.5** | |
+| Qwen3-0.6B Q8_0 | 49.6 | **63.0** | GPU with int8 activations (the default): prompts at 183 tokens/s; 73.0 and 121 with `--exact-gpu` |
 | Qwen3-4B-Instruct-2507 Q4_K_M | **14.4** | **19.8** | GPU with `--ctx 1024`, everything resident. At the default 4096 context, the f32 KV cache (1.15 GB) leaves 3 layers on the CPU: 18.8 |
 | Llama 3.2 3B Q4_K_M | n/a | 25.7 | `llama` arch, `rope_freqs`, Llama 3 template |
 | Qwen2.5-3B Q4_K_M | n/a | 24.7 | `qwen2` arch (QKV bias) |

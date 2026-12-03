@@ -27,7 +27,8 @@
 | `StepTokens` (512) | rows of a forward step: decoding sequences and chunks of prompts share them |
 | `StepSequences` (128) | rows of a step whose logits are taken (decoding sequences, prompts' last tokens, scored rows; at most `StepTokens`): it sizes the logits buffers and, twice over, the step's block tables |
 | `QuantizedCpuActivations` (true) | integer dot products on the CPU |
-| `CpuOutliers` (`OutlierPolicy.Default`) | activation outliers kept in float on the integer path (see [05](05-cpu-backend.md)) |
+| `QuantizedGpuActivations` (true) | integer dot products on the GPU for the weights that have an integer kernel (Q8_0), on devices with dp4a (compute capability 6.1 and later; others keep the float path, see [06](06-cuda-backend.md)) |
+| `ActivationOutliers` (`OutlierPolicy.Default`) | activation outliers kept in float on the integer paths of the CPU and the GPU (see [05](05-cpu-backend.md)) |
 | `CpuIsa` (None) | force CPU kernels; None means autotuned |
 | `TokenizerPath` (None) | llama2.c tokenizer (default: `tokenizer.bin` next to the model) |
 | `UseMmap` (true), `LoadConcurrency` (None) | loading (see [02](02-models-formats-and-loading.md)) |
@@ -36,8 +37,8 @@
 
 `DeviceManager` opens the CUDA platform lazily. `Gpus` lists the devices (kind, index, name, total
 memory, architecture); `CudaUnavailableReason` says why the list is empty; `ResolveGpus` maps the
-requested devices to available ones and reports unknown ids; `OpenGpu` and `OpenCpu` create
-backends.
+requested devices to available ones and reports unknown ids; `OpenGpu` and `OpenCpu` create backends
+computing as the model options say (the activation modes of section 1).
 
 ## 3. Memory estimate (`Planning/MemoryManager.fs`)
 
@@ -119,27 +120,30 @@ there). `stepLimits` bounds a step: `StepTokens` rows, `StepSequences` of them s
 
 `ExecutionEngine.CreateInkling(model, plan, backend, ops, kv, limits, stateSlots, numerics)` builds
 Inkling 2's engine instead: its decoder (block 04) on one backend and its operations (which it
-owns), one KV pool layer per layer visit and `stateSlots` recurrent state slots, no warm-up; on the
-GPU the numerics are those of float activations, on the CPU they count its activation mode when a
-weight takes int8 activations.
+owns), one KV pool layer per layer visit and `stateSlots` recurrent state slots, no warm-up; they
+count the activation mode of each device that computes a product of a weight taking int8 activations
+there (on a GPU, `ExecutionEngine.InklingGpuNumerics`: the host's mode when experts it runs take
+them, the GPU's when any other product does).
 
 Anything allocated is released in reverse order if a step fails, and on `Dispose`. The engine
 exposes its `Decoder` (`IStepDecoder`: what the sequence engine drives), the transformer when it
-runs one (`Transformer` raises `NotSupportedException` for Inkling 2), its `Step` (any batch
-within its limits), and `Forward` and `Prefill` (one sequence over the identity block table, for an
-engine no sequence engine owns; transformer only). `Numerics` is the
-identity of the values the engine computes beyond the model's content (`EngineNumerics.key` in
-`Configuration/Options.fs`): `EngineNumerics.Version`, raised by every change that alters a value
-the engine computes for the same model, input, ISA family and device (a kernel, RoPE, attention, a
-quantization, an accumulation order), and, when the plan computes on the CPU a layer part with a
-weight that takes int8 activations (Q8_0, Q4_K, Q6_K, the group formats), the CPU's activation mode
-(int8 activations and their outlier policy; the policy counts only with them). The output stage
-never counts (no cached value depends on the classifier). It keys approximation choices;
-rounding-order differences between ISA families and between devices are not keyed, so caches stay
-portable across machines and plans (close there, not bit-identical), and the thread count and the
-step size give the same bits.
-Caches of computed values are keyed by it: session files (block 08) and stored embeddings (block
-13). `Llama3Model.Numerics` is its engine's.
+runs one (`Transformer` raises `NotSupportedException` for Inkling 2), its `Step` (any batch within
+its limits), and `Forward` and `Prefill` (one sequence over the identity block table, for an engine
+no sequence engine owns; transformer only). `Numerics` is the identity of the values the engine
+computes beyond the model's content (`EngineNumerics.key` in `Configuration/Options.fs`):
+`EngineNumerics.Version`, raised by every change that alters a value the engine computes for the
+same model, input, ISA family and device (a kernel, RoPE, attention, a quantization, an accumulation
+order), and, when the plan computes on the CPU a layer part with a weight that takes int8
+activations (Q8_0, Q4_K, Q6_K, the group formats), the CPU's activation mode (int8 activations and
+their outlier policy; the policy counts only with them), and, when the plan computes on a GPU a
+layer part with a weight the backend multiplies with int8 activations (`CudaBackend.UsesInt8`), the
+GPUs' activation mode and policy, keyed apart from the CPU's (without GPU int8 the key covers only
+the version and the CPU's mode, so such keys do not depend on the GPU's). The output stage never
+counts (no cached value depends on the classifier). It keys approximation choices; rounding-order
+differences between ISA families and between devices are not keyed, so caches stay portable across
+machines and plans (close there, not bit-identical), and the thread count and the step size give the
+same bits. Caches of computed values are keyed by it: session files (block 08) and stored embeddings
+(block 13). `Llama3Model.Numerics` is its engine's.
 
 ## 6. Public entry points (`Llama3.fs`)
 

@@ -63,9 +63,13 @@ type DeviceManager() =
                 let reason = this.CudaUnavailableReason |> Option.map (fun r -> $" (%s{r})") |> Option.defaultValue ""
                 Error $"CUDA device(s) %A{missing} not found (%d{gpus.Length} available)%s{reason}"
 
-    member _.OpenGpu(device: GpuDevice) : IComputeBackend =
+    /// A backend over <paramref name="device"/> computing as <paramref name="options"/> say (int8
+    /// activations: QuantizedGpuActivations under ActivationOutliers).
+    member _.OpenGpu(device: GpuDevice, options: ModelOptions) : IComputeBackend =
         match device.Kind, cuda.Value with
-        | Cuda, Ok p -> p.CreateBackend(device.Index) :> IComputeBackend
+        | Cuda, Ok p ->
+            let int8 = if options.QuantizedGpuActivations then ValueSome options.ActivationOutliers else ValueNone
+            p.CreateBackend(device.Index, int8) :> IComputeBackend
         | Cuda, Error reason -> raise (NotSupportedException $"CUDA device %d{device.Index}: %s{reason}")
         | kind, _ -> raise (NotSupportedException $"No GPU backend for %A{kind} device %d{device.Index}")
 
@@ -74,7 +78,7 @@ type DeviceManager() =
             { Threads = options.CpuThreads
               QuantizedActivations = options.QuantizedCpuActivations
               Isa = options.CpuIsa
-              Outliers = options.CpuOutliers })
+              Outliers = options.ActivationOutliers })
 
     interface IDisposable with
         member _.Dispose() =

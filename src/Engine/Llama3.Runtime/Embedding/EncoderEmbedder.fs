@@ -191,8 +191,8 @@ type EncoderEmbedder private (loaded: LoadedEncoder, backend: CpuBackend, capaci
             loaded.Model.Layers
             |> Array.exists (fun l ->
                 [ l.Wq; l.Wk; l.Wv; l.Wo; l.Up; l.Down ] |> List.exists (fun t -> CpuKernels.usesQuantizedActivations t.Type))
-        if int8 then EngineNumerics.key backend.Options.QuantizedActivations backend.Options.Outliers
-        else EngineNumerics.key false OutlierPolicy.Off
+        if int8 && backend.Options.QuantizedActivations then EngineNumerics.key (ValueSome backend.Options.Outliers) ValueNone
+        else EngineNumerics.key ValueNone ValueNone
 
     interface IEmbedder with
         member _.Name = loaded.Name

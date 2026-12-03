@@ -16,6 +16,14 @@ do ()
 
 let private gpuAvailable = lazy (not (Llama3.devices ()).IsEmpty)
 
+/// Whether GPU 0 has dp4a, which its int8 activations need (without it the GPU keeps the float path).
+let private gpuDp4a =
+    lazy (match Llama3.Backend.Cuda.CudaPlatform.TryCreate() with
+          | Ok p ->
+              use p = p
+              p.Devices.[0].Dp4a
+          | Error _ -> false)
+
 let private requireGpu () =
     if not gpuAvailable.Value then skipUnavailable "No CUDA device available"
 
@@ -133,10 +141,39 @@ let ``Qwen3 Q8_0: the GPU and the exact CPU path agree`` () =
         use model = load { options with ContextLength = Some 64 } path
         model.Logits r.Tokens
     let exact = run cpuExact
-    let gpu = run { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false }
+    let gpu = run { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false; QuantizedGpuActivations = false }
     for pos in 0 .. r.Tokens.Length - 1 do
         // Same weights, float activations: only summation order differs.
         Assert.True(relativeError gpu.[pos] exact.[pos] < 1e-3f, $"gpu vs exact @%d{pos}: %g{relativeError gpu.[pos] exact.[pos]}")
+    // int8 activations on both: the same quantizer and outlier rule. At position 0 (no earlier
+    // position to attend to) the inputs of each product differ only by the float rounding of norms
+    // and sums, so few values cross a rounding step; later positions carry attention differences
+    // that move more of them, so the GPU's int8 path is as far from the exact one as the CPU's and
+    // picks the CPU's token.
+    // Without dp4a the GPU keeps the float path: none of the int8 checks apply.
+    if gpuDp4a.Value then
+        let cpuInt8 = run { ModelOptions.Default with ExecutionMode = CpuOnly }
+        let gpuInt8 = run { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false }
+        // The engines' numerics keys (session files, stored embeddings) tell the paths apart, a split
+        // plan computing int8 on both devices included.
+        let numerics options =
+            use model = load { options with ContextLength = Some 64 } path
+            model.Numerics
+        let keys =
+            [ numerics { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false; QuantizedGpuActivations = false }
+              numerics { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false }
+              numerics { ModelOptions.Default with ExecutionMode = CpuOnly }
+              numerics { ModelOptions.Default with GpuLayers = Some 14; UseCpuFallback = false } ]
+        Assert.Equal(keys.Length, (List.distinct keys).Length)
+        Assert.Equal(numerics cpuExact, keys.[0])
+        Assert.True(relativeError gpuInt8.[0] cpuInt8.[0] < 1e-3f, $"gpu int8 vs cpu int8 @0: %g{relativeError gpuInt8.[0] cpuInt8.[0]}")
+        let mean (f: int -> float32) = Seq.averageBy f (seq { 0 .. r.Tokens.Length - 1 })
+        let gpuError = mean (fun p -> relativeError gpuInt8.[p] exact.[p])
+        let cpuError = mean (fun p -> relativeError cpuInt8.[p] exact.[p])
+        Assert.True(gpuError < 1.25f * cpuError, $"mean error against the exact path: gpu int8 %g{gpuError}, cpu int8 %g{cpuError}")
+        for pos in 0 .. r.Tokens.Length - 1 do
+            Assert.True(relativeError gpuInt8.[pos] exact.[pos] < 5e-2f, $"gpu int8 vs exact @%d{pos}: %g{relativeError gpuInt8.[pos] exact.[pos]}")
+            Assert.Equal(argmax cpuInt8.[pos], argmax gpuInt8.[pos])
 
 /// int8 activations are approximate by design (as llama.cpp's Q8 activation path). Qwen3's
 /// attention sink drives a few residual dimensions to thousands at position 0; without outlier
@@ -151,7 +188,7 @@ let ``Qwen3 Q8_0: the integer CPU path stays close to the exact path at every po
         model.Logits r.Tokens
     let exact = run cpuExact
     let quantized = run { ModelOptions.Default with ExecutionMode = CpuOnly }
-    let plain = run { ModelOptions.Default with ExecutionMode = CpuOnly; CpuOutliers = OutlierPolicy.Off }
+    let plain = run { ModelOptions.Default with ExecutionMode = CpuOnly; ActivationOutliers = OutlierPolicy.Off }
     let errors = Array.map2 relativeError quantized exact
     let plainErrors = Array.map2 relativeError plain exact
     let listing = String.Join(", ", Array.map2 (fun (a: float32) (b: float32) -> $"%.4f{a}/%.4f{b}") errors plainErrors)
@@ -300,7 +337,7 @@ let ``Inkling-2-Mini matches the NumPy float64 reference`` (configuration: strin
     let options =
         if configuration = "gpu" then
             requireGpu ()
-            { ModelOptions.Default with ExecutionMode = GpuOnly; QuantizedCpuActivations = false; ContextLength = Some 1024 }
+            { ModelOptions.Default with ExecutionMode = GpuOnly; QuantizedCpuActivations = false; QuantizedGpuActivations = false; ContextLength = Some 1024 }
         else { ModelOptions.Default with ExecutionMode = CpuOnly; QuantizedCpuActivations = quantized; ContextLength = Some 1024 }
     if configuration = "gpu" then
         // The hybrid split under a budget that holds the fixed part but not every expert (about
@@ -351,7 +388,7 @@ let private embeddingReference =
 
 let embeddingConfigurations () =
     let data = TheoryData<string>()
-    for name in [ "cpu"; "cpu-int8"; "gpu"; "hybrid" ] do data.Add name
+    for name in [ "cpu"; "cpu-int8"; "gpu"; "gpu-int8"; "hybrid" ] do data.Add name
     data
 
 /// The exact CPU path matches the reference to float32 rounding; the int8-activation path, the GPU
@@ -365,10 +402,13 @@ let ``Qwen3-Embedding matches the NumPy float64 reference`` (configuration: stri
         | "cpu-int8" -> { ModelOptions.Default with ExecutionMode = CpuOnly }, 5e-3
         | "gpu" ->
             requireGpu ()
-            { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false }, 1e-3
+            { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false; QuantizedGpuActivations = false }, 1e-3
+        | "gpu-int8" ->
+            requireGpu ()
+            { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false }, 5e-3
         | _ ->
             requireGpu ()
-            { ModelOptions.Default with GpuLayers = Some 14; UseCpuFallback = false; QuantizedCpuActivations = false }, 1e-3
+            { ModelOptions.Default with GpuLayers = Some 14; UseCpuFallback = false; QuantizedCpuActivations = false; QuantizedGpuActivations = false }, 1e-3
     use model = load { options with ContextLength = Some 64 } path
     for r in embeddingReference.Value do
         Assert.Equal<int[]>(r.Tokens, model.EmbeddingTokens r.Text)

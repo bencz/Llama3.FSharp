@@ -17,8 +17,10 @@ type ExecutionEngine private (plan: ExecutionPlan, decoder: IStepDecoder, transf
 
     /// The identity of the values this engine computes (EngineNumerics.key): the CPU's activation
     /// mode counts when the plan computes on the CPU a layer part with a weight that takes int8
-    /// activations (CpuKernels.usesQuantizedActivations). The output stage never counts: no cached
-    /// value (keys and values, a pooled embedding) depends on the classifier.
+    /// activations (CpuKernels.usesQuantizedActivations), the GPUs' when they compute one with a
+    /// weight their backend multiplies with int8 activations (CudaBackend.UsesInt8). The output
+    /// stage never counts: no cached value (keys and values, a pooled embedding) depends on the
+    /// classifier.
     member _.Numerics = numerics
 
     member _.Plan = plan
@@ -129,14 +131,54 @@ type ExecutionEngine private (plan: ExecutionPlan, decoder: IStepDecoder, transf
                 |> Array.exists (fun l ->
                     (l.Attention = OnCpu && takesInt8 model.Layers.[l.Layer].Attention.Tensors)
                     || (l.Ffn = OnCpu && takesInt8 model.Layers.[l.Layer].Ffn.Tensors))
-            let numerics =
+            // The GPUs' activation mode counts when a layer product they compute takes int8
+            // activations (the output stage never counts, as on the CPU).
+            let gpuPolicy (placement: Placement) (tensors: HostTensor list) =
+                match placement with
+                | OnGpu _ ->
+                    match backendOf placement with
+                    | :? Llama3.Backend.Cuda.CudaBackend as g when tensors |> List.exists (fun t -> g.UsesInt8 t.Type) -> g.Int8Activations
+                    | _ -> ValueNone
+                | OnCpu -> ValueNone
+            let gpuInt8 =
+                seq {
+                    for l in plan.Layers do
+                        yield gpuPolicy l.Attention model.Layers.[l.Layer].Attention.Tensors
+                        yield gpuPolicy l.Ffn model.Layers.[l.Layer].Ffn.Tensors }
+                |> Seq.tryPick (function ValueSome p -> Some p | ValueNone -> None)
+            let cpuPolicy =
                 match cpu with
-                | :? Llama3.Backend.Cpu.CpuBackend as c when cpuInt8 -> Llama3.EngineNumerics.key c.Options.QuantizedActivations c.Options.Outliers
-                | _ -> Llama3.EngineNumerics.key false Llama3.Simd.OutlierPolicy.Off
+                | :? Llama3.Backend.Cpu.CpuBackend as c when cpuInt8 && c.Options.QuantizedActivations -> ValueSome c.Options.Outliers
+                | _ -> ValueNone
+            let numerics = Llama3.EngineNumerics.key cpuPolicy (ValueOption.ofOption gpuInt8)
             new ExecutionEngine(plan, transformer, Some transformer, List.ofSeq resources, backends, kvLayers, numerics)
         with _ ->
             for r in Seq.rev resources do r.Dispose()
             reraise ()
+
+    /// The numerics key of Inkling 2 on a GPU with the experts of the layers <paramref name="onHost"/>
+    /// names on the host's CPU (<paramref name="cpu"/>): the host's activation mode counts when an
+    /// expert it runs takes int8 activations, the GPU's (<paramref name="gpuPolicy"/>) when a
+    /// product it computes (every other one) is of a weight <paramref name="gpuUsesInt8"/> names.
+    static member internal InklingGpuNumerics(layers: HostInklingLayer[], onHost: bool[], cpu: Llama3.Backend.Cpu.CpuOptions,
+                                              gpuUsesInt8: HostTensor -> bool, gpuPolicy: Llama3.Simd.OutlierPolicy voption) =
+        let hostInt8 =
+            layers
+            |> Array.mapi (fun i l ->
+                onHost.[i]
+                && (Llama3.Backend.Cpu.CpuKernels.usesQuantizedActivations l.GateUp.Type
+                    || Llama3.Backend.Cpu.CpuKernels.usesQuantizedActivations l.Down.Type))
+            |> Array.exists id
+        let gpuInt8 =
+            layers
+            |> Array.mapi (fun i l ->
+                let onDevice (t: HostTensor) =
+                    not onHost.[i] || not (obj.ReferenceEquals(t, l.GateUp) || obj.ReferenceEquals(t, l.Down))
+                l.Tensors |> List.exists (fun t -> onDevice t && gpuUsesInt8 t))
+            |> Array.exists id
+        Llama3.EngineNumerics.key
+            (if hostInt8 && cpu.QuantizedActivations then ValueSome cpu.Outliers else ValueNone)
+            (if gpuInt8 then gpuPolicy else ValueNone)
 
     /// Inkling 2 on one backend: its decoder over <paramref name="ops"/>, with the experts of the
     /// layers <paramref name="hostExperts"/> names on the host (the decoder owns both operations),

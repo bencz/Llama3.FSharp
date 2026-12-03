@@ -79,6 +79,7 @@ execution
       --kv-cache gpu|host   KV cache placement for GPU layers              [gpu]
   -t, --threads <n>         CPU threads                                    [physical cores]
       --exact-cpu           float CPU dot products (no int8 activation quantization)
+      --exact-gpu           float GPU dot products (no int8 activation quantization)
       --cpu-isa <isa>       force CPU kernels: avx512 | avx2 | neon | portable         [autotuned]
       --no-cpu-fallback     fail instead of running on the CPU when the GPU is unusable
 
@@ -205,6 +206,7 @@ let parse (argv: string[]) : Result<Command, string> =
             | other -> Error $"--kv-cache: unknown placement '%s{other}' (gpu | host)"
         | ("-t" | "--threads") :: v :: rest -> next rest (Value.int "--threads" 0 v) (fun n -> { a with Options = { o with CpuThreads = n } })
         | "--exact-cpu" :: rest -> go rest { a with Options = { o with QuantizedCpuActivations = false } }
+        | "--exact-gpu" :: rest -> go rest { a with Options = { o with QuantizedGpuActivations = false } }
         | "--cpu-isa" :: v :: rest ->
             match v.ToLowerInvariant() with
             | "avx2" -> go rest { a with Options = { o with CpuIsa = Some X86Avx2 } }

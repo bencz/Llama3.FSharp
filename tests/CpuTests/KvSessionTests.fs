@@ -774,16 +774,36 @@ let ``a stale segment after a rewritten one is never restored`` () =
 
 /// Keys and values computed by other engine numerics (here int8 CPU activations instead of float)
 /// are never restored, the refusal changes nothing, and saving under the new numerics writes the
-/// file again from its header (nothing of the old values kept). The numerics key changes with the
-/// activation mode and the outlier policy, and ignores the policy without quantized activations.
+/// file again from its header (nothing of the old values kept). The numerics key changes with each
+/// device's activation mode and outlier policy, and keeps its layout for engines without GPU int8.
 [<Fact>]
 let ``keys and values of other engine numerics are refused and written again`` () =
     let off = Llama3.Simd.OutlierPolicy.Off
     let byDefault = Llama3.Simd.OutlierPolicy.Default
-    Assert.Equal(EngineNumerics.key false off, EngineNumerics.key false byDefault)
-    Assert.NotEqual(EngineNumerics.key false off, EngineNumerics.key true off)
-    Assert.NotEqual(EngineNumerics.key true off, EngineNumerics.key true byDefault)
-    Assert.NotEqual(EngineNumerics.key true byDefault, EngineNumerics.key true { byDefault with Ratio = 8.0f })
+    // Engines without GPU int8 keep the layout they always hashed (version, CPU flag, CPU policy in
+    // 16 bytes), so their session files and stored embeddings stay valid.
+    let legacy (cpu: Llama3.Simd.OutlierPolicy voption) =
+        let bytes = Array.zeroCreate<byte> 16
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 0, 4), EngineNumerics.Version)
+        cpu |> ValueOption.iter (fun p ->
+            bytes.[4] <- 1uy
+            System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(Span(bytes, 8, 4), p.Ratio)
+            System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(Span(bytes, 12, 4), p.Dominance))
+        System.IO.Hashing.XxHash64.HashToUInt64(ReadOnlySpan bytes)
+    for cpu in [ ValueNone; ValueSome off; ValueSome byDefault ] do
+        Assert.Equal(legacy cpu, EngineNumerics.key cpu ValueNone)
+    Assert.NotEqual(EngineNumerics.key ValueNone ValueNone, EngineNumerics.key (ValueSome off) ValueNone)
+    Assert.NotEqual(EngineNumerics.key (ValueSome off) ValueNone, EngineNumerics.key (ValueSome byDefault) ValueNone)
+    Assert.NotEqual(EngineNumerics.key (ValueSome byDefault) ValueNone, EngineNumerics.key (ValueSome { byDefault with Ratio = 8.0f }) ValueNone)
+    // The GPU's int8 activations are keyed apart from the CPU's, both together apart from either,
+    // each device's policy apart.
+    let keys =
+        [ EngineNumerics.key ValueNone ValueNone; EngineNumerics.key (ValueSome byDefault) ValueNone
+          EngineNumerics.key ValueNone (ValueSome byDefault); EngineNumerics.key (ValueSome byDefault) (ValueSome byDefault)
+          EngineNumerics.key ValueNone (ValueSome { byDefault with Ratio = 8.0f })
+          EngineNumerics.key (ValueSome byDefault) (ValueSome { byDefault with Dominance = 3.0f })
+          EngineNumerics.key (ValueSome { byDefault with Dominance = 3.0f }) (ValueSome byDefault) ]
+    Assert.Equal(keys.Length, (List.distinct keys).Length)
     inTempDirectory (fun dir ->
         let modelPath = writeModel dir "chat" (ReferenceModel.synthetic 41 GgmlType.Q8_0 false) 1
         let fp = fingerprintOf modelPath

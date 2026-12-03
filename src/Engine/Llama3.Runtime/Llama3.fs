@@ -227,7 +227,7 @@ module Llama3 =
             opened <-
                 requested
                 |> List.choose (fun d ->
-                    try Some(d, devices.OpenGpu d)
+                    try Some(d, devices.OpenGpu(d, options))
                     with ex when options.UseCpuFallback ->
                         warnings.Add $"could not open %s{d.Name}: %s{ex.Message}"
                         None)
@@ -354,7 +354,7 @@ module Llama3 =
             try
                 for d in gpus do
                     let backend =
-                        try Some(devices.OpenGpu d)
+                        try Some(devices.OpenGpu(d, options))
                         with ex when options.UseCpuFallback ->
                             notes.Add $"could not open %s{d.Name}: %s{ex.Message}"
                             None
@@ -440,25 +440,16 @@ module Llama3 =
                                 if Array.exists id onHost then
                                     ValueSome { Backend = cpu; Ops = new Llama3.Backend.Cpu.InklingOperations(cpu); Layers = onHost }
                                 else ValueNone
-                            // The host's activation mode counts when an expert it runs takes int8 activations.
-                            let hostInt8 =
-                                model.Inkling.Value.Layers
-                                |> Array.mapi (fun i l ->
-                                    onHost.[i]
-                                    && (Llama3.Backend.Cpu.CpuKernels.usesQuantizedActivations l.GateUp.Type
-                                        || Llama3.Backend.Cpu.CpuKernels.usesQuantizedActivations l.Down.Type))
-                                |> Array.exists id
                             let numerics =
-                                if hostInt8 then Llama3.EngineNumerics.key cpu.Options.QuantizedActivations cpu.Options.Outliers
-                                else Llama3.EngineNumerics.key false Llama3.Simd.OutlierPolicy.Off
+                                ExecutionEngine.InklingGpuNumerics(model.Inkling.Value.Layers, onHost, cpu.Options, (fun t -> cuda.UsesInt8 t.Type), cuda.Int8Activations)
                             ExecutionEngine.CreateInkling(model, plan, cuda, ops, kv, limits, stateSlotsFor options plan, numerics, hostExperts)
                         | _ ->
                             let takesInt8 =
                                 model.Inkling.Value.Layers
                                 |> Array.exists (fun l -> l.Tensors |> List.exists (fun t -> Llama3.Backend.Cpu.CpuKernels.usesQuantizedActivations t.Type))
                             let numerics =
-                                if takesInt8 then Llama3.EngineNumerics.key cpu.Options.QuantizedActivations cpu.Options.Outliers
-                                else Llama3.EngineNumerics.key false Llama3.Simd.OutlierPolicy.Off
+                                Llama3.EngineNumerics.key
+                                    (if takesInt8 && cpu.Options.QuantizedActivations then ValueSome cpu.Options.Outliers else ValueNone) ValueNone
                             ExecutionEngine.CreateInkling(
                                 model, plan, cpu, new Llama3.Backend.Cpu.InklingOperations(cpu), kv, limits, stateSlotsFor options plan, numerics, ValueNone)
                     struct (plan, [| gpu |], cpu :> IComputeBackend, execution)

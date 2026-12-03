@@ -22,16 +22,25 @@ module EngineNumerics =
     [<Literal>]
     let Version = 3
 
-    /// The key of an engine whose CPU computes with <paramref name="quantized"/> int8 activations
-    /// under <paramref name="outliers"/> (the policy counts only with quantized activations; an
-    /// engine whose CPU computes no product of a weight that takes int8 activations passes false).
-    let key (quantized: bool) (outliers: OutlierPolicy) : uint64 =
-        let bytes = Array.zeroCreate<byte> 16
+    /// The key of an engine whose CPU computes with int8 activations under policy
+    /// <paramref name="cpu"/> and whose GPUs under <paramref name="gpu"/> (ValueNone: float
+    /// activations, or no product of a weight taking int8 activations on that device). An engine
+    /// without GPU int8 hashes the 16 bytes it always did; GPU int8 appends its own flag and policy.
+    let key (cpu: OutlierPolicy voption) (gpu: OutlierPolicy voption) : uint64 =
+        let bytes = Array.zeroCreate<byte> (if gpu.IsSome then 24 else 16)
         BinaryPrimitives.WriteInt32LittleEndian(Span(bytes, 0, 4), Version)
-        if quantized then
+        match cpu with
+        | ValueSome policy ->
             bytes.[4] <- 1uy
-            BinaryPrimitives.WriteSingleLittleEndian(Span(bytes, 8, 4), outliers.Ratio)
-            BinaryPrimitives.WriteSingleLittleEndian(Span(bytes, 12, 4), outliers.Dominance)
+            BinaryPrimitives.WriteSingleLittleEndian(Span(bytes, 8, 4), policy.Ratio)
+            BinaryPrimitives.WriteSingleLittleEndian(Span(bytes, 12, 4), policy.Dominance)
+        | ValueNone -> ()
+        match gpu with
+        | ValueSome policy ->
+            bytes.[5] <- 1uy
+            BinaryPrimitives.WriteSingleLittleEndian(Span(bytes, 16, 4), policy.Ratio)
+            BinaryPrimitives.WriteSingleLittleEndian(Span(bytes, 20, 4), policy.Dominance)
+        | ValueNone -> ()
         XxHash64.HashToUInt64(ReadOnlySpan bytes)
 
 /// Where inference runs.
@@ -103,9 +112,13 @@ type ModelOptions =
       StepSequences: int
       /// CPU integer dot products for quantized weights (faster, slightly less precise).
       QuantizedCpuActivations: bool
-      /// With quantized CPU activations, the outlier elements kept in float and multiplied by
-      /// their weights alone (<see cref="OutlierPolicy"/>; OutlierPolicy.Off disables it).
-      CpuOutliers: OutlierPolicy
+      /// GPU integer products with int8 activations for the weights that have an integer kernel
+      /// (Q8_0), on devices with dp4a (sm_61 and later; others keep the float path), under
+      /// ActivationOutliers; false keeps the exact float path.
+      QuantizedGpuActivations: bool
+      /// With quantized activations (CPU or GPU), the outlier elements kept in float and multiplied
+      /// by their weights alone (<see cref="OutlierPolicy"/>; OutlierPolicy.Off disables it).
+      ActivationOutliers: OutlierPolicy
       /// CPU kernel implementation; None = autotuned per format on this machine.
       CpuIsa: CpuIsa option
       /// Tokenizer for llama2.c checkpoints (default: tokenizer.bin next to the model).
@@ -133,7 +146,8 @@ type ModelOptions =
           StepTokens = 512
           StepSequences = 128
           QuantizedCpuActivations = true
-          CpuOutliers = OutlierPolicy.Default
+          QuantizedGpuActivations = true
+          ActivationOutliers = OutlierPolicy.Default
           CpuIsa = None
           TokenizerPath = None
           UseMmap = true

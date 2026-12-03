@@ -9,13 +9,25 @@ open ILGPU.Runtime
 open Llama3.Tests.TestSupport
 open Llama3.Runtime
 
-/// One CUDA backend for the whole test class (kernel JIT is expensive).
+/// One CUDA backend for the whole test class (kernel JIT is expensive), and backends with int8
+/// activations under the outlier policies the tests use, created on first use.
 type GpuFixture() =
     let platform = CudaPlatform.TryCreate() |> Result.toOption
     let backend = platform |> Option.map (fun p -> p.CreateBackend 0 :> IComputeBackend)
+    let int8 = Collections.Generic.Dictionary<Llama3.Simd.OutlierPolicy, CudaBackend>()
     member _.Backend = backend
+    member _.Platform = platform
+    /// A shared backend computing with int8 activations under <paramref name="policy"/>.
+    member _.Int8(policy: Llama3.Simd.OutlierPolicy) =
+        match int8.TryGetValue policy with
+        | true, b -> b
+        | _ ->
+            let b = platform.Value.CreateBackend(0, ValueSome policy)
+            int8.[policy] <- b
+            b
     interface IDisposable with
         member _.Dispose() =
+            for b in int8.Values do (b :> IDisposable).Dispose()
             backend |> Option.iter (fun b -> b.Dispose())
             platform |> Option.iter (fun p -> (p :> IDisposable).Dispose())
 
@@ -27,6 +39,17 @@ let private requireGpu (f: GpuFixture) =
         Unchecked.defaultof<_>
 
 let private cpu = new CpuBackend({ CpuOptions.Default with Threads = 1; QuantizedActivations = false }) :> IComputeBackend
+
+/// The fixture's int8 backend under <paramref name="policy"/>; skipped on a device without dp4a.
+let private requireInt8 (f: GpuFixture) (policy: Llama3.Simd.OutlierPolicy) =
+    requireGpu f |> ignore
+    let b = f.Int8 policy
+    if b.Int8Activations.IsNone then skipUnavailable "The CUDA device has no dp4a (sm_61)"
+    b :> IComputeBackend
+
+/// A one-thread CPU backend computing with int8 activations under <paramref name="policy"/>.
+let private cpuInt8Of (policy: Llama3.Simd.OutlierPolicy) =
+    new CpuBackend({ CpuOptions.Default with Threads = 1; QuantizedActivations = true; Outliers = policy })
 
 /// A rows x columns buffer holding <paramref name="data"/> (row-major).
 let private upload (b: IComputeBackend) (rows: int) (data: float32[]) =
@@ -325,6 +348,188 @@ type CudaKernelTests(fixture: GpuFixture) =
         let (n2, h2, g2, a2, b2) = run gpu
         for name, c, g in [ "rmsnorm", n1, n2; "headnorm", h1, h2; "swiglu", g1, g2; "add", a1, a2; "bias", b1, b2 ] do
             Assert.True(relativeError g c < 1e-5f, $"%s{name}: %g{relativeError g c}")
+
+    /// Q8_0 products with int8 activations on the GPU: close to the CPU's integer path (the same
+    /// quantizer and outlier rule) and to the exact float path, a row alone gives the bits it gives
+    /// in a batch (every place of a pass of QuantizedKernels.RowsPerPass rows, and a short last
+    /// pass), and dominant outliers (an attention sink) handled by the rule bring the result closer
+    /// to the exact one than quantizing them in their blocks. Rows of 14336 columns are longer than
+    /// four rows' staging in shared memory, so they take the global kernel.
+    [<Theory; InlineData(288); InlineData(4096); InlineData(14336)>]
+    member _.``int8 activation products match the CPU's integer path`` (cols: int) =
+        let gpu = requireInt8 fixture Llama3.Simd.OutlierPolicy.Default
+        let rng = Random(cols)
+        let rows, outRows = 9, 300
+        let x = randomVector rng (rows * cols)
+        // Dominant elements in every row but row 4, so each place of a pass sees outliers.
+        let sink t = t % 5 <> 4
+        for t in 0 .. rows - 1 do
+            if sink t then
+                x.[t * cols + 5] <- 400.0f
+                x.[t * cols + cols / 2 + 7] <- -250.0f
+        let w = randomTensor rng GgmlType.Q8_0 outRows cols
+        let product (b: IComputeBackend) (n: int) (input: float32[]) =
+            use xb = upload b n input
+            use wb = b.LoadWeight w
+            use o = b.Allocate(n, outRows)
+            b.MatMul(o, xb, n, wb)
+            download b o
+        use cpuInt8 = cpuInt8Of Llama3.Simd.OutlierPolicy.Default
+        let exact = product cpu rows x
+        let cpuQuantized = product cpuInt8 rows x
+        do
+            let gpuQuantized = product gpu rows x
+            Assert.True(relativeError gpuQuantized cpuQuantized < 1e-5f, $"against the CPU's integer path: %g{relativeError gpuQuantized cpuQuantized}")
+            Assert.True(relativeError gpuQuantized exact < 2e-2f, $"against the exact path: %g{relativeError gpuQuantized exact}")
+            // A row alone gives the bits it gives in the batch.
+            for t in 0 .. rows - 1 do
+                let alone = product gpu 1 x.[t * cols .. (t + 1) * cols - 1]
+                TestSupport.assertSameBits $"row %d{t}" gpuQuantized.[t * outRows .. (t + 1) * outRows - 1] alone
+            // A short pass writes only its own rows: rows past the product keep their contents.
+            do
+                use xb = upload gpu 1 x.[0 .. cols - 1]
+                use wb = gpu.LoadWeight w
+                use o = upload gpu 4 (Array.create (4 * outRows) 7.0f)
+                gpu.MatMul(o, xb, 1, wb)
+                let after = download gpu o
+                Assert.True(after.[outRows ..] |> Array.forall (fun v -> v = 7.0f), "a short pass wrote past its rows")
+            // The same input buffer written again between two products is quantized again.
+            use xb = upload gpu rows x
+            use wb = gpu.LoadWeight w
+            use o = gpu.Allocate(rows, outRows)
+            gpu.MatMul(o, xb, rows, wb)
+            let x2 = randomVector rng (rows * cols)
+            gpu.Upload(x2, xb, rows)
+            gpu.MatMul(o, xb, rows, wb)
+            Assert.True(relativeError (download gpu o) (product cpuInt8 rows x2) < 1e-5f, "a written input was not quantized again by MatMul")
+            let x3 = randomVector rng (rows * cols)
+            gpu.Upload(x3, xb, rows)
+            gpu.MatMulBatch([| xb |], [| o |], [| rows |], [| wb |])
+            Assert.True(relativeError (download gpu o) (product cpuInt8 rows x3) < 1e-5f, "a written input was not quantized again by MatMulBatch")
+            // The sink rows: the outlier rule beats quantizing the sink in its block.
+            let noRule = product (requireInt8 fixture Llama3.Simd.OutlierPolicy.Off) rows x
+            let sinkRows (v: float32[]) = [| for t in 0 .. rows - 1 do if sink t then yield! v.[t * outRows .. (t + 1) * outRows - 1] |]
+            Assert.True(relativeError (sinkRows gpuQuantized) (sinkRows exact) < relativeError (sinkRows noRule) (sinkRows exact))
+
+    /// The policy is fixed at construction and needs dp4a: compute capability 6.1 and later only.
+    [<Fact>]
+    member _.``int8 activations need dp4a`` () =
+        Assert.False(CudaBackend.HasDp4a(5, 2))
+        Assert.False(CudaBackend.HasDp4a(6, 0))
+        Assert.True(CudaBackend.HasDp4a(6, 1))
+        Assert.True(CudaBackend.HasDp4a(7, 0))
+        Assert.True(CudaBackend.HasDp4a(9, 0))
+        Assert.True(CudaBackend.HasDp4a(12, 0))
+        requireGpu fixture |> ignore
+        let exact = fixture.Backend.Value :?> CudaBackend
+        Assert.True(exact.Int8Activations.IsNone)
+        Assert.False(exact.UsesInt8 GgmlType.Q8_0)
+        let int8 = fixture.Int8 Llama3.Simd.OutlierPolicy.Default
+        Assert.Equal(fixture.Platform.Value.Devices.[0].Dp4a, int8.Int8Activations.IsSome)
+        if int8.Int8Activations.IsSome then
+            Assert.True(int8.UsesInt8 GgmlType.Q8_0)
+            for t in [ GgmlType.F32; GgmlType.F16; GgmlType.Q4_K; GgmlType.Q6_K; GgmlType.IQ4_NL ] do
+                Assert.False(int8.UsesInt8 t)
+
+    /// One MatMulBatch mixing products as a layer does: three Q8_0 weights and an F16 one over one
+    /// input (quantized once), a Q8_0 weight reading only the first half of that input's columns
+    /// (its own quantization: the column count is part of what is shared), an output wider than
+    /// its weight's rows (columns past them untouched), and a later product over a larger input
+    /// that grows the quantized buffers within the batch (on a backend of its own, at its first
+    /// size), then the first input again. Every product equals the same product alone, bit for
+    /// bit, and the CPU's integer path within 1e-5.
+    [<Fact>]
+    member _.``int8 activation batches share, grow and keep their strides`` () =
+        requireInt8 fixture Llama3.Simd.OutlierPolicy.Default |> ignore
+        use own = fixture.Platform.Value.CreateBackend(0, ValueSome Llama3.Simd.OutlierPolicy.Default)
+        let gpu = own :> IComputeBackend
+        use cpuInt8 = cpuInt8Of Llama3.Simd.OutlierPolicy.Default
+        let rng = Random 77
+        let cols, rows, wideRows, wideCols = 1024, 5, 11, 3072
+        let x = randomVector rng (rows * cols)
+        for t in 0 .. rows - 1 do x.[t * cols + 9] <- 300.0f
+        let wide = randomVector rng (wideRows * wideCols)
+        let weights =
+            [| randomTensor rng GgmlType.Q8_0 256 cols; randomTensor rng GgmlType.Q8_0 128 cols
+               randomTensor rng GgmlType.F16 96 cols; randomTensor rng GgmlType.Q8_0 128 cols
+               randomTensor rng GgmlType.Q8_0 160 (cols / 2); randomTensor rng GgmlType.Q8_0 200 wideCols
+               randomTensor rng GgmlType.Q8_0 64 cols |]
+        use xb = upload gpu rows x
+        use wb = upload gpu wideRows wide
+        let inputs = [| xb; xb; xb; xb; xb; wb; xb |]
+        let counts = [| rows; rows; rows; rows; rows; wideRows; rows |]
+        // Product 0 writes into rows of 256 + 37 columns, prefilled.
+        let widths = weights |> Array.mapi (fun i w -> if i = 0 then w.Rows + 37 else w.Rows)
+        let loaded = weights |> Array.map gpu.LoadWeight
+        let outputs = Array.init weights.Length (fun i -> upload gpu counts.[i] (Array.create (counts.[i] * widths.[i]) 3.0f))
+        try
+            gpu.MatMulBatch(Array.map (fun b -> b :> IBuffer) inputs, outputs, counts, loaded)
+            for i in 0 .. weights.Length - 1 do
+                let got = download gpu outputs.[i]
+                let n = weights.[i].Rows
+                let w = widths.[i]
+                let rowsOf (v: float32[]) = [| for t in 0 .. counts.[i] - 1 do yield! v.[t * w .. t * w + n - 1] |]
+                Assert.True([| for t in 0 .. counts.[i] - 1 do yield! got.[t * w + n .. t * w + w - 1] |] |> Array.forall (fun v -> v = 3.0f),
+                            $"product %d{i} wrote past its weight's rows")
+                // Alone, through MatMul on a fresh input buffer.
+                let source = if i = 5 then wide else x
+                let width = if i = 5 then wideCols else cols
+                use alone = upload gpu counts.[i] source
+                use out = gpu.Allocate(counts.[i], n)
+                gpu.MatMul(out, alone, counts.[i], loaded.[i])
+                TestSupport.assertSameBits $"product %d{i}" (download gpu out) (rowsOf got)
+                use cx = upload cpuInt8 counts.[i] source
+                use cw = (cpuInt8 :> IComputeBackend).LoadWeight weights.[i]
+                use co = (cpuInt8 :> IComputeBackend).Allocate(counts.[i], n)
+                (cpuInt8 :> IComputeBackend).MatMul(co, cx, counts.[i], cw)
+                let expected = download cpuInt8 co
+                Assert.True(relativeError (rowsOf got) expected < 1e-5f, $"product %d{i} (%d{width} columns): %g{relativeError (rowsOf got) expected}")
+        finally
+            for o in outputs do o.Dispose()
+            for l in loaded do l.Dispose()
+
+    /// Rows built against the quantizer: four outliers in one lane's word and in two blocks (the
+    /// multi-bit correction), a block made only of outliers (nothing left to scale), NaN, infinity,
+    /// zeros and subnormals, under a policy that lets a whole block leave. NaN and infinity make
+    /// their rows NaN on both devices and a zero row gives zeros; in a subnormal row the sum of
+    /// squares underflows, the threshold is zero and every element leaves as an outlier, so both
+    /// devices give the float product; every other row follows the CPU's integer path within 1e-5.
+    [<Fact>]
+    member _.``int8 activations handle dense outliers and special values as the CPU does`` () =
+        let policy = { Llama3.Simd.OutlierPolicy.Default with Ratio = 2.0f }
+        let gpu = requireInt8 fixture policy
+        use cpuInt8 = cpuInt8Of policy
+        let rng = Random 91
+        let cols, outRows = 1024, 200
+        let rows = 7
+        let x = randomVector rng (rows * cols)
+        // Row 0: elements 0-3 (one lane's word) and 40-43 dominate.
+        for e in [ 0; 1; 2; 3; 40; 41; 42; 43 ] do x.[e] <- (if e % 2 = 0 then 500.0f else -470.0f) + float32 e
+        // Row 1: block 2 made only of large values, above twice the row's root mean square.
+        for e in 64 .. 95 do x.[cols + e] <- (if e % 3 = 0 then -90.0f else 85.0f)
+        x.[2 * cols + 17] <- Single.NaN
+        x.[3 * cols + 300] <- Single.PositiveInfinity
+        for e in 0 .. cols - 1 do x.[4 * cols + e] <- 0.0f
+        for e in 0 .. cols - 1 do x.[5 * cols + e] <- float32 (rng.NextDouble() - 0.5) * 1e-39f
+        let w = randomTensor rng GgmlType.Q8_0 outRows cols
+        let product (b: IComputeBackend) =
+            use xb = upload b rows x
+            use wb = b.LoadWeight w
+            use o = b.Allocate(rows, outRows)
+            b.MatMul(o, xb, rows, wb)
+            download b o
+        let got = product gpu
+        let expected = product cpuInt8
+        let row (v: float32[]) t = v.[t * outRows .. (t + 1) * outRows - 1]
+        for t in [ 0; 1; 5; 6 ] do
+            Assert.True(relativeError (row got t) (row expected t) < 1e-5f, $"row %d{t}: %g{relativeError (row got t) (row expected t)}")
+        for t in [ 2; 3 ] do
+            Assert.True(row expected t |> Array.forall Single.IsNaN, $"cpu row %d{t}")
+            Assert.True(row got t |> Array.forall Single.IsNaN, $"gpu row %d{t}")
+        Assert.True(row got 4 |> Array.forall (fun v -> v = 0.0f), "gpu zero row")
+        Assert.True(row expected 4 |> Array.forall (fun v -> v = 0.0f), "cpu zero row")
+        let exact = product cpu
+        Assert.True(relativeError (row got 5) (row exact 5) < 1e-5f, $"subnormal row against the float product: %g{relativeError (row got 5) (row exact 5)}")
 
     /// Uploads copy the host data before they return and queue the device copy without waiting:
     /// one host array rewritten after every upload leaves each queued copy its own values, kernels

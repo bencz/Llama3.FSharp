@@ -114,7 +114,8 @@ type IComputeBackend =
     abstract MatMul: output: IBuffer * x: IBuffer * rows: int * weight: IWeight -> unit
     /// outputs[i][t] = weights[i] * inputs[i][t] for t below rows[i], as one job. Inputs may repeat
     /// (Q/K/V and gate/up share theirs): a backend may quantize each distinct input once and
-    /// schedule all products together. A product with 0 rows is skipped.
+    /// schedule all products together, so no output may be an input of the same batch. A product
+    /// with 0 rows is skipped.
     abstract MatMulBatch: inputs: IBuffer[] * outputs: IBuffer[] * rows: int[] * weights: IWeight[] -> unit
     /// target[t] += other[t]
     abstract Add: target: IBuffer * other: IBuffer * rows: int -> unit

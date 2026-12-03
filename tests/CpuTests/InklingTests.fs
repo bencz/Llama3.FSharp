@@ -683,7 +683,7 @@ type private Served(dir: string, looped: bool, capacity: int, blocks: int, steps
     let execution =
         ExecutionEngine.CreateInkling(loaded.Model, plan, cpu, new InklingOperations(cpu), { Blocks = blocks; BlockSize = 4; KeySummaries = false },
                                       { MaxRows = steps; MaxTableEntries = steps * (capacity / 4); MaxSamples = steps }, slots,
-                                      Llama3.EngineNumerics.key cpu.Options.QuantizedActivations cpu.Options.Outliers, ValueNone)
+                                      Llama3.EngineNumerics.key (if cpu.Options.QuantizedActivations then ValueSome cpu.Options.Outliers else ValueNone) ValueNone, ValueNone)
     let engine = new SequenceEngine(execution, Array.empty)
     member _.Engine = engine
     interface IDisposable with
@@ -909,7 +909,9 @@ let ``the Inkling operations convolve, copy, clear and keep state slots as their
 
 /// The decoder on the GPU (CudaInklingOperations) matches the float64 reference at every position,
 /// computes the same bits however the sequence is split into steps, and the facade plans the model
-/// whole on the GPU and gives the same logits as the decoder.
+/// whole on the GPU and gives the same logits as the decoder; with the default options its GPU
+/// products take int8 activations, named by the engine's numerics key, and follow the CPU's integer
+/// path within 1e-5.
 [<Theory; MemberData(nameof loopVariants)>]
 let ``the decoder on the GPU matches the float64 reference`` (looped: bool) =
     match Llama3.Backend.Cuda.CudaPlatform.TryCreate() with
@@ -933,13 +935,69 @@ let ``the decoder on the GPU matches the float64 reference`` (looped: bool) =
         finally
             for r in loaded.Resources do r.Dispose())
     inTemp (fun dir ->
-        use model = Llama3.load { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false; ContextLength = Some 64 } (written dir looped)
+        let path = written dir looped
+        use model = Llama3.load { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false; ContextLength = Some 64; QuantizedGpuActivations = false } path
         Assert.Equal(GpuOnly, model.Plan.Mode)
         let g = goldens.Value.[looped]
         let logits = model.Logits g.Tokens
         for p in 0 .. g.Tokens.Length - 1 do
             let worst = Array.map2 (fun (a: float32) b -> abs (float a - b)) logits.[p] g.Logits.[p] |> Array.max
-            Assert.True(worst < 1e-3, $"facade, position %d{p}: %g{worst}"))
+            Assert.True(worst < 1e-3, $"facade, position %d{p}: %g{worst}")
+        // The default options: on a device with dp4a the GPU's products take int8 activations,
+        // which its numerics key names (the CPU computes nothing, so its mode does not count).
+        Assert.Equal(EngineNumerics.key ValueNone ValueNone, model.Numerics)
+        use int8 = Llama3.load { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false; ContextLength = Some 64 } path
+        let dp4a = platform.Devices.[0].Dp4a
+        Assert.Equal(EngineNumerics.key ValueNone (if dp4a then ValueSome Llama3.Simd.OutlierPolicy.Default else ValueNone), int8.Numerics)
+        if dp4a then
+            let quantized = int8.Logits g.Tokens
+            let cpuQuantized =
+                use cpuInt8 = Llama3.load { ModelOptions.Default with ExecutionMode = CpuOnly; ContextLength = Some 64 } path
+                cpuInt8.Logits g.Tokens
+            // The integer path is 6 to 10 logits away from the exact one on these random weights; the
+            // GPU's follows the CPU's (the same quantizer and outlier rule).
+            for p in 0 .. g.Tokens.Length - 1 do
+                Assert.True(relativeError quantized.[p] cpuQuantized.[p] < 1e-5f, $"int8, position %d{p}: %g{relativeError quantized.[p] cpuQuantized.[p]}"))
+
+/// The numerics key of Inkling 2 on a GPU: the host's activation mode counts only when the experts
+/// it runs take int8 activations, the GPU's only when a product it computes does (every product but
+/// the experts placed on the host), each under its own policy.
+[<Fact>]
+let ``the numerics key of Inkling on a GPU names each device that computes int8 products`` () =
+    inTemp (fun dir ->
+        let loaded = loadedOf dir false
+        try
+            let layers = loaded.Model.Inkling.Value.Layers
+            Assert.True(layers |> Array.forall (fun l -> l.GateUp.Type = GgmlType.Q8_0 && l.Down.Type = GgmlType.Q8_0))
+            let byDefault = Llama3.Simd.OutlierPolicy.Default
+            let gpuPolicy = { byDefault with Ratio = 6.0f }
+            let int8Cpu = { CpuOptions.Default with QuantizedActivations = true; Outliers = byDefault }
+            let exactCpu = { CpuOptions.Default with QuantizedActivations = false }
+            let q8 (t: HostTensor) = t.Type = GgmlType.Q8_0
+            let none (_: HostTensor) = false
+            let isExpert (t: HostTensor) = layers |> Array.exists (fun l -> obj.ReferenceEquals(t, l.GateUp) || obj.ReferenceEquals(t, l.Down))
+            let all = Array.create layers.Length true
+            let nothing = Array.create layers.Length false
+            let alternate = Array.init layers.Length (fun i -> i % 2 = 1)
+            let key cpu gpu = EngineNumerics.key cpu gpu
+            let numerics onHost cpu uses policy = ExecutionEngine.InklingGpuNumerics(layers, onHost, cpu, uses, policy)
+            // Nothing on the host: only the GPU's mode counts.
+            Assert.Equal(key ValueNone (ValueSome gpuPolicy), numerics nothing int8Cpu q8 (ValueSome gpuPolicy))
+            // Experts on the host: both devices, each under its own policy.
+            Assert.Equal(key (ValueSome byDefault) (ValueSome gpuPolicy), numerics all int8Cpu q8 (ValueSome gpuPolicy))
+            Assert.Equal(key (ValueSome byDefault) (ValueSome gpuPolicy), numerics alternate int8Cpu q8 (ValueSome gpuPolicy))
+            // An exact host, a GPU on the float path.
+            Assert.Equal(key ValueNone ValueNone, numerics alternate exactCpu q8 ValueNone)
+            Assert.Equal(key (ValueSome byDefault) ValueNone, numerics all int8Cpu none (ValueSome gpuPolicy))
+            // Only the experts take int8 on the GPU: with every expert on the host the GPU computes
+            // none of them; with half of them it computes the rest.
+            Assert.Equal(key (ValueSome byDefault) ValueNone, numerics all int8Cpu isExpert (ValueSome gpuPolicy))
+            Assert.Equal(key (ValueSome byDefault) (ValueSome gpuPolicy), numerics alternate int8Cpu isExpert (ValueSome gpuPolicy))
+            Assert.Equal(key ValueNone (ValueSome gpuPolicy), numerics nothing exactCpu isExpert (ValueSome gpuPolicy))
+            // No expert on the host: the host's mode does not count, even with int8 on.
+            Assert.Equal(key ValueNone ValueNone, numerics nothing int8Cpu none (ValueSome gpuPolicy))
+        finally
+            for r in loaded.Resources do r.Dispose())
 
 let hostPatterns () =
     let data = TheoryData<bool, bool>()

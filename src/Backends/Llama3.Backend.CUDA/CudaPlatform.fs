@@ -19,15 +19,21 @@ type CudaPlatform private (context: Context) =
               Name = d.Name
               TotalMemory = d.MemorySize
               Architecture = (if d.Architecture.HasValue then string d.Architecture.Value else "unknown")
-              Multiprocessors = d.NumMultiprocessors })
+              Multiprocessors = d.NumMultiprocessors
+              Dp4a = d.Architecture.HasValue && CudaBackend.HasDp4a(d.Architecture.Value.Major, d.Architecture.Value.Minor) })
 
     member _.Devices = devices
 
-    member _.CreateBackend(index: int) : CudaBackend =
+    /// A backend over device <paramref name="index"/> computing the exact float path.
+    member this.CreateBackend(index: int) : CudaBackend = this.CreateBackend(index, ValueNone)
+
+    /// A backend over device <paramref name="index"/> whose integer products take int8 activations
+    /// under <paramref name="int8"/> where the device has dp4a (CudaBackend.Int8Activations).
+    member _.CreateBackend(index: int, int8: Llama3.Simd.OutlierPolicy voption) : CudaBackend =
         if index < 0 || index >= devices.Length then
             invalidArg (nameof index) $"CUDA device %d{index} does not exist (%d{devices.Length} available)"
         // CudaBackend takes ownership of the accelerator (and releases it if its constructor fails).
-        new CudaBackend(context.CreateCudaAccelerator(index), devices.[index])
+        new CudaBackend(context.CreateCudaAccelerator(index), devices.[index], int8)
 
     /// Opens the CUDA driver. Never throws: a machine without the NVIDIA driver (or without any
     /// device) yields Error with the reason, which callers surface instead of silently hiding GPUs.

@@ -9,8 +9,10 @@ open System.Runtime.CompilerServices
 /// element leaves its block when its magnitude exceeds <c>Ratio</c> times the row's root mean
 /// square and is at least <c>Dominance</c> times the largest element of its block that does not
 /// exceed that threshold (only then does it coarsen the scale of the rest). Every such element of
-/// a block leaves, however many there are. Ratio 0 turns it off. The threshold is computed with
-/// the same bits on every machine; a row holding NaN or infinity gets no outlier handling.
+/// a block leaves, however many there are. Ratio 0 turns it off. The CPU computes the threshold
+/// with the same bits on every machine; the GPU applies the same rule to a threshold summed in its
+/// own order (an element at the threshold itself may fall on the other side). A row holding NaN or
+/// infinity gets no outlier handling.
 [<Struct>]
 type OutlierPolicy =
     { Ratio: float32
