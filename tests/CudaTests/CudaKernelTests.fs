@@ -103,7 +103,7 @@ type CudaKernelTests(fixture: GpuFixture) =
             // columns exceed the shared-memory staging of x (global-memory kernels).
             for rows, cols in [ (37, 768); (130, 2560); (8, 256); (9, 16384) ] do
                 data.Add(t, rows, cols)
-        // Q8_0 rows of 9 blocks: not a multiple of the 4 blocks a warp covers per step.
+        // Q8_0 rows of 9 blocks: an odd count, the last chunk of 64 weights without its high block.
         data.Add(GgmlType.Q8_0, 21, 288)
         data.Add(GgmlType.F16, 5, 290)
         data.Add(GgmlType.BF16, 5, 290)
@@ -380,7 +380,7 @@ type CudaKernelTests(fixture: GpuFixture) =
     /// in a batch (every place of a pass of QuantizedKernels.RowsPerPass rows, and a short last
     /// pass), and dominant outliers (an attention sink) handled by the rule bring the result closer
     /// to the exact one than quantizing them in their blocks. Rows of 14336 columns are longer than
-    /// four rows' staging in shared memory, so they take the global kernel.
+    /// four rows' staging in shared memory, so their passes take fewer rows.
     [<Theory>]
     [<InlineData(GgmlType.Q8_0, 288); InlineData(GgmlType.Q8_0, 4096); InlineData(GgmlType.Q8_0, 14336)>]
     [<InlineData(GgmlType.Q4_K, 256); InlineData(GgmlType.Q4_K, 4096); InlineData(GgmlType.Q4_K, 14336)>]
@@ -388,11 +388,13 @@ type CudaKernelTests(fixture: GpuFixture) =
     member _.``int8 activation products match the CPU's integer path`` (dtype: GgmlType, cols: int) =
         let gpu = requireInt8 fixture Llama3.Simd.OutlierPolicy.Default
         let rng = Random(cols)
-        // Odd: the second row of a K-quant pair is missing at the end. The narrow rows take more
-        // weight rows than one sweep of the grid covers (its groups of eight warps, two rows each
-        // for the K-quants), so the grid-stride loop turns; the wide ones a fixed count (the loop is the
-        // same code in both kernels).
-        let sweep = 2 * (fixture.Int8 Llama3.Simd.OutlierPolicy.Default).StrideGroups * MatVecKernels.MatVecRowsPerGroup
+        // Odd: the warps' last lane group repeats the last row. The narrow rows take more weight
+        // rows than one sweep of the largest grid covers (its groups of eight warps, each warp
+        // 32 / lanesPerRow rows), so the grid-stride loop turns; the wide ones a fixed count (the
+        // loop is the same code in every kernel).
+        let sweep =
+            (fixture.Int8 Llama3.Simd.OutlierPolicy.Default).StrideGroups * MatVecKernels.MatVecRowsPerGroup
+            * (32 / QuantizedKernels.lanesPerRow cols)
         let rows, outRows = 11, (if cols < 14336 then sweep + 3 else 301)
         let x = randomVector rng (rows * cols)
         // Dominant elements in every row but row 4, so each place of a pass sees outliers.
@@ -446,6 +448,57 @@ type CudaKernelTests(fixture: GpuFixture) =
             let noRule = product (requireInt8 fixture Llama3.Simd.OutlierPolicy.Off) rows x
             let sinkRows (v: float32[]) = [| for t in 0 .. rows - 1 do if sink t then yield! v.[t * outRows .. (t + 1) * outRows - 1] |]
             Assert.True(relativeError (sinkRows gpuQuantized) (sinkRows exact) < relativeError (sinkRows noRule) (sinkRows exact))
+
+    /// The lanes that share a weight row in the chunk products: of 32, 16 and 8, the one leaving the
+    /// fewest lanes idle over a row's chunks of 64 weights, the larger on a tie (4 chunks: 8; 16:
+    /// 16; 40: 8; 64: 32; 152: 8; 9 blocks: 5 chunks, 8), and a function of the width alone.
+    [<Fact>]
+    member _.``lanes per weight row leave the fewest lanes idle`` () =
+        for cols, lanes in [ (256, 8); (288, 8); (1024, 16); (2560, 8); (4096, 32); (9728, 8); (14336, 32) ] do
+            Assert.Equal(lanes, QuantizedKernels.lanesPerRow cols)
+        for blocks in 1 .. 600 do
+            let cols = 32 * blocks
+            let chunks = (blocks + 1) / 2
+            let idle l = (chunks + l - 1) / l * l - chunks
+            let chosen = QuantizedKernels.lanesPerRow cols
+            Assert.Contains(chosen, [ 8; 16; 32 ])
+            for l in [ 8; 16; 32 ] do
+                Assert.True(idle chosen < idle l || (idle chosen = idle l && chosen >= l), $"%d{cols} columns: %d{chosen} lanes against %d{l}")
+
+    /// Float products of Q8_0, Q4_K and Q6_K weights (the exact path: chunks of 64 weights against
+    /// float rows) at widths that stage four rows per pass (288 columns, an odd block count for
+    /// Q8_0), two (4096), one (9984) and none (the narrowest width beyond the device's shared memory,
+    /// read from global memory): within 1e-5 of the CPU's float path, each of seven rows alone equal
+    /// bit for bit to the same row in the batch, and no output row past the product written.
+    [<Theory>]
+    [<InlineData(GgmlType.Q8_0); InlineData(GgmlType.Q4_K); InlineData(GgmlType.Q6_K)>]
+    member _.``float products give a row's bits alone or batched`` (dtype: GgmlType) =
+        let gpu = requireGpu fixture
+        let shared = (fixture.Int8 Llama3.Simd.OutlierPolicy.Default).SharedColumns
+        let beyond = Seq.initInfinite (fun k -> 256 * (k + 1)) |> Seq.find (fun c -> QuantizedKernels.floatStagedWords c > shared)
+        let widths = [ (if dtype = GgmlType.Q8_0 then 288 else 256); 4096; 9984; beyond ]
+        let rng = Random 29
+        for cols in widths do
+            let rows, outRows = 7, 45
+            let x = randomVector rng (rows * cols)
+            let w = randomTensor rng dtype outRows cols
+            let product (b: IComputeBackend) (n: int) (input: float32[]) =
+                use xb = upload b n input
+                use wb = b.LoadWeight w
+                use o = b.Allocate(n, outRows)
+                b.MatMul(o, xb, n, wb)
+                download b o
+            let got = product gpu rows x
+            let expected = product cpu rows x
+            Assert.True(relativeError got expected < 1e-5f, $"%A{dtype} %d{cols} columns: %g{relativeError got expected}")
+            for t in 0 .. rows - 1 do
+                let alone = product gpu 1 x.[t * cols .. (t + 1) * cols - 1]
+                TestSupport.assertSameBits $"%A{dtype} %d{cols} columns, row %d{t} alone" got.[t * outRows .. (t + 1) * outRows - 1] alone
+            use xb = upload gpu 2 x.[.. 2 * cols - 1]
+            use wb = gpu.LoadWeight w
+            use o = upload gpu 4 (Array.create (4 * outRows) 7.0f)
+            gpu.MatMul(o, xb, 2, wb)
+            Assert.True((download gpu o).[2 * outRows ..] |> Array.forall (fun v -> v = 7.0f), $"%A{dtype} %d{cols} columns: rows past the product were written")
 
     /// Row slices of Q8_0, Q4_K and Q6_K weights (MoE experts are slices of a stacked tensor) with int8
     /// activations: an odd first row and count give, bit for bit, the same rows of the whole
@@ -576,8 +629,8 @@ type CudaKernelTests(fixture: GpuFixture) =
     /// Rows built against the quantizer: four outliers in one lane's word and in two blocks (the
     /// multi-bit correction), a block made only of outliers (nothing left to scale), an outlier in
     /// every block (outlier lists longer than one ballot), NaN, infinity, zeros and subnormals, under
-    /// a policy that lets a whole block leave; at 14336 columns the batch is read from global memory
-    /// while a row alone is staged, and every row alone gives the batch's bits. NaN and infinity make
+    /// a policy that lets a whole block leave; at 14336 columns the batch's passes take fewer rows
+    /// than four, and every row alone gives the batch's bits. NaN and infinity make
     /// their rows NaN on both devices and a zero row gives zeros; in a subnormal row the sum of
     /// squares underflows, the threshold is zero and every element leaves as an outlier, so both
     /// devices give the float product; every other row follows the CPU's integer path within 1e-5.
@@ -633,14 +686,14 @@ type CudaKernelTests(fixture: GpuFixture) =
     /// that reads it from global memory: the products follow the CPU's integer path, and each row
     /// alone gives the bits it gives in a batch (the four-row global kernel), whose rows hold
     /// outliers in several elements of one block, in more blocks than one sweep of the lanes
-    /// takes, in one block only, and none (an odd count of weight rows: the last K-quant row pairs
-    /// with itself); the single row writes no output row past its own.
+    /// takes, in one block only, and none (an odd count of weight rows: the last lane group repeats
+    /// the last row); the single row writes no output row past its own.
     [<Theory>]
     [<InlineData(GgmlType.Q8_0); InlineData(GgmlType.Q4_K); InlineData(GgmlType.Q6_K)>]
     member _.``a row beyond shared memory takes the global single-row kernel`` (dtype: GgmlType) =
         let gpu = requireInt8 fixture Llama3.Simd.OutlierPolicy.Default
         let shared = (fixture.Int8 Llama3.Simd.OutlierPolicy.Default).SharedColumns
-        let staged c = QuantizedKernels.rowWords c + QuantizedKernels.listWords c
+        let staged c = QuantizedKernels.stagedWords c + QuantizedKernels.listWords c
         let cols = Seq.initInfinite (fun k -> 256 * (k + 1)) |> Seq.find (fun c -> staged c > shared)
         Assert.True(QuantizedKernels.listWords cols <= shared, $"%d{cols} columns: the lists alone exceed shared memory")
         let rng = Random 17
@@ -1132,7 +1185,7 @@ type CudaKernelTests(fixture: GpuFixture) =
         span ()
         TestSupport.assertSameBits "after an aborted recording" direct (download gpu a)
         // The int8 rows grow for a wider product: recordings of the old generation are stale.
-        let tall = int ((gpu :?> CudaBackend).QuantizedCapacity / 2048L) + 4
+        let tall = int ((gpu :?> CudaBackend).QuantizedCapacity / int64 (QuantizedKernels.rowWords 2048)) + 4
         use big = gpu.Allocate(tall, 2048)
         use bigW = gpu.LoadWeight(randomTensor rng GgmlType.Q8_0 8 2048)
         use bigOut = gpu.Allocate(tall, 8)
@@ -1223,7 +1276,7 @@ type CudaKernelTests(fixture: GpuFixture) =
         let grow (t: Transformer) (pos: int) =
             if pos = 16 then
                 let before = recorder.Generation
-                let tall = int ((gpu :?> CudaBackend).QuantizedCapacity / 2048L) + 4
+                let tall = int ((gpu :?> CudaBackend).QuantizedCapacity / int64 (QuantizedKernels.rowWords 2048)) + 4
                 use big = gpu.Allocate(tall, 2048)
                 use w = gpu.LoadWeight(randomTensor (Random pos) GgmlType.Q8_0 4 2048)
                 use o = gpu.Allocate(tall, 4)

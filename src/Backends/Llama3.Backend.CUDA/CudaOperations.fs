@@ -44,12 +44,6 @@ type internal KernelSet(accelerator: Accelerator) =
     member val MatVecWordsShared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>(MatVecKernels.matVecWordsShared)))
-    member val MatVecQ4KPairs: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>>> =
-        lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>(MatVecKernels.matVecQ4KPairs)))
-    member val MatVecQ6KPairs: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>>> =
-        lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>(MatVecKernels.matVecQ6KPairs)))
     member val MatVecGroupsShared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>(GroupKernels.matVecShared)))
@@ -62,42 +56,78 @@ type internal KernelSet(accelerator: Accelerator) =
     member val QuantizeRows: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<int>, ArrayView<float32>, int, int, float32, float32>> =
         lazy (accelerator.LoadKernel(
             Action<ArrayView<int>, ArrayView<float32>, int, int, float32, float32>(QuantizedKernels.quantizeRows)))
-    member val MatVecQ8_0Shared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+    member val MatVecQ8_0Shared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ8_0Shared)))
-    member val MatVecQ8_0Global: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+            Action<ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ8_0Shared)))
+    member val MatVecQ8_0Global: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ8_0Global)))
-    member val MatVecQ4_KShared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+            Action<ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ8_0Global)))
+    member val MatVecQ4_KShared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ4_KShared)))
-    member val MatVecQ4_KGlobal: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+            Action<ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ4_KShared)))
+    member val MatVecQ4_KGlobal: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ4_KGlobal)))
-    member val MatVecQ8_0Shared1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+            Action<ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ4_KGlobal)))
+    member val MatVecQ8_0Shared1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ8_0Shared1)))
-    member val MatVecQ8_0Global1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+            Action<ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ8_0Shared1)))
+    member val MatVecQ8_0Global1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ8_0Global1)))
-    member val MatVecQ4_KShared1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+            Action<ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ8_0Global1)))
+    member val MatVecQ4_KShared1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ4_KShared1)))
-    member val MatVecQ4_KGlobal1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+            Action<ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ4_KShared1)))
+    member val MatVecQ4_KGlobal1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ4_KGlobal1)))
-    member val MatVecQ6_KShared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+            Action<ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ4_KGlobal1)))
+    member val MatVecQ6_KShared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ6_KShared)))
-    member val MatVecQ6_KGlobal: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+            Action<ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ6_KShared)))
+    member val MatVecQ6_KGlobal: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ6_KGlobal)))
-    member val MatVecQ6_KShared1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+            Action<ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ6_KGlobal)))
+    member val MatVecQ6_KShared1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ6_KShared1)))
-    member val MatVecQ6_KGlobal1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+            Action<ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ6_KShared1)))
+    member val MatVecQ6_KGlobal1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
         lazy (KernelLaunch(accelerator,
-            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ6_KGlobal1)))
+            Action<ArrayView<float32>, ArrayView<int>, int64, ArrayView<float32>, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ6_KGlobal1)))
+    member val MatVecQ8_0FloatShared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ8_0FloatShared)))
+    member val MatVecQ8_0FloatGlobal: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ8_0FloatGlobal)))
+    member val MatVecQ4_KFloatShared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ4_KFloatShared)))
+    member val MatVecQ4_KFloatGlobal: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ4_KFloatGlobal)))
+    member val MatVecQ6_KFloatShared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ6_KFloatShared)))
+    member val MatVecQ6_KFloatGlobal: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ6_KFloatGlobal)))
+    member val MatVecQ8_0FloatShared1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ8_0FloatShared1)))
+    member val MatVecQ8_0FloatGlobal1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ8_0FloatGlobal1)))
+    member val MatVecQ4_KFloatShared1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ4_KFloatShared1)))
+    member val MatVecQ4_KFloatGlobal1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ4_KFloatGlobal1)))
+    member val MatVecQ6_KFloatShared1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ6_KFloatShared1)))
+    member val MatVecQ6_KFloatGlobal1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<float32>, int64, int, ArrayView<int>, ArrayView<Quad>, int, int, int, int, int>(QuantizedKernels.matVecQ6_KFloatGlobal1)))
     member val RmsNorm: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>> =
         lazy (accelerator.LoadKernel(
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>(AttentionKernels.rmsNorm)))
@@ -412,22 +442,14 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
             let config = KernelConfig(Index2D(productGroups k.Kernel 0 outRows, rows), Index2D(MatVecKernels.MatVecGroupSize, 1))
             k.Invoke.Invoke(stream, config, o, xv, cw.Words, table, outRows, cols, int format, xs, os)
 
-    /// K-quant product with two weight rows per warp (rows that fit in shared memory).
-    let matMulPairs
-        (kernel: KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>>)
-        (o: ArrayView<float32>) (xv: ArrayView<float32>) (cw: CudaWeight) (outRows: int) (cols: int) (rows: int) (xs: int) (os: int) =
-        let groups = productGroups kernel.Kernel (4 * cols) (Numerics.divUp outRows 2)
-        let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(cols))
-        kernel.Invoke.Invoke(stream, config, o, xv, cw.Words, outRows, cols, xs, os)
-
     /// Int8 activations for the integer products, with this outlier policy (ValueNone: the exact
     /// float path): the requested policy on a device with dp4a, fixed for the backend's life.
     let int8Activations =
         let a = accelerator.Architecture
         if CudaBackend.HasDp4a(a.Major, a.Minor) then int8Requested else ValueNone
-    /// Quantized activation rows (QuantizedKernels' packed layout) for up to quantizedCapacity
-    /// activations, grown to the largest product (the stream is synchronized first: queued
-    /// products may read the old buffer).
+    /// Quantized activation rows (QuantizedKernels' packed layout) in quantizedCapacity words, grown
+    /// to the largest product (the stream is synchronized first: queued products may read the old
+    /// buffer).
     let mutable quantized: MemoryBuffer1D<int, Stride1D.Dense> voption = ValueNone
     let mutable quantizedCapacity = 0L
     /// What the quantized rows hold within a MatMulBatch (input, rows, columns): products of one
@@ -451,19 +473,17 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
 
     /// The quantized rows' buffer, grown to hold rows x cols activations.
     let quantizedFor (rows: int) (cols: int) =
-        let elements = int64 rows * int64 cols
-        if elements > quantizedCapacity then
+        let needed = int64 rows * int64 (QuantizedKernels.rowWords cols)
+        if needed > quantizedCapacity then
             synchronize ()
             releaseQuantized ()
-            // What the request needs, extended to every activation the allocation's rounding holds
-            // anyway (whole 16-activation units of 5 words): never beyond the rounded size of the
-            // largest request, which is what the planner counts.
-            let rounded = Numerics.alignUp (5L * elements / 4L) info.AllocationGranularity
-            let capacity = rounded / 20L * 16L
-            let words = 5L * capacity / 16L
+            // What the request needs, extended to every word the allocation's rounding holds
+            // anyway: never beyond the rounded size of the largest request, which is what the
+            // planner counts.
+            let words = Numerics.alignUp (4L * needed) info.AllocationGranularity / 4L
             quantized <- ValueSome(accelerator.Allocate1D<int>(words))
             counted (4L * words)
-            quantizedCapacity <- capacity
+            quantizedCapacity <- words
         quantized.Value
 
     /// Records that rows [0, rows) of x, cols wide, are quantized.
@@ -516,17 +536,20 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
             | GgmlType.BF16 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatBF16
             | GgmlType.Q8_0 | GgmlType.Q4_K | GgmlType.Q6_K when int8Activations.IsSome ->
                 let policy = int8Activations.Value
-                // A K-quant warp takes two weight rows.
-                let rowUnits = if w.Type = GgmlType.Q8_0 then outRows else Numerics.divUp outRows 2
-                let staged = min rows QuantizedKernels.RowsPerPass * QuantizedKernels.rowWords cols
                 let group = Index2D(MatVecKernels.MatVecGroupSize, 1)
                 quantize x rows cols policy
                 let q = quantized.Value.View.AsContiguous()
-                let passes = Numerics.divUp rows QuantizedKernels.RowsPerPass
-                // The quantized rows and the pass's outlier lists in shared memory when they fit,
-                // only the lists otherwise.
+                let qAddress = quantized.Value.NativePtr.ToInt64()
                 let lists = QuantizedKernels.listWords cols
-                if staged + lists <= sharedColumns then
+                // As many rows per pass as the device's shared memory per group stages (with the
+                // pass's outlier lists), up to RowsPerPass; none: the rows are read from global
+                // memory, RowsPerPass at a time, only the lists in shared memory.
+                let staged = QuantizedKernels.stagedWords cols
+                // A warp takes 32 / lanesPerRow weight rows.
+                let rowUnits = Numerics.divUp outRows (32 / QuantizedKernels.lanesPerRow cols)
+                let fit = if staged > 0 then (sharedColumns - lists) / staged else 0
+                let passRows = min (min rows QuantizedKernels.RowsPerPass) fit
+                if passRows >= 1 then
                     let kernel =
                         match w.Type, rows with
                         | GgmlType.Q4_K, 1 -> kernels.MatVecQ4_KShared1.Value
@@ -535,9 +558,10 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
                         | GgmlType.Q6_K, _ -> kernels.MatVecQ6_KShared.Value
                         | _, 1 -> kernels.MatVecQ8_0Shared1.Value
                         | _ -> kernels.MatVecQ8_0Shared.Value
-                    let groups = productGroups kernel.Kernel (4 * (staged + lists)) rowUnits
-                    let config = KernelConfig(Index2D(groups, passes), group, SharedMemoryConfig.RequestDynamic<int>(staged + lists))
-                    kernel.Invoke.Invoke(stream, config, o, q, xv, xs, cw.Words.Cast<int>(), outRows, cols, rows, os)
+                    let shared = passRows * staged + lists
+                    let groups = productGroups kernel.Kernel (4 * shared) rowUnits
+                    let config = KernelConfig(Index2D(groups, Numerics.divUp rows passRows), group, SharedMemoryConfig.RequestDynamic<int>(shared))
+                    kernel.Invoke.Invoke(stream, config, o, q, qAddress, xv, xs, cw.Words.Cast<int>(), cw.Bytes.Cast<Quad>(), outRows, cols, rows, passRows, os)
                 else
                     if lists > sharedColumns then
                         fail $"'%s{w.Name}': the outlier lists of rows of %d{cols} columns exceed this device's shared memory per group"
@@ -549,14 +573,44 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
                         | GgmlType.Q6_K, _ -> kernels.MatVecQ6_KGlobal.Value
                         | _, 1 -> kernels.MatVecQ8_0Global1.Value
                         | _ -> kernels.MatVecQ8_0Global.Value
+                    let passRows = min rows QuantizedKernels.RowsPerPass
                     let groups = productGroups kernel.Kernel (4 * lists) rowUnits
-                    let config = KernelConfig(Index2D(groups, passes), group, SharedMemoryConfig.RequestDynamic<int>(lists))
-                    kernel.Invoke.Invoke(stream, config, o, q, xv, xs, cw.Words.Cast<int>(), outRows, cols, rows, os)
-            | GgmlType.Q8_0 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatQ8_0
-            | GgmlType.Q4_K when cols <= sharedColumns -> matMulPairs kernels.MatVecQ4KPairs.Value o xv cw outRows cols rows xs os
-            | GgmlType.Q6_K when cols <= sharedColumns -> matMulPairs kernels.MatVecQ6KPairs.Value o xv cw outRows cols rows xs os
-            | GgmlType.Q4_K -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatQ4_K
-            | GgmlType.Q6_K -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatQ6_K
+                    let config = KernelConfig(Index2D(groups, Numerics.divUp rows passRows), group, SharedMemoryConfig.RequestDynamic<int>(lists))
+                    kernel.Invoke.Invoke(stream, config, o, q, qAddress, xv, xs, cw.Words.Cast<int>(), cw.Bytes.Cast<Quad>(), outRows, cols, rows, passRows, os)
+            | GgmlType.Q8_0 | GgmlType.Q4_K | GgmlType.Q6_K ->
+                // Float activations against the same chunks (the exact path): as many rows per
+                // pass as shared memory stages, read from global memory when not even one fits.
+                let staged = QuantizedKernels.floatStagedWords cols
+                let rowUnits = Numerics.divUp outRows (32 / QuantizedKernels.lanesPerRow cols)
+                let xAddress = (buffer x).Address.ToInt64()
+                let group = Index2D(MatVecKernels.MatVecGroupSize, 1)
+                let passRows = min (min rows QuantizedKernels.RowsPerPass) (sharedColumns / staged)
+                if passRows >= 1 then
+                    let kernel =
+                        match w.Type, rows with
+                        | GgmlType.Q4_K, 1 -> kernels.MatVecQ4_KFloatShared1.Value
+                        | GgmlType.Q4_K, _ -> kernels.MatVecQ4_KFloatShared.Value
+                        | GgmlType.Q6_K, 1 -> kernels.MatVecQ6_KFloatShared1.Value
+                        | GgmlType.Q6_K, _ -> kernels.MatVecQ6_KFloatShared.Value
+                        | _, 1 -> kernels.MatVecQ8_0FloatShared1.Value
+                        | _ -> kernels.MatVecQ8_0FloatShared.Value
+                    let shared = passRows * staged
+                    let groups = productGroups kernel.Kernel (4 * shared) rowUnits
+                    let config = KernelConfig(Index2D(groups, Numerics.divUp rows passRows), group, SharedMemoryConfig.RequestDynamic<float32>(shared))
+                    kernel.Invoke.Invoke(stream, config, o, xv, xAddress, xs, cw.Words.Cast<int>(), cw.Bytes.Cast<Quad>(), outRows, cols, rows, passRows, os)
+                else
+                    let kernel =
+                        match w.Type, rows with
+                        | GgmlType.Q4_K, 1 -> kernels.MatVecQ4_KFloatGlobal1.Value
+                        | GgmlType.Q4_K, _ -> kernels.MatVecQ4_KFloatGlobal.Value
+                        | GgmlType.Q6_K, 1 -> kernels.MatVecQ6_KFloatGlobal1.Value
+                        | GgmlType.Q6_K, _ -> kernels.MatVecQ6_KFloatGlobal.Value
+                        | _, 1 -> kernels.MatVecQ8_0FloatGlobal1.Value
+                        | _ -> kernels.MatVecQ8_0FloatGlobal.Value
+                    let passRows = min rows QuantizedKernels.RowsPerPass
+                    let groups = productGroups kernel.Kernel 0 rowUnits
+                    let config = KernelConfig(Index2D(groups, Numerics.divUp rows passRows), group)
+                    kernel.Invoke.Invoke(stream, config, o, xv, xAddress, xs, cw.Words.Cast<int>(), cw.Bytes.Cast<Quad>(), outRows, cols, rows, passRows, os)
             | other ->
                 match GgmlTypes.groupFormat other with
                 | ValueSome f -> matMulGroups o xv cw outRows cols rows xs os f
@@ -629,7 +683,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
     /// multiprocessors times the groups each allows): the quantizer's spread; no product's resident
     /// wave exceeds it.
     member internal _.StrideGroups = strideGroups
-    /// Activations the int8 rows' buffer holds now (it grows past this for a larger product).
+    /// Words the int8 rows' buffer holds now (it grows past this for a larger product).
     member internal _.QuantizedCapacity = quantizedCapacity
     /// Device bytes allocated (see allocated), each allocation rounded up to the granularity.
     member internal _.AllocatedBytes = allocated

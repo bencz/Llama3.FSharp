@@ -4,15 +4,13 @@ open System
 open Llama3.Core
 open Llama3.Simd
 
-/// Device storage formats. Q8_0 (34 B) and Q6_K (210 B) blocks are padded to a multiple of
-/// 4 bytes at upload so kernels can read whole 32-bit words; F32, F16 and BF16 are stored as-is.
-///   Q8_0 -> [d:f16][pad:2][qs:32]                       36 B
-///   Q4_K -> [d:f16][dmin:f16][scales:8xu8][mins:8xu8][qs:128]   148 B  (6-bit scales unpacked)
-///   Q6_K -> [ql:128][qh:64][scales:16][d:f16][pad:2]   212 B
-/// The group formats (GroupFormat) keep their bytes in a unit padded to whole words, so every u32
-/// field is aligned: those that open with their f16 scale (IQ4_NL, IQ2_XXS, IQ2_XS, IQ2_S,
-/// IQ3_XXS, IQ3_S, IQ1_S) move it after the rest; Q5_K unpacks its 6-bit scales and mins like
-/// Q4_K ([d][dmin][scales:8][mins:8][qh:32][qs:128], 180 B); Q2_K, Q3_K, IQ4_XS, IQ1_M, Q4_1 and
+/// Device storage formats. Q8_0, Q4_K and Q6_K rows keep their quants in 16-byte units
+/// (QuantLayouts: the quants load as 16-byte vectors; Q4_K's super-blocks keep their bytes, the
+/// quants moved first); F32, F16 and BF16 are stored as-is. The group formats (GroupFormat) keep
+/// their bytes in a unit padded to whole words, so every u32 field is aligned: those that open with
+/// their f16 scale (IQ4_NL, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S) move it after the rest;
+/// Q5_K unpacks its 6-bit scales and mins to bytes
+/// ([d][dmin][scales:8][mins:8][qh:32][qs:128], 180 B); Q2_K, Q3_K, IQ4_XS, IQ1_M, Q4_1 and
 /// Q5_1 stay as they are (Q3_K padded to 112 B; Q4_1's d and m are word 0, Q5_1's qh word 1).
 /// GroupKernels reads these layouts.
 module GpuLayout =
@@ -30,52 +28,59 @@ module GpuLayout =
         | GroupFormat.IQ3_XXS | GroupFormat.IQ3_S | GroupFormat.IQ1_S -> true
         | _ -> false
 
-    let private paddedBlock (t: GgmlType) =
-        match t with
-        | GgmlType.Q8_0 -> Some 36
-        | GgmlType.Q4_K -> Some 148
-        | GgmlType.Q6_K -> Some 212
-        | _ -> GgmlTypes.groupFormat t |> ValueOption.map groupUnitBytes |> ValueOption.toOption
+    /// Bytes of one row of <paramref name="cols"/> values of <paramref name="dtype"/> on the device.
+    let rowBytesOf (dtype: GgmlType) (cols: int) (hostRowBytes: int64) : int64 =
+        match dtype with
+        | GgmlType.Q8_0 -> 4L * int64 (QuantLayouts.q8RowWords (cols / 32))
+        | GgmlType.Q4_K -> 4L * int64 (QuantLayouts.q4RowWords (cols / 256))
+        | GgmlType.Q6_K -> 4L * int64 (QuantLayouts.q6RowWords (cols / 256))
+        | _ ->
+            match GgmlTypes.groupFormat dtype with
+            | ValueSome f -> int64 cols / int64 (GgmlTypes.blockSize dtype) * int64 (groupUnitBytes f)
+            | ValueNone -> hostRowBytes
 
     /// Bytes of one row on the device (rows are whole blocks, so padding is per row too).
-    let deviceRowBytes (t: HostTensor) : int64 =
-        match paddedBlock t.Type with
-        | Some padded -> int64 t.Columns / int64 (GgmlTypes.blockSize t.Type) * int64 padded
-        | None -> int64 t.RowBytes
+    let deviceRowBytes (t: HostTensor) : int64 = rowBytesOf t.Type t.Columns (int64 t.RowBytes)
 
     /// Bytes a tensor occupies on the device.
     let deviceBytes (t: HostTensor) : int64 = deviceRowBytes t * int64 t.Rows
 
-    /// Converts host blocks (a whole number of them) into the device layout.
-    let private convert (dtype: GgmlType) (src: ReadOnlySpan<byte>) (destination: Span<byte>) =
+    /// Converts one host row of a Q8_0, Q4_K or Q6_K tensor (cols values) into its device row
+    /// (QuantLayouts), padding included.
+    let private convertRow (dtype: GgmlType) (cols: int) (src: ReadOnlySpan<byte>) (d: Span<byte>) =
+        d.Clear()
         match dtype with
         | GgmlType.Q8_0 ->
-            for b in 0 .. src.Length / 34 - 1 do
+            let blocks = cols / 32
+            let quants = 4 * QuantLayouts.q8ScaleWords blocks
+            for b in 0 .. blocks - 1 do
                 let s = src.Slice(b * 34, 34)
-                let d = destination.Slice(b * 36, 36)
-                s.Slice(0, 2).CopyTo d
-                d.[2] <- 0uy
-                d.[3] <- 0uy
-                s.Slice(2, 32).CopyTo(d.Slice 4)
+                s.Slice(0, 2).CopyTo(d.Slice(2 * b))
+                s.Slice(2, 32).CopyTo(d.Slice(quants + 32 * b))
         | GgmlType.Q4_K ->
-            // get_scale_min_k4 resolved once at upload: the kernel then reads plain bytes instead of
-            // reassembling 6-bit fields with a lane-divergent branch.
-            for b in 0 .. src.Length / 144 - 1 do
+            // [d|dmin][12 packed scale bytes][128 quants] -> [128 quants][d|dmin][12 bytes].
+            for b in 0 .. cols / 256 - 1 do
                 let s = src.Slice(b * 144, 144)
-                let d = destination.Slice(b * 148, 148)
-                s.Slice(0, 4).CopyTo d
-                let packed = s.Slice(4, 12)
-                for j in 0 .. 7 do
-                    let struct (sc, m) = Dequantize.scaleMinK4 j packed
-                    d.[4 + j] <- byte sc
-                    d.[12 + j] <- byte m
-                s.Slice(16, 128).CopyTo(d.Slice 20)
+                s.Slice(16, 128).CopyTo(d.Slice(144 * b))
+                s.Slice(0, 16).CopyTo(d.Slice(144 * b + 128))
         | GgmlType.Q6_K ->
-            for b in 0 .. src.Length / 210 - 1 do
-                let d = destination.Slice(b * 212, 212)
-                src.Slice(b * 210, 210).CopyTo d
-                d.[210] <- 0uy
-                d.[211] <- 0uy
+            let superBlocks = cols / 256
+            for b in 0 .. superBlocks - 1 do
+                let s = src.Slice(b * 210, 210)
+                s.Slice(0, 128).CopyTo(d.Slice(128 * b))
+                s.Slice(128, 64).CopyTo(d.Slice(128 * superBlocks + 64 * b))
+                s.Slice(192, 16).CopyTo(d.Slice(192 * superBlocks + 16 * b))
+                s.Slice(208, 2).CopyTo(d.Slice(208 * superBlocks + 2 * b))
+        | other -> invalidArg (nameof dtype) $"%A{other} has no row layout of its own"
+
+    /// Converts host rows (a whole number of them, cols values each) into the device layout.
+    let private convert (dtype: GgmlType) (cols: int) (src: ReadOnlySpan<byte>) (destination: Span<byte>) =
+        match dtype with
+        | GgmlType.Q8_0 | GgmlType.Q4_K | GgmlType.Q6_K ->
+            let hostRow = int (GgmlTypes.rowBytes dtype (int64 cols))
+            let deviceRow = int (rowBytesOf dtype cols (int64 hostRow))
+            for r in 0 .. src.Length / hostRow - 1 do
+                convertRow dtype cols (src.Slice(r * hostRow, hostRow)) (destination.Slice(r * deviceRow, deviceRow))
         | _ ->
             match GgmlTypes.groupFormat dtype with
             | ValueSome f ->
@@ -143,7 +148,7 @@ module GpuLayout =
         let needed = deviceRowBytes t * int64 rowCount
         if int64 destination.Length < needed then
             invalidArg (nameof destination) $"Destination of %d{destination.Length} bytes cannot hold %d{needed}"
-        convert t.Type (t.RowsSpan(firstRow, rowCount)) destination
+        convert t.Type t.Columns (t.RowsSpan(firstRow, rowCount)) destination
 
     /// Whole tensor in device layout (the destination must be below 2 GiB, e.g. a packed layer).
     let write (t: HostTensor) (destination: Span<byte>) = writeRows t 0 t.Rows destination

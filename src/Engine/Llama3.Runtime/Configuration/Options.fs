@@ -20,7 +20,7 @@ module EngineNumerics =
     /// computes for the same model, input, ISA family and device (a kernel, RoPE, attention, a
     /// quantization, an accumulation order), so caches of the old values are no longer taken.
     [<Literal>]
-    let Version = 5
+    let Version = 6
 
     /// The key of an engine whose CPU computes with int8 activations under policy
     /// <paramref name="cpu"/> and whose GPUs under <paramref name="gpu"/> (ValueNone: float

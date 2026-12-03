@@ -12,6 +12,7 @@
     <Compile Include="Kernels/KernelArgs.fs" />
     <Compile Include="Kernels/DeviceMath.fs" />
     <Compile Include="Kernels/DeviceIntrinsics.fs" />
+    <Compile Include="Kernels/QuantLayouts.fs" />
     <Compile Include="Kernels/MatVecKernels.fs" />
     <Compile Include="Kernels/QuantizedKernels.fs" />
     <Compile Include="Kernels/GroupKernels.fs" />

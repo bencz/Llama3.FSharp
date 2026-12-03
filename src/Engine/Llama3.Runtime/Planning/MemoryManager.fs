@@ -91,9 +91,9 @@ module MemoryManager =
             // The KV pool's allocation and its summaries' (the layers' keys and values are counted
             // unpadded in KvPerLayer).
             + 2L * granularity
-            // The int8 activation rows of the widest product input, when its products take them (5
-            // words per 16 activations: packed int8, scales, outlier masks).
-            + (if device.Int8Rows then padded (4L * r * (int64 widest / 4L + int64 widest / 16L)) else 0L)
+            // The int8 activation rows of the widest product input, when its products take them
+            // (QuantizedKernels.rowWords: packed int8, scales, outlier masks, block sums).
+            + (if device.Int8Rows then padded (4L * r * int64 (Llama3.Backend.Cuda.QuantizedKernels.rowWords widest)) else 0L)
             // The tables the device uploads for the model's formats (the IQ grids).
             + (match device.TableBytes model with 0L -> 0L | bytes -> padded bytes)
           Embedding = model.TokenEmbedding.SizeInBytes }

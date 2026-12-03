@@ -293,7 +293,7 @@ module Llama3 =
         let struct (_, groupBytes) = WeightPacking.layout (WeightPacking.groupSizes layout.Builder.Shapes layout.Builder.Lengths)
         let rank = match ic.Loop with Some l -> l.GateRank | None -> 1
         let widest = List.max [ c.Dim * 2; c.QDim; moe.ExpertHiddenDim; rank ]
-        let int8 = if device.Int8Rows then padded (4L * int64 limits.MaxRows * (int64 widest / 4L + int64 widest / 16L)) else 0L
+        let int8 = if device.Int8Rows then padded (4L * int64 limits.MaxRows * int64 (Llama3.Backend.Cuda.QuantizedKernels.rowWords widest)) else 0L
         let tables = match device.TableBytes model with 0L -> 0L | bytes -> padded bytes
         struct (weights + kv + states + plainOnes + padded groupBytes + int8 + tables, experts)
 

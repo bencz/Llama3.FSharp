@@ -12,7 +12,8 @@ type CudaBuffer(rows: int, columns: int, view: ArrayView<float32>, owner: IDispo
     new(rows, columns, buffer: MemoryBuffer1D<float32, Stride1D.Dense>) = new CudaBuffer(rows, columns, buffer.View.AsContiguous(), Some(buffer :> IDisposable))
     member _.View: ArrayView<float32> = view
     /// The device address of the view's first value, taken once (ILGPU's lookup allocates): what
-    /// copies through the driver read (CudaDriver.copyToHost).
+    /// copies through the driver read (CudaDriver.copyToHost) and the float products read rows too
+    /// long to stage from (DeviceIntrinsics.loadReadOnly).
     member val Address: nativeint = view.LoadEffectiveAddressAsPtr()
     interface IBuffer with
         member _.Rows = rows
@@ -37,8 +38,9 @@ type CudaWeight(name: string, dtype: GgmlType, rows: int, cols: int, bytes: Arra
     /// Word view consumed by the F16 / quantized kernels (all device layouts are 4-byte aligned).
     member _.Words: ArrayView<uint32> = bytes.Cast<uint32>()
 
-    /// Non-owning view of rows [firstRow, firstRow + rowCount). Device rows are whole blocks
-    /// (padded layouts pad per block), so a row range is a contiguous, word-aligned byte range.
+    /// Non-owning view of rows [firstRow, firstRow + rowCount). Device rows are whole blocks, and
+    /// whole 16-byte units for Q8_0, Q4_K and Q6_K (GpuLayout), so a row range is a contiguous,
+    /// aligned byte range.
     member _.Slice(firstRow: int, rowCount: int) : CudaWeight =
         if firstRow < 0 || rowCount < 0 || firstRow + rowCount > rows then
             invalidArg (nameof rowCount) $"Rows [%d{firstRow}, %d{firstRow + rowCount}) outside '%s{name}' (%d{rows} rows)"

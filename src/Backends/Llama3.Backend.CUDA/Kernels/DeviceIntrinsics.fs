@@ -24,3 +24,12 @@ module DeviceIntrinsics =
         let mutable r = 0
         CudaAsm.Emit("{ .reg .pred p; setp.ne.s32 p, %1, 0; vote.sync.ballot.b32 %0, p, 0xffffffff; }", &r, predicate)
         r
+
+    /// The 32-bit word at device address <paramref name="address"/>, loaded through the read-only
+    /// data path (cached in L1 with the texture cache): ld.global.nc.b32 (sm_35+). Only for memory
+    /// no thread writes while the kernel runs. A lane's consecutive words then come from one cached
+    /// line instead of a trip to L2 each.
+    let loadReadOnly (address: int64) : int =
+        let mutable r = 0
+        CudaAsm.Emit("ld.global.nc.b32 %0, [%1];", &r, address)
+        r

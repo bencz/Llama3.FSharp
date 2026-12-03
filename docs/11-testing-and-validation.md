@@ -415,25 +415,29 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   for the kernels ahead (one array rewritten after each of 1200 uploads queued behind 300 large
   kernels, on a backend whose ring wraps; an upload larger than the ring; one larger than the ring
   ever grows; indices); Q8_0, Q4_K and Q6_K products with int8 activations (rows of 288 or 256, 4096
-  and 14336 columns, the last beyond four rows' shared staging; eleven activation rows and a batch
-  of six, passes of four, three and two, dominant outliers at every place of a pass; an odd count of
-  weight rows beyond one sweep of the grid) within 1e-5 of the CPU's integer path and 2e-2 of the
-  exact one, every row alone equal bit for bit to the same row in the batch, a short pass leaving
-  the output rows after it untouched, an input written again between two products quantized again,
-  and the outlier rule bringing the outlier rows closer to the exact path than `OutlierPolicy.Off`;
-  one `MatMulBatch` of three Q8_0, one F16 and one Q4_K product over one input, a Q8_0 product over
-  the first half of its columns, an output wider than its weight's rows and a larger input growing
-  the quantized buffer within the batch, each product equal bit for bit to itself alone and within
-  1e-5 of the CPU's integer path; Q8_0, Q4_K and Q6_K rows of dense outliers at 2048 and 14336
-  columns (four in one lane's word, a block made only of outliers, one in every block: outlier lists
-  longer than one ballot; at 14336 columns the batch read from global memory and each row alone
-  staged, with the same bits), NaN and infinity (NaN rows on both devices), zeros and subnormals
-  (the threshold underflows and every element leaves as an outlier: the float product) against the
-  CPU; Q8_0, Q4_K and Q6_K rows at the narrowest width whose single row and outlier lists exceed the
-  device's shared memory (the single-row global kernel; outliers in several elements of one block,
-  in more blocks than one sweep of the lanes, in one block and none, over an odd count of weight
-  rows) within 1e-5 of the CPU's integer path, each row alone equal bit for bit to the four-row
-  batch and writing no output row past its own; dp4a required from compute capability 6.1, the exact
+  and 14336 columns, the last staged fewer rows than four per pass; eleven activation rows and a
+  batch of six, passes of four, three and two, dominant outliers at every place of a pass; an odd
+  count of weight rows beyond one sweep of the grid) within 1e-5 of the CPU's integer path and 2e-2
+  of the exact one, every row alone equal bit for bit to the same row in the batch, a short pass
+  leaving the output rows after it untouched, an input written again between two products quantized
+  again, and the outlier rule bringing the outlier rows closer to the exact path than
+  `OutlierPolicy.Off`; one `MatMulBatch` of three Q8_0, one F16 and one Q4_K product over one input,
+  a Q8_0 product over the first half of its columns, an output wider than its weight's rows and a
+  larger input growing the quantized buffer within the batch, each product equal bit for bit to
+  itself alone and within 1e-5 of the CPU's integer path; Q8_0, Q4_K and Q6_K rows of dense outliers
+  at 2048 and 14336 columns (four in one lane's word, a block made only of outliers, one in every
+  block: outlier lists longer than one ballot; at 14336 columns the batch's passes take fewer rows than
+  four, with the same bits as each row alone), NaN and infinity (NaN rows on both devices), zeros
+  and subnormals (the threshold underflows and every element leaves as an outlier: the float
+  product) against the CPU; Q8_0, Q4_K and Q6_K rows at the narrowest width whose single row and
+  outlier lists exceed the device's shared memory (the single-row global kernel; outliers in several
+  elements of one block, in more blocks than one sweep of the lanes, in one block and none, over an
+  odd count of weight rows) within 1e-5 of the CPU's integer path, each row alone equal bit for bit
+  to the four-row batch and writing no output row past its own; Q8_0, Q4_K and Q6_K float products
+  (the exact path) at widths that stage four rows per pass (288 columns, an odd block count for
+  Q8_0), two, one and none (the narrowest width beyond shared memory, read from global memory)
+  within 1e-5 of the CPU's float path, each of seven rows alone equal bit for bit to the batch, and
+  no output row past the product written; dp4a required from compute capability 6.1, the exact
   backend never using int8, Q8_0, Q4_K and Q6_K the formats taking it; row slices of Q8_0, Q4_K and
   Q6_K weights (an odd first row and count) giving the whole weight's rows bit for bit and the CPU's
   integer path within 1e-5; the driver's allocation granularity (a power of two of at least a page,
