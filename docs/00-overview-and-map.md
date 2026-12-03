@@ -7,12 +7,12 @@
 ## 1. What it is
 
 An inference engine for decoder-only transformer models (Llama 2/3, Qwen2, Qwen3, Qwen3-MoE, and
-Inkling 2 on the CPU) written in F# 11 on .NET 11. One device-agnostic implementation of the
-transformer runs on the CPU, on NVIDIA GPUs through CUDA, or on both at once (hybrid), with memory
-planning, op-level and multi-GPU placement, and weight streaming from pinned host memory; Inkling 2
-has a decoder of its own on the CPU, under the same sequence engine. It started from
-`llama3.cu` (likejazz/llama3.cuda) and still reproduces its output byte for byte on the llama2.c
-`stories15M` checkpoint.
+Inkling 2) written in F# 11 on .NET 11. One device-agnostic implementation of the transformer runs
+on the CPU, on NVIDIA GPUs through CUDA, or on both at once (hybrid), with memory planning, op-level
+and multi-GPU placement, and weight streaming from pinned host memory; Inkling 2 has a decoder of
+its own, on the CPU or one GPU, under the same sequence engine. It started from `llama3.cu`
+(likejazz/llama3.cuda) and still reproduces its output byte for byte on the llama2.c `stories15M`
+checkpoint.
 
 ## 2. Technology stack
 
@@ -70,7 +70,7 @@ Llama3.Mind (src/Mind: a conversation's mind) --> Llama3.Runtime, Llama3.Storage
 | `src/Engine/Llama3.Storage` | journal (segments, records, commit file, group commit, recovery), sealed 64-byte headers, directory claims, atomic file replacement | 12 |
 | `src/Mind/Llama3.Mind` | user and chat names, the mind's directory, claim and format marker, episodes, decisions and Shown records and their formats, the episode table, its snapshot and recall, model fingerprints, views (token, embedding by passages, the signature index), events, the conversation | 13 |
 | `src/Backends/Llama3.Backend.CPU` | CPU topology and worker pool, row dots by tensor format, autotune, CPU backend, encoder kernels, Inkling 2's operations | 04, 05 |
-| `src/Backends/Llama3.Backend.CUDA` | ILGPU kernels, device layouts, uploads and streaming, CUDA backend and platform | 06 |
+| `src/Backends/Llama3.Backend.CUDA` | ILGPU kernels, device layouts, uploads and streaming, CUDA backend and platform, Inkling 2's operations | 06 |
 | `src/Hosts/Llama3.CLI` | command line; the cost ruler (`bench conversation`) | 10 |
 | `tests/` | CpuTests, CudaTests, KvTests, NumericalParityTests, StorageTests, MindTests, Shared | 11 |
 | `tools/` | NumPy float64 references for Qwen3, Inkling 2 and bidirectional encoders (bert), gguf-py decodings of the group formats, ARM64 test script, RunPod pod preparation, the Unicode data generator | 03, 11 |

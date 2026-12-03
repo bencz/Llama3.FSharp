@@ -255,6 +255,11 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
                 | ValueNone -> raise (NotSupportedException $"CUDA matmul does not support %A{other} ('%s{w.Name}')")
 
     member _.Info = info
+    /// The accelerator, its stream and the binding of its context to the calling thread, for the
+    /// operations of models beyond IComputeBackend's (CudaInklingOperations).
+    member internal _.Accelerator = accelerator
+    member internal _.Stream = stream
+    member internal _.Bind() = bind ()
     /// Built once: the profiler reads it at every phase boundary.
     member val private DisplayName = $"CUDA:%d{info.Index} %s{info.Name} (%s{info.Architecture})"
 

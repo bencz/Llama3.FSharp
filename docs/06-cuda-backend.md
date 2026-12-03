@@ -15,10 +15,12 @@
 | `Kernels/GroupKernels.fs` | matrix products of the group formats: per-format decoding of 8-element pieces, the IQ table offsets |
 | `Kernels/AttentionKernels.fs` | RMSNorm, per-head RMSNorm, paged grouped-query attention |
 | `Kernels/ElementwiseKernels.fs` | RoPE, SwiGLU, add, bias, KV writes, key summaries, gather, scatter, weighted rows |
+| `Kernels/InklingKernels.fs` | Inkling 2's kernels (`InklingKernels`, `RelativeAttentionArgs`, `ConvolutionArgs`) |
 | `Memory/GpuLayout.fs` | device storage layouts and the row converter |
 | `Memory/CudaMemory.fs` | `CudaBuffer` (rows x columns), `CudaIndexBuffer`, `CudaWeight` (owning or a view), `CudaKvPool` (one allocation, blocks contiguous; summaries in a second one) |
 | `Memory/WeightStreaming.fs` | `CudaStreamedLayerSource` |
 | `CudaOperations.fs` | `KernelSet`, `StagedUploader`, `CudaBackend` |
+| `CudaInklingOperations.fs` | `CudaConvolutionStates`, `CudaInklingOperations` (Inkling 2's `IInklingOperations`) |
 | `CudaPlatform.fs` | `CudaPlatform`: the ILGPU context and device discovery |
 
 ## 2. Platform and contexts
@@ -87,6 +89,24 @@ computes each listed block's key minimum and maximum; `CopyBlocks` is one device
 per summary block); `ReadBlocks` and `WriteBlocks` copy each listed block (and its summaries)
 between the pool and host memory on the stream, then wait for it. Gather, scatter and rank-ordered
 weighted adds move rows for the MoE path and the classifier.
+
+### Inkling 2 (`CudaInklingOperations.fs`, `Kernels/InklingKernels.fs`)
+
+`CudaInklingOperations` implements Inkling 2's operations (block 04) with the CPU's definitions
+and argument checks, made before any launch. The elementwise ones (row scales, the sigmoid gate,
+SiTU, tanh, concatenation, steering) take one thread per value; `PlainNorm` is the RMSNorm kernel
+with a cached vector of ones per width; `ClipHeads` one warp per (head, row); `CopyRows` and
+`ClearRows` are device copies and fills on the stream. The short convolution is three launches:
+the output per (row, channel), the checkpoints per (checkpoint, channel), reading the live
+histories before they change, and the new histories per (channel, last row of each sequence),
+oldest slot first, so a history is read before it is rewritten. `MixDepth` is one group per row
+and query: the stream's norm and the scores over the stacked states (group reductions, the scores
+in shared memory), the softmax by one thread, then the weighted sum. `RelativeAttention` is the
+paged attention kernel with the online softmax starting from the sink (maximum 0, sum 1, no
+value), each position's logit adding the relative bias of its distance below the extent (a warp
+reduction of the bias row against the relative query) and subtracting the sink, over the
+positions of the window. `CudaConvolutionStates` holds every slot in one zeroed buffer, allocated
+up front; a copy or a clear is one device copy or fill.
 
 ## 4. Device layouts (`Memory/GpuLayout.fs`)
 

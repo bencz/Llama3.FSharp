@@ -4,7 +4,7 @@
 > transformer runs a pipeline of stages over heterogeneous devices, MoE routing, the hooks for
 > introspection and profiling, and the step-decoder interface with Inkling 2's decoder.
 > Code: `src/Engine/Llama3.Core/{Compute,Inference}`, `src/Engine/Llama3.Runtime/Execution/InklingDecoder.fs`,
-> `src/Backends/Llama3.Backend.CPU/InklingOperations.fs`.
+> `src/Backends/Llama3.Backend.CPU/InklingOperations.fs`, `src/Backends/Llama3.Backend.CUDA/CudaInklingOperations.fs`.
 
 ## 1. The backend interface (`Compute/Backend.fs`, `Compute/KvBlockLayout.fs`, `Compute/OperationChecks.fs`)
 
@@ -178,7 +178,8 @@ checkpoints; Inkling 2: the state slots and the checkpoints).
 convolution histories in an `IConvolutionStates` it creates. Every per-row input of a step
 (positions, first rows of sequences, state slots, checkpoints, the log-position factors) reaches the
 operations as the backend's buffers. The CPU implements them (`InklingOperations`,
-`CpuConvolutionStates`), and the runtime plans Inkling CPU-only (block 07). It has no RoPE. A step:
+`CpuConvolutionStates`) and so does the GPU (`CudaInklingOperations`, `CudaConvolutionStates`, block
+06); the runtime places the model whole on one GPU or on the CPU (block 07). It has no RoPE. A step:
 
 1. The embedding rows are decoded on the host and RMS-normalized (`token_embd_norm`).
 2. Each layer visit (the physical layers in order; in the loop variant the core layers

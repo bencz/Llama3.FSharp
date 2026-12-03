@@ -22,7 +22,7 @@
 | `KvCache` (WithCompute) | `WithCompute`, or `HostMemory` (attention of GPU layers runs on the CPU next to the cache) |
 | `ContextLength` (None) | positions one sequence may reach; None means min(model context, 4096) |
 | `KvPoolTokens` (None) | tokens the KV pool holds for every sequence together, at least one context; None derives it from memory (section 4) |
-| `StateSlots` (None) | recurrent state slots of a model with recurrent state (Inkling 2): each sequence holds one for its live state and one per checkpoint it keeps; None means one per block of the KV pool (at least two); a slot's memory is taken when it is first written |
+| `StateSlots` (None) | recurrent state slots of a model with recurrent state (Inkling 2): each sequence holds one for its live state and one per checkpoint it keeps; None means one per block of the KV pool (at least two); on the CPU a slot's memory is taken when it is first written, on the GPU every slot is allocated with the model |
 | `KvBlockSize` (16) | tokens per KV block (a power of two) |
 | `StepTokens` (128) | rows of a forward step: decoding sequences and chunks of prompts share them, and each may be sampled |
 | `QuantizedCpuActivations` (true) | integer dot products on the CPU |
@@ -60,9 +60,14 @@ consecutive identical layers.
 Policies:
 
 - **CpuOnly**, or no usable GPU with fallback: everything on the CPU.
-- **Inkling 2** (`inklingPlan` in `Llama3.fs`): CPU-only whatever the mode (its decoder has no GPU
-  kernels; any other mode adds a note), no per-layer placements, the context and pool as below
-  (`KvPoolTokens`, else one context); no GPU is opened.
+- **Inkling 2** (`inklingPlan` in `Llama3.fs`): unless the mode is CpuOnly (or only the CPU is
+  requested), the whole model on the first resolved GPU whose budget holds what it needs
+  (`inklingGpuBytes`: its weights in the device layout, a KV pool of one layer per visit, the
+  convolution histories of every state slot and the activation buffers of a step), every layer
+  placed there; else the CPU, with a note giving each GPU's need and budget (an error without
+  `UseCpuFallback`); on the GPU the KV pool and the states live there whatever `KvCache` says, and
+  the operations' kernels compile at load (`CudaInklingOperations.Warm`). The context and pool as
+  below (`KvPoolTokens`, else one context).
 - **Hybrid, CpuCompute**: the classifier goes to the last GPU when it fits; GPUs take the longest
   suffix of whole layers that fits (`fillBackward`: the last GPU fills first), so the activation
   crosses PCIe once per step; the CPU runs the prefix.
@@ -108,9 +113,11 @@ and the block tables of as many sequences of a whole context.
    uploads; the KV slot it writes, in block 0, is written again by the first sequence that holds
    that slot, before anything attends to it).
 
-`ExecutionEngine.CreateInkling(model, plan, cpu, kv, limits, stateSlots)` builds Inkling 2's
-engine instead: its decoder (block 04) with one KV pool layer per layer visit on the CPU and
-`stateSlots` recurrent state slots, no warm-up (the CPU compiles nothing).
+`ExecutionEngine.CreateInkling(model, plan, backend, ops, kv, limits, stateSlots, numerics)` builds
+Inkling 2's engine instead: its decoder (block 04) on one backend and its operations (which it
+owns), one KV pool layer per layer visit and `stateSlots` recurrent state slots, no warm-up; on the
+GPU the numerics are those of float activations, on the CPU they count its activation mode when a
+weight takes int8 activations.
 
 Anything allocated is released in reverse order if a step fails, and on `Dispose`. The engine
 exposes its `Decoder` (`IStepDecoder`: what the sequence engine drives), the transformer when it
@@ -140,7 +147,7 @@ Caches of computed values are keyed by it: session files (block 08) and stored e
   backends, devices and mappings.
 - `Llama3.fromLoaded options loadedModel`: the same from an already loaded model (custom loaders,
   synthetic models); it takes ownership of the model's mappings. An Inkling 2 model gets its
-  CPU-only plan, the CPU backend and `CreateInkling` with `StateSlots` slots.
+  plan, its GPU's or the CPU's operations and `CreateInkling` with `StateSlots` slots.
 - `Llama3.plan options path`: the plan only. The file is mapped without populating, so even a very
   large model is planned without reading its weights.
 - `Llama3.devices ()`: the visible GPUs.

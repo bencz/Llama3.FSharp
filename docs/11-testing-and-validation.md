@@ -247,6 +247,9 @@ completed among the resources); unmanaged storage reading what it holds and refu
   of texts and floats past int64 and of infinity, repetitions past the largest array or string
   (failing before allocating), indents past 32 bits, runaway recursion) fail with
   `TemplateException`, also on a thread with a small stack, and string building stays linear.
+- **Inkling 2 on the GPU:** the decoder on a CUDA backend within 1e-3 of the float64 reference at
+  every position of both synthetic models with the same top-1, the same bits whatever the split into
+  steps, and the facade planning the model whole on the GPU with the same logits.
 - **Inkling operations:** the short convolution called alone against its definition computed in
   the test (two sequences, one resuming from its slot's history, a checkpoint into a third slot,
   then every slot's history), a history past its slot refused, state slots copied, cleared and
@@ -339,7 +342,12 @@ completed among the resources); unmanaged storage reading what it holds and refu
   over a copied block; KV writes; key summaries against a host recount, and copied with their
   block; gather, scatter and rank-ordered weighted rows; in the slow tier, a streamed layer of
   2.4 GB staged in chunks of rows and copied whole, its products (one across byte 2^31 of the
-  staging memory) against float64.
+  staging memory) against float64; every Inkling 2 operation against the CPU's over the same inputs
+  (the elementwise ones, the clips with and without a scale and wider than a warp, row copies and
+  clears, the short convolution with dynamic taps, a resumed sequence and checkpoints from the
+  step's rows, across the old history and before position 0, and the histories it leaves, the
+  depth mixture over none and three stacked states, the relative attention without a window and
+  with windows of 6 and 40 over positions across blocks and two tiles of the online softmax).
 - **Sequence engine:** conversations from many threads at once, at mixed priorities, give the
   replies and fed tokens of each alone (the shared system prompt's blocks registered first); six
   conversations alive together in a pool of one context give each one's replies and feed more than
@@ -1005,8 +1013,9 @@ loader does not accept is skipped with the reason. Files converted or quantized 
 machine (the F32 Qwen3-0.6B and three of its `matrix2` quantizations) are listed with the `rsync`
 command that copies them. `TESTS=fast` or `TESTS=slow` then runs the suite, with
 `LLAMA3_REQUIRE_ALL=1` when the pod has a GPU (`STRICT=0` turns it off), and writes its log under
-`/workspace/logs`. A Hugging Face token is taken from `HF_TOKEN` and kept only in `/root` for the
-run.
+`/workspace/logs`. `MODELS_ONLY=1` only downloads (no SDK, repository, build or tests), for a
+cheap CPU pod on the same volume. A Hugging Face token is taken from `HF_TOKEN` and kept only in
+`/root` for the run.
 
 ## 8. Deviation of the integer CPU path
 

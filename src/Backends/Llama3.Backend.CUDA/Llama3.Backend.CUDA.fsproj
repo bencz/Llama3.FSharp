@@ -13,10 +13,12 @@
     <Compile Include="Kernels/GroupKernels.fs" />
     <Compile Include="Kernels/AttentionKernels.fs" />
     <Compile Include="Kernels/ElementwiseKernels.fs" />
+    <Compile Include="Kernels/InklingKernels.fs" />
     <Compile Include="Memory/GpuLayout.fs" />
     <Compile Include="Memory/CudaMemory.fs" />
     <Compile Include="Memory/WeightStreaming.fs" />
     <Compile Include="CudaOperations.fs" />
+    <Compile Include="CudaInklingOperations.fs" />
     <Compile Include="CudaPlatform.fs" />
   </ItemGroup>
 

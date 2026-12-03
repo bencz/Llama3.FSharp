@@ -17,6 +17,8 @@
 #        TESTS=fast|slow bash ...             then the suite (slow adds LLAMA3_SLOW_TESTS); with a
 #                                             GPU it runs with LLAMA3_REQUIRE_ALL=1 unless STRICT=0
 #        REF=<branch or commit> bash ...      what to build (default main)
+#        MODELS_ONLY=1 bash ...               downloads only (no SDK, repository, build or tests): a cheap
+#                                             CPU pod on the same volume fills it for the GPU pods
 #        non-interactive: HF_TOKEN
 #
 # Every file of the bench, large and EXTRA sets is checked before it is downloaded: its GGUF header
@@ -31,6 +33,7 @@ REPO_URL=${REPO_URL:-https://github.com/bencz/Llama3.FSharp.git}
 REF=${REF:-main}
 DOTNET_CHANNEL=${DOTNET_CHANNEL:-11.0}
 MODELS=${MODELS:-test}
+MODELS_ONLY=${MODELS_ONLY:-0}
 EXTRA=${EXTRA:-}
 TESTS=${TESTS:-none}
 
@@ -46,6 +49,7 @@ die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "run as root (the RunPod default)"
 case "$TESTS" in none|fast|slow) ;; *) die "TESTS is none, fast or slow" ;; esac
+[ "$MODELS_ONLY" = 1 ] && [ "$TESTS" != none ] && die "MODELS_ONLY=1 runs no tests"
 mkdir -p "$WORK" "$MODEL_DIR" "$LOG_DIR"
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -71,6 +75,7 @@ apt-get update -qq
 ICU=$(apt-cache search --names-only '^libicu[0-9]+$' | awk '{print $1}' | sort -V | tail -1)
 apt-get install -y -qq git curl ca-certificates python3 rsync tmux htop less numactl ${ICU:+"$ICU"} >/dev/null
 
+if [ "$MODELS_ONLY" != 1 ]; then
 # ---------------------------------------------------------------------------------------------------------------
 step ".NET SDK ($DOTNET_CHANNEL) in $WORK/dotnet"
 export DOTNET_ROOT="$WORK/dotnet"
@@ -110,6 +115,7 @@ step "build (Release)"
 dotnet build "$SRC/Llama3.FSharp.slnx" -c Release -nologo > "$LOG_DIR/build.log" 2>&1 \
     || { tail -40 "$LOG_DIR/build.log"; die "build failed, see $LOG_DIR/build.log"; }
 grep -E '^ *[0-9]+ (Warning|Error)' "$LOG_DIR/build.log" | tail -2 || true
+fi
 
 # ---------------------------------------------------------------------------------------------------------------
 # repo and path on huggingface.co, and optionally the path under $MODEL_DIR (by default the same; a split model is
@@ -295,10 +301,10 @@ fi
 # ---------------------------------------------------------------------------------------------------------------
 step "done"
 cat <<EOF
-repo:    $SRC ($REF), built in Release
+repo:    $SRC ($REF)$([ "$MODELS_ONLY" = 1 ] && echo ", not set up (MODELS_ONLY=1)" || echo ", built in Release")
 models:  $MODEL_DIR
 logs:    $LOG_DIR
-env:     source $WORK/env.sh   (SDK on PATH, LLAMA3_MODELS_DIR, \$L is the CLI)
+env:     $([ "$MODELS_ONLY" = 1 ] && echo "none (MODELS_ONLY=1)" || echo "source $WORK/env.sh   (SDK on PATH, LLAMA3_MODELS_DIR, \$L is the CLI)")
 EOF
 if [ ${#missing[@]} -gt 0 ]; then
     echo

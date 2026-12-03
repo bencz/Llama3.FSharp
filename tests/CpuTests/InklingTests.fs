@@ -681,8 +681,9 @@ type private Served(dir: string, looped: bool, capacity: int, blocks: int, steps
           StagingBytes = 0L
           Notes = [] }
     let execution =
-        ExecutionEngine.CreateInkling(loaded.Model, plan, cpu, { Blocks = blocks; BlockSize = 4; KeySummaries = false },
-                                      { MaxRows = steps; MaxTableEntries = steps * (capacity / 4); MaxSamples = steps }, slots)
+        ExecutionEngine.CreateInkling(loaded.Model, plan, cpu, new InklingOperations(cpu), { Blocks = blocks; BlockSize = 4; KeySummaries = false },
+                                      { MaxRows = steps; MaxTableEntries = steps * (capacity / 4); MaxSamples = steps }, slots,
+                                      Llama3.EngineNumerics.key cpu.Options.QuantizedActivations cpu.Options.Outliers)
     let engine = new SequenceEngine(execution, Array.empty)
     member _.Engine = engine
     interface IDisposable with
@@ -788,7 +789,8 @@ let ``the plan and the options of a recurrent model are checked`` () =
         Assert.Throws<ArgumentOutOfRangeException>(fun () -> loadModel dir false { modelOptions 8 None with StateSlots = Some 0 } |> ignore) |> ignore
         Assert.Throws<ArgumentOutOfRangeException>(fun () -> loadModel dir false { modelOptions 8 None with KvBlockSize = 6 } |> ignore) |> ignore
         Assert.Throws<ArgumentOutOfRangeException>(fun () -> loadModel dir false { modelOptions 8 None with StepTokens = 0 } |> ignore) |> ignore
-        use model = loadModel dir false { modelOptions 8 None with ExecutionMode = Hybrid }
+        // A GPU budget too small for the model (or no GPU): the CPU, with a note.
+        use model = loadModel dir false { modelOptions 8 None with ExecutionMode = Hybrid; GpuMemoryLimitMB = Some 1 }
         Assert.Equal(CpuOnly, model.Plan.Mode)
         Assert.Contains(model.Plan.Notes, fun n -> n.Contains "runs on the CPU")
         Assert.Equal(256, model.Plan.PoolTokens))
@@ -904,3 +906,37 @@ let ``the Inkling operations convolve, copy, clear and keep state slots as their
     Assert.Throws<ArgumentException>(fun () -> ops.CopyRows(x, 0, narrow, 0, 1)) |> ignore
     for sourceRow, destinationRow, count in [ 3, 0, 3; 0, 6, 3; -1, 0, 1; 0, 0, -1 ] do
         Assert.Throws<ArgumentOutOfRangeException>(fun () -> ops.CopyRows(x, sourceRow, target, destinationRow, count)) |> ignore
+
+/// The decoder on the GPU (CudaInklingOperations) matches the float64 reference at every position,
+/// computes the same bits however the sequence is split into steps, and the facade plans the model
+/// whole on the GPU and gives the same logits as the decoder.
+[<Theory; MemberData(nameof loopVariants)>]
+let ``the decoder on the GPU matches the float64 reference`` (looped: bool) =
+    match Llama3.Backend.Cuda.CudaPlatform.TryCreate() with
+    | Error reason -> skipUnavailable $"No CUDA device: %s{reason}"
+    | Ok platform ->
+    use platform = platform
+    inTemp (fun dir ->
+        let loaded = loadedOf dir looped
+        try
+            use gpu = platform.CreateBackend 0
+            let ops = new Llama3.Backend.Cuda.CudaInklingOperations(gpu)
+            let limits = { MaxRows = 64; MaxTableEntries = 256; MaxSamples = 64 }
+            use decoder = new InklingDecoder(loaded.Model, gpu, ops, { Blocks = 16; BlockSize = 4; KeySummaries = false }, limits, 2) :> IStepDecoder
+            let g = goldens.Value.[looped]
+            let whole = chunked decoder 4 [| 0 .. 15 |] 0 g.Tokens [ g.Tokens.Length ]
+            for p in 0 .. g.Tokens.Length - 1 do
+                let worst = Array.map2 (fun (a: float32) b -> abs (float a - b)) whole.[p] g.Logits.[p] |> Array.max
+                Assert.True(worst < 1e-3, $"position %d{p}: %g{worst}")
+                Assert.Equal(argmax (Array.map float32 g.Logits.[p]), argmax whole.[p])
+            assertSame whole (chunked decoder 4 [| 0 .. 15 |] 1 g.Tokens [ 3; 1; 5; 64 ]) "split into steps"
+        finally
+            for r in loaded.Resources do r.Dispose())
+    inTemp (fun dir ->
+        use model = Llama3.load { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false; ContextLength = Some 64 } (written dir looped)
+        Assert.Equal(GpuOnly, model.Plan.Mode)
+        let g = goldens.Value.[looped]
+        let logits = model.Logits g.Tokens
+        for p in 0 .. g.Tokens.Length - 1 do
+            let worst = Array.map2 (fun (a: float32) b -> abs (float a - b)) logits.[p] g.Logits.[p] |> Array.max
+            Assert.True(worst < 1e-3, $"facade, position %d{p}: %g{worst}"))

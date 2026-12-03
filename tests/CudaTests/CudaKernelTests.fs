@@ -155,6 +155,145 @@ type CudaKernelTests(fixture: GpuFixture) =
                 Assert.True(err < 1e-4f, $"%s{host.Name}: relative error %g{err}")
         | MoeBlock _ -> Assert.Fail "a dense layer"
 
+    /// Every Inkling 2 operation on the GPU against the CPU's, over the same inputs: the
+    /// elementwise ones, the clips (with and without a channel scale), row copies and clears, the
+    /// short convolution (dynamic taps, a sequence resuming from its history, a checkpoint) with the
+    /// histories it leaves, the depth mixture over stacked states (none and three, a stride past
+    /// the rows) and the relative attention (with and without a window, positions across blocks).
+    [<Fact>]
+    member _.``Inkling operations on the GPU match the CPU's`` () =
+        let gpu = requireGpu fixture
+        let rng = Random 23
+        use cpuBackend = new CpuBackend({ CpuOptions.Default with Threads = 1; QuantizedActivations = false })
+        use cpuOps = new InklingOperations(cpuBackend) :> IInklingOperations
+        use gpuOps = new CudaInklingOperations(gpu :?> CudaBackend) :> IInklingOperations
+        let backends = [| cpuBackend :> IComputeBackend, cpuOps; gpu, gpuOps |]
+        let close (what: string) (tolerance: float32) (results: float32[][]) =
+            let err = relativeError results.[1] results.[0]
+            Assert.True(err < tolerance, $"%s{what}: relative error %g{err}")
+        let rows, dim = 5, 96
+        let data (n: int) = randomVector rng n
+        // Elementwise operations, the clips and row copies.
+        let x0, g0, m0 = data (rows * dim), data (rows * dim), data (rows * dim)
+        let factors = data rows
+        let gateUp = data (rows * 2 * 48)
+        let scale = data (4 * 24)
+        let stackInit = data (3 * rows * dim)
+        let results =
+            backends |> Array.map (fun (b, ops) ->
+                use x = upload b rows x0
+                use g = upload b rows g0
+                use m = upload b rows m0
+                use f = upload b rows factors
+                use o = b.Allocate(rows, dim)
+                use w = b.LoadWeight(HostTensor.OfSingles("scale", [| 24L; 4L |], ReadOnlySpan scale))
+                use gu = upload b rows gateUp
+                use situ = b.Allocate(rows, 48)
+                use joined = b.Allocate(rows, 2 * dim)
+                // Every row of the stack holds a known value first: only some are copied or cleared.
+                use stack = upload b (3 * rows) stackInit
+                ops.PlainNorm(o, x, rows, 1e-6f)
+                let norm = download b o
+                ops.ScaleRows(x, rows, 80, f)
+                ops.SigmoidGate(x, g, rows, dim)
+                ops.ClipHeads(x, rows, 4, 24, ValueSome w, 0.7f)
+                ops.ClipHeads(g, rows, 2, 40, ValueNone, 1.3f)
+                ops.Situ(situ, gu, rows, 48, 4.0f, 25.0f)
+                ops.Tanh(m, rows, dim)
+                ops.Concatenate(joined, x, g, rows)
+                ops.Steer(x, m, g, o, rows)
+                ops.CopyRows(x, 1, stack, 7, 3)
+                ops.ClearRows(stack, 2)
+                Array.concat [ norm; download b x; download b g; download b situ; download b m; download b joined; download b stack ])
+        close "elementwise operations" 1e-5f results
+        // The short convolution: 12 channels in 3 heads of dynamic taps, 3 taps, two sequences.
+        let channels, taps, heads = 12, 3, 3
+        let lags = taps - 1
+        let positions = [| 0; 1; 2; 5; 6 |]
+        let first = [| 0; 0; 0; 3; 3 |]
+        let slots = [| 0; 0; 0; 1; 1 |]
+        let input = data (rows * channels)
+        let dynamic = data (rows * heads * taps)
+        let w = data (channels * taps)
+        let resumed = data (lags * channels)
+        let results =
+            backends |> Array.map (fun (b, ops) ->
+                use states = ops.CreateStates(5, 2 * lags * channels)
+                // Slot 1's history (at offset lags * channels of each slot): the convolution of
+                // its last inputs as a sequence ending at position 4.
+                do
+                    use history = upload b lags resumed
+                    use carrier = b.Allocate(lags, channels)
+                    use sIdx = uploadIndices b [| 1; 1 |]
+                    use pIdx = uploadIndices b [| 3; 4 |]
+                    use fIdx = uploadIndices b [| 0; 0 |]
+                    use none = uploadIndices b [| 0 |]
+                    use wb = b.LoadWeight(HostTensor.OfSingles("w", [| int64 taps; int64 channels |], ReadOnlySpan w))
+                    ops.ShortConvolution(carrier, history, lags, channels, wb, ValueNone, 1, states, sIdx, lags * channels, channels, pIdx, fIdx, none, none, 0)
+                use x = upload b rows input
+                use wb = b.LoadWeight(HostTensor.OfSingles("w", [| int64 taps; int64 channels |], ReadOnlySpan w))
+                use d = upload b rows dynamic
+                use out = b.Allocate(rows, channels)
+                use sIdx = uploadIndices b slots
+                use pIdx = uploadIndices b positions
+                use fIdx = uploadIndices b first
+                // Checkpoints from the step's rows (row 1), across the old history (row 3, position
+                // 5 reaches position 4) and before position 0 (row 0).
+                use cRows = uploadIndices b [| 1; 3; 0 |]
+                use cSlots = uploadIndices b [| 2; 3; 4 |]
+                ops.ShortConvolution(out, x, rows, channels, wb, ValueSome d, heads, states, sIdx, lags * channels, channels, pIdx, fIdx, cRows, cSlots, 3)
+                let histories =
+                    match states with
+                    | :? CpuConvolutionStates as c -> Array.concat [ for i in 0 .. 4 -> c.Slot i ]
+                    | :? CudaConvolutionStates as c -> c.View.GetAsArray()
+                    | other -> failwith (other.GetType().Name)
+                Array.append (download b out) histories)
+        close "short convolution and its histories" 1e-5f results
+        // The depth mixture: two queries over 0 and 3 stacked states, 8 rows apart.
+        let queries = data (2 * dim)
+        let stacked = data (3 * 8 * dim)
+        let results =
+            backends |> Array.map (fun (b, ops) ->
+                use q = b.LoadWeight(HostTensor.OfSingles("queries", [| int64 dim; 2L |], ReadOnlySpan queries))
+                use states = upload b 24 stacked
+                use current = upload b rows x0
+                use o1 = b.Allocate(rows, dim)
+                use o2 = b.Allocate(rows, dim)
+                [| for count in [ 0; 3 ] do
+                       ops.MixDepth([| o1; o2 |], states, 8, count, current, q, rows)
+                       yield! download b o1
+                       yield! download b o2 |])
+        close "depth mixture" 1e-5f results
+        // The relative attention: 4 heads over 2 KV heads of 32, blocks of 4, relative queries of
+        // 6 against a bias of 5 distances; rows at positions 47 (A: two tiles of the online
+        // softmax) and 7 (B).
+        let kvHeads, headDim, attHeads, relative, extent, blockSize = 2, 32, 4, 6, 5, 4
+        let tableA, tableB = [| 3; 0; 5; 1; 6; 7; 8; 9; 10; 11; 12; 13 |], [| 2; 4 |]
+        let keys, values = data (48 * kvHeads * headDim), data (48 * kvHeads * headDim)
+        let q, r, sink, bias = data (2 * attHeads * headDim), data (2 * attHeads * relative), data (2 * attHeads), data (extent * relative)
+        let results =
+            backends |> Array.map (fun (b, ops) ->
+                use pool = b.CreateKvPool(14, blockSize, 1, kvHeads, headDim, false)
+                for table, count in [ tableA, 48; tableB, 8 ] do
+                    use kb = upload b count keys.[0 .. count * kvHeads * headDim - 1]
+                    use vb = upload b count values.[0 .. count * kvHeads * headDim - 1]
+                    use slot = uploadIndices b (Array.init count (fun p -> table.[p / blockSize] * blockSize + p % blockSize))
+                    b.WriteKv(pool, 0, kb, vb, count, slot)
+                use biasWeight = b.LoadWeight(HostTensor.OfSingles("bias", [| int64 relative; int64 extent |], ReadOnlySpan bias))
+                use qb = upload b 2 q
+                use rb = upload b 2 r
+                use sb = upload b 2 sink
+                use out = b.Allocate(2, attHeads * headDim)
+                use offsets = uploadIndices b [| 0; tableA.Length |]
+                use lengths = uploadIndices b [| 48; 8 |]
+                use tables = uploadIndices b (Array.append tableA tableB)
+                use pIdx = uploadIndices b [| 47; 7 |]
+                let rowsOf = { TableOffsets = offsets; Lengths = lengths; Tables = tables }
+                [| for window in [ 0; 6; 40 ] do
+                       ops.RelativeAttention(out, qb, rb, sb, 2, pool, 0, rowsOf, pIdx, attHeads, biasWeight, window)
+                       yield! download b out |])
+        close "relative attention" 1e-5f results
+
     [<Fact>]
     member _.``row-wise norms, swiglu, add and bias match the CPU backend`` () =
         let gpu = requireGpu fixture

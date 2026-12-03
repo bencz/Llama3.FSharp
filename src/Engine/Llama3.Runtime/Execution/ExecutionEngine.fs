@@ -138,21 +138,18 @@ type ExecutionEngine private (plan: ExecutionPlan, decoder: IStepDecoder, transf
             for r in Seq.rev resources do r.Dispose()
             reraise ()
 
-    /// Inkling 2 on the CPU: its decoder with one KV pool layer per layer visit and
-    /// <paramref name="stateSlots"/> recurrent state slots. The numerics count the CPU's activation
-    /// mode when a weight takes int8 activations.
-    static member CreateInkling(model: HostModel, plan: ExecutionPlan, cpu: Llama3.Backend.Cpu.CpuBackend, kv: KvLayout, limits: StepLimits, stateSlots: int) =
-        if model.Inkling.IsNone then invalidArg (nameof model) "Not an Inkling 2 model"
-        let decoder = new InklingDecoder(model, cpu, new Llama3.Backend.Cpu.InklingOperations(cpu), kv, limits, stateSlots)
+    /// Inkling 2 on one backend: its decoder over <paramref name="ops"/> (which it owns), with one
+    /// KV pool layer per layer visit and <paramref name="stateSlots"/> recurrent state slots, keyed
+    /// by <paramref name="numerics"/>.
+    static member CreateInkling(model: HostModel, plan: ExecutionPlan, backend: IComputeBackend, ops: IInklingOperations, kv: KvLayout, limits: StepLimits,
+                                stateSlots: int, numerics: uint64) =
+        if model.Inkling.IsNone then
+            ops.Dispose()
+            invalidArg (nameof model) "Not an Inkling 2 model"
+        let decoder = new InklingDecoder(model, backend, ops, kv, limits, stateSlots)
         try
-            let takesInt8 =
-                model.Inkling.Value.Layers
-                |> Array.exists (fun l -> l.Tensors |> List.exists (fun t -> Llama3.Backend.Cpu.CpuKernels.usesQuantizedActivations t.Type))
-            let numerics =
-                if takesInt8 then Llama3.EngineNumerics.key cpu.Options.QuantizedActivations cpu.Options.Outliers
-                else Llama3.EngineNumerics.key false Llama3.Simd.OutlierPolicy.Off
-            let kvLayers = Array.init decoder.Visits (fun v -> struct (cpu :> IComputeBackend, decoder.Pool, v))
-            new ExecutionEngine(plan, decoder, None, [ decoder :> IDisposable ], [ cpu ], kvLayers, numerics)
+            let kvLayers = Array.init decoder.Visits (fun v -> struct (backend, decoder.Pool, v))
+            new ExecutionEngine(plan, decoder, None, [ decoder :> IDisposable ], [ backend ], kvLayers, numerics)
         with _ ->
             (decoder :> IDisposable).Dispose()
             reraise ()
