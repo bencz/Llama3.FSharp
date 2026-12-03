@@ -18,7 +18,7 @@ bits alone or in any batch.
 |---|---|
 | Identity | `Name`, `Kind` (`Cpu`, `Cuda`; `OpenCL` is declared but has no backend), `DeviceIndex`, `MemoryInfo` (free and total bytes, when the device reports them) |
 | Memory | `Allocate(rows, columns)` (row-major float32 `IBuffer`), `AllocateIndices length` (int32 `IIndexBuffer`), `Upload` and `Download` of the first rows, `UploadIndices`, `LoadWeight HostTensor` (`IWeight` in the device's own layout), `SliceRows` (a row range of a weight: one MoE expert), `CreateKvPool` |
-| Math over rows | `RmsNorm`, `HeadRmsNorm` (Qwen3 per-head QK norm), `MatMul` (output row t = W x row t), `MatMulBatch` (several products in one call, each with its own row count; inputs may repeat, and a backend may schedule them as one job), `Add`, `AddBias`, `SwiGlu`, `Rope` (q and k in place at a position per row, `RopeSpec`: mode, theta, head size, optional frequency factors) |
+| Math over rows | `RmsNorm`, `HeadRmsNorm` (Qwen3 per-head QK norm), `MatMul` (output row t = W x row t), `MatMulBatch` (several products in one call, each with its own row count; inputs may repeat, and a backend may schedule them as one job), `Add`, `AddBias`, `SwiGlu`, `Rope` (q and k in place at a position per row, `RopeSpec`: mode, head size, heads, the float64 angle per position of each pair and the magnitude of cos and sin; fewer frequencies than pairs or a magnitude that is not finite are refused) |
 | Paged KV | `WriteKv` (k and v of each row into the slot of that row), `SummarizeKeys`, `Attention` (grouped-query, `AttentionSpec`, rows described by `AttentionRows`), `CopyBlocks`, `ReadBlocks` and `WriteBlocks` (whole blocks to and from the host in the pool layout `[layer][K\|V][kv head][token][head dim]` float32, then the blocks' key summaries when the pool keeps them) |
 | Row movement | `GatherRows`, `ScatterRows`, `AddWeightedRows` (adds k weighted rows per target row, in rank order) |
 | Ordering | `Synchronize` (wait for queued device work) |
@@ -112,11 +112,12 @@ logits again.
 `Step.fs` holds `KvLayout`, `StepLimits`, `StepBatch` and `StepValidation`; `Workspace.fs` the
 all-or-nothing allocation, the workspaces, the MoE scratch and the host staging; `Attention.fs` the
 attention of a stage. Each backend that executes any stage gets one `Workspace` (activation buffers
-for `MaxRows` rows and the step's index buffers); the workspaces and the RoPE factor weights are
-created up front, and a failed allocation releases what was already allocated. The MoE scratch and
-the classifier buffers of a workspace are allocated on first use. Per-step descriptor arrays are
-reused, so a step allocates nothing in steady state unless an observer asks for copies (hidden
-states, expert routing). Observers are not added or removed from inside their callbacks.
+for `MaxRows` rows and the step's index buffers); the workspaces are created up front (the RoPE
+frequency table, `RopeFrequencies.compute`, once per model on the host), and a failed allocation
+releases what was already allocated. The MoE scratch and the classifier buffers of a workspace are
+allocated on first use. Per-step descriptor arrays are reused, so a step allocates nothing in steady
+state unless an observer asks for copies (hidden states, expert routing). Observers are not added or
+removed from inside their callbacks.
 
 Attention whose KV lives on another device than the projections (`KvCache = HostMemory`) ships the
 q, k and v rows to the pool's device and only the attention output back (`Attention.step`,

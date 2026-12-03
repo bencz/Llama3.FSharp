@@ -49,6 +49,7 @@ let private config (spec: InklingSpec) =
       VocabSize = vocab
       ContextLength = 256
       RopeTheta = 10000.0f
+      RopeScaling = RopeScaling.None
       RopeMode = NeoX
       NormEps = 1e-6f
       Moe = Some { ExpertCount = experts; ExpertsPerToken = used; ExpertHiddenDim = hidden; NormalizeTopK = true }

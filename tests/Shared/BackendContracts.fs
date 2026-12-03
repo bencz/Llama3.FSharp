@@ -47,7 +47,13 @@ and private build (b: IComputeBackend) (resources: ResizeArray<IDisposable>) : C
     let edges = indices [| blockSize - 1; blocks * blockSize - 1 |]
     let rows = { TableOffsets = indices [| 0; 0 |]; Lengths = indices [| 1; 2 |]; Tables = indices [| blocks - 1 |] }
     let spec = { NumHeads = heads; NumKvHeads = kvHeads; HeadDim = headDim }
-    let rope = { Mode = Interleaved; Theta = 10000.0f; HeadDim = headDim; NumHeads = heads; NumKvHeads = kvHeads; FreqFactors = None }
+    let rope =
+        { Mode = Interleaved
+          HeadDim = headDim
+          NumHeads = heads
+          NumKvHeads = kvHeads
+          Frequencies = RopeFrequencies.compute headDim 10000.0f 4096 RopeScaling.None ReadOnlySpan.Empty
+          Magnitude = 1.0f }
     // Written out (not KvBlockLayout's), so the contract checks the layout: the block, then its summaries.
     let floats = layers * 2 * kvHeads * blockSize * headDim + layers * kvHeads * 2 * headDim
     let ranked, weights = buffer 4 width, buffer 2 2
@@ -69,6 +75,8 @@ and private build (b: IComputeBackend) (resources: ResizeArray<IDisposable>) : C
            "attention with fewer lengths than rows", (fun () -> b.Attention(output, q, 2, pool, 0, { rows with Lengths = one }, spec)), invalid
            "rope over rows past the buffer", (fun () -> b.Rope(q, k, 3, two, rope)), outOfRange
            "rope with fewer positions than rows", (fun () -> b.Rope(q, k, 2, one, rope)), invalid
+           "rope with fewer frequencies than pairs", (fun () -> b.Rope(q, k, 2, two, { rope with Frequencies = rope.Frequencies.[1..] })), invalid
+           "rope with a magnitude that is not finite", (fun () -> b.Rope(q, k, 2, two, { rope with Magnitude = Single.NaN })), invalid
            "rope on query rows too short", (fun () -> b.Rope(narrow, k, 2, two, rope)), invalid
            "rope on key rows too short", (fun () -> b.Rope(q, narrowKv, 2, two, rope)), invalid
            "KV writes in a layer outside the pool", (fun () -> b.WriteKv(pool, layers, k, v, 2, two)), outOfRange

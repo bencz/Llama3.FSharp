@@ -40,7 +40,7 @@ type internal KernelSet(accelerator: Accelerator) =
     member val Attention =
         lazy (accelerator.LoadStreamKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, AttentionArgs>(AttentionKernels.attention)))
     member val Rope =
-        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, RopeArgs>(ElementwiseKernels.rope)))
+        lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<float>, RopeArgs>(ElementwiseKernels.rope)))
     member val SwiGlu =
         lazy (accelerator.LoadAutoGroupedStreamKernel(Action<Index1D, ArrayView<float32>, ArrayView<float32>>(ElementwiseKernels.swiGlu)))
     member val Add =
@@ -121,14 +121,9 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
     let bind () =
         if not (obj.ReferenceEquals(Accelerator.Current, accelerator)) then accelerator.Bind()
     let stream = accelerator.DefaultStream
-    /// Placeholder for kernels with optional inputs (RoPE factors).
-    let dummy =
-        try
-            bind ()
-            accelerator.Allocate1D<float32>(1L)
-        with _ ->
-            accelerator.Dispose()
-            reraise ()
+    /// RoPE frequency tables on the device, keyed by the host array's identity (one per model,
+    /// never mutated: RopeSpec.Frequencies), uploaded by the first rotation that uses them.
+    let ropeTables = Collections.Generic.Dictionary<float[], MemoryBuffer1D<float, Stride1D.Dense>>(HashIdentity.Reference)
     let uploader = new StagedUploader(accelerator, stream)
     /// The IQ tables (GpuLayout.gridWords), uploaded by the first group-format product, whether
     /// its weight was loaded or streamed into a slot.
@@ -399,16 +394,21 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
             bind ()
             gridRows rows "Rope"
             OperationChecks.rope q k rows positions spec
-            let factors, has =
-                match spec.FreqFactors with
-                | Some f ->
-                    requireVector f (spec.HeadDim / 2) "Rope"
-                    (weight f).Singles, 1
-                | None -> dummy.View.AsContiguous(), 0
+            let table =
+                match ropeTables.TryGetValue spec.Frequencies with
+                | true, t -> t
+                | _ ->
+                    let t = accelerator.Allocate1D<float>(int64 spec.Frequencies.Length)
+                    try t.CopyFromCPU(stream, spec.Frequencies)
+                    with _ ->
+                        t.Dispose()
+                        reraise ()
+                    ropeTables.[spec.Frequencies] <- t
+                    t
             let args =
-                RopeArgs(spec.NumHeads, spec.NumKvHeads, spec.HeadDim, spec.Theta, (if spec.Mode = NeoX then 1 else 0), has, q.Columns, k.Columns)
+                RopeArgs(spec.NumHeads, spec.NumKvHeads, spec.HeadDim, spec.Magnitude, (if spec.Mode = NeoX then 1 else 0), q.Columns, k.Columns)
             let pairs = (spec.NumHeads + spec.NumKvHeads) * (spec.HeadDim / 2)
-            if rows > 0 then kernels.Rope.Value.Invoke(Index2D(pairs, rows), view q, view k, indices positions, factors, args)
+            if rows > 0 then kernels.Rope.Value.Invoke(Index2D(pairs, rows), view q, view k, indices positions, table.View, args)
 
         member _.WriteKv(pool, layer, k, v, rows, slots) =
             bind ()
@@ -518,6 +518,6 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo) =
                     try
                         (uploader :> IDisposable).Dispose()
                         grids |> Option.iter (fun g -> g.Dispose())
-                        dummy.Dispose()
+                        for t in ropeTables.Values do t.Dispose()
                     finally
                         accelerator.Dispose()

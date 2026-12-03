@@ -4,8 +4,8 @@ open System
 open System.Runtime.CompilerServices
 
 /// The dots of the group formats (<see cref="GroupFormat"/>) with quantized activations, on any
-/// family. The weights are unpacked by GroupFormats.unpack, 256 elements at a time (eight IQ4_NL
-/// blocks), the family sums each group's int8 products exactly (IWeightKernels.SumGroups16), and
+/// family. The weights are unpacked by GroupFormats.unpack, 256 elements at a time (eight blocks
+/// of the 32-element formats), the family sums each group's int8 products exactly (IWeightKernels.SumGroups16), and
 /// the terms are added in one order every family shares: for each group G of the row in order,
 /// acc = fma(scale_G * dx_b, float(sum_G), acc), then, for the formats with offsets,
 /// acc = fma(offset_G, ScaledSums16_G, acc), b = G / 2 being G's activation block. So every

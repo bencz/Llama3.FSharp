@@ -4,7 +4,7 @@ open ILGPU
 
 /// Matrix-vector products of the group formats (Llama3.Simd.GroupFormat) in their device layouts
 /// (GpuLayout): every lane decodes pieces of 8 elements (one per 32 lanes of a 256-element unit,
-/// eight 32-element IQ4_NL blocks per 32 lanes) and adds scale * sum(q * x) plus, with offsets,
+/// eight 32-element IQ4_NL, Q4_1 or Q5_1 blocks per 32 lanes) and adds scale * sum(q * x) plus, with offsets,
 /// offset * sum(x); the warp reduces the lanes. The IQ lattices and the IQ4 values are one table
 /// of words (<see cref="GroupKernels.GridWords"/>) uploaded once per device. Launch shape and x
 /// staging are the word kernels' (MatVecKernels).
@@ -231,6 +231,33 @@ module GroupKernels =
         let index = byteAt r o (4 * ib + l) ||| ((qh &&& 7) <<< 8)
         dl * (iq1Dot grids index x e0 + delta * sum8 x e0)
 
+    /// Q4_1 piece p of 4 (device = host: d and m word 0, qs 4..19): q * d + m.
+    let pieceQ4_1 (r: ArrayView<uint32>) (o: int) (p: int) (x: ArrayView<float32>) (e0: int) =
+        let qw = o + 1 + 2 * (p &&& 1)
+        let shift = 4 * (p >>> 1)
+        let mutable dot = 0.0f
+        for i in 0 .. 7 do
+            dot <- dot + float32 (int ((r.[qw + (i >>> 2)] >>> (8 * (i &&& 3) + shift)) &&& 15u)) * x.[e0 + i]
+        let dm = r.[o]
+        DeviceMath.halfToFloat dm * dot + DeviceMath.halfToFloat (dm >>> 16) * sum8 x e0
+
+    /// Q5_1 piece p of 4 (device = host: d and m word 0, qh word 1, qs 8..23): the fifth bit of
+    /// element l of the low half is bit l of qh, of the high half bit 16 + l.
+    let pieceQ5_1 (r: ArrayView<uint32>) (o: int) (p: int) (x: ArrayView<float32>) (e0: int) =
+        let half = p >>> 1
+        let l0 = 8 * (p &&& 1)
+        let qw = o + 2 + 2 * (p &&& 1)
+        let qh = r.[o + 1] >>> (16 * half + l0)
+        let mutable dot = 0.0f
+        for i in 0 .. 7 do
+            let low = (r.[qw + (i >>> 2)] >>> (8 * (i &&& 3) + 4 * half)) &&& 15u
+            dot <- dot + float32 (int (low ||| (((qh >>> i) &&& 1u) <<< 4))) * x.[e0 + i]
+        let dm = r.[o]
+        DeviceMath.halfToFloat dm * dot + DeviceMath.halfToFloat (dm >>> 16) * sum8 x e0
+
+    /// Elements per unit as a power of two: 32 (IQ4_NL, Q4_1, Q5_1) or 256.
+    let unitShift (format: int) = if format = 3 || format = 12 || format = 13 then 5 else 8
+
     /// Words of one unit in the device layout (GpuLayout).
     let unitWords (format: int) =
         match format with
@@ -245,7 +272,9 @@ module GroupKernels =
         | 8 -> 25
         | 9 -> 28
         | 10 -> 13
-        | _ -> 14
+        | 11 -> 14
+        | 12 -> 5
+        | _ -> 6
 
     /// Piece p of the unit at word o (format = int GroupFormat, launch-uniform).
     let piece (format: int) (r: ArrayView<uint32>) (o: int) (p: int) (grids: ArrayView<uint32>) (x: ArrayView<float32>) (e0: int) =
@@ -261,12 +290,15 @@ module GroupKernels =
         | 8 -> pieceIQ3_XXS r o p grids x e0
         | 9 -> pieceIQ3_S r o p grids x e0
         | 10 -> pieceIQ1_S r o p grids x e0
-        | _ -> pieceIQ1_M r o p grids x e0
+        | 11 -> pieceIQ1_M r o p grids x e0
+        | 12 -> pieceQ4_1 r o p x e0
+        | _ -> pieceQ5_1 r o p x e0
 
-    /// One row's dot from a lane: pieces lane, lane + 32, ... (a unit holds 32 pieces, IQ4_NL 4).
+    /// One row's dot from a lane: pieces lane, lane + 32, ... (a unit holds 32 pieces; IQ4_NL,
+    /// Q4_1 and Q5_1 units 4).
     let dot (format: int) (w: ArrayView<uint32>) (grids: ArrayView<uint32>) (x: ArrayView<float32>) (row: int) (cols: int) (lane: int) =
         let words = unitWords format
-        let shift = if format = 3 then 2 else 5
+        let shift = unitShift format - 3
         let units = cols >>> (shift + 3)
         let r = w.SubView(int64 row * int64 (units * words), int64 (units * words))
         let pieces = cols >>> 3

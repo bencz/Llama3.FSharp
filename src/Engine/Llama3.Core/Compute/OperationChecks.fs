@@ -81,6 +81,9 @@ module OperationChecks =
         if q.Columns < spec.NumHeads * spec.HeadDim then invalid "q" "Rope: q rows too short for the heads"
         if k.Columns < spec.NumKvHeads * spec.HeadDim then invalid "k" "Rope: k rows too short for the KV heads"
         if positions.Length < rows then invalid "positions" "Rope: fewer positions than rows"
+        if isNull spec.Frequencies || spec.Frequencies.Length < spec.HeadDim / 2 then
+            invalid "spec" "Rope: fewer frequencies than pairs"
+        if not (Single.IsFinite spec.Magnitude) then invalid "spec" "Rope: magnitude not finite"
 
     /// WriteKv: the rows exist in k and v, which hold the pool's KV width, the layer is the pool's,
     /// and every row has a slot.

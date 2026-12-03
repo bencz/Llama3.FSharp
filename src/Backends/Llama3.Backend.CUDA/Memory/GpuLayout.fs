@@ -12,8 +12,9 @@ open Llama3.Simd
 /// The group formats (GroupFormat) keep their bytes in a unit padded to whole words, so every u32
 /// field is aligned: those that open with their f16 scale (IQ4_NL, IQ2_XXS, IQ2_XS, IQ2_S,
 /// IQ3_XXS, IQ3_S, IQ1_S) move it after the rest; Q5_K unpacks its 6-bit scales and mins like
-/// Q4_K ([d][dmin][scales:8][mins:8][qh:32][qs:128], 180 B); Q2_K, Q3_K, IQ4_XS and IQ1_M stay as
-/// they are (Q3_K padded to 112 B). GroupKernels reads these layouts.
+/// Q4_K ([d][dmin][scales:8][mins:8][qh:32][qs:128], 180 B); Q2_K, Q3_K, IQ4_XS, IQ1_M, Q4_1 and
+/// Q5_1 stay as they are (Q3_K padded to 112 B; Q4_1's d and m are word 0, Q5_1's qh word 1).
+/// GroupKernels reads these layouts.
 module GpuLayout =
 
     /// Bytes of a group format's unit on the device.

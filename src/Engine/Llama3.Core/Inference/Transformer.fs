@@ -109,7 +109,10 @@ type Transformer
         for s in stages do
             if not (mapped.Add(struct (s.Pool, s.PoolLayer))) then invalidArg (nameof stages) $"Layer %d{s.Layer} shares its pool layer with another layer"
     let workspaces = Dictionary<IComputeBackend, Workspace>(HashIdentity.Reference)
-    let ropeFactors = Dictionary<IComputeBackend, IWeight>(HashIdentity.Reference)
+    /// Every pair's angle per position, once per model (RopeFrequencies).
+    let ropeFrequencies =
+        let factors = match ropeFreqFactors with Some t -> t.AsSingles() | None -> ReadOnlySpan.Empty
+        RopeFrequencies.compute config.HeadDim config.RopeTheta config.ContextLength config.RopeScaling factors
     let staging = HostStaging(config, limits)
     let sampled = Array.zeroCreate<float32> (limits.MaxSamples * config.VocabSize)
     let rowLogits = Array.init limits.MaxSamples (fun _ -> Array.zeroCreate<float32> config.VocabSize)
@@ -150,22 +153,13 @@ type Transformer
             workspaces.[b] <- ws
             ws
 
-    let ropeSpec (b: IComputeBackend) =
-        let factors =
-            ropeFreqFactors
-            |> Option.map (fun t ->
-                match ropeFactors.TryGetValue b with
-                | true, w -> w
-                | _ ->
-                    let w = b.LoadWeight t
-                    ropeFactors.[b] <- w
-                    w)
+    let rope =
         { Mode = config.RopeMode
-          Theta = config.RopeTheta
           HeadDim = config.HeadDim
           NumHeads = config.NumHeads
           NumKvHeads = config.NumKvHeads
-          FreqFactors = factors }
+          Frequencies = ropeFrequencies
+          Magnitude = config.RopeScaling.Magnitude }
 
     let attentionSpec =
         { NumHeads = config.NumHeads
@@ -174,24 +168,20 @@ type Transformer
 
     let release () =
         for ws in workspaces.Values do (ws :> IDisposable).Dispose()
-        for w in ropeFactors.Values do w.Dispose()
         workspaces.Clear()
-        ropeFactors.Clear()
 
-    // Pre-create every workspace and RoPE table (classifier and MoE scratch are allocated on first
-    // use). Everything already allocated is released if a later allocation fails.
+    // Pre-create every workspace (classifier and MoE scratch are allocated on first use).
+    // Everything already allocated is released if a later allocation fails.
     do
         try
             for s in stages do
                 workspace s.AttentionBackend |> ignore
                 workspace s.KvBackend |> ignore
                 workspace s.FfnBackend |> ignore
-                ropeSpec s.AttentionBackend |> ignore
             workspace output.Backend |> ignore
         with _ ->
             release ()
             reraise ()
-    let ropeSpecs = stages |> Array.map (fun s -> ropeSpec s.AttentionBackend)
 
     /// Uploads the step's indices to a device once per step.
     let prepare (ws: Workspace) (batch: StepBatch) =
@@ -383,7 +373,7 @@ type Transformer
             let attention = workspace stage.AttentionBackend
             prepare attention batch
             transfer current attention rows
-            runAttention stage attention batch ropeSpecs.[i]
+            runAttention stage attention batch rope
             lap ForwardPhase.Attention stage.AttentionBackend
             let ffn = workspace stage.FfnBackend
             transfer (ValueSome attention) ffn rows

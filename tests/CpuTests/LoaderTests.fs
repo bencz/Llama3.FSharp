@@ -344,6 +344,91 @@ let ``invalid sampling metadata keeps the generic defaults and is reported`` () 
         Assert.Equal(Int32.MaxValue, loaded.Sampling.RepetitionWindow)
         Assert.Empty loaded.SamplingIgnored)
 
+[<Fact>]
+let ``YaRN correction dimensions and magnitude are llama.cpp's`` () =
+    // Qwen3's 128K conversion (128 dimensions, base 1e6, 32768 original tokens) and two others,
+    // against ggml_rope_yarn_corr_dims evaluated in float32.
+    for dims, original, theta, low, high in [ 128, 32768, 1e6f, 23.0f, 40.0f; 64, 16, 1e4f, 0.0f, 4.0f; 128, 8192, 5e5f, 18.0f, 35.0f ] do
+        let struct (l, h) = RopeFrequencies.correctionDims dims original theta 32.0f 1.0f
+        Assert.Equal((low, high), (l, h))
+    Assert.Equal(1.1386294f, (RopeScaling.Yarn(4.0f, 32768)).Magnitude, 6)
+    Assert.Equal(1.0f, (RopeScaling.Linear 4.0f).Magnitude)
+    // Pairs below the correction range keep their base frequency, those past it are divided by
+    // the factor, and those inside blend linearly; linear scaling divides every pair.
+    let base' = RopeFrequencies.compute 64 1e4f 256 RopeScaling.None ReadOnlySpan.Empty
+    let yarn = RopeFrequencies.compute 64 1e4f 256 (RopeScaling.Yarn(4.0f, 16)) ReadOnlySpan.Empty
+    let linear = RopeFrequencies.compute 64 1e4f 256 (RopeScaling.Linear 4.0f) ReadOnlySpan.Empty
+    Assert.Equal(base'.[0], yarn.[0])
+    for j in 4 .. 31 do Assert.Equal(base'.[j] / 4.0, yarn.[j], 15)
+    for j in 1 .. 3 do
+        let mix = 1.0 - float j / 4.0
+        Assert.Equal(base'.[j] * (0.25 * (1.0 - mix) + mix), yarn.[j], 15)
+    for j in 0 .. 31 do Assert.Equal(base'.[j] / 4.0, linear.[j], 15)
+
+[<Fact>]
+let ``RoPE scaling keys load as llama.cpp reads them, and what is not implemented is refused`` () =
+    inTempDirectory (fun dir ->
+        let model = ReferenceModel.synthetic 35 GgmlType.Q8_0 false
+        let mutable n = 0
+        let load (extra: (string * MetaValue) list) =
+            n <- n + 1
+            let loaded = ModelLoader.load (writeModelWith dir $"rope%d{n}" model 1 extra) None LoadOptions.Default
+            for r in loaded.Resources do r.Dispose()
+            loaded.Model.Config.RopeScaling
+        let k (s: string) = $"qwen3.%s{s}"
+        Assert.Equal(RopeScaling.Yarn(4.0f, 64), load [ k "rope.scaling.type", Str "yarn"; k "rope.scaling.factor", F32 4.0f; k "rope.scaling.original_context_length", U32 64u ])
+        Assert.Equal(RopeScaling.Linear 2.0f, load [ k "rope.scaling.type", Str "linear"; k "rope.scaling.factor", F32 2.0f ])
+        // No type is linear (llama.cpp's default); the old key holds its factor.
+        Assert.Equal(RopeScaling.Linear 2.0f, load [ k "rope.scale_linear", F32 2.0f ])
+        Assert.Equal(RopeScaling.None, load [ k "rope.scaling.type", Str "none"; k "rope.scaling.factor", F32 8.0f ])
+        Assert.Equal(RopeScaling.None, load [ k "rope.scaling.type", Str "yarn"; k "rope.scaling.factor", F32 1.0f; k "rope.scaling.yarn_ext_factor", F32 0.0f ])
+        Assert.Equal(0.5f, (load [ k "rope.scaling.factor", F32 2.0f; k "rope.scaling.attn_factor", F32 0.5f ]).Magnitude)
+        // Without extrapolation the file's YaRN attention factor counts; with it, llama.cpp replaces
+        // it by its own (1 + 0.1 ln 4 here, times the attention factor).
+        Assert.Equal(2.0f, (load [ k "rope.scaling.factor", F32 2.0f; k "rope.scaling.yarn_attn_factor", F32 2.0f ]).Magnitude)
+        let yarn4 = [ k "rope.scaling.type", Str "yarn"; k "rope.scaling.factor", F32 4.0f ]
+        Assert.Equal(0.5693147f, (load (yarn4 @ [ k "rope.scaling.attn_factor", F32 0.5f; k "rope.scaling.yarn_attn_factor", F32 2.0f ])).Magnitude, 6)
+        // YaRN measures its correction dimensions on the context the model was trained on.
+        Assert.Equal(RopeScaling.Yarn(4.0f, 0), load yarn4)
+        Assert.Equal(RopeScaling.None, load [ k "attention.scale", F32 0.0f ])
+        let noContext =
+            writeModelEdited dir "yarn-no-context" model (fun meta ->
+                (meta |> List.filter (fun (key, _) -> key <> k "context_length")) @ yarn4)
+        let e = Assert.Throws<InvalidDataException>(fun () -> ModelLoader.load noContext None LoadOptions.Default |> ignore)
+        Assert.Contains("context_length", e.Message)
+        Assert.Equal(RopeScaling.None, load [ k "attention.scale", F32(1.0f / 8.0f); k "rope.dimension_count", U32 64u; k "attention.value_length", U32 64u ])
+        for extra, fragment in
+            [ [ k "rope.scaling.type", Str "longrope" ], "longrope"
+              [ k "rope.scaling.type", Str "spiral" ], "spiral"
+              [ k "rope.scaling.yarn_log_multiplier", F32 0.1f ], "yarn_log_multiplier"
+              [ k "rope.scaling.alpha", F32 1000.0f ], "alpha"
+              [ k "rope.dimension_count", U32 32u ], "RoPE over 32"
+              [ k "attention.value_length", U32 32u ], "values of 32"
+              [ k "attention.scale", F32 0.5f ], "attention scale" ] do
+            let e = Assert.Throws<NotSupportedException>(fun () -> load extra |> ignore)
+            Assert.Contains(fragment, e.Message))
+
+/// Linear and YaRN scaling (a small original context, so YaRN's ramp blends pairs within a short
+/// prompt) through a GGUF file, against the float64 reference written from llama.cpp's rope_yarn.
+[<Theory; InlineData("linear"); InlineData("yarn")>]
+let ``scaled RoPE models match the float64 reference`` (kind: string) =
+    inTempDirectory (fun dir ->
+        let scaling = if kind = "yarn" then RopeScaling.Yarn(4.0f, 16) else RopeScaling.Linear 3.0f
+        let model = ReferenceModel.syntheticWith { ReferenceModel.SyntheticSpec.Create(37, GgmlType.Q8_0, false) with RopeScaling = scaling }
+        let loaded = ModelLoader.load (writeModel dir kind model 1) None LoadOptions.Default
+        try
+            Assert.Equal(scaling, loaded.Model.Config.RopeScaling)
+            let expected = ReferenceModel.forward model tokens
+            let actual = cpuLogits loaded.Model
+            for pos in 0 .. tokens.Length - 1 do
+                let reference = expected.[pos] |> Array.map float32
+                Assert.True(relativeError actual.[pos] reference < 1e-3f, $"position %d{pos}")
+            // The scaling changes the logits: the plain model's differ.
+            let plain = ReferenceModel.forward { model with Config = { model.Config with RopeScaling = RopeScaling.None } } tokens
+            Assert.True(relativeError (Array.map float32 plain.[tokens.Length - 1]) (Array.map float32 expected.[tokens.Length - 1]) > 1e-2f)
+        finally
+            for r in loaded.Resources do r.Dispose())
+
 /// Per-layer integer keys may be one value or one per layer (as llama.cpp's get_key_or_arr reads
 /// them), for every architecture: uniform arrays load as the scalar would, arrays of another depth,
 /// layers that differ and values past 32 bits are refused.

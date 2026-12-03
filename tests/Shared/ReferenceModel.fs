@@ -22,7 +22,9 @@ type SyntheticSpec =
       /// Qwen3 per-head RMSNorm on q and k.
       QkNorm: bool
       /// Classifier shares the (F32) token embedding table.
-      TiedClassifier: bool }
+      TiedClassifier: bool
+      /// Position scaling of the rotary embedding (linear, YaRN).
+      RopeScaling: RopeScaling }
 
     static member Create(seed: int, dtype: GgmlType, moe: bool) =
         { Seed = seed
@@ -33,7 +35,8 @@ type SyntheticSpec =
           FreqFactors = false
           QkvBias = false
           QkNorm = true
-          TiedClassifier = false }
+          TiedClassifier = false
+          RopeScaling = RopeScaling.None }
 
 /// Builds a random model. Dims are multiples of 256 so every quantized format is legal.
 let syntheticWith (spec: SyntheticSpec) : HostModel =
@@ -66,6 +69,7 @@ let syntheticWith (spec: SyntheticSpec) : HostModel =
           ContextLength = 256
           RopeTheta = 10000.0f
           RopeMode = spec.RopeMode
+          RopeScaling = spec.RopeScaling
           NormEps = 1e-5f
           Moe = moeConfig
           Inkling = None }.Validate()
@@ -145,6 +149,15 @@ let private run (hidden: bool) (model: HostModel) (tokens: int[]) : float[][] =
     let silu v = v / (1.0 + exp -v)
     let half = c.HeadDim / 2
     let factors = model.RopeFreqFactors |> Option.map values
+    // Written from llama.cpp's rope_yarn (not RopeFrequencies): each pair's angle blends the
+    // interpolated (position * freq * scale) and extrapolated (position * freq) angles by the ramp
+    // over YaRN's correction dimensions, and cos and sin carry the magnitude.
+    let scaling = c.RopeScaling
+    let original = if scaling.OriginalContext > 0 then scaling.OriginalContext else c.ContextLength
+    let corrDim (rotations: float) =
+        float c.HeadDim * log (float original / (rotations * 2.0 * Math.PI)) / (2.0 * log (float c.RopeTheta))
+    let low = max 0.0 (floor (corrDim (float scaling.BetaFast)))
+    let high = min (float (c.HeadDim - 1)) (ceil (corrDim (float scaling.BetaSlow)))
     let rope (v: float[]) (heads: int) (pos: int) =
         let out = Array.copy v
         for h in 0 .. heads - 1 do
@@ -152,11 +165,16 @@ let private run (hidden: bool) (model: HostModel) (tokens: int[]) : float[][] =
                 let freq =
                     1.0 / Math.Pow(float c.RopeTheta, float (2 * j) / float c.HeadDim)
                     / (match factors with Some f -> f.[j] | None -> 1.0)
-                let a = float pos * freq
+                let extrapolated = float pos * freq
+                let interpolated = extrapolated * float scaling.FrequencyScale
+                let ramp = 1.0 - min 1.0 (max 0.0 ((float j - low) / max 0.001 (high - low)))
+                let mix = ramp * float scaling.ExtrapolationFactor
+                let a = interpolated * (1.0 - mix) + extrapolated * mix
+                let m = float scaling.Magnitude
                 let i0, i1 = if c.RopeMode = NeoX then j, j + half else 2 * j, 2 * j + 1
                 let o = h * c.HeadDim
-                out.[o + i0] <- v.[o + i0] * cos a - v.[o + i1] * sin a
-                out.[o + i1] <- v.[o + i0] * sin a + v.[o + i1] * cos a
+                out.[o + i0] <- (v.[o + i0] * cos a - v.[o + i1] * sin a) * m
+                out.[o + i1] <- (v.[o + i0] * sin a + v.[o + i1] * cos a) * m
         out
     let headNorm (v: float[]) (heads: int) (w: HostTensor) =
         let wv = values w

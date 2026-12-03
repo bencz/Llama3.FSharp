@@ -143,6 +143,42 @@
    ],
    "sha256": "ea165f559fdf9c393f0f9d2bdbdc29b8507ed3528e929dcbc55eb34bec9ac305",
    "sum": -1.390005111694336
+  },
+  {
+   "format": "Q4_1",
+   "file": "matrix/Qwen3-0.6B-Q4_1.gguf",
+   "tensor": "blk.0.attn_k.weight",
+   "columns": 1024,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "61cb0771f7fce176b7a1b47ca89f3a839a4cdfc30b330bc08f87f428d47937dc",
+   "sum": 2.1574859619140625
+  },
+  {
+   "format": "Q5_1",
+   "file": "matrix2/Qwen3-0.6B-Q5_1.gguf",
+   "tensor": "blk.0.attn_k.weight",
+   "columns": 1024,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "0d9fb3f71c113a6c7890901de7ea6a7b07b55c4b8a34b477aaccc568af90b6b5",
+   "sum": 2.129584312438965
+  },
+  {
+   "format": "Q5_0",
+   "file": "matrix2/Qwen3-0.6B-Q5_0.gguf",
+   "tensor": "blk.0.attn_k.weight",
+   "columns": 1024,
+   "rows": [
+    0,
+    1023
+   ],
+   "sha256": "56bf19acc83b5a8c0db83a6627188ccc4f9855b21ef3a5f2e43393d69fe3faa4",
+   "sum": 2.155038833618164
   }
  ]
 }

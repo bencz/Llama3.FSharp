@@ -49,8 +49,8 @@ module GroupDequantize =
     /// The IQ1 grids' shift (IQ1S_DELTA and IQ1M_DELTA).
     let private iq1Delta = 0.125f
 
-    /// Elements [32k, 32k + 32) of one unit of <paramref name="f"/> (k = 0 for IQ4_NL, whose
-    /// unit is 32 elements; 0 .. 7 otherwise) into dst[0 .. 31].
+    /// Elements [32k, 32k + 32) of one unit of <paramref name="f"/> (k = 0 for IQ4_NL, Q4_1 and
+    /// Q5_1, whose unit is 32 elements; 0 .. 7 otherwise) into dst[0 .. 31].
     let subBlock (f: GroupFormat) (src: ReadOnlySpan<byte>) (k: int) (dst: Span<float32>) =
         match f with
         | GroupFormat.Q2_K ->
@@ -182,6 +182,24 @@ module GroupDequantize =
                 let dl = if l < 2 then dl1 else dl2
                 for j in 0 .. 7 do
                     dst.[8 * l + j] <- dl * (float32 (sbyte (gridByte IqGridData.Iq1s e j)) + delta)
+        | GroupFormat.Q4_1 ->
+            // dequantize_row_q4_1: x0 * d + m, x0 the low nibble of qs[j] for j and the high one
+            // for j + 16.
+            let d = half src 0
+            let m = half src 2
+            for j in 0 .. 15 do
+                dst.[j] <- float32 (int src.[4 + j] &&& 0xF) * d + m
+                dst.[j + 16] <- float32 (int src.[4 + j] >>> 4) * d + m
+        | GroupFormat.Q5_1 ->
+            // dequantize_row_q5_1: the fifth bit of element j is bit j of qh, of j + 16 bit j + 16.
+            let d = half src 0
+            let m = half src 2
+            let qh = BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 4)
+            for j in 0 .. 15 do
+                let h0 = int ((qh >>> j) <<< 4) &&& 0x10
+                let h1 = int (qh >>> (j + 12)) &&& 0x10
+                dst.[j] <- float32 ((int src.[8 + j] &&& 0xF) ||| h0) * d + m
+                dst.[j + 16] <- float32 ((int src.[8 + j] >>> 4) ||| h1) * d + m
         | other -> raise (ArgumentOutOfRangeException(nameof f, other, "Not a group format"))
 
     /// Decodes one unit (GroupFormats.unitElements elements) of <paramref name="f"/>.

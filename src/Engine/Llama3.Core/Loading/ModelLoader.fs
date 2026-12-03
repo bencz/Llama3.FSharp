@@ -68,6 +68,7 @@ module ModelLoader =
               VocabSize = vocab
               ContextLength = seqLen
               RopeTheta = 10000.0f
+              RopeScaling = RopeScaling.None
               RopeMode = Interleaved
               NormEps = 1e-5f
               Moe = None

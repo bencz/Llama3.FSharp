@@ -60,12 +60,16 @@ type AttentionRows =
 
 type RopeSpec =
     { Mode: RopeMode
-      Theta: float32
       HeadDim: int
       NumHeads: int
       NumKvHeads: int
-      /// Per-pair divisors (Llama 3.1+ long-context scaling), F32 vector of length HeadDim/2.
-      FreqFactors: IWeight option }
+      /// The angle per position of each of the HeadDim / 2 pairs, in float64 (RopeFrequencies:
+      /// base frequencies, rope_freqs factors and position scaling folded in). Backends turn pair j
+      /// of a row at position p by p * Frequencies[j] computed in float64, and may keep a device
+      /// copy keyed by this array's identity (one array per model, never mutated).
+      Frequencies: float[]
+      /// Multiplies cos and sin (RopeScaling.Magnitude; 1: none).
+      Magnitude: float32 }
 
 type AttentionSpec =
     { NumHeads: int

@@ -74,7 +74,8 @@ module MemoryManager =
             + 5L * floats r + floats (int64 limits.MaxTableEntries)
             + moeScratch
             + floats (samples * int64 c.VocabSize) + floats (samples * int64 c.Dim) + floats samples
-            + (model.RopeFreqFactors |> Option.map (fun t -> padded t.SizeInBytes) |> Option.defaultValue 0L)
+            // The RoPE frequency table: one float64 per pair.
+            + padded (8L * int64 (c.HeadDim / 2))
           Embedding = model.TokenEmbedding.SizeInBytes }
 
     /// Usable GPU bytes: free memory minus the reserve, capped by the user limit.

@@ -128,25 +128,26 @@ multi-row dot dispatches to the instances with 2, 3 and 4, so a row computes the
 in a group. The autotuned kernels route a format's single-row, multi-row and panel dots to the same
 implementation.
 
-The group formats (`GroupFormat`: Q2_K, Q3_K, Q5_K, IQ4_NL, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S,
-IQ3_XXS, IQ3_S, IQ1_S, IQ1_M) share one engine instead of a kernel per format and family.
-`GroupFormats.unpack` decodes a unit (256 elements, a 32-element block for IQ4_NL) into int8
-values q with a float scale s and, for the formats with mins (Q2_K, Q5_K), an offset o per group of
-16, every element being s * q + o with the bits of its reference decoder (`GroupDequantize`): the
-IQ1 shift of 1/8 is folded into the integers (q = 8g +- 1, s = dl / 8, exact), the IQ2 and IQ3
-signs are applied branchlessly. `GroupDots.dot` unpacks a row 256 elements at a time (eight IQ4_NL
-blocks) into per-thread buffers, the family sums each group's products (`SumGroups16`) and the terms
-are added in one order shared by every family: for each group G of the row,
-acc = fma(s_G * dx_b, float(sum_G), acc), then with offsets acc = fma(o_G, ScaledSums16_G, acc), b
-being the group's activation block. Every family therefore gives the same bits, and `dotRows`
-(one weight row, up to `RowsPerDot` activation rows, unpacked once) gives each row its single-row
-bits. The families' `SumGroups16`: AVX2 moves the signs of q onto x (`vpsignb`), multiplies by |q|
-in pairs (`vpmaddubsw`, never saturated), widens (`vpmaddwd`) and reduces four groups with two
-`vphaddd` and one `vpermd`; AVX-512 VNNI makes four partial sums per group with one `vpdpbusd` per
-64 bytes (|q| against x signed by a mask), reduces a unit's 16 groups by a 4 x 4 transpose within
-each 128-bit lane (32-bit unpacks and adds, then 64-bit unpacks that move pairs and 32-bit adds)
-and one `vpermd`, and leaves fewer than 16 groups to AVX2; NEON takes one `SDOT` (or its widening
-fallback) per group and two rounds of `ADDP` per four groups; the portable family is scalar.
+The group formats (`GroupFormat`: Q2_K, Q3_K, Q5_K, IQ4_NL, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
+IQ3_S, IQ1_S, IQ1_M, Q4_1, Q5_1) share one engine instead of a kernel per format and family.
+`GroupFormats.unpack` decodes a unit (256 elements, a 32-element block for IQ4_NL, Q4_1 and Q5_1)
+into int8 values q with a float scale s and, for the formats with mins (Q2_K, Q5_K, Q4_1, Q5_1), an
+offset o per group of 16, every element being s * q + o with the bits of its reference decoder
+(`GroupDequantize`): the IQ1 shift of 1/8 is folded into the integers (q = 8g +- 1, s = dl / 8,
+exact), the IQ2 and IQ3 signs are applied branchlessly. `GroupDots.dot` unpacks a row 256 elements
+at a time (eight blocks of the 32-element formats) into per-thread buffers, the family sums each
+group's products (`SumGroups16`) and the terms are added in one order shared by every family: for
+each group G of the row, acc = fma(s_G * dx_b, float(sum_G), acc), then with offsets acc = fma(o_G,
+ScaledSums16_G, acc), b being the group's activation block. Every family therefore gives the same
+bits, and `dotRows` (one weight row, up to `RowsPerDot` activation rows, unpacked once) gives each
+row its single-row bits. The families' `SumGroups16`: AVX2 moves the signs of q onto x (`vpsignb`),
+multiplies by |q| in pairs (`vpmaddubsw`, never saturated), widens (`vpmaddwd`) and reduces four
+groups with two `vphaddd` and one `vpermd`; AVX-512 VNNI makes four partial sums per group with one
+`vpdpbusd` per 64 bytes (|q| against x signed by a mask), reduces a unit's 16 groups by a 4 x 4
+transpose within each 128-bit lane (32-bit unpacks and adds, then 64-bit unpacks that move pairs and
+32-bit adds) and one `vpermd`, and leaves fewer than 16 groups to AVX2; NEON takes one `SDOT` (or
+its widening fallback) per group and two rounds of `ADDP` per four groups; the portable family is
+scalar.
 
 ## 3. Quantized activations
 
@@ -204,11 +205,13 @@ family that won the F32 dot.
 
 ## 5. Worker pool (`Platform/CpuWorkerPool.fs`, `Platform/CpuPriority.fs`, `Platform/ChunkClaims.fs`, `Platform/PriorityLock.fs`)
 
-A persistent fork-join pool replaces `Parallel.For`: dedicated threads plus the calling thread
-claim chunk indices from atomic counters (one range per NUMA node with stealing, section 6:
-dynamic load balancing), spin briefly
-between jobs (jobs of one token arrive microseconds apart) and then sleep on a monitor. Jobs are
-`IChunkJob` objects created once, so running a job allocates nothing.
+A persistent fork-join pool replaces `Parallel.For`: dedicated threads plus the calling thread claim
+chunk indices from atomic counters (one range per NUMA node with stealing, section 6: dynamic load
+balancing), spin briefly between jobs (jobs of one token arrive microseconds apart) and then sleep
+on a counting semaphore. Jobs are `IChunkJob` objects created once, so running a job allocates
+nothing; the pool's critical sections are spin gates (`SpinGate`) and its sleeps operating-system
+events, so nothing allocates on the first contention either (`Monitor`, `Lock` and
+`ManualResetEventSlim` allocate the first time an object is contended or waited on).
 
 The protocol is safe on weakly ordered CPUs: the generation counter is odd while a job is open and
 even once closed; a worker joins by incrementing an `active` counter and re-checking the
@@ -217,37 +220,37 @@ the job closed or the caller sees the worker, so a late worker can never claim c
 job with the previous job's code. The first exception of a chunk is rethrown as an
 `AggregateException`.
 
-A job states how many threads take part (`Run(work, count, participants)`: the caller and at
-most participants - 1 workers, by a slot count each joining worker takes), so one pool serves
-callers of any thread count. Only the workers that took part in the last job spin for the next
-one; a job pulses as many sleeping workers as the slots the spinning ones leave (a racy count: a
-job with fewer workers than slots still completes, the caller runs chunks too). Every backend of
-the process runs on `CpuWorkerPool.Host`, the process's pool (grown by `Reserve` to the largest
-thread count asked for, never disposed: its workers are background threads), with its own thread
-count as participants; autotuning runs there too, each run timed from its first chunk so that
-waiting for admission does not count. The models of the host (the conversation's
-model, an encoder) therefore never start pools of their own that would oversubscribe the cores.
+A job states how many threads take part (`Run(work, count, participants)`: the caller and at most
+participants - 1 workers, by a slot count each joining worker takes), so one pool serves callers of
+any thread count. Only the workers that took part in the last job spin for the next one; a job wakes
+as many sleeping workers as the slots the spinning ones leave (a racy count: a job with fewer
+workers than slots still completes, the caller runs chunks too). Every backend of the process runs
+on `CpuWorkerPool.Host`, the process's pool (grown by `Reserve` to the largest thread count asked
+for, never disposed: its workers are background threads), with its own thread count as participants;
+autotuning runs there too, each run timed from its first chunk so that waiting for admission does
+not count. The models of the host (the conversation's model, an encoder) therefore never start pools
+of their own that would oversubscribe the cores.
 
 Admission (several callers on one pool): one job runs at a time. A caller is admitted at once when
 nothing runs and nobody of its priority or a higher one waits; otherwise it joins the FIFO queue of
 its `CpuPriority` (`Interactive`, `Normal`, `Background`) and sleeps on its own event
-(`AdmissionSignal`: a flag and a monitor wait after a short spin, which never allocates; one per
-thread, reused). A finishing job hands the pool directly to the head of the highest non-empty queue,
-so only that thread wakes and nobody overtakes a waiter of its own priority. After a job of priority
-p, lower priorities are held back for a short reservation (50 us by default, a constructor
-argument), so a turn's next kernel, which follows within microseconds, is not delayed by a
-background kernel. A held-back head sleeps on a timer past the reservation (at least a millisecond,
-so a turn's kernels run without it waking or spinning; a finishing job that still holds it back does
-not wake it) and then admits itself. A waiting thread decides in one critical section whether it was
-handed the pool, may take it, must wait out the reservation or must sleep, so no wake-up is lost.
-Between two Runs of a turn that pause longer than the reservation (sampling, host work), a
-background kernel may run, so a turn waits for at most one lower kernel per such pause. Admission
-allocates nothing in steady state; jobs of one chunk or one participant run on the calling thread
-without it. A chunk that runs a job on a pool whose job it is part of is refused
-(`InvalidOperationException`); a chunk must not run a job on another pool whose chunks may run a job
-on this one (not detected; the process has one pool). A waiter that leaves by an exception (an
-interrupted thread) gives back what was handed to it and lets the next waiter go. `Waiting priority`
-reports the callers queued at a priority.
+(`AdmissionSignal`: a volatile flag tested during a short spin, then an operating-system event made
+and first waited on by its thread; one per thread, reused for the thread's life). A finishing job
+hands the pool directly to the head of the highest non-empty queue, so only that thread wakes and
+nobody overtakes a waiter of its own priority. After a job of priority p, lower priorities are held
+back for a short reservation (50 us by default, a constructor argument), so a turn's next kernel,
+which follows within microseconds, is not delayed by a background kernel. A held-back head sleeps on
+a timer past the reservation (at least a millisecond, so a turn's kernels run without it waking or
+spinning; a finishing job that still holds it back does not wake it) and then admits itself. A
+waiting thread decides in one critical section whether it was handed the pool, may take it, must
+wait out the reservation or must sleep, so no wake-up is lost. Between two Runs of a turn that pause
+longer than the reservation (sampling, host work), a background kernel may run, so a turn waits for
+at most one lower kernel per such pause. Admission allocates nothing in steady state; jobs of one
+chunk or one participant run on the calling thread without it. A chunk that runs a job on a pool
+whose job it is part of is refused (`InvalidOperationException`); a chunk must not run a job on
+another pool whose chunks may run a job on this one (not detected; the process has one pool). A
+waiter that leaves by an exception (an interrupted thread) gives back what was handed to it and lets
+the next waiter go. `Waiting priority` reports the callers queued at a priority.
 
 Each thread's priority is a `PriorityCell`, set for a scope by `CpuPriorityScope.Enter` (a struct
 whose disposal restores the previous cell: entering a cell allocates nothing; a cell is entered by
@@ -324,8 +327,8 @@ the machine) and the split is a single range. Weight pages land on the node that
 - Attention runs one job per (row, head), on the worker pool above a size threshold and on the
   calling thread below it: scores over the row's positions through its block table (in a per-thread
   buffer grown in powers of two to the longest context), softmax, then the value mix, in the same
-  order as for a single token. RoPE inverse frequencies are computed once per (theta, head size,
-  factors weight).
+  order as for a single token. RoPE turns each pair by position * `RopeSpec.Frequencies[j]` and
+  takes cos and sin in float64 (times `RopeSpec.Magnitude`) before rotating in float32.
 - Encoder kernels (members of `CpuBackend`, used by `EncoderEmbedder`): `LayerNorm(output, x, rows,
   weight, bias, eps)` and `Gelu(x, rows)` run the family's `Vector.LayerNorm` and `Vector.Gelu`
   row by row, in chunks of rows on the worker pool (up to four per thread, sized so that a chunk

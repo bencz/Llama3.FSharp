@@ -14,7 +14,9 @@ type IChunkJob =
 /// thread-pool wake-up per job: dedicated workers plus the calling thread claim chunk indices from
 /// atomic counters, one range per NUMA node with stealing (ChunkClaims: dynamic load balancing, so
 /// a preempted worker delays at most one chunk).
-/// Idle workers spin briefly, then sleep on a monitor until the next job.
+/// Idle workers spin briefly, then sleep on a counting semaphore until the next job. Nothing on a
+/// job's path allocates, contended or not: the critical sections are spin gates (SpinGate) and the
+/// sleeps operating-system events (Monitor allocates on the first contention of an object).
 ///
 /// Protocol (safe on weakly ordered CPUs such as ARM64): <c>generation</c> is odd while a job is
 /// open and even once it is closed. The job fields are written before the odd generation is
@@ -64,7 +66,11 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
     static val mutable private executing: List<obj>
 
     do if nodeCount < 1 then invalidArg (nameof nodeCount) "At least one node"
-    let gate = obj ()
+    /// The workers, their placement and the job's split (grow, Run's hand-off, the first failure).
+    let gate = SpinGate()
+    /// Sleeping workers wake on it: Run releases one count per slot the spinning workers leave, a
+    /// worker takes one per sleep (an extra count only makes a worker look again and sleep).
+    let wakeups = new Semaphore(0, Int32.MaxValue)
     /// Spin this long for the next job before sleeping (jobs of one token arrive back to back).
     let spinTicks = Stopwatch.Frequency / 20_000L // 50 us
     let workers = List<Thread>()
@@ -78,8 +84,11 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
     let mutable active = 0
     let mutable slots = 0
     let mutable generation = 0L
-    /// Workers spinning for the next job (they take slots without a pulse).
+    /// Workers spinning for the next job (they take slots without a wake-up).
     let mutable spinning = 0
+    /// Workers about to sleep or asleep on the semaphore: a job releases no more counts than this,
+    /// so counts never pile up past the workers that can take them.
+    let mutable sleeping = 0
     let mutable stopping = false
     let mutable disposed = 0
     let mutable failure = ValueNone: exn voption
@@ -88,8 +97,8 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
     /// job it is part of is refused instead of waiting for an admission that job holds.
     let identity = obj ()
 
-    // Admission state, under the admission lock.
-    let admission = obj ()
+    // Admission state, under the admission gate.
+    let admission = SpinGate()
     let mutable admitted = false
     let mutable owner = 0
     let mutable admittedLevel = 0
@@ -113,7 +122,7 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
             try
                 while chunk >= 0 do
                     try work.Execute chunk
-                    with e -> lock gate (fun () -> if failure.IsNone then failure <- ValueSome e)
+                    with e -> locked gate (fun () -> if failure.IsNone then failure <- ValueSome e)
                     Interlocked.Decrement(&pending) |> ignore
                     chunk <- claims.Claim node
             finally
@@ -130,7 +139,7 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
         let mutable tookPart = false
         while not (Volatile.Read(&stopping)) do
             // Short spin, only for a worker that took part in the last job: the next job of the
-            // same caller usually follows within microseconds. The others sleep until a job pulses
+            // same caller usually follows within microseconds. The others sleep until a job releases
             // as many of them as it has slots.
             let start = Stopwatch.GetTimestamp()
             if tookPart then
@@ -138,10 +147,13 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
                 while not (hasNewJob seen) && not (Volatile.Read(&stopping)) && Stopwatch.GetTimestamp() - start < spinTicks do
                     Thread.SpinWait 64
                 Interlocked.Decrement(&spinning) |> ignore
-            if not (hasNewJob seen) && not (Volatile.Read(&stopping)) then
-                lock gate (fun () ->
-                    while not (hasNewJob seen) && not stopping do
-                        Monitor.Wait gate |> ignore)
+            // Counted as sleeping (full fence) before the last look at the generation, as a job
+            // publishes its generation (full fence) before reading the count: either this worker
+            // sees the job, or the job counts it and releases a count for it.
+            Interlocked.Increment(&sleeping) |> ignore
+            while not (hasNewJob seen) && not (Volatile.Read(&stopping)) do
+                wakeups.WaitOne() |> ignore
+            Interlocked.Decrement(&sleeping) |> ignore
             let g = Volatile.Read(&generation)
             if not (Volatile.Read(&stopping)) && g <> seen && (g &&& 1L) = 1L then
                 seen <- g
@@ -157,8 +169,9 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
                 Interlocked.Decrement(&active) |> ignore
 
     /// Starts workers until there are <paramref name="count"/>.
+    /// (Under the gate while threads start: only Reserve grows, never a job's path.)
     let grow (count: int) =
-        lock gate (fun () ->
+        locked gate (fun () ->
             while workers.Count < count do
                 let struct (node, cpus) = placement workers.Count
                 let node = if node >= 0 && node < nodeCount then node else 0
@@ -170,7 +183,7 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
 
     do grow (max 0 (threads - 1))
 
-    // ---- admission (all under the admission lock) ----
+    // ---- admission (all under the admission gate) ----
 
     let append (w: AdmissionWaiter) =
         let level = w.Level
@@ -230,7 +243,7 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
     let queue =
         { new IAdmissionQueue with
             member _.Raised(cell: PriorityCell) =
-                lock admission (fun () ->
+                locked admission (fun () ->
                     match cell.Waiter with
                     | null -> ()
                     | w when w.Queued && cell.Level < w.Level ->
@@ -255,7 +268,7 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
                 w
             | w -> w
         let mutable granted = false
-        Monitor.Enter admission
+        admission.Enter()
         try
             if admitted && owner = thread then invalidOp "CpuWorkerPool.Run is not reentrant"
             // Publish where the cell waits, then read its level (a full fence between, against Raise).
@@ -278,7 +291,7 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
                 w.Event.Reset()
                 append w
         finally
-            Monitor.Exit admission
+            admission.Exit()
         if not granted then
             try
                 while not granted do
@@ -287,7 +300,7 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
                     // (sleep until a dispatch sets the event: the reset happens here, under the same
                     // lock every Set happens under, so no Set is lost).
                     let mutable wait = -1L
-                    Monitor.Enter admission
+                    admission.Enter()
                     try
                         w.HeldBack <- false
                         if w.Granted then
@@ -308,7 +321,7 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
                         else
                             w.Event.Reset()
                     finally
-                        Monitor.Exit admission
+                        admission.Exit()
                     if not granted then
                         if wait < 0L then w.Event.Wait() |> ignore
                         else
@@ -318,7 +331,7 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
             with _ ->
                 // Leaving by exception: give back what was handed over (or taken), or leave the
                 // queue, and let the next waiter go.
-                lock admission (fun () ->
+                locked admission (fun () ->
                     if granted || w.Granted || (admitted && owner = thread) then
                         admitted <- false
                         owner <- 0
@@ -330,7 +343,7 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
                 reraise ()
 
     let release () =
-        lock admission (fun () ->
+        locked admission (fun () ->
             admitted <- false
             owner <- 0
             reservedLevel <- admittedLevel
@@ -354,7 +367,7 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
     member _.Reserve(threads: int) = if threads - 1 > Volatile.Read(&workerCount) then grow (threads - 1)
 
     /// Callers waiting for admission at <paramref name="priority"/> (for schedulers and logs).
-    member _.Waiting(priority: CpuPriority) = lock admission (fun () -> counts.[int priority])
+    member _.Waiting(priority: CpuPriority) = locked admission (fun () -> counts.[int priority])
 
     /// Runs chunks 0 .. count-1 of <paramref name="work"/> on every thread of the pool; see the
     /// three-argument form.
@@ -385,15 +398,20 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
                         let k = nodeOfCpu (Thread.GetCurrentProcessorId())
                         if k >= 0 && k < nodeCount then k else 0
                 slots <- wanted
-                lock gate (fun () ->
+                let sleepers =
+                  locked gate (fun () ->
                     for k in 0 .. nodeCount - 1 do weights.[k] <- workersOn.[k]
                     claims.Reset(count, weights)
                     // Odd generation = open job; the volatile write releases the fields above.
                     // Wake as many sleeping workers as the slots the spinning ones leave (a racy
                     // count: a job with fewer workers than slots still completes, the caller runs
                     // chunks too; a woken worker without a slot goes back to sleep).
-                    Volatile.Write(&generation, generation + 1L)
-                    for _ in 1 .. wanted - Volatile.Read(&spinning) do Monitor.Pulse gate)
+                    // A full fence between publishing and reading the spinning count, as a worker
+                    // decrements it and then reads the generation: either the worker sees the job,
+                    // or this read sees it no longer spinning and wakes a sleeper for it.
+                    Interlocked.Increment(&generation) |> ignore
+                    min (wanted - Volatile.Read(&spinning)) (Volatile.Read(&sleeping)))
+                if sleepers > 0 then wakeups.Release sleepers |> ignore
                 runChunks work callerNode
                 let mutable spin = SpinWait()
                 while Volatile.Read(&pending) > 0 do
@@ -413,7 +431,8 @@ type CpuWorkerPool(threads: int, reservation: TimeSpan, nodeCount: int, placemen
     interface IDisposable with
         member _.Dispose() =
             if Interlocked.Exchange(&disposed, 1) = 0 then
-                lock gate (fun () ->
-                    Volatile.Write(&stopping, true)
-                    Monitor.PulseAll gate)
-                for w in lock gate (fun () -> workers.ToArray()) do w.Join()
+                Volatile.Write(&stopping, true)
+                let all = locked gate (fun () -> workers.ToArray())
+                if all.Length > 0 then wakeups.Release all.Length |> ignore
+                for w in all do w.Join()
+                wakeups.Dispose()

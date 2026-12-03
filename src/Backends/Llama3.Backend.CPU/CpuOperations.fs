@@ -33,9 +33,7 @@ type CpuBackend(options: CpuOptions) =
 
     let mutable busy = 0
 
-    /// Inverse RoPE frequencies per (theta, head_dim, factors weight), computed once. A model has one
-    /// or two such specs, so a linear scan by reference beats hashing (and allocates nothing).
-    let ropeTables = List<struct (float32 * int * IWeight voption * float32[])>()
+    /// One row's cos and sin per pair (RoPE), reused.
     let mutable ropeCos = Array.empty<float32>
     let mutable ropeSin = Array.empty<float32>
 
@@ -88,33 +86,6 @@ type CpuBackend(options: CpuOptions) =
             vector.Axpy(scores.[pos], ReadOnlySpan<float32>(block, valueTile + (pos &&& mask) * headDim, headDim), oh)
 
     let attentionJob = { new IChunkJob with member _.Execute job = attentionHead job }
-
-    let inverseFrequencies (spec: RopeSpec) =
-        let sameFactors (stored: IWeight voption) =
-            match stored, spec.FreqFactors with
-            | ValueNone, None -> true
-            | ValueSome a, Some b -> obj.ReferenceEquals(a, b)
-            | _ -> false
-        let mutable found = -1
-        let mutable i = 0
-        while found < 0 && i < ropeTables.Count do
-            let struct (theta, headDim, factors, _) = ropeTables.[i]
-            if theta = spec.Theta && headDim = spec.HeadDim && sameFactors factors then found <- i
-            i <- i + 1
-        if found >= 0 then
-            let struct (_, _, _, table) = ropeTables.[found]
-            table
-        else
-            let half = spec.HeadDim / 2
-            let factors = spec.FreqFactors |> Option.map (fun f -> (CpuArgs.singles f).ToArray())
-            let table =
-                Array.init half (fun j ->
-                    let freq = 1.0f / MathF.Pow(spec.Theta, float32 (2 * j) / float32 spec.HeadDim)
-                    match factors with
-                    | Some f -> freq / f.[j]
-                    | None -> freq)
-            ropeTables.Add(struct (spec.Theta, spec.HeadDim, (match spec.FreqFactors with Some f -> ValueSome f | None -> ValueNone), table))
-            table
 
     member _.Threads = threads
     member _.Kernels = kernels
@@ -279,13 +250,16 @@ type CpuBackend(options: CpuOptions) =
                 if ropeCos.Length < half then
                     ropeCos <- Array.zeroCreate half
                     ropeSin <- Array.zeroCreate half
-                let inverse = inverseFrequencies spec
+                let frequencies = spec.Frequencies
+                let magnitude = spec.Magnitude
                 for t in 0 .. rows - 1 do
-                    let position = float32 pos.[t]
+                    // The angle in float64: a position past 10^5 keeps its fractional turns.
+                    let position = float pos.[t]
                     for j in 0 .. half - 1 do
-                        let angle = position * inverse.[j]
-                        ropeCos.[j] <- MathF.Cos angle
-                        ropeSin.[j] <- MathF.Sin angle
+                        let angle = position * frequencies.[j]
+                        let struct (sin, cos) = Math.SinCos angle
+                        ropeCos.[j] <- float32 cos * magnitude
+                        ropeSin.[j] <- float32 sin * magnitude
                     let cos = ReadOnlySpan<float32>(ropeCos, 0, half)
                     let sin = ReadOnlySpan<float32>(ropeSin, 0, half)
                     vector.Rope((qb.Row t).Slice(0, spec.NumHeads * spec.HeadDim), spec.NumHeads, spec.HeadDim, (spec.Mode = NeoX), cos, sin)

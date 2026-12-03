@@ -48,7 +48,8 @@ let inkling2Mini () = tryModel [ "Inkling-2-Mini-Q8_0.gguf"; "matrix/Inkling-2-M
 
 let private half (v: float32) = Numerics.singleToHalfBits v
 
-let private writeHalf (bytes: byte[]) (offset: int) (v: float32) =
+/// Writes <paramref name="v"/> as an f16 at <paramref name="offset"/>.
+let writeHalf (bytes: byte[]) (offset: int) (v: float32) =
     let h = half v
     bytes.[offset] <- byte h
     bytes.[offset + 1] <- byte (h >>> 8)
@@ -72,11 +73,19 @@ let saneGroupUnit (rng: Random) (f: Llama3.Simd.GroupFormat) (bytes: byte[]) (o:
     | Llama3.Simd.GroupFormat.IQ3_XXS -> writeHalf bytes o (draw 0.002)
     | Llama3.Simd.GroupFormat.IQ3_S -> writeHalf bytes o (draw 0.0005)
     | Llama3.Simd.GroupFormat.IQ1_S -> writeHalf bytes o (draw 0.05)
-    | _ ->
+    | Llama3.Simd.GroupFormat.Q4_1 ->
+        // q * d + m, q in 0 .. 15: a negative m centers the values.
+        writeHalf bytes o (draw 0.01)
+        writeHalf bytes (o + 2) (-(draw 0.08))
+    | Llama3.Simd.GroupFormat.Q5_1 ->
+        writeHalf bytes o (draw 0.005)
+        writeHalf bytes (o + 2) (-(draw 0.08))
+    | Llama3.Simd.GroupFormat.IQ1_M ->
         let h = int (half (draw 0.05))
         for i in 0 .. 3 do
             let at = o + 48 + 2 * i + 1
             bytes.[at] <- byte ((int bytes.[at] &&& 0x0F) ||| (((h >>> (4 * i)) &&& 0xF) <<< 4))
+    | other -> failwith $"saneGroupUnit: %A{other} not covered"
 
 /// Random tensor of the given format whose decoded values are well-scaled (|w| <= ~1).
 let randomTensor (rng: Random) (dtype: GgmlType) (rows: int) (cols: int) : HostTensor =

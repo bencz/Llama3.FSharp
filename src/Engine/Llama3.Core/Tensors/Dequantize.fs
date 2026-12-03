@@ -2,6 +2,7 @@ namespace Llama3.Core
 
 open System
 open System.Runtime.InteropServices
+open System.Buffers.Binary
 
 /// Reference decoders (scalar, exact). They define the semantics every SIMD/GPU kernel must match.
 module Dequantize =
@@ -21,6 +22,17 @@ module Dequantize =
             let q = src.[2 + j]
             dst.[j] <- d * float32 (int (q &&& 0xFuy) - 8)
             dst.[j + 16] <- d * float32 (int (q >>> 4) - 8)
+
+    /// dequantize_row_q5_0: ((qs nibble) | (fifth bit from qh) - 16) * d; the fifth bit of element
+    /// j is bit j of qh, of j + 16 bit j + 16.
+    let blockQ5_0 (src: ReadOnlySpan<byte>) (dst: Span<float32>) =
+        let d = readHalf src 0
+        let qh = BinaryPrimitives.ReadUInt32LittleEndian(src.Slice 2)
+        for j in 0 .. 15 do
+            let h0 = int ((qh >>> j) <<< 4) &&& 0x10
+            let h1 = int (qh >>> (j + 12)) &&& 0x10
+            dst.[j] <- d * float32 (((int src.[6 + j] &&& 0xF) ||| h0) - 16)
+            dst.[j + 16] <- d * float32 (((int src.[6 + j] >>> 4) ||| h1) - 16)
 
     let blockQ4_K (src: ReadOnlySpan<byte>) (dst: Span<float32>) =
         let d = readHalf src 0
@@ -124,6 +136,7 @@ module Dequantize =
                 match dtype with
                 | GgmlType.Q8_0 -> blockQ8_0 block out
                 | GgmlType.Q4_0 -> blockQ4_0 block out
+                | GgmlType.Q5_0 -> blockQ5_0 block out
                 | GgmlType.Q4_K -> blockQ4_K block out
                 | GgmlType.Q6_K -> blockQ6_K block out
                 | other ->
@@ -142,8 +155,8 @@ module Dequantize =
         result
 
 /// Load-time format normalisation. Formats without a native kernel are re-encoded losslessly
-/// where possible (Q4_0 -> Q8_0: the values (q - 8)*d are exactly representable with the same d),
-/// otherwise widened to F32.
+/// where possible (Q4_0 and Q5_0 -> Q8_0: the values (q - 8) * d and (q - 16) * d are exactly
+/// representable with the same d), otherwise widened to F32.
 module TensorConversion =
 
     /// Converts one source row into one output row.
@@ -178,6 +191,23 @@ module TensorConversion =
                     output.[d + 2 + j] <- byte (sbyte (int (q &&& 0xFuy) - 8))
                     output.[d + 2 + 16 + j] <- byte (sbyte (int (q >>> 4) - 8))))
 
+    /// Exact Q5_0 -> Q8_0 re-encoding: 22-byte blocks (d, qh, qs) become 34-byte blocks with the
+    /// same scale, each value (nibble | fifth bit) - 16 in -16 .. 15.
+    let q5_0ToQ8_0 (tensor: HostTensor) : HostTensor =
+        rowByRow tensor GgmlType.Q8_0 (RowConversion(fun source output ->
+            for b in 0 .. source.Length / 22 - 1 do
+                let s = b * 22
+                let d = b * 34
+                output.[d] <- source.[s]
+                output.[d + 1] <- source.[s + 1]
+                let qh = BinaryPrimitives.ReadUInt32LittleEndian(source.Slice(s + 2))
+                for j in 0 .. 15 do
+                    let q = int source.[s + 6 + j]
+                    let low = (q &&& 0xF) ||| (int ((qh >>> j) &&& 1u) <<< 4)
+                    let high = (q >>> 4) ||| (int ((qh >>> (16 + j)) &&& 1u) <<< 4)
+                    output.[d + 2 + j] <- byte (sbyte (low - 16))
+                    output.[d + 2 + 16 + j] <- byte (sbyte (high - 16))))
+
     /// Widens to F32 row by row, decoding straight into the new storage.
     let private toF32 (tensor: HostTensor) : HostTensor =
         rowByRow tensor GgmlType.F32 (RowConversion(fun source output ->
@@ -186,6 +216,7 @@ module TensorConversion =
     let toComputeFormat (tensor: HostTensor) : HostTensor =
         if GgmlTypes.isNativeComputeType tensor.Type then tensor
         elif tensor.Type = GgmlType.Q4_0 then q4_0ToQ8_0 tensor
+        elif tensor.Type = GgmlType.Q5_0 then q5_0ToQ8_0 tensor
         elif GgmlTypes.isDecodable tensor.Type then toF32 tensor
         else raise (NotSupportedException $"Tensor '%s{tensor.Name}' uses %A{tensor.Type}, which this runtime cannot decode yet")
 

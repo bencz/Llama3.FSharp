@@ -112,7 +112,10 @@ let ``unpacking equals the reference decoders bit for bit, unit and element`` ()
 let ``real tensors decode to gguf-py's values`` () =
     let data = JsonDocument.Parse(File.ReadAllText(Path.Combine(repoRoot, "tests", "CpuTests", "data", "group_formats.json")))
     let entries = data.RootElement.GetProperty("entries").EnumerateArray() |> List.ofSeq
-    Assert.Equal(formats.Length, entries.Length)
+    // Every group format, and Q5_0 (converted to Q8_0 at load).
+    Assert.Equal<string list>(
+        (formats |> List.map string) @ [ "Q5_0" ] |> List.sort,
+        entries |> List.map (fun e -> e.GetProperty("format").GetString()) |> List.sort)
     for e in entries do
         let file = e.GetProperty("file").GetString()
         match tryModel [ file ] with
@@ -132,6 +135,34 @@ let ``real tensors decode to gguf-py's values`` () =
             Assert.True(
                 (Convert.ToHexStringLower(SHA256.HashData bytes) = e.GetProperty("sha256").GetString()),
                 $"%s{name} (%A{t.Type}): our rows sum to %.9g{sum}, gguf-py's to %.9g{theirs}")
+
+/// Q5_0 becomes Q8_0 at load without changing a value: every block of a real tensor and random
+/// blocks (every fifth-bit pattern) decode to the same floats as their Q5_0 decoding.
+[<Fact>]
+let ``Q5_0 converts to Q8_0 exactly`` () =
+    let rng = Random 41
+    let blocks = 64
+    let bytes = Array.zeroCreate<byte> (blocks * 22)
+    rng.NextBytes bytes
+    for b in 0 .. blocks - 1 do writeHalf bytes (b * 22) (float32 (0.001 + 0.01 * rng.NextDouble()))
+    // The first block with every fifth bit set, the second with none.
+    for i in 2 .. 5 do
+        bytes.[i] <- 0xFFuy
+        bytes.[22 + i] <- 0uy
+    let random = HostTensor("q5_0", GgmlType.Q5_0, [| 32L * int64 blocks; 1L |], bytes)
+    let tensors =
+        [ yield random
+          match tryModel [ "matrix2/Qwen3-0.6B-Q5_0.gguf" ] with
+          | Some path ->
+              let gguf = GgufFile.Open path
+              let info = gguf.Tensors |> Array.find (fun t -> t.Type = GgmlType.Q5_0)
+              use handle = File.OpenHandle path
+              yield gguf.ReadTensor(handle, info)
+          | None -> () ]
+    for t in tensors do
+        let converted = TensorConversion.toComputeFormat t
+        Assert.Equal(GgmlType.Q8_0, converted.Type)
+        Assert.True((Dequantize.toSingles t = Dequantize.toSingles converted), t.Name)
 
 let private quantized (rng: Random) (n: int) =
     let q = QuantizedActivations(n)

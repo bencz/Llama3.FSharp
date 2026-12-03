@@ -20,7 +20,7 @@ module EngineNumerics =
     /// computes for the same model, input, ISA family and device (a kernel, RoPE, attention, a
     /// quantization, an accumulation order), so caches of the old values are no longer taken.
     [<Literal>]
-    let Version = 2
+    let Version = 3
 
     /// The key of an engine whose CPU computes with <paramref name="quantized"/> int8 activations
     /// under <paramref name="outliers"/> (the policy counts only with quantized activations; an

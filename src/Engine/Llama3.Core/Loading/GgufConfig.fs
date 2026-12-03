@@ -86,6 +86,44 @@ module internal GgufConfig =
         | Some v -> Some(narrow key v)
         | None -> None
 
+    /// The rotary scaling of a transformer from its <c>rope.scaling.*</c> keys, as llama.cpp reads
+    /// them (a type absent is linear, a factor absent or 0 is none); a scaling this runtime does
+    /// not implement (longrope, an unknown type, YaRN's log multiplier, NTK alpha) is refused.
+    let private ropeScalingOf (gguf: GgufFile) (key: string -> string) : RopeScaling =
+        let float' k fallback = gguf.TryGetFloat(key k) |> Option.map float32 |> Option.defaultValue fallback
+        let kind = gguf.TryGetString(key "rope.scaling.type") |> Option.defaultValue "linear"
+        let yarn =
+            match kind with
+            | "none" | "linear" -> false
+            | "yarn" -> true
+            | other -> raise (NotSupportedException $"RoPE scaling '%s{other}' is not supported")
+        for k in [ "rope.scaling.yarn_log_multiplier"; "rope.scaling.alpha" ] do
+            if float' k 0.0f <> 0.0f then raise (NotSupportedException $"'%s{key k}' is not supported")
+        let factor =
+            if kind = "none" then 0.0f
+            else
+                match gguf.TryGetFloat(key "rope.scaling.factor") with
+                | Some f -> float32 f
+                | None -> float' "rope.scale_linear" 0.0f
+        if not (Single.IsFinite factor) || factor < 0.0f then
+            let name = key "rope.scaling.factor"
+            raise (InvalidDataException $"'%s{name}' = %g{factor}")
+        let extrapolation = gguf.TryGetFloat(key "rope.scaling.yarn_ext_factor") |> Option.map float32 |> Option.filter (fun e -> e >= 0.0f)
+        let original =
+            match gguf.TryGet(key "rope.scaling.original_context_length") with
+            | Some v -> narrow (key "rope.scaling.original_context_length") v
+            | None -> 0
+        let scaling =
+            RopeScaling.Create(
+                factor, yarn, extrapolation, float' "rope.scaling.attn_factor" 1.0f, float' "rope.scaling.yarn_attn_factor" 1.0f,
+                original, float' "rope.scaling.yarn_beta_fast" 32.0f, float' "rope.scaling.yarn_beta_slow" 1.0f)
+        // YaRN's correction dimensions need the context the model was trained on (llama.cpp
+        // requires context_length; this runtime otherwise assumes 4096).
+        if scaling.ExtrapolationFactor <> 0.0f && original = 0 && (gguf.TryGet(key "context_length")).IsNone then
+            raise (InvalidDataException $"""YaRN scaling without '%s{key "rope.scaling.original_context_length"}' or '%s{key "context_length"}'""")
+        // The original context counts only for YaRN: without it, the scaling is the same.
+        if scaling = { RopeScaling.None with OriginalContext = original } then RopeScaling.None else scaling
+
     /// Hyper-parameters from GGUF metadata (no tensor payload is read).
     let configOf (gguf: GgufFile) : ModelConfig =
         let archName = gguf.GetString "general.architecture"
@@ -120,6 +158,20 @@ module internal GgufConfig =
             if int64 padded <> embeddingInfo.Shape.[1] || padded < required "vocab_size_unpadded" then
                 let name = key "vocab_size"
                 raise (InvalidDataException $"'%s{name}' = %d{padded} for an embedding of %d{embeddingInfo.Shape.[1]} rows")
+        // What the shared decoder block does not implement is refused, not approximated: a
+        // partial rotation, values of another width than keys, another attention scale.
+        if arch <> Inkling2 then
+            match tryInt "rope.dimension_count" with
+            | Some d when d <> headDim -> raise (NotSupportedException $"RoPE over %d{d} of %d{headDim} dimensions is not supported")
+            | _ -> ()
+            match tryInt "attention.value_length" with
+            | Some v when v <> headDim -> raise (NotSupportedException $"values of %d{v} dimensions for keys of %d{headDim} are not supported")
+            | _ -> ()
+            // 0 is llama.cpp's unset (its saver writes it for every model).
+            match gguf.TryGetFloat(key "attention.scale") with
+            | Some scale when scale <> 0.0 && abs (scale - 1.0 / sqrt (float headDim)) > 1e-6 / sqrt (float headDim) ->
+                raise (NotSupportedException $"attention scale %g{scale} (not 1 / sqrt(%d{headDim})) is not supported")
+            | _ -> ()
         { Architecture = arch
           Dim = dim
           HiddenDim = hidden
@@ -133,6 +185,7 @@ module internal GgufConfig =
           ContextLength = tryInt "context_length" |> Option.defaultValue 4096
           RopeTheta = gguf.TryGetFloat(key "rope.freq_base") |> Option.map float32 |> Option.defaultValue 10000.0f
           RopeMode = (match arch with Llama | Llama2C -> Interleaved | Qwen2 | Qwen3 | Qwen3Moe | Inkling2 -> NeoX)
+          RopeScaling = (if arch = Inkling2 then RopeScaling.None else ropeScalingOf gguf key)
           NormEps = gguf.TryGetFloat(key "attention.layer_norm_rms_epsilon") |> Option.map float32 |> Option.defaultValue 1e-5f
           Moe =
             tryInt "expert_count"

@@ -6,9 +6,9 @@ open System.Numerics
 open System.Runtime.CompilerServices
 
 /// The weight formats served by one shared engine: each decodes a unit (256 elements, 32 for
-/// IQ4_NL) into groups of 16 int8 values q with a float scale s and offset o per group, the
-/// element being s * q + o with the bits of the format's reference decoder. Layouts (little-endian,
-/// ggml-common.h):
+/// IQ4_NL, Q4_1 and Q5_1) into groups of 16 int8 values q with a float scale s and offset o per
+/// group, the element being s * q + o with the bits of the format's reference decoder. Layouts
+/// (little-endian, ggml-common.h):
 ///   Q2_K    : { u8 scales[16]; u8 qs[64]; f16 d; f16 dmin }                         84 B / 256
 ///   Q3_K    : { u8 hmask[32]; u8 qs[64]; u8 scales[12]; f16 d }                     110 B / 256
 ///   Q5_K    : { f16 d; f16 dmin; u8 scales[12]; u8 qh[32]; u8 qs[128] }             176 B / 256
@@ -21,6 +21,8 @@ open System.Runtime.CompilerServices
 ///   IQ3_S   : { f16 d; u8 qs[64]; u8 qh[8]; u8 signs[32]; u8 scales[4] }            110 B / 256
 ///   IQ1_S   : { f16 d; u8 qs[32]; u16 qh[8] }                                        50 B / 256
 ///   IQ1_M   : { u8 qs[32]; u8 qh[16]; u8 scales[8] }                                 56 B / 256
+///   Q4_1    : { f16 d; f16 m; u8 qs[16] }                                            20 B / 32
+///   Q5_1    : { f16 d; f16 m; u32 qh; u8 qs[16] }                                    24 B / 32
 type GroupFormat =
     | Q2_K = 0
     | Q3_K = 1
@@ -34,10 +36,12 @@ type GroupFormat =
     | IQ3_S = 9
     | IQ1_S = 10
     | IQ1_M = 11
+    | Q4_1 = 12
+    | Q5_1 = 13
 
 /// The decoding of the group formats (see <see cref="GroupFormat"/>). The values q fit int8 and
 /// are integers: the IQ1 formats' shift of 1/8 is folded in (q = 8 * g +- 1, s = dl / 8, exact), so
-/// every element is one product s * q (plus o for the formats with mins, Q2_K and Q5_K).
+/// every element is one product s * q (plus o for the formats with mins: Q2_K, Q5_K, Q4_1, Q5_1).
 module GroupFormats =
 
     /// Elements per group: one scale and one offset each.
@@ -49,7 +53,10 @@ module GroupFormats =
     let MaxGroups = 16
 
     /// Elements per unit (the format's block or super-block).
-    let unitElements (f: GroupFormat) = if f = GroupFormat.IQ4_NL then 32 else 256
+    let unitElements (f: GroupFormat) =
+        match f with
+        | GroupFormat.IQ4_NL | GroupFormat.Q4_1 | GroupFormat.Q5_1 -> 32
+        | _ -> 256
 
     /// Bytes per unit.
     let unitBytes (f: GroupFormat) =
@@ -66,10 +73,15 @@ module GroupFormats =
         | GroupFormat.IQ3_S -> 110
         | GroupFormat.IQ1_S -> 50
         | GroupFormat.IQ1_M -> 56
+        | GroupFormat.Q4_1 -> 20
+        | GroupFormat.Q5_1 -> 24
         | other -> raise (ArgumentOutOfRangeException(nameof f, other, "Not a group format"))
 
     /// Whether the format's groups have offsets (mins): the dot then adds o * sum(x) per group.
-    let hasOffsets (f: GroupFormat) = f = GroupFormat.Q2_K || f = GroupFormat.Q5_K
+    let hasOffsets (f: GroupFormat) =
+        match f with
+        | GroupFormat.Q2_K | GroupFormat.Q5_K | GroupFormat.Q4_1 | GroupFormat.Q5_1 -> true
+        | _ -> false
 
     /// One grid point per entry, its bytes as elements (entry e at [e * width, e * width + width)).
     let private expand (width: int) (entries: uint64[]) =
@@ -291,4 +303,29 @@ module GroupFormats =
                 iq1Points (int unit.[qs + 1] ||| ((qh0 <<< 4) &&& 0x700)) (qh0 &&& 0x80 <> 0) q (32 * ib + 8)
                 iq1Points (int unit.[qs + 2] ||| ((qh1 <<< 8) &&& 0x700)) (qh1 &&& 0x08 <> 0) q (32 * ib + 16)
                 iq1Points (int unit.[qs + 3] ||| ((qh1 <<< 4) &&& 0x700)) (qh1 &&& 0x80 <> 0) q (32 * ib + 24)
+        | GroupFormat.Q4_1 ->
+            // Low nibbles are elements 0 .. 15, high nibbles 16 .. 31; each is q * d + m.
+            let d = half unit 0
+            let m = half unit 2
+            scale.[0] <- d
+            scale.[1] <- d
+            offset.[0] <- m
+            offset.[1] <- m
+            for l in 0 .. 15 do
+                let b = int unit.[4 + l]
+                q.[l] <- sbyte (b &&& 0xF)
+                q.[16 + l] <- sbyte (b >>> 4)
+        | GroupFormat.Q5_1 ->
+            // As Q4_1, with a fifth bit per element: bit l of qh for element l, bit 16 + l for 16 + l.
+            let d = half unit 0
+            let m = half unit 2
+            let qh = int (BinaryPrimitives.ReadUInt32LittleEndian(unit.Slice 4))
+            scale.[0] <- d
+            scale.[1] <- d
+            offset.[0] <- m
+            offset.[1] <- m
+            for l in 0 .. 15 do
+                let b = int unit.[8 + l]
+                q.[l] <- sbyte ((b &&& 0xF) ||| (((qh >>> l) &&& 1) <<< 4))
+                q.[16 + l] <- sbyte ((b >>> 4) ||| (((qh >>> (16 + l)) &&& 1) <<< 4))
         | other -> raise (ArgumentOutOfRangeException(nameof f, other, "Not a group format"))

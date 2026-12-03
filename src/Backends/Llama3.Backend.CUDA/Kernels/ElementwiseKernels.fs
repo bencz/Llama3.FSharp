@@ -11,18 +11,21 @@ open ILGPU.Algorithms
 [<RequireQualifiedAccess>]
 module ElementwiseKernels =
 
-    /// X: rotation pair of a head (q heads first, then k heads); Y: row of the step.
-    let rope (index: Index2D) (q: ArrayView<float32>) (k: ArrayView<float32>) (positions: ArrayView<int>) (factors: ArrayView<float32>) (args: RopeArgs) =
+    /// X: rotation pair of a head (q heads first, then k heads); Y: row of the step. The angle is
+    /// position * frequencies[pair] in float64, reduced to [-pi, pi) in float64 before the float32
+    /// cos and sin: a position past 10^5 keeps its fractional turns, which a float32 angle loses.
+    let rope (index: Index2D) (q: ArrayView<float32>) (k: ArrayView<float32>) (positions: ArrayView<int>) (frequencies: ArrayView<float>) (args: RopeArgs) =
         let half = args.HeadDim / 2
         let idx = index.X
         let t = index.Y
         let pair = idx % half
         let head = idx / half
-        let mutable freq = 1.0f / XMath.Pow(args.Theta, float32 (2 * pair) / float32 args.HeadDim)
-        if args.HasFactors <> 0 then freq <- freq / factors.[pair]
-        let angle = float32 positions.[t] * freq
-        let c = XMath.Cos angle
-        let s = XMath.Sin angle
+        let angle = float positions.[t] * frequencies.[pair]
+        let twoPi = 2.0 * System.Math.PI
+        let turns = XMath.Floor(angle * (1.0 / twoPi) + 0.5)
+        let reduced = float32 (angle - turns * twoPi)
+        let c = XMath.Cos reduced * args.Magnitude
+        let s = XMath.Sin reduced * args.Magnitude
         let i0 = if args.NeoX <> 0 then pair else 2 * pair
         let i1 = if args.NeoX <> 0 then pair + half else 2 * pair + 1
         if head < args.NumHeads then

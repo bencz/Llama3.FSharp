@@ -8,21 +8,20 @@ type RopeArgs =
     val NumHeads: int
     val NumKvHeads: int
     val HeadDim: int
-    val Theta: float32
+    /// Multiplies cos and sin (RopeSpec.Magnitude).
+    val Magnitude: float32
     /// 1 = NeoX (split halves), 0 = interleaved pairs.
     val NeoX: int
-    val HasFactors: int
     /// Floats between consecutive rows of q and of k.
     val QStride: int
     val KStride: int
 
-    new(numHeads, numKvHeads, headDim, theta, neox, hasFactors, qStride, kStride) =
+    new(numHeads, numKvHeads, headDim, magnitude, neox, qStride, kStride) =
         { NumHeads = numHeads
           NumKvHeads = numKvHeads
           HeadDim = headDim
-          Theta = theta
+          Magnitude = magnitude
           NeoX = neox
-          HasFactors = hasFactors
           QStride = qStride
           KStride = kStride }
 

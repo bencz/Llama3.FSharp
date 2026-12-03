@@ -183,6 +183,12 @@ let private metadataOf (model: HostModel) : (string * MetaValue) list =
       yield k "attention.head_count_kv", U32(uint32 c.NumKvHeads)
       yield k "attention.key_length", U32(uint32 c.HeadDim)
       yield k "rope.freq_base", F32 c.RopeTheta
+      let r = c.RopeScaling
+      if r <> RopeScaling.None then
+          // The keys llama.cpp reads (the magnitude follows from them).
+          yield k "rope.scaling.type", Str(if r.ExtrapolationFactor > 0.0f then "yarn" else "linear")
+          yield k "rope.scaling.factor", F32(1.0f / r.FrequencyScale)
+          if r.OriginalContext > 0 then yield k "rope.scaling.original_context_length", U32(uint32 r.OriginalContext)
       yield k "attention.layer_norm_rms_epsilon", F32 c.NormEps
       match c.Moe with
       | Some m ->
@@ -232,4 +238,11 @@ and writeModelWith (directory: string) (stem: string) (model: HostModel) (parts:
 let writeModelWithTensors (directory: string) (stem: string) (model: HostModel) (extra: (string * HostTensor) list) : string =
     let path = Path.Combine(directory, $"%s{stem}.gguf")
     writeFile path (metadataOf model) (tensorsOf model @ extra)
+    path
+
+/// writeModel (one file) with its metadata passed through <paramref name="edit"/> (a key removed,
+/// for instance).
+let writeModelEdited (directory: string) (stem: string) (model: HostModel) (edit: (string * MetaValue) list -> (string * MetaValue) list) : string =
+    let path = Path.Combine(directory, $"%s{stem}.gguf")
+    writeFile path (edit (metadataOf model)) (tensorsOf model)
     path

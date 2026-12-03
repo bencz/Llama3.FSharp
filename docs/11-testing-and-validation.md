@@ -70,11 +70,13 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   a forward pass written from the model definition (pre-norm decoder, GQA, RoPE in both modes, QK
   norm, SwiGLU, softmax then top-k then renormalized MoE routing).
 - **gguf-py's dequantizers** (`tools/reference/group_formats_reference.py`, run with a llama.cpp
-  checkout): for each group format, the first and last rows of one real tensor of the Qwen3-0.6B
-  quantizations under `matrix/` and `matrix2/` dequantized by llama.cpp's NumPy code;
+  checkout): for each group format and for Q5_0, the first and last rows of one real tensor of the
+  Qwen3-0.6B quantizations under `matrix/` and `matrix2/` dequantized by llama.cpp's NumPy code;
   `tests/CpuTests/data/group_formats.json` keeps their SHA-256 and sums, which the reference
-  decoders must give. The IQ tables are compared with the checkout's `ggml-common.h`
-  (`$LLAMA3_LLAMACPP_DIR`, else a sibling `llama.cpp-v*` directory; skipped without one).
+  decoders must give; Q5_0 converted to Q8_0 decodes to the same floats as Q5_0, on that real tensor
+  and on random blocks with every fifth-bit pattern. The IQ tables are compared with the checkout's
+  `ggml-common.h` (`$LLAMA3_LLAMACPP_DIR`, else a sibling `llama.cpp-v*` directory; skipped without
+  one).
 - **NumPy float64 encoder reference** (`tools/reference/bert_reference.py`): a forward pass of GGUF
   `bert` encoders written from the Hugging Face BERT definition (exact erf GELU, CLS pooling), with
   qwen3_reference's GGUF reader (F32, F16 and Q8_0). For bge-m3 Q8_0 the engine must embed six
@@ -167,20 +169,27 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   factors), Qwen2 (biases) and Qwen3 (q/k norms, with and without biases) files load with what they
   hold; a tensor the architecture does not use (Llama output and FFN biases, Qwen3 rope_freqs and
   output bias, Qwen2 norms, a router in a dense model, a layer past the last) refuses the file,
-  naming it. Per-layer counts (head counts, FFN and expert sizes) stored as uniform arrays load as
-  the scalars do, dense and MoE; arrays of another depth, empty ones, layers that differ and values
-  past 32 bits are refused. llama2.c headers with a vocabulary of `Int32.MinValue` or sizes past 64
-  bits (a layers' product that wraps to a small size included) or more key/value heads than heads
-  are refused as no checkpoint; tensors past the largest managed array, from sparse files (rows
-  marked at the start, across byte 2^31 and at the end): read without mapping (synchronously,
-  asynchronously and by `readTensors`, which owns them) into unmanaged memory equal to the mapping
-  and refusing reads once freed, and a Q4_0 tensor converted to a Q8_0 one past the largest array,
-  every checked row decoding to the source's values; those reads failing (a file cut inside the
-  payload after it was opened, a cancelled read, a buffered load whose later read fails, which
-  leaves the payload it completed among the resources); unmanaged storage reading what it holds and
-  refusing ranges outside it, a disposed storage and an empty one; host tensors refuse rows past an
-  int32 and empty ones; a single sequence over a pool larger than its block table stops at the
-  table's capacity, naming it.
+  naming it. RoPE scaling: YaRN's correction dimensions (three geometries, Qwen3 128K among them)
+  and magnitude are llama.cpp's float32 values, its frequencies keep, blend and divide the pairs as
+  the ramp says, linear divides every pair; scaling keys load as llama.cpp reads them (YaRN, linear,
+  the old linear key, none whatever the factor, a factor of 1, an attention factor) and longrope, an
+  unknown type, a YaRN log multiplier, NTK alpha, a partial rotation, values of another width and
+  another attention scale are refused; linear and YaRN models through a GGUF match the float64
+  reference written from llama.cpp's rope_yarn, and differ from the plain model. Per-layer counts
+  (head counts, FFN and expert sizes) stored as uniform arrays load as the scalars do, dense and
+  MoE; arrays of another depth, empty ones, layers that differ and values past 32 bits are refused.
+  llama2.c headers with a vocabulary of `Int32.MinValue` or sizes past 64 bits (a layers' product
+  that wraps to a small size included) or more key/value heads than heads are refused as no
+  checkpoint; tensors past the largest managed array, from sparse files (rows marked at the start,
+  across byte 2^31 and at the end): read without mapping (synchronously, asynchronously and by
+  `readTensors`, which owns them) into unmanaged memory equal to the mapping and refusing reads once
+  freed, and a Q4_0 tensor converted to a Q8_0 one past the largest array, every checked row
+  decoding to the source's values; those reads failing (a file cut inside the payload after it was
+  opened, a cancelled read, a buffered load whose later read fails, which leaves the payload it
+  completed among the resources); unmanaged storage reading what it holds and refusing ranges
+  outside it, a disposed storage and an empty one; host tensors refuse rows past an int32 and empty
+  ones; a single sequence over a pool larger than its block table stops at the table's capacity,
+  naming it.
 - **Seeded generator** (`KernelTests`): `SplitMix64` gives the reference sequence for seed 0, draws
   stay in their range and cover it evenly, a shuffle is a permutation, empty and overflowing ranges
   are refused, and a draw at the top of 2^64 (a seed found by inverting the output function) is
@@ -350,20 +359,22 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   attention on the worker pool, five consecutive windows of 64 steps must each allocate zero
   bytes.
 - **GPU kernels:** against float64 or the CPU backend, over several rows per call: every storage
-  format including BF16 and the twelve group formats, shapes with row tails, Q8_0 block tails,
-  IQ4_NL rows shorter than a warp's eight blocks and rows beyond shared memory;
-  norms, bias, RoPE at per-row positions with and without factors; paged attention over shuffled
-  block tables with rows of different lengths, from 1 to 13002 positions, head sizes 48 to 256
-  (whole and partial warps of lanes), a row alone equal bit for bit to the same row in a batch and
-  over a copied block; KV writes; key summaries against a host recount, and copied with their
-  block; gather, scatter and rank-ordered weighted rows; in the slow tier, a streamed layer of
-  2.4 GB staged in chunks of rows and copied whole, its products (one across byte 2^31 of the
-  staging memory) against float64; every Inkling 2 operation against the CPU's over the same inputs
-  (the elementwise ones, the clips with and without a scale and wider than a warp, row copies and
-  clears, the short convolution with dynamic taps, a resumed sequence and checkpoints from the
-  step's rows, across the old history and before position 0, and the histories it leaves, the
-  depth mixture over none and three stacked states, the relative attention without a window and
-  with windows of 6 and 40 over positions across blocks and two tiles of the online softmax).
+  format including BF16 and the fourteen group formats (rows of seven blocks for the 32-element
+  ones), shapes with row tails, Q8_0 block tails, IQ4_NL rows shorter than a warp's eight blocks and
+  rows beyond shared memory; norms, bias, RoPE at per-row positions up to 200000 (both pairings,
+  plain, with rope_freqs factors, linear and YaRN) on the GPU and the CPU within 2e-6 of a float64
+  rotation written in the test; paged attention over shuffled block tables with rows of different
+  lengths, from 1 to 13002 positions, head sizes 48 to 256 (whole and partial warps of lanes), a row
+  alone equal bit for bit to the same row in a batch and over a copied block; KV writes; key
+  summaries against a host recount, and copied with their block; gather, scatter and rank-ordered
+  weighted rows; in the slow tier, a streamed layer of 2.4 GB staged in chunks of rows and copied
+  whole, its products (one across byte 2^31 of the staging memory) against float64; every Inkling 2
+  operation against the CPU's over the same inputs (the elementwise ones, the clips with and without
+  a scale and wider than a warp, row copies and clears, the short convolution with dynamic taps, a
+  resumed sequence and checkpoints from the step's rows, across the old history and before position
+  0, and the histories it leaves, the depth mixture over none and three stacked states, the relative
+  attention without a window and with windows of 6 and 40 over positions across blocks and two tiles
+  of the online softmax).
 - **Sequence engine:** conversations from many threads at once, at mixed priorities, give the
   replies and fed tokens of each alone (the shared system prompt's blocks registered first); six
   conversations alive together in a pool of one context give each one's replies and feed more than
@@ -891,24 +902,26 @@ term, the multi-row dot's cleared results, the AVX2 group order and two-group ta
 reduction's 32-bit adds, the reference's Q3_K high bit, the element's sub-block index and the group
 sums' length check; on the GPU the rotated layouts, the Q3_K high bit, IQ1_M's scale, the sign
 parity, the IQ4 value packing, IQ4_NL's pieces per unit, the Q5_K layout, the IQ2_XXS aux word and
-the grid table of a GPU whose group weights are all streamed. For tensors past the largest managed
-array it covers the bounds and the disposal check of unmanaged storage, the allocator's threshold,
-the offsets of the synchronous and asynchronous reads, the loader owning what it reads, freeing a
-converted original and owning a converted result, the row offset of conversions and the chunk offset
-of the streaming stage. For `Llama3.Kv` this covers copy-on-write of registered blocks, the last
-prompt token never being covered by a prefix hit, namespaces and extra keys, the priority rule, the
-session budget, the parent registration checked by lookups, chain re-registration after eviction,
-orphan eviction, the order and credit rules of reclaim, trim tails passing blocks a live sequence
-holds, checkpoint release under pressure and the failure memo. For `Llama3.Storage` it covers the
-record checksum on recovery, the validation of index offsets, the index tie to the last record, the
-writing of indexes by commits, healing through a walked table, visitor damage never healing, index
-write failures staying inside the index, the removal of leftovers, the last segment always being
-walked, the corruption rule at the committed LSN, the length check before allocating during
-recovery, and the checksum and length checks of reads. For GGUF files it covers the refusal of a
-metadata key or a tensor written twice, the length of strings against an array's, the 32-bit check
-of the layer count, the pooling type and the sampling defaults, sampling defaults of another type
-staying unread, and the format error of a missing required key and of an unknown pooling type. For
-the llama2.c tokenizer it covers the tie rule, the score order, the stale-candidate check, the
+the grid table of a GPU whose group weights are all streamed. For Q4_1, Q5_1 and Q5_0 it covers
+Q5_1's fifth bit of the high half on the CPU and on the GPU, Q4_1's offsets on the CPU and its
+minimum on the GPU, and Q5_0's offset of 16 in the conversion to Q8_0. For tensors past the largest
+managed array it covers the bounds and the disposal check of unmanaged storage, the allocator's
+threshold, the offsets of the synchronous and asynchronous reads, the loader owning what it reads,
+freeing a converted original and owning a converted result, the row offset of conversions and the
+chunk offset of the streaming stage. For `Llama3.Kv` this covers copy-on-write of registered blocks,
+the last prompt token never being covered by a prefix hit, namespaces and extra keys, the priority
+rule, the session budget, the parent registration checked by lookups, chain re-registration after
+eviction, orphan eviction, the order and credit rules of reclaim, trim tails passing blocks a live
+sequence holds, checkpoint release under pressure and the failure memo. For `Llama3.Storage` it
+covers the record checksum on recovery, the validation of index offsets, the index tie to the last
+record, the writing of indexes by commits, healing through a walked table, visitor damage never
+healing, index write failures staying inside the index, the removal of leftovers, the last segment
+always being walked, the corruption rule at the committed LSN, the length check before allocating
+during recovery, and the checksum and length checks of reads. For GGUF files it covers the refusal
+of a metadata key or a tensor written twice, the length of strings against an array's, the 32-bit
+check of the layer count, the pooling type and the sampling defaults, sampling defaults of another
+type staying unread, and the format error of a missing required key and of an unknown pooling type.
+For the llama2.c tokenizer it covers the tie rule, the score order, the stale-candidate check, the
 first-id lookup of merges, the merges of the empty piece and the suffix hashes of the merge table.
 For text by Unicode data it covers the lookaheads of WB6 and SB8, the parity of regional indicators,
 the spaces rule of SB9, the two-stage lookup and the final jamo of Hangul folding. For `Llama3.Mind`

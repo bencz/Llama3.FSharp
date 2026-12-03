@@ -95,6 +95,7 @@ configuration needs across the parts.
 | `VocabSize` | second dimension of `token_embd.weight`; for Inkling 2 `vocab_size_unpadded` (its embedding and classifier have padding rows past the vocabulary, and its tokenizer must have exactly that many tokens) |
 | `ContextLength`, `RopeTheta`, `NormEps` | `context_length` (4096), `rope.freq_base` (10000), `attention.layer_norm_rms_epsilon` (1e-5) |
 | `RopeMode` | `Interleaved` for llama and llama2.c, `NeoX` for the Qwen families (and Inkling 2, which has no RoPE and never reads it) |
+| `RopeScaling` | `rope.scaling.type` (`none`, `linear` (default), `yarn`), `rope.scaling.factor` (or `rope.scale_linear`; 0 or absent: none), `rope.scaling.original_context_length` (else `context_length`), `rope.scaling.attn_factor`, `rope.scaling.yarn_ext_factor` (1 for YaRN, else 0), `rope.scaling.yarn_attn_factor`, `rope.scaling.yarn_beta_fast` (32) and `yarn_beta_slow` (1), as llama.cpp reads them; a scaling that changes nothing is `RopeScaling.None` (Inkling 2: always none) |
 | `Moe` | `expert_count`, `expert_used_count`, `expert_feed_forward_length` (else the dense size), `expert_weights_norm` (default true; Inkling 2 always normalizes) |
 | `Inkling` (Inkling 2 only, `InklingConfig`) | `attention.sliding_window_pattern` (one flag per layer, as booleans or integers) and `attention.sliding_window`, `attention.relative_length`, `attention.relative_extent`, `attention.qk_clip`, `attention.relative_clip`, `attention.log_scale_floor`, `attention.log_scale_alpha`, `shortconv.l_cache`, `attn_res.block_size`, `activation.situ_beta`, `activation.situ_linear_beta`, optional `final_logit_softcapping` and `expert_weights_scale`; for `inkling2_loop` the loop `loop.start`, `loop.end`, `loop.count`, `loop.gate_rank` and optional `loop.varying` (trained for a varying number of passes: one pass is then allowed; `loop.count` passes always run) |
 
@@ -115,10 +116,17 @@ a `vocab_size` other than the embedding's rows or below the unpadded size, or a 
 another length than the layers is `InvalidDataException`; window layers of another head size
 (`attention.key_length_swa`, `attention.value_length_swa`, or `attention.value_length` different
 from the head size) and multi-token-prediction layers (`nextn_predict_layers` above 0) are
-`NotSupportedException`; `feed_forward_length` is optional (it has no dense FFN).
+`NotSupportedException`; `feed_forward_length` is optional (it has no dense FFN). For the other
+architectures, what the shared decoder block does not implement is `NotSupportedException`: a RoPE
+scaling type other than none, linear and yarn (longrope included),
+`rope.scaling.yarn_log_multiplier` or `rope.scaling.alpha` other than 0, `rope.dimension_count` or
+`attention.value_length` other than the head size, and an `attention.scale` other than 1 / sqrt(head
+size).
 
 `ModelConfig.Validate` rejects non-positive or inconsistent dimensions and an odd head size (RoPE;
-not for Inkling 2). For Inkling 2 it also rejects any of: a non-positive window, relative length,
+not for Inkling 2), a RoPE base that is not finite and above 1, and a scaling whose scale, magnitude
+or betas are not finite and positive, whose extrapolation factor is negative or whose original
+context is negative. For Inkling 2 it also rejects any of: a non-positive window, relative length,
 extent, log-scale floor or block size; clips, norm epsilon and SiTU betas that are not finite and
 positive; a negative or non-finite log-scale alpha, expert weight scale or logit cap; convolutions
 of fewer than 2 or more than 64 taps; no expert configuration; and a loop of fewer passes than two
@@ -185,16 +193,17 @@ separate `tokenizer.bin` next to the checkpoint (or the path given). Stop token:
   `Int32.MaxValue` columns and at most `Int32.MaxValue` rows), row access as spans (`RowSpan`,
   `RowsSpan`), `Bytes` for tensors under 2 GiB, `AsSingles` for F32.
 - `GgmlType` covers every type GGUF defines; `isKnown` is what the parser accepts, `isDecodable`
-  what can be converted to F32 (F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q6_K and the group formats),
-  `isNativeComputeType` what the backends consume directly (all of them but Q4_0).
+  what can be converted to F32 (F32, F16, BF16, Q4_0, Q5_0, Q8_0, Q4_K, Q6_K and the group formats),
+  `isNativeComputeType` what the backends consume directly (all of them but Q4_0 and Q5_0).
   `groupFormat` maps the group formats to `Llama3.Simd.GroupFormat`: Q2_K, Q3_K, Q5_K, IQ4_NL,
-  IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S and IQ1_M, which every backend decodes
-  with one shared description (block 05, section 2, and block 06).
-- `TensorConversion.toComputeFormat` keeps native types as they are, converts Q4_0 to Q8_0 exactly
-  (the values `(q - 8) * d` are representable with the same scale), decodes the other decodable
-  types to F32 and rejects the rest (`NotSupportedException`); conversions run row by row into
-  `TensorStorages.allocate`, so neither side needs one span (a row longer than a span is refused).
-  Vectors consumed element-wise (norms, biases, RoPE factors) are always F32.
+  IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M, Q4_1 and Q5_1, which every backend
+  decodes with one shared description (block 05, section 2, and block 06).
+- `TensorConversion.toComputeFormat` keeps native types as they are, converts Q4_0 and Q5_0 to Q8_0
+  exactly (the values `(q - 8) * d` and `(q - 16) * d` are representable with the same scale),
+  decodes the other decodable types to F32 and rejects the rest (`NotSupportedException`);
+  conversions run row by row into `TensorStorages.allocate`, so neither side needs one span (a row
+  longer than a span is refused). Vectors consumed element-wise (norms, biases, RoPE factors) are
+  always F32.
 - `Dequantize` decodes every supported block format to float32 (K-quant scales follow ggml's
   `get_scale_min_k4`); `Dequantize.element` decodes a single element of a Q8_0, Q4_K or Q6_K row
   with the same arithmetic as the block decoders. The group formats decode through

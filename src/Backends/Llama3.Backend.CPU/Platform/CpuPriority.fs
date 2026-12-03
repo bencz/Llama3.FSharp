@@ -13,38 +13,55 @@ type CpuPriority =
     /// Work nobody waits for (catch-ups, studies).
     | Background = 2
 
-/// A manual-reset event that never allocates: a flag and Monitor waits on the signal itself, after
-/// a short spin. (ManualResetEventSlim creates its lock the first time a thread blocks on it: an
-/// allocation in the middle of a run when the pool first becomes contended.)
+/// A short critical section that never allocates: a spin lock (System.Threading.SpinLock, which
+/// spins, yields and sleeps under contention). Monitor, Lock and ManualResetEventSlim allocate the
+/// first time an object is contended or waited on, which inside a run would be an allocation on
+/// the per-token path; the pool's admission and job hand-off sections are a few field updates.
+[<Sealed; AllowNullLiteral>]
+type internal SpinGate() =
+    [<DefaultValue>]
+    val mutable private spin: SpinLock
+
+    member this.Enter() =
+        let mutable taken = false
+        this.spin.Enter(&taken)
+
+    /// Releases with a full fence (what the section wrote is visible to the next holder).
+    member this.Exit() = this.spin.Exit true
+
+/// SpinGate's lock statement: <paramref name="f"/> under <paramref name="gate"/>, inlined (no
+/// closure is allocated).
+[<AutoOpen>]
+module internal SpinGates =
+    let inline locked (gate: SpinGate) ([<InlineIfLambda>] f: unit -> 'T) : 'T =
+        gate.Enter()
+        try f () finally gate.Exit()
+
+/// A manual-reset event that never allocates: a volatile flag tested during a short spin, then an
+/// operating-system event created with the signal (its waits and sets allocate nothing, unlike
+/// ManualResetEventSlim or Monitor, which allocate on the first contended wait of an object).
 [<Sealed; AllowNullLiteral>]
 type internal AdmissionSignal() =
-    let mutable signaled = false
+    let mutable signaled = 0
+    /// Lives as long as its thread's waiter (never disposed: the finalizer releases it).
+    let event = new ManualResetEvent(false)
+    // Made on the thread that waits on it: whatever its first wait sets up for the thread is set up
+    // here, before any run.
+    do event.WaitOne 0 |> ignore
 
-    member this.Set() =
-        Monitor.Enter this
-        try
-            signaled <- true
-            Monitor.PulseAll this
-        finally Monitor.Exit this
+    member _.Set() =
+        Volatile.Write(&signaled, 1)
+        event.Set() |> ignore
 
-    member this.Reset() =
-        Monitor.Enter this
-        try signaled <- false
-        finally Monitor.Exit this
+    member _.Reset() =
+        Volatile.Write(&signaled, 0)
+        event.Reset() |> ignore
 
     /// Waits until set, or until <paramref name="milliseconds"/> pass (-1: no limit); whether set.
-    member this.Wait(milliseconds: int) =
+    member _.Wait(milliseconds: int) =
         let mutable spin = SpinWait()
-        while not (Volatile.Read &signaled) && not spin.NextSpinWillYield do spin.SpinOnce()
-        if Volatile.Read &signaled then true
-        else
-            Monitor.Enter this
-            try
-                if milliseconds < 0 then
-                    while not signaled do Monitor.Wait this |> ignore
-                elif not signaled then Monitor.Wait(this, milliseconds) |> ignore
-                signaled
-            finally Monitor.Exit this
+        while Volatile.Read(&signaled) = 0 && not spin.NextSpinWillYield do spin.SpinOnce()
+        Volatile.Read(&signaled) = 1 || event.WaitOne milliseconds
 
     member this.Wait() = this.Wait -1
 

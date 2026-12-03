@@ -117,6 +117,8 @@ module GgmlTypes =
         | GgmlType.IQ3_S -> ValueSome Llama3.Simd.GroupFormat.IQ3_S
         | GgmlType.IQ1_S -> ValueSome Llama3.Simd.GroupFormat.IQ1_S
         | GgmlType.IQ1_M -> ValueSome Llama3.Simd.GroupFormat.IQ1_M
+        | GgmlType.Q4_1 -> ValueSome Llama3.Simd.GroupFormat.Q4_1
+        | GgmlType.Q5_1 -> ValueSome Llama3.Simd.GroupFormat.Q5_1
         | _ -> ValueNone
 
     /// Formats that the compute backends consume directly (no conversion at load time).
@@ -138,6 +140,6 @@ module GgmlTypes =
     /// Formats that can be decoded to float32 (and therefore converted at load time).
     let isDecodable (t: GgmlType) =
         match t with
-        | GgmlType.F32 | GgmlType.F16 | GgmlType.BF16 | GgmlType.Q4_0 | GgmlType.Q8_0
+        | GgmlType.F32 | GgmlType.F16 | GgmlType.BF16 | GgmlType.Q4_0 | GgmlType.Q5_0 | GgmlType.Q8_0
         | GgmlType.Q4_K | GgmlType.Q6_K -> true
         | _ -> (groupFormat t).IsSome

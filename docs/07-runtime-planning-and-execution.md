@@ -40,13 +40,12 @@ backends.
 
 ## 3. Memory estimate (`Planning/MemoryManager.fs`)
 
-`MemoryManager.estimate deviceBytes model poolTokens blockSize limits` returns, in the
-accelerator's storage layout (allocation granularity included): attention weights and FFN weights
-per layer (separately, so MoE parts can be placed independently), KV bytes per layer for the whole
-blocks that hold the pool and per token (float32 keys and values), the output stage (final norm and
-classifier), one device workspace for a step within `limits` (activations, step indices and block
-tables, MoE scratch, the classifier output of its sampled rows, RoPE factors) and the embedding
-(always on the host).
+`MemoryManager.estimate deviceBytes model poolTokens blockSize limits` returns, in the accelerator's
+storage layout (allocation granularity included): attention weights and FFN weights per layer
+(separately, so MoE parts can be placed independently), KV bytes per layer for the whole blocks that
+hold the pool and per token (float32 keys and values), the output stage (final norm and classifier),
+one device workspace for a step within `limits` (activations, step indices and block tables, MoE
+scratch, the classifier output of its sampled rows) and the embedding (always on the host).
 `gpuBudget free total reserve limit` is free memory minus the reserve, capped by the limit.
 
 ## 4. Placement plans (`Planning/Scheduler.fs`)

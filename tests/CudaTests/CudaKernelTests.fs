@@ -58,8 +58,9 @@ type CudaKernelTests(fixture: GpuFixture) =
         data.Add(GgmlType.Q8_0, 21, 288)
         data.Add(GgmlType.F16, 5, 290)
         data.Add(GgmlType.BF16, 5, 290)
-        // IQ4_NL rows of 7 blocks: fewer than the 8 blocks of 32 lanes, and not a multiple of 256.
-        data.Add(GgmlType.IQ4_NL, 11, 224)
+        // Rows of 7 blocks of the 32-element formats: fewer than the 8 blocks of 32 lanes, and not
+        // a multiple of 256.
+        for t in [ GgmlType.IQ4_NL; GgmlType.Q4_1; GgmlType.Q5_1 ] do data.Add(t, 11, 224)
         data
 
     /// The GPU refuses every invalid call of the shared contract with the exception the CPU raises,
@@ -102,7 +103,7 @@ type CudaKernelTests(fixture: GpuFixture) =
         let gpu = requireGpu fixture
         let rng = Random 61
         for t in Enum.GetValues<GgmlType>() |> Array.filter (fun t -> (GgmlTypes.groupFormat t).IsSome) do
-            let cols = if t = GgmlType.IQ4_NL then 224 else 512
+            let cols = if GgmlTypes.blockSize t = 32 then 224 else 512
             let w = randomTensor rng t 40 cols
             let x = randomVector rng cols
             use weight = gpu.LoadWeight w
@@ -325,31 +326,54 @@ type CudaKernelTests(fixture: GpuFixture) =
         for name, c, g in [ "rmsnorm", n1, n2; "headnorm", h1, h2; "swiglu", g1, g2; "add", a1, a2; "bias", b1, b2 ] do
             Assert.True(relativeError g c < 1e-5f, $"%s{name}: %g{relativeError g c}")
 
+    /// RoPE on the GPU against a float64 rotation written here (not the CPU backend's): plain,
+    /// with rope_freqs factors, linear and YaRN scaling, at positions up to 200000, where an angle
+    /// in float32 loses its fractional turns.
     [<Theory; InlineData(true); InlineData(false)>]
-    member _.``rope at per-row positions matches the CPU backend`` (neox: bool) =
+    member _.``rope at per-row positions matches a float64 rotation`` (neox: bool) =
         let gpu = requireGpu fixture
         let rng = Random 11
-        let spec b factors =
-            { Mode = (if neox then NeoX else Interleaved)
-              Theta = 1_000_000.0f
-              HeadDim = 128
-              NumHeads = 4
-              NumKvHeads = 2
-              FreqFactors = factors |> Option.map (fun t -> (b: IComputeBackend).LoadWeight t) }
-        let rows = 3
-        let q = randomVector rng (rows * 512)
-        let k = randomVector rng (rows * 256)
-        let positions = [| 1234; 0; 77 |]
-        let factors = HostTensor.OfSingles("f", [| 64L |], ReadOnlySpan(Array.init 64 (fun i -> 1.0f + float32 i / 16.0f)))
-        let run (b: IComputeBackend) (useFactors: bool) =
-            use qb = upload b rows q
-            use kb = upload b rows k
-            use pb = uploadIndices b positions
-            b.Rope(qb, kb, rows, pb, spec b (if useFactors then Some factors else None))
-            Array.append (download b qb) (download b kb)
-        for useFactors in [ false; true ] do
-            let err = relativeError (run gpu useFactors) (run cpu useFactors)
-            Assert.True(err < 1e-4f, $"rope (factors=%b{useFactors}): %g{err}")
+        let headDim, heads, kvHeads = 128, 4, 2
+        let half = headDim / 2
+        let rows = 5
+        let q = randomVector rng (rows * heads * headDim)
+        let k = randomVector rng (rows * kvHeads * headDim)
+        let positions = [| 1234; 0; 77; 131071; 200000 |]
+        let factors = Array.init half (fun i -> 1.0f + float32 i / 16.0f)
+        for scaling in [ RopeScaling.None; RopeScaling.Linear 4.0f; RopeScaling.Yarn(4.0f, 32768) ] do
+            for useFactors in [ false; true ] do
+                let frequencies =
+                    RopeFrequencies.compute headDim 1_000_000.0f 131072 scaling (if useFactors then ReadOnlySpan factors else ReadOnlySpan.Empty)
+                let spec =
+                    { Mode = (if neox then NeoX else Interleaved)
+                      HeadDim = headDim
+                      NumHeads = heads
+                      NumKvHeads = kvHeads
+                      Frequencies = frequencies
+                      Magnitude = scaling.Magnitude }
+                let rotate (values: float32[]) (count: int) =
+                    let out = Array.copy values
+                    for t in 0 .. rows - 1 do
+                        for h in 0 .. count - 1 do
+                            for j in 0 .. half - 1 do
+                                let a = float positions.[t] * frequencies.[j]
+                                let i0, i1 = if neox then j, j + half else 2 * j, 2 * j + 1
+                                let o = t * count * headDim + h * headDim
+                                let x0, x1 = float values.[o + i0], float values.[o + i1]
+                                let m = float scaling.Magnitude
+                                out.[o + i0] <- float32 ((x0 * cos a - x1 * sin a) * m)
+                                out.[o + i1] <- float32 ((x0 * sin a + x1 * cos a) * m)
+                    out
+                let expected = Array.append (rotate q heads) (rotate k kvHeads)
+                let run (b: IComputeBackend) =
+                    use qb = upload b rows q
+                    use kb = upload b rows k
+                    use pb = uploadIndices b positions
+                    b.Rope(qb, kb, rows, pb, spec)
+                    Array.append (download b qb) (download b kb)
+                for name, b in [ "gpu", gpu; "cpu", cpu ] do
+                    let err = relativeError (run b) expected
+                    Assert.True(err < 2e-6f, $"%s{name} rope (%A{scaling}, factors=%b{useFactors}): %g{err}")
 
     /// Three rows of two sequences over shuffled block tables (a prefill pair of one sequence and
     /// a decode row of another), with key summaries, block copies and every layer of the pool, over

@@ -1287,7 +1287,13 @@ let ``two steps at once on one backend are refused, never mixed`` () =
         let q, k = b.Allocate(rows, heads * headDim), b.Allocate(rows, kvHeads * headDim)
         let q0, k0 = random (rows * heads * headDim), random (rows * kvHeads * headDim)
         let positions = indices (Array.init rows (fun t -> first + t))
-        let spec = { Mode = NeoX; Theta = 10000.0f; HeadDim = headDim; NumHeads = heads; NumKvHeads = kvHeads; FreqFactors = None }
+        let spec =
+            { Mode = NeoX
+              HeadDim = headDim
+              NumHeads = heads
+              NumKvHeads = kvHeads
+              Frequencies = RopeFrequencies.compute headDim 10000.0f 4096 RopeScaling.None ReadOnlySpan.Empty
+              Magnitude = 1.0f }
         fun () ->
             b.Upload(q0, q, rows)
             b.Upload(k0, k, rows)

@@ -56,7 +56,7 @@ longer rows read it from global memory.
 | F16, BF16 | word kernel, two values per 32-bit word (BF16 widened by a shift or mask) |
 | Q8_0 | word kernel: 9 words per block, lanes `8i..8i+7` cover one block, 4 blocks per warp step |
 | Q4_K, Q6_K | row-pair kernels when the row fits in shared memory (each warp computes two rows from one activation fragment), word kernels otherwise |
-| group formats | group kernels (`GroupKernels`): the word kernels' launch and x staging; each lane decodes 8-element pieces (pieces lane, lane + 32, ...: one per lane of a 256-element unit, eight IQ4_NL blocks per 32 lanes) and adds scale x sum(q x) plus, for Q2_K and Q5_K, offset x sum(x) |
+| group formats | group kernels (`GroupKernels`): the word kernels' launch and x staging; each lane decodes 8-element pieces (pieces lane, lane + 32, ...: one per lane of a 256-element unit, eight blocks of the 32-element formats IQ4_NL, Q4_1 and Q5_1 per 32 lanes) and adds scale x sum(q x) plus, for Q2_K, Q5_K, Q4_1 and Q5_1, offset x sum(x) |
 
 The group kernels read the IQ lattices and the IQ4 values from one table of 8452 words
 (`GpuLayout.gridWords`: the 16 IQ4 values, then the IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1
@@ -83,12 +83,15 @@ same bits alone or in any batch.
 ### The rest
 
 RMSNorm runs one group per row with group-wide reductions; the per-head RMSNorm one warp per (head,
-row). RoPE (one thread per rotation pair and row, position per row) handles both pairing modes and
-optional frequency factors. `WriteKv` writes each row's keys and values at its slot; `SummarizeKeys`
-computes each listed block's key minimum and maximum; `CopyBlocks` is one device copy per block (and
-per summary block); `ReadBlocks` and `WriteBlocks` copy each listed block (and its summaries)
-between the pool and host memory on the stream, then wait for it. Gather, scatter and rank-ordered
-weighted adds move rows for the MoE path and the classifier.
+row). RoPE (one thread per rotation pair and row, position per row) handles both pairing modes; each
+pair turns by position * its frequency, from the model's float64 table (`RopeSpec.Frequencies`,
+uploaded once per table and kept by its identity) multiplied in float64 and reduced to [-pi, pi) in
+float64 before the float32 cos and sin, so positions past 10^5 keep their fractional turns; cos and
+sin carry `RopeSpec.Magnitude`. `WriteKv` writes each row's keys and values at its slot;
+`SummarizeKeys` computes each listed block's key minimum and maximum; `CopyBlocks` is one device
+copy per block (and per summary block); `ReadBlocks` and `WriteBlocks` copy each listed block (and
+its summaries) between the pool and host memory on the stream, then wait for it. Gather, scatter and
+rank-ordered weighted adds move rows for the MoE path and the classifier.
 
 ### Inkling 2 (`CudaInklingOperations.fs`, `Kernels/InklingKernels.fs`)
 
@@ -119,7 +122,7 @@ Q8_0 (34-byte blocks) and Q6_K (210) are padded to multiples of 4 bytes so kerne
 | Q4_K | `[d:f16][dmin:f16][scales:8 x u8][mins:8 x u8][qs:128]`, 148 bytes |
 | Q6_K | `[ql:128][qh:64][scales:16][d:f16][pad:2]`, 212 bytes |
 | Q5_K | `[d:f16][dmin:f16][scales:8 x u8][mins:8 x u8][qh:32][qs:128]`, 180 bytes |
-| Q2_K, IQ4_XS, IQ1_M | unchanged (84, 136, 56 bytes) |
+| Q2_K, IQ4_XS, IQ1_M, Q4_1, Q5_1 | unchanged (84, 136, 56, 20, 24 bytes; Q4_1 and Q5_1 hold d and m in word 0, Q5_1 its fifth bits in word 1) |
 | Q3_K | unchanged, padded to 112 bytes |
 | IQ4_NL, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S | the leading f16 scale moved after the rest, padded to whole words (20, 68, 76, 84, 100, 112, 52 bytes), so every 32-bit field is aligned |
 | F32, F16, BF16 | unchanged |
@@ -150,9 +153,9 @@ memory runs out; disposal waits for both streams before freeing.
 
 Every operation validates shapes on the host before launching (row counts against buffer rows and
 against the device's grid rows per launch, row widths of matrix products and element-wise operands,
-F32 vectors for norms and RoPE factors, pool layers, head sizes, index counts; block copies are all
-validated before the first one); `Upload` and `Download` copy the first rows and require the host
-array to hold them, and uploads (also of index buffers) return once the host data is copied.
-Slots, block-table entries and row indices are not re-checked on the device: the transformer
-validates them for every step. Dispose is idempotent and frees the uploader, the placeholder buffer
-and the accelerator even if synchronization fails.
+F32 vectors for norms, RoPE frequency tables and magnitude, pool layers, head sizes, index counts;
+block copies are all validated before the first one); `Upload` and `Download` copy the first rows
+and require the host array to hold them, and uploads (also of index buffers) return once the host
+data is copied. Slots, block-table entries and row indices are not re-checked on the device: the
+transformer validates them for every step. Dispose is idempotent and frees the uploader, the IQ
+tables, the RoPE frequency tables and the accelerator even if synchronization fails.

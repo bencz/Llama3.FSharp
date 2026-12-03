@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reference decodings of the group formats (Q2_K, Q3_K, Q5_K, IQ4_NL, IQ4_XS, IQ2_XXS, IQ2_XS,
-IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M) by llama.cpp's gguf-py (its NumPy dequantizers), an oracle
-independent of the F# decoders.
+IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M, Q4_1, Q5_1) and of Q5_0 (converted to Q8_0 at load) by
+llama.cpp's gguf-py (its NumPy dequantizers), an oracle independent of the F# decoders.
 
 For each format, the first tensor of that type in the first model file holding one is taken, and
 its first and last rows are dequantized to float32. The output records, per format, the file
@@ -18,7 +18,7 @@ import sys
 import numpy as np
 
 FORMATS = ["Q2_K", "Q3_K", "Q5_K", "IQ4_NL", "IQ4_XS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS",
-           "IQ3_S", "IQ1_S", "IQ1_M"]
+           "IQ3_S", "IQ1_S", "IQ1_M", "Q4_1", "Q5_1", "Q5_0"]
 
 # Qwen3-0.6B quantizations (unsloth's and llama-quantize's), searched in this order.
 FILES = ["matrix/Qwen3-0.6B-Q2_K.gguf", "matrix/Qwen3-0.6B-Q3_K_M.gguf",
@@ -26,7 +26,8 @@ FILES = ["matrix/Qwen3-0.6B-Q2_K.gguf", "matrix/Qwen3-0.6B-Q3_K_M.gguf",
          "matrix/Qwen3-0.6B-IQ4_XS.gguf", "matrix/Qwen3-0.6B-UD-IQ1_S.gguf",
          "matrix/Qwen3-0.6B-UD-IQ2_XXS.gguf", "matrix2/Qwen3-0.6B-IQ2_XS.gguf",
          "matrix2/Qwen3-0.6B-IQ2_M.gguf", "matrix2/Qwen3-0.6B-IQ3_XXS.gguf",
-         "matrix2/Qwen3-0.6B-IQ3_S.gguf", "matrix2/Qwen3-0.6B-IQ1_M.gguf"]
+         "matrix2/Qwen3-0.6B-IQ3_S.gguf", "matrix2/Qwen3-0.6B-IQ1_M.gguf",
+         "matrix/Qwen3-0.6B-Q4_1.gguf", "matrix2/Qwen3-0.6B-Q5_1.gguf", "matrix2/Qwen3-0.6B-Q5_0.gguf"]
 
 
 def main():

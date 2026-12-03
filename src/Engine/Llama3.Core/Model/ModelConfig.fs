@@ -51,6 +51,104 @@ type RopeMode =
     /// Split halves (i, i + d/2): GPT-NeoX / HF <c>rotate_half</c> layout.
     | NeoX
 
+/// How positions are scaled before rotation (GGUF <c>rope.scaling.*</c>), as llama.cpp applies
+/// it. Pair j of a head turns by position * f_j: f_j blends the interpolated frequency (the base
+/// frequency times <c>FrequencyScale</c>) with the extrapolated one (the base frequency) by YaRN's
+/// ramp over its correction dimensions, scaled by <c>ExtrapolationFactor</c> (0: interpolation
+/// only, which is linear scaling); cos and sin are multiplied by <c>Magnitude</c>. <c>None</c>
+/// leaves the base frequencies (rope_freqs factors aside) and the magnitude 1.
+type RopeScaling =
+    { /// 1 / the scaling factor (1: positions are not scaled).
+      FrequencyScale: float32
+      /// YaRN's weight of extrapolation in the ramp (0: none, linear scaling or none at all).
+      ExtrapolationFactor: float32
+      /// Context the model was trained on before scaling, for YaRN's correction dimensions (0: the
+      /// model's context length).
+      OriginalContext: int
+      /// Rotations over the original context below which a pair is extrapolated (YaRN beta_fast).
+      BetaFast: float32
+      /// Rotations over the original context above which a pair is interpolated (YaRN beta_slow).
+      BetaSlow: float32
+      /// Multiplies cos and sin: rope.scaling.attn_factor, times YaRN's magnitude correction
+      /// 1 + 0.1 ln(factor).
+      Magnitude: float32 }
+
+    static member None =
+        { FrequencyScale = 1.0f
+          ExtrapolationFactor = 0.0f
+          OriginalContext = 0
+          BetaFast = 32.0f
+          BetaSlow = 1.0f
+          Magnitude = 1.0f }
+
+    /// The scaling llama.cpp derives from these metadata: the scaling factor (0 or 1: none),
+    /// whether the type is YaRN, YaRN's extrapolation factor (None: 1 for YaRN, else 0), the
+    /// attention factors (rope.scaling.attn_factor and rope.scaling.yarn_attn_factor), the
+    /// original context (0: the model's) and the betas. With extrapolation the magnitude is
+    /// llama.cpp's float32 product mscale(factor) / (1 + 0.1 ln factor) * attn_factor *
+    /// (1 + 0.1 ln factor), where mscale(f) = 1 + 0.1 ln f above 1 and 1 otherwise (the YaRN
+    /// attention factor in the file is then replaced); without it, yarn_attn_factor * attn_factor.
+    static member Create(factor: float32, yarn: bool, extrapolation: float32 option, attnFactor: float32, yarnAttnFactor: float32,
+                         originalContext: int, betaFast: float32, betaSlow: float32) =
+        let scale = if factor = 0.0f then 1.0f else 1.0f / factor
+        let ext = match extrapolation with Some e -> e | None -> (if yarn then 1.0f else 0.0f)
+        let magnitude =
+            if ext <> 0.0f then
+                let f = 1.0f / scale
+                let mscale = if f <= 1.0f then 1.0f else 0.1f * MathF.Log f + 1.0f
+                let corrected = mscale * (1.0f / (1.0f + 0.1f * MathF.Log f)) * attnFactor
+                corrected * (1.0f + 0.1f * MathF.Log(1.0f / scale))
+            else yarnAttnFactor * attnFactor
+        { FrequencyScale = scale
+          ExtrapolationFactor = ext
+          OriginalContext = originalContext
+          BetaFast = betaFast
+          BetaSlow = betaSlow
+          Magnitude = magnitude }
+
+    /// Linear scaling by <paramref name="factor"/> (positions divided by it).
+    static member Linear(factor: float32) = RopeScaling.Create(factor, false, None, 1.0f, 1.0f, 0, 32.0f, 1.0f)
+
+    /// YaRN scaling by <paramref name="factor"/> from a model trained on
+    /// <paramref name="originalContext"/> tokens, with llama.cpp's default betas (32 and 1).
+    static member Yarn(factor: float32, originalContext: int) = RopeScaling.Create(factor, true, None, 1.0f, 1.0f, originalContext, 32.0f, 1.0f)
+
+/// Rotary frequencies (block 04): what a backend's RoPE needs, computed once per model in float64.
+[<RequireQualifiedAccess>]
+module RopeFrequencies =
+    /// YaRN's correction dimensions for <paramref name="dims"/> rotated dimensions: the pairs
+    /// below the first are extrapolated, those past the second interpolated (llama.cpp's
+    /// ggml_rope_yarn_corr_dims in float32, truncated to whole dimensions).
+    let correctionDims (dims: int) (originalContext: int) (theta: float32) (betaFast: float32) (betaSlow: float32) =
+        let dim (rotations: float32) =
+            float32 dims * MathF.Log(float32 originalContext / (rotations * 2.0f * MathF.PI)) / (2.0f * MathF.Log theta)
+        let start = MathF.Floor(dim betaFast)
+        let finish = MathF.Ceiling(dim betaSlow)
+        struct (max 0.0f start, min (float32 (dims - 1)) finish)
+
+    /// The angle per position of each of the HeadDim / 2 pairs, in float64: theta^(-2j/d), divided
+    /// by the rope_freqs factor of the pair when given, then scaled as <paramref name="scaling"/>
+    /// says. A pair turns by position * frequencies[j].
+    let compute (headDim: int) (theta: float32) (contextLength: int) (scaling: RopeScaling) (factors: ReadOnlySpan<float32>) =
+        let half = headDim / 2
+        if not factors.IsEmpty && factors.Length < half then
+            invalidArg (nameof factors) $"%d{factors.Length} rope_freqs factors for %d{half} pairs"
+        let original = if scaling.OriginalContext > 0 then scaling.OriginalContext else contextLength
+        let struct (low, high) = correctionDims headDim original theta scaling.BetaFast scaling.BetaSlow
+        let span = max 0.001f (high - low)
+        let frequencies = Array.zeroCreate<float> half
+        for j in 0 .. half - 1 do
+            let extrapolated =
+                Math.Pow(float theta, -2.0 * float j / float headDim) / (if factors.IsEmpty then 1.0 else float factors.[j])
+            let interpolated = extrapolated * float scaling.FrequencyScale
+            frequencies.[j] <-
+                if scaling.ExtrapolationFactor = 0.0f then interpolated
+                else
+                    let ramp = 1.0f - min 1.0f (max 0.0f ((float32 j - low) / span))
+                    let mix = float (ramp * scaling.ExtrapolationFactor)
+                    interpolated * (1.0 - mix) + extrapolated * mix
+        frequencies
+
 /// Sparse mixture-of-experts hyper-parameters.
 type MoeConfig =
     { ExpertCount: int
@@ -130,6 +228,8 @@ type ModelConfig =
       ContextLength: int
       RopeTheta: float32
       RopeMode: RopeMode
+      /// Position scaling of the rotary embedding (RopeScaling.None: none).
+      RopeScaling: RopeScaling
       NormEps: float32
       /// Present for sparse (MoE) models; HiddenDim then describes a dense FFN size from metadata only.
       Moe: MoeConfig option
@@ -148,6 +248,13 @@ type ModelConfig =
         if c.NumHeads <= 0 || c.NumKvHeads <= 0 || c.NumHeads % c.NumKvHeads <> 0 then
             fail $"n_heads=%d{c.NumHeads} must be a multiple of n_kv_heads=%d{c.NumKvHeads}"
         if c.HeadDim % 2 <> 0 && c.Architecture <> Inkling2 then fail $"head_dim=%d{c.HeadDim} must be even for RoPE"
+        let r = c.RopeScaling
+        if not (Single.IsFinite c.RopeTheta) || c.RopeTheta <= 1.0f then fail $"RoPE base %g{c.RopeTheta}"
+        if not (Single.IsFinite r.FrequencyScale && r.FrequencyScale > 0.0f && Single.IsFinite r.Magnitude && r.Magnitude > 0.0f
+                && Single.IsFinite r.ExtrapolationFactor && r.ExtrapolationFactor >= 0.0f
+                && Single.IsFinite r.BetaFast && r.BetaFast > 0.0f && Single.IsFinite r.BetaSlow && r.BetaSlow > 0.0f
+                && r.OriginalContext >= 0) then
+            fail $"RoPE scaling %A{r}"
         match c.Moe with
         | Some m when m.ExpertsPerToken <= 0 || m.ExpertsPerToken > m.ExpertCount ->
             fail $"experts per token (%d{m.ExpertsPerToken}) must be in 1..%d{m.ExpertCount}"
