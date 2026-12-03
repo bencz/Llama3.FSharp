@@ -146,32 +146,42 @@ module Dequantize =
 /// otherwise widened to F32.
 module TensorConversion =
 
+    /// Converts one source row into one output row.
+    type private RowConversion = delegate of ReadOnlySpan<byte> * Span<byte> -> unit
+
+    /// Builds a tensor of <paramref name="dtype"/> with <paramref name="tensor"/>'s shape, row by
+    /// row (no span over the whole of either): a managed array when it fits one, else unmanaged
+    /// memory (NativeStorage, which the caller owns).
+    let private rowByRow (tensor: HostTensor) (dtype: GgmlType) (convertRow: RowConversion) =
+        let rowBytes = GgmlTypes.rowBytes dtype (int64 tensor.Columns)
+        if rowBytes > int64 Int32.MaxValue then
+            raise (NotSupportedException $"Tensor '%s{tensor.Name}' would have rows of %d{rowBytes} bytes as %A{dtype}, beyond one span")
+        let storage = TensorStorages.allocate (rowBytes * int64 tensor.Rows)
+        try
+            for r in 0 .. tensor.Rows - 1 do
+                convertRow.Invoke(tensor.RowSpan r, TensorStorages.writable storage (int64 r * rowBytes) (int rowBytes))
+            HostTensor(tensor.Name, dtype, tensor.Shape, storage)
+        with _ ->
+            TensorStorages.release storage
+            reraise ()
+
     /// Exact Q4_0 -> Q8_0 re-encoding: 18-byte blocks become 34-byte blocks with the same scale.
     let q4_0ToQ8_0 (tensor: HostTensor) : HostTensor =
-        let source = tensor.Bytes
-        let blocks = source.Length / 18
-        if int64 blocks * 34L > int64 Array.MaxLength then
-            raise (NotSupportedException $"Tensor '%s{tensor.Name}' (Q4_0) would need %d{int64 blocks * 34L} bytes as Q8_0, beyond the 2 GiB host tensor limit")
-        let output = GC.AllocateUninitializedArray<byte>(blocks * 34)
-        for b in 0 .. blocks - 1 do
-            let s = b * 18
-            let d = b * 34
-            output.[d] <- source.[s]
-            output.[d + 1] <- source.[s + 1]
-            for j in 0 .. 15 do
-                let q = source.[s + 2 + j]
-                output.[d + 2 + j] <- byte (sbyte (int (q &&& 0xFuy) - 8))
-                output.[d + 2 + 16 + j] <- byte (sbyte (int (q >>> 4) - 8))
-        HostTensor(tensor.Name, GgmlType.Q8_0, tensor.Shape, output)
+        rowByRow tensor GgmlType.Q8_0 (RowConversion(fun source output ->
+            for b in 0 .. source.Length / 18 - 1 do
+                let s = b * 18
+                let d = b * 34
+                output.[d] <- source.[s]
+                output.[d + 1] <- source.[s + 1]
+                for j in 0 .. 15 do
+                    let q = source.[s + 2 + j]
+                    output.[d + 2 + j] <- byte (sbyte (int (q &&& 0xFuy) - 8))
+                    output.[d + 2 + 16 + j] <- byte (sbyte (int (q >>> 4) - 8))))
 
-    /// Widens to F32 directly into the tensor's byte storage (no intermediate float array).
+    /// Widens to F32 row by row, decoding straight into the new storage.
     let private toF32 (tensor: HostTensor) : HostTensor =
-        let bytes = tensor.ElementCount * 4L
-        if bytes > int64 Array.MaxLength then
-            raise (NotSupportedException $"Tensor '%s{tensor.Name}' (%A{tensor.Type}) would need %d{bytes} bytes as F32, beyond the 2 GiB host tensor limit")
-        let output = GC.AllocateUninitializedArray<byte>(int bytes)
-        Dequantize.decode tensor.Type tensor.Bytes (MemoryMarshal.Cast<byte, float32>(Span<byte>(output)))
-        HostTensor(tensor.Name, GgmlType.F32, tensor.Shape, output)
+        rowByRow tensor GgmlType.F32 (RowConversion(fun source output ->
+            Dequantize.decode tensor.Type source (MemoryMarshal.Cast<byte, float32> output)))
 
     let toComputeFormat (tensor: HostTensor) : HostTensor =
         if GgmlTypes.isNativeComputeType tensor.Type then tensor

@@ -92,7 +92,13 @@ let writeFile (path: string) (metadata: (string * MetaValue) list) (tensors: (st
     let dataStart = stream.Position
     for (_, t) in tensors do
         while (stream.Position - dataStart) % alignment <> 0L do w.Write 0uy
-        w.Write(t.Bytes)
+        // Whole rows of at most 64 MiB at a time: a tensor may exceed one span.
+        let rows = max 1 ((64 <<< 20) / t.RowBytes)
+        let mutable r = 0
+        while r < t.Rows do
+            let n = min rows (t.Rows - r)
+            w.Write(t.RowsSpan(r, n))
+            r <- r + n
 
 /// GPT-2 byte → printable character mapping (bytes_to_unicode).
 let private byteSymbols =

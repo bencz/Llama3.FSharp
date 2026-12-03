@@ -242,6 +242,22 @@ module ModelLoader =
         |> List.filter (fun t -> t >= 0 && t < tokenizer.VocabSize)
         |> Set.ofList
 
+    /// <paramref name="convert"/> applied to a loaded tensor, keeping <paramref name="resources"/>
+    /// exact: an original in unmanaged memory (NativeStorage) is freed as soon as it is converted,
+    /// a result in unmanaged memory joins them.
+    let internal converted (resources: List<IDisposable>) (convert: HostTensor -> HostTensor) (t: HostTensor) =
+        let r = convert t
+        if not (obj.ReferenceEquals(r, t)) then
+            match t.Storage with
+            | :? NativeStorage as n ->
+                resources.Remove n |> ignore
+                TensorStorages.release n
+            | _ -> ()
+            match r.Storage with
+            | :? NativeStorage as n -> resources.Add n
+            | _ -> ()
+        r
+
     /// The tensors of <paramref name="directory"/> (each with the index of its file in
     /// <paramref name="files"/>; every name once, as splitFilesStamped ensures), by name: mapped
     /// from the files (populated, or prefetched) when <paramref name="options"/> map them, else read
@@ -264,11 +280,22 @@ module ModelLoader =
                     let h = File.OpenHandle(f.Path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.RandomAccess ||| FileOptions.Asynchronous)
                     resources.Add h
                     h)
+            // A payload in unmanaged memory joins the resources as soon as its read completes, so a
+            // load that fails after it frees it with the rest.
+            let own (t: HostTensor) =
+                match t.Storage with
+                | :? NativeStorage as n -> lock resources (fun () -> resources.Add n)
+                | _ -> ()
+                t
             // FSharp.Core 11 Task.parallelLimit: bounded reads in flight, no blocked threads,
             // input order preserved, siblings cancelled on the first failure.
             let tensors =
                 directory
-                |> Seq.map (fun (info, file) -> fun (token: CancellationToken) -> files.[file].ReadTensorAsync(handles.[file], info, token))
+                |> Seq.map (fun (info, file) -> fun (token: CancellationToken) ->
+                    backgroundTask {
+                        let! t = files.[file].ReadTensorAsync(handles.[file], info, token)
+                        return own t
+                    })
                 |> Task.parallelLimit (max 1 options.Concurrency) cancellation
                 |> fun t -> t.GetAwaiter().GetResult()
             // Handles are only needed while reading.
@@ -305,14 +332,16 @@ module ModelLoader =
                     Some t
                 | _ -> None
             let tensor name = take name |> Option.defaultWith (fun () -> raise (InvalidDataException $"Tensor '%s{name}' missing"))
-            let matrix name = TensorConversion.toComputeFormat (tensor name)
-            let vector name = TensorConversion.toSingleVector (tensor name)
-            let optVector name = take name |> Option.map TensorConversion.toSingleVector
+            let computeFormat = converted resources TensorConversion.toComputeFormat
+            let singleVector = converted resources TensorConversion.toSingleVector
+            let matrix name = computeFormat (tensor name)
+            let vector name = singleVector (tensor name)
+            let optVector name = take name |> Option.map singleVector
 
             let inkling =
                 if config.Architecture <> Inkling2 then None
                 else
-                    let opt name = take name |> Option.map TensorConversion.toSingleVector
+                    let opt name = take name |> Option.map singleVector
                     Some
                         { TokenNorm = vector "token_embd_norm.weight"
                           OutputQuery = vector "output_res_query.weight"
@@ -325,7 +354,7 @@ module ModelLoader =
                                     | Some q ->
                                         let gates (g: string) = [| for c in [ "q"; "k"; "v"; "ffn" ] -> matrix (n $"loop_%s{c}_ctrl_%s{g}.weight") |]
                                         Some
-                                            { MessageQuery = TensorConversion.toSingleVector q
+                                            { MessageQuery = singleVector q
                                               Down = gates "down"
                                               Gain = gates "gain"
                                               Forget = gates "forget" }
@@ -347,8 +376,8 @@ module ModelLoader =
                                   VConv = vector (n "attn_v_conv.weight")
                                   AttentionConv = vector (n "attn_post_conv.weight")
                                   FfnConv = vector (n "ffn_post_conv.weight")
-                                  KTaps = take (n "attn_k_conv_proj.weight") |> Option.map TensorConversion.toComputeFormat
-                                  VTaps = take (n "attn_v_conv_proj.weight") |> Option.map TensorConversion.toComputeFormat
+                                  KTaps = take (n "attn_k_conv_proj.weight") |> Option.map computeFormat
+                                  VTaps = take (n "attn_v_conv_proj.weight") |> Option.map computeFormat
                                   AttentionQuery = opt (n "attn_res_query.weight")
                                   FfnQuery = vector (n "ffn_res_query.weight")
                                   FfnNorm = vector (n "ffn_norm.weight")
@@ -391,10 +420,10 @@ module ModelLoader =
             let rawEmbedding = tensor "token_embd.weight"
             let embedding, output =
                 match take "output.weight" with
-                | Some o -> rawEmbedding, TensorConversion.toComputeFormat o
+                | Some o -> rawEmbedding, computeFormat o
                 | None ->
                     // Tied classifier: the same tensor must be consumable by matvec kernels.
-                    let e = TensorConversion.toComputeFormat rawEmbedding
+                    let e = computeFormat rawEmbedding
                     e, e
             let model =
                 ModelValidation.model

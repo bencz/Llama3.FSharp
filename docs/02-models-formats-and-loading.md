@@ -39,9 +39,13 @@ and the parallelism used to populate a mapping).
 ## 2. Memory mapping (`Storage/MappedFile.fs`)
 
 - `MappedFile` maps a whole file read-only. Tensors are views into it: `MappedStorage` slices the
-  mapping with byref arithmetic from its base address (no pointer types), so a tensor can exceed
-  2 GiB and nothing is copied. `ArrayStorage` is the managed alternative (buffered loading,
-  converted tensors, tests).
+  mapping with byref arithmetic from its base address (no pointer types), so a tensor can exceed 2
+  GiB and nothing is copied. `ArrayStorage` is the managed alternative (buffered loading, converted
+  tensors, tests) and `NativeStorage` the unmanaged one, for tensors past the largest managed array:
+  memory from `Marshal.AllocHGlobal` owned by a `SafeHandle`, sliced by byref arithmetic from its
+  address (`Writable` windows while it is filled, `Address` to page-lock it for a device), freed by
+  `Dispose` or, if never disposed, when collected. `TensorStorages.allocate` picks an array when the
+  length fits one and unmanaged memory otherwise; `writable` and `release` work on either.
 - `Populate` faults the mapping in before inference, the equivalent of llama.cpp's `MAP_POPULATE`:
   64 MiB chunks in parallel with `madvise(MADV_POPULATE_READ)`; kernels without it fall back to
   touching one byte per page. Decoding then never stalls on page faults, and the pages stay shared
@@ -64,9 +68,13 @@ and arrays of each) and the tensor directory, and validates before allocating an
 - a truncated header raises `InvalidDataException`, like every other format error, and so does a
   required key read with `GetInt` or `GetString` that is missing or of another type.
 
-`ReadTensor` and `ReadTensorAsync` read one payload with positional I/O (used when not mapping);
-a payload read this way lives in a managed array, so it is limited to 2 GiB per tensor (mapped
-tensors have no such limit).
+`ReadTensor` and `ReadTensorAsync` read one payload with positional I/O (used when not mapping) into
+`TensorStorages.allocate`, a managed array or, past the largest one, unmanaged memory, freed if the
+read fails: `ReadTensor` fills 64 MiB windows of the storage, `ReadTensorAsync` reads an array in
+place and unmanaged memory through a 64 MiB managed chunk. `ModelLoader.readTensors` adds each
+unmanaged payload to the model's `Resources` as soon as its read completes (a load that fails later
+frees it with the rest), and `ModelLoader.converted` keeps them exact through the load-time
+conversions (an unmanaged original is freed once converted, an unmanaged result joins them).
 
 ### Split files
 
@@ -176,10 +184,10 @@ separate `tokenizer.bin` next to the checkpoint (or the path given). Stop token:
   IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S and IQ1_M, which every backend decodes
   with one shared description (block 05, section 2, and block 06).
 - `TensorConversion.toComputeFormat` keeps native types as they are, converts Q4_0 to Q8_0 exactly
-  (the values `(q - 8) * d` are representable with the same scale; a result past the 2 GiB host
-  tensor limit is refused like a widening to F32), decodes the other decodable
-  types to F32 and rejects the rest (`NotSupportedException`). Vectors consumed element-wise (norms,
-  biases, RoPE factors) are always F32.
+  (the values `(q - 8) * d` are representable with the same scale), decodes the other decodable
+  types to F32 and rejects the rest (`NotSupportedException`); conversions run row by row into
+  `TensorStorages.allocate`, so neither side needs one span (a row longer than a span is refused).
+  Vectors consumed element-wise (norms, biases, RoPE factors) are always F32.
 - `Dequantize` decodes every supported block format to float32 (K-quant scales follow ggml's
   `get_scale_min_k4`); `Dequantize.element` decodes a single element of a Q8_0, Q4_K or Q6_K row
   with the same arithmetic as the block decoders. The group formats decode through

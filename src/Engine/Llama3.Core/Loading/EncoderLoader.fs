@@ -78,8 +78,8 @@ module EncoderLoader =
                 match tensors.TryGetValue name with
                 | true, t -> t
                 | _ -> raise (InvalidDataException $"Tensor '%s{name}' missing")
-            let matrix name = TensorConversion.toComputeFormat (tensor name)
-            let vector name = TensorConversion.toSingleVector (tensor name)
+            let matrix name = ModelLoader.converted resources TensorConversion.toComputeFormat (tensor name)
+            let vector name = ModelLoader.converted resources TensorConversion.toSingleVector (tensor name)
             let norm (prefix: string) = { Weight = vector (prefix + ".weight"); Bias = vector (prefix + ".bias") }
             let tokenEmbedding = tensor "token_embd.weight"
             let positions = tensor "position_embd.weight"

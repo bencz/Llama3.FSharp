@@ -166,9 +166,16 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   arrays of another depth, empty ones, layers that differ and values past 32 bits are refused.
   llama2.c headers with a vocabulary of `Int32.MinValue` or sizes past 64 bits (a layers' product
   that wraps to a small size included) or more key/value heads than heads are refused as no
-  checkpoint; a Q4_0 tensor whose Q8_0 form passes the 2 GiB limit (a sparse mapped file) is refused
-  before allocating; host tensors refuse rows past an int32 and empty ones; a single sequence over a
-  pool larger than its block table stops at the table's capacity, naming it.
+  checkpoint; tensors past the largest managed array, from sparse files (rows marked at the start,
+  across byte 2^31 and at the end): read without mapping (synchronously, asynchronously and by
+  `readTensors`, which owns them) into unmanaged memory equal to the mapping and refusing reads once
+  freed, and a Q4_0 tensor converted to a Q8_0 one past the largest array, every checked row
+  decoding to the source's values; those reads failing (a file cut inside the payload after it was
+  opened, a cancelled read, a buffered load whose later read fails, which leaves the payload it
+completed among the resources); unmanaged storage reading what it holds and refusing ranges
+  outside it, a disposed storage and an empty one; host tensors refuse rows past an int32 and empty
+  ones; a single sequence over a pool larger than its block table stops at the table's capacity,
+  naming it.
 - **Seeded generator** (`KernelTests`): `SplitMix64` gives the reference sequence for seed 0, draws
   stay in their range and cover it evenly, a shuffle is a permutation, empty and overflowing ranges
   are refused, and a draw at the top of 2^64 (a seed found by inverting the output function) is
@@ -324,7 +331,9 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   block tables with rows of different lengths, from 1 to 13002 positions, head sizes 48 to 256
   (whole and partial warps of lanes), a row alone equal bit for bit to the same row in a batch and
   over a copied block; KV writes; key summaries against a host recount, and copied with their
-  block; gather, scatter and rank-ordered weighted rows.
+  block; gather, scatter and rank-ordered weighted rows; in the slow tier, a streamed layer of
+  2.4 GB staged in chunks of rows and copied whole, its products (one across byte 2^31 of the
+  staging memory) against float64.
 - **Sequence engine:** conversations from many threads at once, at mixed priorities, give the
   replies and fed tokens of each alone (the shared system prompt's blocks registered first); six
   conversations alive together in a pool of one context give each one's replies and feed more than
@@ -849,48 +858,51 @@ term, the multi-row dot's cleared results, the AVX2 group order and two-group ta
 reduction's 32-bit adds, the reference's Q3_K high bit, the element's sub-block index and the group
 sums' length check; on the GPU the rotated layouts, the Q3_K high bit, IQ1_M's scale, the sign
 parity, the IQ4 value packing, IQ4_NL's pieces per unit, the Q5_K layout, the IQ2_XXS aux word and
-the grid table of a GPU whose group weights are all streamed. For `Llama3.Kv` this covers
-copy-on-write of registered blocks, the last prompt token never being covered by a prefix hit,
-namespaces and extra keys, the priority rule, the session budget, the parent registration checked by
-lookups, chain re-registration after eviction, orphan eviction, the order and credit rules of
-reclaim, trim tails passing blocks a live sequence holds, checkpoint release under pressure and the
-failure memo. For
-`Llama3.Storage` it covers the record checksum on recovery, the validation of index offsets, the
-index tie to the last record, the writing of indexes by commits, healing through a walked table,
-visitor damage never healing, index write failures staying inside the index, the removal of
-leftovers, the last segment always being walked, the corruption rule at the committed LSN, the
-length check before allocating during recovery, and the checksum and length checks of reads. For
-GGUF files it covers the refusal of a metadata key or a tensor written twice, the length of strings
-against an array's, the 32-bit check of the layer count, the pooling type and the sampling defaults,
-sampling defaults of another type staying unread, and the format error of a missing required key and
-of an unknown pooling type. For the llama2.c tokenizer it covers the tie rule, the score order, the
-stale-candidate check, the first-id lookup of merges, the merges of the empty piece and the suffix
-hashes of the merge table. For text by Unicode data it covers the lookaheads of WB6 and SB8, the
-parity of regional indicators, the spaces rule of SB9, the two-stage lookup and the final jamo of
-Hangul folding. For `Llama3.Mind` it covers the nanoseconds of the episode instant, the loop and
-second-replacement rules shared by `Decide` and the opening, the clamp of event instants, the UTF-8
-check of episode text, the format version check when a mind opens, the missing-marker and version-0
-rules, the removal of the marker's temporary file, the record check of `Verify`, the stop of
-`VerifyTail` at an invalid record and the upkeep's next call after it, the case rule of plain names,
-the view's tie to the mind and its not-ahead rule, the probe in the view key, the modification time
-in the fingerprint cache, the drop of a failed catch-up's pending records, the cache-miss rule of
-damaged view records, the closed state of views, the unknown-kind rule of catch-ups and the versions
-in the view key; the SIMD filters of the top-k scan, the log-sum-exp of deposits, the loop check of
-replacements, the replace-once rule (in replay and in verification), the path halving of chain
-links, the snapshot's tie to its journal, the rule that a snapshot's rows name a record, the loop
-check of loaded snapshots and of Verify, the no-commit rule of closing, the origin rules of the
-episode codec (a client of 1 to 255 printable bytes, a model of 16), the refusal of older minds, the
-speaker of an episode's header, the disjointness check of Shown records, the cut of a torn event
-tail, and in the conversation the restore before the first turn, the reply in the reopened dialogue,
-the turn and reply in the next Shown change, the removal of suppressed episodes (also pending ones),
-the scan of episodes said during a turn, the rebase of a broken chain, the unbuffered writes of the
-event log and the end of Pending at a reply; for the cost ruler the answer of a pending turn on
-resume, the rebuild of missing rows and of missing transcript lines, the cut of a torn line, the
-stop between turns, the resolution of relative dates, the session opened by the move, the start
-boundary of whole words and the all-groups rule; the stop codes of the stop event and the rule that
-a suppressed message is not pending; for the embedding view the read repair of damaged records, the
-tie of records to their episodes' payloads, the committed-only catch-up, the signature from the
-stored value, the rebuild of a lost signature file, the background catch-up of conversations, the
+the grid table of a GPU whose group weights are all streamed. For tensors past the largest managed
+array it covers the bounds and the disposal check of unmanaged storage, the allocator's threshold,
+the offsets of the synchronous and asynchronous reads, the loader owning what it reads, freeing a
+converted original and owning a converted result, the row offset of conversions and the chunk offset
+of the streaming stage. For `Llama3.Kv` this covers copy-on-write of registered blocks, the last
+prompt token never being covered by a prefix hit, namespaces and extra keys, the priority rule, the
+session budget, the parent registration checked by lookups, chain re-registration after eviction,
+orphan eviction, the order and credit rules of reclaim, trim tails passing blocks a live sequence
+holds, checkpoint release under pressure and the failure memo. For `Llama3.Storage` it covers the
+record checksum on recovery, the validation of index offsets, the index tie to the last record, the
+writing of indexes by commits, healing through a walked table, visitor damage never healing, index
+write failures staying inside the index, the removal of leftovers, the last segment always being
+walked, the corruption rule at the committed LSN, the length check before allocating during
+recovery, and the checksum and length checks of reads. For GGUF files it covers the refusal of a
+metadata key or a tensor written twice, the length of strings against an array's, the 32-bit check
+of the layer count, the pooling type and the sampling defaults, sampling defaults of another type
+staying unread, and the format error of a missing required key and of an unknown pooling type. For
+the llama2.c tokenizer it covers the tie rule, the score order, the stale-candidate check, the
+first-id lookup of merges, the merges of the empty piece and the suffix hashes of the merge table.
+For text by Unicode data it covers the lookaheads of WB6 and SB8, the parity of regional indicators,
+the spaces rule of SB9, the two-stage lookup and the final jamo of Hangul folding. For `Llama3.Mind`
+it covers the nanoseconds of the episode instant, the loop and second-replacement rules shared by
+`Decide` and the opening, the clamp of event instants, the UTF-8 check of episode text, the format
+version check when a mind opens, the missing-marker and version-0 rules, the removal of the marker's
+temporary file, the record check of `Verify`, the stop of `VerifyTail` at an invalid record and the
+upkeep's next call after it, the case rule of plain names, the view's tie to the mind and its
+not-ahead rule, the probe in the view key, the modification time in the fingerprint cache, the drop
+of a failed catch-up's pending records, the cache-miss rule of damaged view records, the closed
+state of views, the unknown-kind rule of catch-ups and the versions in the view key; the SIMD
+filters of the top-k scan, the log-sum-exp of deposits, the loop check of replacements, the
+replace-once rule (in replay and in verification), the path halving of chain links, the snapshot's
+tie to its journal, the rule that a snapshot's rows name a record, the loop check of loaded
+snapshots and of Verify, the no-commit rule of closing, the origin rules of the episode codec (a
+client of 1 to 255 printable bytes, a model of 16), the refusal of older minds, the speaker of an
+episode's header, the disjointness check of Shown records, the cut of a torn event tail, and in the
+conversation the restore before the first turn, the reply in the reopened dialogue, the turn and
+reply in the next Shown change, the removal of suppressed episodes (also pending ones), the scan of
+episodes said during a turn, the rebase of a broken chain, the unbuffered writes of the event log
+and the end of Pending at a reply; for the cost ruler the answer of a pending turn on resume, the
+rebuild of missing rows and of missing transcript lines, the cut of a torn line, the stop between
+turns, the resolution of relative dates, the session opened by the move, the start boundary of whole
+words and the all-groups rule; the stop codes of the stop event and the rule that a suppressed
+message is not pending; for the embedding view the read repair of damaged records, the tie of
+records to their episodes' payloads, the committed-only catch-up, the signature from the stored
+value, the rebuild of a lost signature file, the background catch-up of conversations, the
 serialization of embeddings on the model, the passages kept from a log cut short (to the start of
 its last run), the token-less passages left out, the check that the last passages and entries the
 headers vouch for are the mind's, the range and owner of an entry's passages, the headers written

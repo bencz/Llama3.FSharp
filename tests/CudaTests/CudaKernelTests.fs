@@ -114,6 +114,47 @@ type CudaKernelTests(fixture: GpuFixture) =
             let err = relativeError (download gpu out) expected
             Assert.True(err < 2e-5f, $"%A{t}: relative error %g{err}")
 
+    /// A streamed layer past one span (2.4 GB of F32 FFN) is staged and copied whole: products of
+    /// its gate (1.2 GB, staged in two chunks of rows) and of its down projection, which lies
+    /// across byte 2^31 of the staging memory, match the float64 reference (the up projection is
+    /// one row: only staging is under test). Slow tier: 2.4 GB pinned on the host and on the GPU.
+    [<Fact>]
+    member _.``a streamed layer past one span is staged whole`` () =
+        if Environment.GetEnvironmentVariable "LLAMA3_SLOW_TESTS" <> "1" then Assert.Skip "Set LLAMA3_SLOW_TESTS=1 to run"
+        let gpu = requireGpu fixture
+        let dim, hidden = 384, 786432
+        let values (n: int) (seed: int) =
+            Array.init n (fun i -> float32 (((uint32 i * 2654435761u + uint32 seed) >>> 22) % 1000u) / 1000.0f - 0.5f)
+        let tensor (name: string) (rows: int) (cols: int) (seed: int) =
+            HostTensor.OfSingles(name, [| int64 cols; int64 rows |], ReadOnlySpan(values (rows * cols) seed))
+        let vector (name: string) = HostTensor.OfSingles(name, [| int64 dim |], ReadOnlySpan(Array.create dim 1.0f))
+        let layer =
+            { Attention =
+                { Norm = vector "attn_norm"; Wq = tensor "q" dim dim 1; Wk = tensor "k" dim dim 2; Wv = tensor "v" dim dim 3
+                  Wo = tensor "o" dim dim 4; Bq = None; Bk = None; Bv = None; QNorm = None; KNorm = None }
+              Ffn =
+                { Norm = vector "ffn_norm"
+                  Block = Dense { Gate = tensor "gate" hidden dim 5; Up = tensor "up" 1 dim 6; Down = tensor "down" dim hidden 7 } } }
+        let streaming = gpu :?> IWeightStreaming
+        let needed = streaming.StagingBytes [| layer |]
+        Assert.True(needed > int64 Int32.MaxValue, $"%d{needed} bytes")
+        match gpu.MemoryInfo with
+        | Some m when m.Free < needed + (256L <<< 20) -> skipUnavailable $"%d{m.Free} bytes free on the GPU, %d{needed} needed"
+        | _ -> ()
+        use source = streaming.CreateStreamedSource [| (0, layer) |]
+        source.AcquireAttention 0 |> ignore
+        match (source.AcquireFfn 0).Block with
+        | DenseBlock (gate, _, down) ->
+            for w, host in [ gate, layer.Ffn.Block |> function Dense d -> d.Gate | _ -> failwith "dense"
+                             down, layer.Ffn.Block |> function Dense d -> d.Down | _ -> failwith "dense" ] do
+                let x = values host.Columns 11
+                use xb = upload gpu 1 x
+                use out = gpu.Allocate(1, host.Rows)
+                gpu.MatMul(out, xb, 1, w)
+                let err = relativeError (download gpu out) (referenceMatVec host x)
+                Assert.True(err < 1e-4f, $"%s{host.Name}: relative error %g{err}")
+        | MoeBlock _ -> Assert.Fail "a dense layer"
+
     [<Fact>]
     member _.``row-wise norms, swiglu, add and bias match the CPU backend`` () =
         let gpu = requireGpu fixture

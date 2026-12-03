@@ -128,3 +128,71 @@ type MappedStorage(file: MappedFile, offset: int64, length: int64) =
         if start < 0L || start + int64 count > length then
             raise (ArgumentOutOfRangeException(nameof start, $"[%d{start}, +%d{count}) outside a %d{length}-byte tensor"))
         file.Slice(offset + start, count)
+
+/// Unmanaged memory owned by a handle: freed by Dispose, or when the handle is collected. The
+/// collector is told how much it holds, so a heap that holds such handles is collected sooner.
+[<Sealed>]
+type internal HGlobalHandle(length: int64) as this =
+    inherit Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid(true)
+    do
+        if length > int64 IntPtr.MaxValue then raise (OutOfMemoryException $"%d{length} bytes exceed this process's address space")
+        this.SetHandle(Marshal.AllocHGlobal(nativeint length))
+        GC.AddMemoryPressure length
+    override h.ReleaseHandle() =
+        Marshal.FreeHGlobal(h.DangerousGetHandle())
+        GC.RemoveMemoryPressure length
+        true
+
+/// Bytes of a host tensor in unmanaged memory, for tensors past the largest managed array (a
+/// read without mapping, a conversion's output). Disposable: the owner (the loaded model's
+/// resources) frees it. A slice is valid while the storage is alive and not disposed: whoever
+/// uses one keeps the storage (or its tensor) reachable, as with MappedFile.Slice.
+[<Sealed>]
+type NativeStorage(length: int64) =
+    inherit TensorStorage()
+    do if length < 1L then invalidArg (nameof length) $"A native tensor needs a positive length, got %d{length}"
+    let handle = new HGlobalHandle(length)
+    /// The address of [offset, offset + count), checked.
+    let address (offset: int64) (count: int) =
+        if handle.IsClosed then raise (ObjectDisposedException(nameof NativeStorage))
+        if offset < 0L || count < 0 || offset + int64 count > length then
+            raise (ArgumentOutOfRangeException(nameof offset, $"[%d{offset}, +%d{count}) outside a %d{length}-byte tensor"))
+        handle.DangerousGetHandle() + nativeint offset
+    override _.Length = length
+    // Byref arithmetic from the allocation's address, as MappedFile does.
+    override _.Slice(offset, count) =
+        MemoryMarshal.CreateReadOnlySpan(&Unsafe.AddByteOffset(&Unsafe.NullRef<byte>(), unativeint (address offset count)), count)
+    /// The memory's address, to register it with a device (page locking for DMA); valid until
+    /// the storage is disposed.
+    member _.Address = address 0L 0
+    /// A writable window (filling the tensor while it is built).
+    member _.Writable(offset: int64, count: int) : Span<byte> =
+        MemoryMarshal.CreateSpan(&Unsafe.AddByteOffset(&Unsafe.NullRef<byte>(), unativeint (address offset count)), count)
+    interface IDisposable with
+        member _.Dispose() = handle.Dispose()
+
+/// Storage for tensors being built: a managed array when it fits one, else unmanaged memory.
+module TensorStorages =
+
+    /// Storage of <paramref name="length"/> bytes (uninitialized).
+    let allocate (length: int64) : TensorStorage =
+        if length <= int64 Array.MaxLength then ArrayStorage(GC.AllocateUninitializedArray<byte>(int length))
+        else new NativeStorage(length)
+
+    /// Frees unmanaged storage now (a managed array is left to the collector).
+    let release (storage: TensorStorage) =
+        match storage with
+        | :? NativeStorage as n -> (n :> IDisposable).Dispose()
+        | _ -> ()
+
+    let private readOnly (storage: TensorStorage) : unit =
+        invalidArg (nameof storage) $"%s{storage.GetType().Name} is read-only"
+
+    /// The writable window [offset, offset + count) of storage made by <see cref="allocate"/>.
+    let writable (storage: TensorStorage) (offset: int64) (count: int) : Span<byte> =
+        match storage with
+        | :? ArrayStorage as a -> Span<byte>(a.Array, int offset, count)
+        | :? NativeStorage as n -> n.Writable(offset, count)
+        | other ->
+            readOnly other
+            Span<byte>.Empty

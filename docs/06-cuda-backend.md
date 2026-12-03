@@ -117,12 +117,14 @@ resident weight is uploaded (`ReleaseStaging`). A failed upload releases the dev
 
 ## 6. Weight streaming (`Memory/WeightStreaming.fs`)
 
-For layers placed as `Streamed`, each layer's tensors are packed (256-byte aligned) into one
-page-locked host buffer, and the device holds two slots (one when a single layer streams). Before a
-layer runs, its slot is loaded on a dedicated copy stream; while layer `i` computes, layer `i + 1`
-is copied into the other slot (double buffering), so PCIe transfers overlap kernels. Construction
-releases everything already allocated if pinned or device memory runs out; disposal waits for both
-streams before freeing.
+For layers placed as `Streamed`, each layer's tensors are packed (256-byte aligned) into one host
+buffer of unmanaged memory (`NativeStorage`, filled a chunk of rows of at most 1 GiB at a time,
+`Packing.stage`) that is then page-locked for DMA (`CreatePageLockFromPinned`), so a layer and a
+tensor may exceed 2 GiB (ILGPU's own page-locked arrays stop there); the device holds two slots (one
+when a single layer streams). Before a layer runs, its slot is loaded on a dedicated copy stream;
+while layer `i` computes, layer `i + 1` is copied into the other slot (double buffering), so PCIe
+transfers overlap kernels. Construction releases everything already allocated if pinned or device
+memory runs out; disposal waits for both streams before freeing.
 
 ## 7. Checks
 

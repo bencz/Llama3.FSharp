@@ -257,30 +257,58 @@ type GgufFile private (path: string, version: uint32, metadata: IReadOnlyDiction
         | true, t -> Some t
         | _ -> None
 
-    static member private Buffer(info: GgufTensorInfo) =
-        if info.SizeInBytes > int64 Array.MaxLength then
-            raise (NotSupportedException $"Tensor '%s{info.Name}' (%d{info.SizeInBytes} bytes) exceeds the 2 GiB managed array limit of host tensors")
-        GC.AllocateUninitializedArray<byte>(int info.SizeInBytes)
+    /// Bytes read at a time: ReadTensor fills windows of this size of its storage, and
+    /// ReadTensorAsync reads a tensor past the largest managed array (unmanaged memory,
+    /// NativeStorage) through a managed chunk of this size.
+    static member private ChunkBytes = 64 <<< 20
 
-    /// Reads one tensor payload into a freshly allocated host tensor (positional I/O, thread-safe).
+    static member private Truncated(info: GgufTensorInfo) : exn =
+        EndOfStreamException $"Unexpected end of file while reading '%s{info.Name}'"
+
+    /// Reads one tensor payload into fresh host memory (positional I/O, thread-safe): a managed
+    /// array, or unmanaged memory (NativeStorage, disposable) for a tensor past the largest array.
     member _.ReadTensor(handle: SafeFileHandle, info: GgufTensorInfo) : HostTensor =
-        let buffer = GgufFile.Buffer info
-        let mutable read = 0
-        while read < buffer.Length do
-            let n = RandomAccess.Read(handle, Span<byte>(buffer, read, buffer.Length - read), info.FileOffset + int64 read)
-            if n <= 0 then raise (EndOfStreamException $"Unexpected end of file while reading '%s{info.Name}'")
-            read <- read + n
-        HostTensor(info.Name, info.Type, info.Shape, buffer)
+        let storage = TensorStorages.allocate info.SizeInBytes
+        try
+            let mutable read = 0L
+            while read < info.SizeInBytes do
+                let window = TensorStorages.writable storage read (int (min (int64 GgufFile.ChunkBytes) (info.SizeInBytes - read)))
+                let n = RandomAccess.Read(handle, window, info.FileOffset + read)
+                if n <= 0 then raise (GgufFile.Truncated info)
+                read <- read + int64 n
+            HostTensor(info.Name, info.Type, info.Shape, storage)
+        with _ ->
+            TensorStorages.release storage
+            reraise ()
 
     /// Asynchronous positional read of one tensor payload (concurrent reads on one handle are
-    /// safe). Continuations do not capture the caller's synchronization context.
+    /// safe). Continuations do not capture the caller's synchronization context. A tensor past the
+    /// largest managed array is read through a managed chunk into unmanaged memory.
     member _.ReadTensorAsync(handle: SafeFileHandle, info: GgufTensorInfo, cancellation: Threading.CancellationToken) : Threading.Tasks.Task<HostTensor> =
         backgroundTask {
-            let buffer = GgufFile.Buffer info
-            let mutable read = 0
-            while read < buffer.Length do
-                let! n = RandomAccess.ReadAsync(handle, Memory<byte>(buffer, read, buffer.Length - read), info.FileOffset + int64 read, cancellation)
-                if n <= 0 then raise (EndOfStreamException $"Unexpected end of file while reading '%s{info.Name}'")
-                read <- read + n
-            return HostTensor(info.Name, info.Type, info.Shape, buffer)
+            match TensorStorages.allocate info.SizeInBytes with
+            | :? ArrayStorage as storage ->
+                let buffer = storage.Array
+                let mutable read = 0
+                while read < buffer.Length do
+                    let! n = RandomAccess.ReadAsync(handle, Memory<byte>(buffer, read, buffer.Length - read), info.FileOffset + int64 read, cancellation)
+                    if n <= 0 then raise (GgufFile.Truncated info)
+                    read <- read + n
+                return HostTensor(info.Name, info.Type, info.Shape, storage)
+            | storage ->
+                // Freed unless the tensor is returned (a short file, a failed read, cancellation).
+                let mutable complete = false
+                try
+                    let chunk = GC.AllocateUninitializedArray<byte> GgufFile.ChunkBytes
+                    let mutable read = 0L
+                    while read < info.SizeInBytes do
+                        let want = int (min (int64 chunk.Length) (info.SizeInBytes - read))
+                        let! n = RandomAccess.ReadAsync(handle, Memory<byte>(chunk, 0, want), info.FileOffset + read, cancellation)
+                        if n <= 0 then raise (GgufFile.Truncated info)
+                        ReadOnlySpan<byte>(chunk, 0, n).CopyTo(TensorStorages.writable storage read n)
+                        read <- read + int64 n
+                    complete <- true
+                finally
+                    if not complete then TensorStorages.release storage
+                return HostTensor(info.Name, info.Type, info.Shape, storage)
         }

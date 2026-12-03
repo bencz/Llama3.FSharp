@@ -23,6 +23,20 @@ module internal Packing =
                 cursor <- Numerics.alignUp (cursor + GpuLayout.deviceBytes t) alignment
         { Offsets = offsets; Size = max cursor alignment }
 
+    /// Rows of at most this many bytes are converted into the staging memory at a time.
+    let private chunkBytes = 1L <<< 30
+
+    /// Writes <paramref name="t"/> in device layout at byte <paramref name="at"/> of the host
+    /// staging memory, a chunk of whole rows at a time (a layer, and a tensor, may exceed one span).
+    let stage (t: HostTensor) (memory: NativeStorage) (at: int64) =
+        let rowBytes = GpuLayout.deviceRowBytes t
+        let perChunk = int (max 1L (min (int64 t.Rows) (chunkBytes / rowBytes)))
+        let mutable row = 0
+        while row < t.Rows do
+            let count = min perChunk (t.Rows - row)
+            GpuLayout.writeRows t row count (memory.Writable(at + int64 row * rowBytes, int (int64 count * rowBytes)))
+            row <- row + count
+
 /// Weight offloading: layers live in page-locked host memory and are copied into one of two device
 /// slots right before they run. While layer i computes on the compute stream, layer i+1 is
 /// transferred on a dedicated copy stream (double buffering), so PCIe time overlaps kernels.
@@ -53,11 +67,11 @@ type CudaStreamedLayerSource(accelerator: Accelerator, computeStream: Accelerato
                 layers
                 |> Array.mapi (fun i _ ->
                     let layout = layouts.[i]
-                    let pl = own (accelerator.AllocatePageLocked1D<byte>(layout.Size))
-                    let span = pl.Span
-                    for KeyValue(t, off) in layout.Offsets do
-                        GpuLayout.write t (span.Slice(int off, int (GpuLayout.deviceBytes t)))
-                    pl)
+                    // Unmanaged memory of any size, filled, then page-locked for the device's DMA
+                    // (ILGPU's own page-locked arrays stop at 2 GiB).
+                    let host = own (new NativeStorage(layout.Size))
+                    for KeyValue(t, off) in layout.Offsets do Packing.stage t host off
+                    own (accelerator.CreatePageLockFromPinned<byte>(host.Address, layout.Size)))
             let slots = Array.init slotCount (fun _ -> own (accelerator.Allocate1D<byte>(slotBytes)))
             copyStream, pinned, slots
         with _ ->
