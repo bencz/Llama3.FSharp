@@ -28,8 +28,9 @@ type internal TrimGoal =
 /// - Open never leaves the last prompt token computed (its logits are needed);
 /// - a recurrent sequence keeps the checkpoints of the geometric retention (at most log2 of its
 ///   blocks + 1), written by the device during the step that computes their boundary;
-/// - sessions give blocks and state slots to work at least as urgent as the work that parked them,
-///   least recently used first, trimmed from their end, and only when that covers the shortfall;
+/// - sessions give blocks and state slots to work at least as urgent as the work that parked them
+///   (any work, through Reserve's last resort), least recently used first, trimmed from their end,
+///   and only when that covers the shortfall;
 /// - the blocks pinned by sessions never exceed the session budget;
 /// - Reserve is all or nothing; copies are safe to replay in issue order before the next step.
 ///
@@ -62,6 +63,12 @@ type KvManager(config: KvConfig) =
     let dropRefs = Dictionary<int, int>()
     /// Blocks of the requester's write range that only parked sequences keep from being writable.
     let credited = HashSet<int>()
+    /// The sessions of an exclusive-tail plan and how far each is trimmed (reused).
+    let exclusivePlan = List<struct (string * Sequence * int)>()
+    /// Blocks every reclaim plan visited so far (a measure of planning work, for tests).
+    let mutable planVisits = 0L
+    /// Chain entries found current by every repairChain so far (its scanning work, for tests).
+    let mutable chainChecks = 0L
 
     let changed () = version <- version + 1L
 
@@ -236,6 +243,7 @@ type KvManager(config: KvConfig) =
     let planTrim (list: List<struct (string * Sequence)>) (unpinOnly: bool) =
         candidateRefs.Clear()
         for struct (_, s) in list do
+            planVisits <- planVisits + int64 s.BlockCount
             for b in s.Blocks do
                 candidateRefs.[b] <- (match candidateRefs.TryGetValue b with | true, n -> n + 1 | _ -> 1)
         let gains (b: int) = unpinOnly || pool.LiveRefs b = 0 || credited.Contains b
@@ -279,19 +287,80 @@ type KvManager(config: KvConfig) =
         pass (fun i -> exclusive.[i])
         pass (fun i -> suffixes.[i])
 
+    /// The tail of <paramref name="s"/> it parks alone, as the full plan (planTrim) computes its
+    /// exclusive tail: from its end, blocks only s parks that gain when dropped (counted), blocks a
+    /// live sequence holds that would gain nothing (passed over), down to the first other block.
+    /// Returns the blocks to drop, those gained, and whether the plan could tell: a live block that
+    /// would gain but that other sessions park too ends the exclusive tail or is passed over
+    /// depending on whether they all yield, which only the full plan knows. The walk stops once
+    /// <paramref name="enough"/> blocks are gained, so it costs what it gives.
+    let exclusiveTail (s: Sequence) (gains: int -> bool) (enough: int) =
+        let mutable k = s.BlockCount - 1
+        let mutable extent = 0
+        let mutable gained = 0
+        let mutable go = true
+        let mutable decided = true
+        while go && k >= 0 && gained < enough do
+            let b = s.Blocks.[k]
+            planVisits <- planVisits + 1L
+            if gains b then
+                if pool.ParkedRefs b = 1 then
+                    gained <- gained + 1
+                    extent <- s.BlockCount - k
+                else
+                    go <- false
+                    if pool.LiveRefs b > 0 then decided <- false
+            elif pool.LiveRefs b = 0 then go <- false
+            k <- k - 1
+        struct (extent, gained, decided)
+
+    /// Reaches <paramref name="goal"/> by trimming only the tails sessions park alone, least
+    /// recently used first, when those cover it: the first pass of the full plan, found by walking
+    /// the sessions in order and from each end only down to what it trims (the blocks freed, plus
+    /// the blocks live sequences hold at the end of the sessions passed: a session trimmed down to a
+    /// prefix running requests hold is walked again), with no allocation in steady state.
+    /// False, with nothing trimmed, when they do not cover it or the full plan must decide.
+    let trimExclusive (priority: int) (gains: int -> bool) (short: int) (skip: string) (goal: TrimGoal) =
+        exclusivePlan.Clear()
+        let mutable covered = 0
+        let mutable decided = true
+        let mutable node = sessionOrder.First
+        while decided && covered < short && not (isNull node) do
+            let entry = sessions.[node.Value]
+            if entry.Sequence.Priority >= priority && not (String.Equals(node.Value, skip, StringComparison.Ordinal)) then
+                let struct (extent, gained, sure) = exclusiveTail entry.Sequence gains (short - covered)
+                decided <- sure
+                if extent > 0 then
+                    exclusivePlan.Add(struct (node.Value, entry.Sequence, extent))
+                    covered <- covered + gained
+            node <- node.Next
+        if not decided || covered < short then
+            exclusivePlan.Clear()
+            false
+        else
+            for struct (name, seq, extent) in exclusivePlan do
+                let mutable allowance = extent
+                while pending goal && allowance > 0 && seq.Owner <> Released do
+                    let before = seq.BlockCount
+                    trimTail name seq
+                    allowance <- allowance - (before - seq.BlockCount)
+            exclusivePlan.Clear()
+            true
+
     /// Makes the next <paramref name="count"/> tokens of <paramref name="s"/> reservable by
-    /// trimming sessions that may yield to its priority. Trims nothing unless the plan covers the
-    /// whole shortfall.
-    let reclaim (s: Sequence) (count: int) =
+    /// trimming sessions that may yield to <paramref name="priority"/>. Trims nothing unless the
+    /// plan covers the whole shortfall.
+    let reclaim (s: Sequence) (count: int) (priority: int) =
         let needed = blocksNeeded s count
         if pool.FreeCount >= needed then true
         else
             creditFor s count
-            let priority = s.Priority
             if pool.FreeCount + pool.ParkedOnlyBlocks + credited.Count < needed then false
             // A failed plan stays failed for a request no more urgent, needing no fewer blocks and
             // with nothing to credit, until something changes (its candidates and gains are a subset).
             elif credited.Count = 0 && failedVersion = version && priority >= failedPriority && needed >= failedNeeded then false
+            elif trimExclusive priority (fun b -> pool.LiveRefs b = 0 || credited.Contains b) (needed - pool.FreeCount) null (Writable(s, count)) then
+                not (pending (Writable(s, count)))
             else
                 let list = candidates priority
                 let suffixes, exclusive, gained = planTrim list false
@@ -344,7 +413,8 @@ type KvManager(config: KvConfig) =
     /// needed. Only Park raises the pinned count, and removing the new session entirely restores the
     /// count before it, so the budget holds at all times.
     let enforceBudget (parked: Sequence) (name: string) (priority: int) =
-        if pool.ParkedBlocks > config.SessionBudgetBlocks then
+        if pool.ParkedBlocks > config.SessionBudgetBlocks
+           && not (trimExclusive priority (fun _ -> true) (pool.ParkedBlocks - config.SessionBudgetBlocks) name WithinBudget) then
             let list = candidates priority
             list.RemoveAll(fun (struct (n, _)) -> n = name) |> ignore
             credited.Clear()
@@ -364,15 +434,21 @@ type KvManager(config: KvConfig) =
     /// Makes the chain of <paramref name="s"/> extendable and reachable: from the first entry whose
     /// registration has ended (evicted while only cached, or as an orphan), every entry is registered
     /// again from the sequence's own blocks, which hold the same exact KV. The chain is only scanned
-    /// when registrations ended since it was last found current. False when re-registering fails
-    /// (the chain is cut where it failed and stops).
+    /// when registrations ended since it was last found current, and only up to its last entry
+    /// standing for another sequence's block (Sequence.LastForeign): past it every entry is the
+    /// sequence's own held block, current whenever the entries before it are, so a conversation
+    /// pays for its shared prefix, not for its length. False when re-registering fails (the chain is
+    /// cut where it failed and stops).
     let repairChain (s: Sequence) =
         let top = s.SealedBlocks
         if top = 0 || s.ChainCheckedAt = pool.EndedRegistrations then true
         else
+            let scanEnd = min top (s.LastForeign + 1)
             let mutable from = 0
-            while from < top && pool.IsCurrent s.Chain.[from] do
+            while from < scanEnd && pool.IsCurrent s.Chain.[from] do
                 from <- from + 1
+            chainChecks <- chainChecks + int64 from
+            if from = scanEnd then from <- top
             let mutable index = from
             let mutable ok = true
             while ok && index < top do
@@ -464,8 +540,9 @@ type KvManager(config: KvConfig) =
     /// rest is appended, and when the kept part ends on a block boundary registered blocks extend
     /// it. Otherwise a fresh sequence reuses registered blocks of its longest prefix. Allocates no
     /// block (see Reserve); fails (ValueNone) only when a recurrent model has no state slot that
-    /// sessions no more urgent than the request could give. Resuming requires the session's salt,
-    /// salt offset and extra key; with others, its parked sequence is released and a fresh one starts.
+    /// sessions no more urgent than the request could give. Resuming requires the session's salt and
+    /// extra key and a salt offset no larger than the request's (the session continues under its own
+    /// offset, as private as it was); otherwise its parked sequence is released and a fresh one starts.
     member _.Open(request: OpenRequest) : Sequence voption =
         validate request
         changed ()
@@ -476,7 +553,10 @@ type KvManager(config: KvConfig) =
                 | true, entry ->
                     let old = entry.Sequence
                     removeSession name |> ignore
-                    if old.Salt = request.Salt && old.SaltOffset = request.SaltOffset && old.ExtraKey = request.ExtraKey then
+                    // The same salt and key, and no more shared than the request allows (a sequence
+                    // whose blocks are private further, such as one restored from a file, continues
+                    // under its own offset).
+                    if old.Salt = request.Salt && old.SaltOffset <= request.SaltOffset && old.ExtraKey = request.ExtraKey then
                         ValueSome old
                     else
                         releaseAll old
@@ -529,12 +609,18 @@ type KvManager(config: KvConfig) =
     /// may yield to this sequence's priority give blocks first, including references that keep a
     /// block of its write range from being writable. All or nothing: false leaves
     /// everything unchanged (the scheduler then preempts or waits).
-    member _.Reserve(s: Sequence, count: int) : bool =
+    member this.Reserve(s: Sequence, count: int) : bool = this.Reserve(s, count, false)
+
+    /// Reserve, where with <paramref name="fromAnySession"/> every parked session may give blocks,
+    /// whatever its priority: the last resort of a request that nothing else can serve (sessions are
+    /// caches of computed KV, recomputed or restored when they resume), so it never fails while
+    /// idle sessions hold the pool.
+    member _.Reserve(s: Sequence, count: int, fromAnySession: bool) : bool =
         requireLive s
         if count < 0 || count > s.Length - s.Computed then
             raise (ArgumentOutOfRangeException(nameof count, count, $"Sequence %d{s.Id}: %d{s.Computed} computed of %d{s.Length}"))
         if blocksNeeded s count = 0 then true
-        elif not (reclaim s count) then false
+        elif not (reclaim s count (if fromAnySession then Int32.MinValue else s.Priority)) then false
         else
             changed ()
             let first = s.Computed / bs
@@ -690,6 +776,14 @@ type KvManager(config: KvConfig) =
         sessions.[name] <- SessionEntry(s, sessionOrder.AddLast name)
         sessionsAt.[s.Priority] <- (match sessionsAt.TryGetValue s.Priority with | true, n -> n + 1 | _ -> 1)
         enforceBudget s name s.Priority
+
+    /// Blocks the reclaim plans visited so far: the planning work, which follows the blocks freed
+    /// rather than the blocks sessions hold whenever the tails they hold alone suffice.
+    member internal _.PlanVisits = planVisits
+
+    /// Chain entries the chain checks found current so far: what keeping chains extendable costs,
+    /// which follows the shared prefixes, not the conversations' lengths.
+    member internal _.ChainChecks = chainChecks
 
     /// Drops what a session keeps (an idle conversation, a closed chat).
     member _.ReleaseSession(name: string) =

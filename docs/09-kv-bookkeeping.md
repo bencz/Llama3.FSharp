@@ -48,15 +48,19 @@ registration ends (eviction bumps the generation), so registrations, not ids, na
 - **Orphans:** a registration whose parent's registration ended can never be reached; it keeps its
   hash slot only until a block with the same hash is sealed, which evicts it (a free orphan moves to
   the clean list).
-- **Chain repair:** before a seal or a prefix lookup extends a chain, every entry from the first
-  one whose registration has ended is registered again from the sequence's own blocks (which hold
-  the same exact KV), so the chain stays reachable from the root. The chain is only scanned when
-  registrations ended since it was last found current. If re-registering fails the chain is cut
-  there and sealing stops.
+- **Chain repair:** before a seal or a prefix lookup extends a chain, every entry from the first one
+  whose registration has ended is registered again from the sequence's own blocks (which hold the
+  same exact KV), so the chain stays reachable from the root. The chain is only scanned when
+  registrations ended since it was last found current, and only up to its last entry that names
+  another block than the sequence's own at that index (`Sequence.LastForeign`, kept at least that
+  high): past it every entry is the sequence's own block, which it holds and which therefore never
+  leaves through eviction, ending only as an orphan after an earlier entry ended. A conversation
+  pays for its shared prefix, not for its length. If re-registering fails the chain is cut there and
+  sealing stops.
 
-**Namespaces:** blocks that end at or before a request's `SaltOffset` use namespace 0 (shared by
-everyone: a system prompt); the block containing the offset and every later one use the request's
-`Salt` (a private conversation).
+**Namespaces:** blocks that end at or before a sequence's `SaltOffset` (the request's, or a resumed
+session's own) use namespace 0 (shared by everyone: a system prompt); the block containing the
+offset and every later one use its `Salt` (a private conversation).
 
 **Provenance:** every token carries where it came from: `System` (the system prompt), `Prompt` (the
 conversation's messages as the chat template renders them), `Sampled` (generated), `Injected`
@@ -81,6 +85,7 @@ its registration).
 | `Append` | tokens with their provenance (sampled, injected) |
 | `BlocksNeeded(s, count)` | blocks `Reserve` would take for the next `count` tokens (`count` within the uncomputed tokens; not for a released handle) |
 | `Reserve(s, count)` | make the next `count` tokens writable: allocate missing blocks; replace shared or registered blocks by private ones, listing a copy only for the block that already holds earlier tokens of this sequence. All or nothing |
+| `Reserve(s, count, fromAnySession)` | the same, where with `fromAnySession` every parked session may give blocks whatever its priority: the last resort of a request nothing else can serve |
 | `PlanCheckpoints(s, count, rows, slots)` | recurrent models: the checkpoints the device writes while the next `count` reserved tokens are computed (section 6) |
 | `Commit(s, count)` | the KV of those tokens was written: seal full blocks, record the planned checkpoints |
 | `Fork s` | a live copy sharing every block that holds computed KV (copy-on-write); blocks reserved beyond `Computed` stay with `s`, and a reservation of `s` covering its shared partial block must be made again |
@@ -99,27 +104,34 @@ handle, fails loudly. Counts and pool sizes are checked against overflow.
 
 `Park` keeps a sequence's computed blocks (partial last block included) under a session name; the
 session's earlier sequence, if any, is released. `Open` with that session continues from it under a
-new handle (the old handle is released) when the request has the session's salt, salt offset and
-extra key: the common token prefix keeps its KV to the token, the rest of the prompt is appended,
-and when the kept part ends on a sealed block boundary the shared prefix cache extends it further.
-With another salt, offset or key the parked sequence is released and a fresh one starts.
+new handle (the old handle is released) when the request allows it (below): the common token prefix
+keeps its KV to the token, the rest of the prompt is appended, and when the kept part ends on a
+sealed block boundary the shared prefix cache extends it further. A session continues when the
+request has its salt and extra key and a salt offset no smaller than its own (it keeps its offset:
+its blocks stay as private as they were); with another salt or key, or a smaller offset (the session
+shares more than the request allows), the parked sequence is released and a fresh one starts.
 
 - **Budget:** the blocks pinned by sessions (referenced by at least one parked sequence, counted
   once however many share them) never exceed `SessionBudgetBlocks`. Only `Park` can raise that
   count; on `Park`, other sessions that may yield give up tails, and the newly parked session is
   trimmed last, as far as needed.
 - **Pressure:** when `Reserve` lacks blocks, sessions whose priority number is at least the
-  requester's (lower is more urgent) give up blocks from their end. A block counts only when every
-  parked reference to it is dropped and nothing live holds it, or when the only live holder is the
-  requester and the block is unregistered and in its write range (dropping the parked references
-  makes it writable in place, with no copy). The plan must cover the whole shortfall, or nothing is
-  trimmed.
+  requester's (lower is more urgent) give up blocks from their end; with `fromAnySession` (the
+  engine's last resort) every session does. A block counts only when every parked reference to it is
+  dropped and nothing live holds it, or when the only live holder is the requester and the block is
+  unregistered and in its write range (dropping the parked references makes it writable in place,
+  with no copy). The plan must cover the whole shortfall, or nothing is trimmed.
 - **Trimming order** (budget and pressure): least recently used sessions first; first the tails each
   session holds alone (every dropped block gains at once), then, if still short, the shared tails
   the plan allows. A tail passes blocks a live sequence holds (dropping the session's reference
   loses nothing: the live holder keeps the block and its registration, which the session matches
-  again when it resumes, while the registrations under it stay current), ends at its deepest block that dropping gains, and stops at the first
-  block that is neither (one a protected session also holds).
+  again when it resumes, while the registrations under it stay current), ends at its deepest block
+  that dropping gains, and stops at the first block that is neither (one a protected session also
+  holds). The tails sessions hold alone are found first by walking only the sessions and blocks they
+  trim, stopping once they cover the shortfall (the blocks freed, plus the blocks live sequences
+  hold at the end of the sessions passed; no allocation); the full plan (every candidate's blocks
+  counted in a table) runs only when they do not cover it, or when a block a live sequence holds and
+  other sessions also park needs it to decide.
 - **Failure memo:** a failed plan is remembered; a later request no more urgent, needing no fewer
   blocks and with nothing in its write range to take back fails at once until something changes.
 - **State slots:** when `Open` or `Fork` of a recurrent model needs a live state slot, yielding

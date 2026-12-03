@@ -114,7 +114,11 @@ type Transformer
         let factors = match ropeFreqFactors with Some t -> t.AsSingles() | None -> ReadOnlySpan.Empty
         RopeFrequencies.compute config.HeadDim config.RopeTheta config.ContextLength config.RopeScaling factors
     let staging = HostStaging(config, limits)
-    let sampled = Array.zeroCreate<float32> (limits.MaxSamples * config.VocabSize)
+    let sampled =
+        let floats = int64 limits.MaxSamples * int64 config.VocabSize
+        if floats > int64 Array.MaxLength then
+            raise (ArgumentOutOfRangeException("MaxSamples", limits.MaxSamples, $"the logits of %d{limits.MaxSamples} rows of %d{config.VocabSize} tokens do not fit one array"))
+        Array.zeroCreate<float32> (int floats)
     let rowLogits = Array.init limits.MaxSamples (fun _ -> Array.zeroCreate<float32> config.VocabSize)
     let summaryRows = Array.zeroCreate<int> limits.MaxRows
     let lastRowOfBlock = Dictionary<int, int>()

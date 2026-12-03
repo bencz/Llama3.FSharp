@@ -42,6 +42,7 @@ $L bench conversation -m model.gguf --out ~/llama3-data/bench/run   # the cost r
 | | `-z, --tokenizer <path>` | `TokenizerPath` |
 | | `--no-mmap`, `--load-concurrency <n>` | `UseMmap = false`, `LoadConcurrency` |
 | | `--ctx <n>` | `ContextLength` |
+| | `--step-tokens <n>`, `--step-sequences <n>` | `StepTokens`, `StepSequences` |
 | execution | `--mode cpu\|gpu\|hybrid` | `ExecutionMode` |
 | | `--gpus all\|none\|0,1,...`, `--device <n>` | `Devices` |
 | | `--gpu-mem <MB>`, `--gpu-reserve <MB>` | `GpuMemoryLimitMB`, `GpuReserveMB` |

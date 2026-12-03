@@ -54,6 +54,10 @@ type Sequence internal (manager: obj, id: int64, blockSize: int, salt: uint64, s
     let mutable chain = Array.zeroCreate<BlockIdentity> 8
     let mutable sealedCount = 0
     let mutable chainBroken = false
+    /// At least the index of the last sealed entry that stands for another block than this
+    /// sequence's own at that index (-1: none). Past it every entry is the sequence's own block,
+    /// which it holds: such a registration ends only as an orphan, after an earlier entry ended.
+    let mutable lastForeign = -1
     let mutable computed = 0
     let mutable state = -1
     let mutable checkpoints = Array.zeroCreate<struct (int * int)> 4
@@ -146,13 +150,20 @@ type Sequence internal (manager: obj, id: int64, blockSize: int, salt: uint64, s
         chain <- Growth.ensure chain (sealedCount + 1)
         hashes.[sealedCount] <- h
         chain.[sealedCount] <- canonical
+        if sealedCount >= blockCount || canonical.Block <> blocks.[sealedCount] then lastForeign <- sealedCount
         sealedCount <- sealedCount + 1
 
-    member internal _.SetChain(index: int, canonical: BlockIdentity) = chain.[index] <- canonical
+    member internal _.SetChain(index: int, canonical: BlockIdentity) =
+        chain.[index] <- canonical
+        if (index >= blockCount || canonical.Block <> blocks.[index]) && index > lastForeign then lastForeign <- index
+
+    /// See lastForeign: the chain past it is current whenever the entries up to it are.
+    member internal _.LastForeign = lastForeign
 
     /// Keeps the first <paramref name="n"/> sealed blocks; sealing may resume after them.
     member internal _.TruncateSealed(n: int) =
         sealedCount <- min sealedCount n
+        lastForeign <- min lastForeign (sealedCount - 1)
         chainBroken <- false
 
     member internal _.SetState(s: int) = state <- s
@@ -191,7 +202,7 @@ type Sequence internal (manager: obj, id: int64, blockSize: int, salt: uint64, s
 
     member internal _.Adopt
         (t: int[], p: Provenance[], len: int, b: int[], bc: int, h: BlockHash[], c: BlockIdentity[], sc: int, broken: bool,
-         comp: int, st: int, cp: struct (int * int)[], cpc: int) =
+         foreign: int, comp: int, st: int, cp: struct (int * int)[], cpc: int) =
         tokens <- t
         provenance <- p
         length <- len
@@ -201,6 +212,7 @@ type Sequence internal (manager: obj, id: int64, blockSize: int, salt: uint64, s
         chain <- c
         sealedCount <- sc
         chainBroken <- broken
+        lastForeign <- foreign
         computed <- comp
         state <- st
         checkpoints <- cp
@@ -210,7 +222,7 @@ type Sequence internal (manager: obj, id: int64, blockSize: int, salt: uint64, s
     /// no reference count changes) and leaves this handle empty and Released.
     member internal _.MoveInto(target: Sequence) =
         if plannedCount <> 0 then invalidOp $"Sequence %d{id} moves with %d{plannedCount} checkpoints planned"
-        target.Adopt(tokens, provenance, length, blocks, blockCount, hashes, chain, sealedCount, chainBroken, computed, state, checkpoints, checkpointCount)
+        target.Adopt(tokens, provenance, length, blocks, blockCount, hashes, chain, sealedCount, chainBroken, lastForeign, computed, state, checkpoints, checkpointCount)
         tokens <- Array.empty
         provenance <- Array.empty
         length <- 0
@@ -219,6 +231,7 @@ type Sequence internal (manager: obj, id: int64, blockSize: int, salt: uint64, s
         hashes <- Array.empty
         chain <- Array.empty
         sealedCount <- 0
+        lastForeign <- -1
         computed <- 0
         state <- -1
         checkpoints <- Array.empty

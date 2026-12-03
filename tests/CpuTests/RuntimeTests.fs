@@ -243,11 +243,15 @@ let ``the KV pool takes what the GPUs that hold keys and values leave`` () =
     let given = plan { ModelOptions.Default with KvPoolTokens = Some 5000 } (free (mib 4000))
     Assert.Equal(5008, given.PoolTokens)
     Assert.Throws<ArgumentOutOfRangeException>(fun () -> plan { ModelOptions.Default with KvPoolTokens = Some 1000 } (free (mib 4000)) |> ignore) |> ignore
-    // A step: StepTokens rows, every one may be sampled, the tables of as many whole contexts.
+    // A step: StepTokens rows, StepSequences of them sampled, the tables of as many whole contexts.
     let limits = Scheduler.stepLimits ModelOptions.Default 1000
-    Assert.Equal(ModelOptions.Default.StepTokens, limits.MaxRows)
-    Assert.Equal(ModelOptions.Default.StepTokens, limits.MaxSamples)
-    Assert.Equal(ModelOptions.Default.StepTokens * 63, limits.MaxTableEntries)
+    Assert.Equal(512, limits.MaxRows)
+    Assert.Equal(128, limits.MaxSamples)
+    Assert.Equal(256 * 63, limits.MaxTableEntries)
+    // Never more samples than rows.
+    let narrow = Scheduler.stepLimits { ModelOptions.Default with StepTokens = 16; StepSequences = 64 } 1000
+    Assert.Equal(16, narrow.MaxSamples)
+    Assert.Equal(16 * 63, narrow.MaxTableEntries)
 
 [<Fact>]
 let ``CpuOnly never touches the GPU`` () =

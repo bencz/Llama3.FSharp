@@ -392,13 +392,13 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   while another waits for blocks gives them back to it, which gives what it gives alone; when an
   older sequence filling its prompt and a newer one decoding (continuing a session) both run short,
   the newer gives way and the older feeds its prompt once; a sequence that lacks blocks while a
-  session restore holds them waits for them instead of failing; a sequence nothing can make room for
-  (sessions parked at a more urgent priority hold the pool) fails alone with
-  `KvPoolExhaustedException` and the sessions keep their blocks, a background session that cannot
-  grow keeps exactly what it holds, and work as urgent as the sessions takes the blocks of the least
-  recently parked; the hook between two tokens injects tokens the sequence continues from (each
-  later token the greedy continuation of everything before it), halts it, sees the tokens before
-  each sample, and an injected token outside the vocabulary fails that run alone with none of its
+  session restore holds them waits for them instead of failing; when sessions parked at a more
+  urgent priority hold the pool, background work is served from them once nothing else could run
+  (the least recently parked gives first, the other keeps everything, the request computes what it
+  computes alone), a background session grows the same way, and work as urgent as the sessions takes
+  their blocks; the hook between two tokens injects tokens the sequence continues from (each later
+  token the greedy continuation of everything before it), halts it, sees the tokens before each
+  sample, and an injected token outside the vocabulary fails that run alone with none of its
   injection published; a run cancelled at its third token stops before the next step and its session
   keeps exactly what it computed (continued with its prompt, it held all of it but the last token),
   a run abandoned while its hook holds the engine stops with the tokens sampled until then, a run
@@ -409,13 +409,14 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   that fails faults the engine, and the next run, or the next call (which never runs), fails with
   its error and nothing more is admitted; embeddings and generations on one model, from many
   threads, equal each alone bit for bit; the logits of a sequence equal the forward pass's of an
-  execution engine without a sequence engine at every position bit for bit; the engine's thread
-  allocates nothing between two tokens of a decoding sequence (a window where no growing array
-  doubles); an engine disposed while a run's hook holds it fails every run not completed with
-  `ObjectDisposedException` and admits nothing; a conversation whose session gave its blocks back
-  under pressure feeds again what it lost without a file, and with one restores it and feeds only
-  its new message; a session that went another way than its file (an earlier message replaced) is
-  not replaced by the file, and feeds what it feeds without one.
+  execution engine without a sequence engine at every position bit for bit; with 2 sampled rows in
+  steps of 8, six prompts admitted at once and a scored sequence compute what each computes alone;
+  the engine's thread allocates nothing between two tokens of a decoding sequence (a window where no
+  growing array doubles); an engine disposed while a run's hook holds it fails every run not
+  completed with `ObjectDisposedException` and admits nothing; a conversation whose session gave its
+  blocks back under pressure feeds again what it lost without a file, and with one restores it and
+  feeds only its new message; a session that went another way than its file (an earlier message
+  replaced) is not replaced by the file, and feeds what it feeds without one.
 - **Sessions:** on a synthetic GGUF with greedy decoding: an empty raw prompt is BOS alone, refused
   for a model without BOS; a turn cancelled before or during its prompt leaves the conversation as
   it was and the conversation then continues token for token like an uninterrupted one; interleaved
@@ -623,8 +624,9 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   before the changed positions, at whole segments, which restore with their own keys and values; a
   restore the pool cannot hold whole (a more urgent session holding half of it) puts back the blocks
   it makes room for, bit for bit, and the next save keeps the file; a restore whose device writes
-  fail raises and gives back every block; a file restored with a shared prefix is continued under
-  the same shared tokens (everything kept) and, under fewer, only within the shared namespace; a
+  fail raises and gives back every block; a file restored with a shared prefix stays the
+  conversation's own (another sequence sharing those tokens computes them) and is continued under
+  the same shared tokens and under fewer (everything kept), and a restore into salt 0 is refused; a
   later save's segment followed by an earlier save's stale segments (positions and hashes sound, the
   chain not) restores only up to the later segment. A flipped byte in the file header, an empty and
   a short file are `Damaged`; a flipped byte in any part of any segment, a cut at every kind of
@@ -896,9 +898,16 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   salt from the second), and planned checkpoints given back by a new plan, a truncate, a park (no
   plan moves with a resumed session) and a release, refused before a reservation or past the
   uncomputed tokens, and not taken when no slot is left. The simulated device plans a step's
-  checkpoints after the reservation and before it replays the copies, as the engine does. A session whose last block a live sequence holds (matched
-  from the prefix cache when it resumed) gives the private blocks under it to a request, and no
-  more than it lacks.
+  checkpoints after the reservation and before it replays the copies, as the engine does. A session
+  whose last block a live sequence holds (matched from the prefix cache when it resumed) gives the
+  private blocks under it to a request, and no more than it lacks. A session continues under a
+  request that shares more (keeping its own offset) and starts fresh under another salt, another key
+  or a request that shares less. Reclaiming from 64 sessions of 8 blocks for 64 live one-block
+  sequences visits at most 4 blocks per block freed; a conversation of 150 own blocks that grows by
+  15 blocks while other work evicts registrations at every step checks fewer than 60 chain entries;
+  and when a repair names another sequence's blocks past the chain's first entry and those
+  registrations end (the first still held), the chain is found ended and registered again, so a
+  later request shares all of it.
 
 ## 5. Deliberate-bug checks
 
@@ -910,17 +919,20 @@ term, the multi-row dot's cleared results, the AVX2 group order and two-group ta
 reduction's 32-bit adds, the reference's Q3_K high bit, the element's sub-block index and the group
 sums' length check; on the GPU the rotated layouts, the Q3_K high bit, IQ1_M's scale, the sign
 parity, the IQ4 value packing, IQ4_NL's pieces per unit, the Q5_K layout, the IQ2_XXS aux word and
-the grid table of a GPU whose group weights are all streamed. For Q4_1, Q5_1 and Q5_0 it covers
-Q5_1's fifth bit of the high half on the CPU and on the GPU, Q4_1's offsets on the CPU and its
-minimum on the GPU, and Q5_0's offset of 16 in the conversion to Q8_0. For tensors past the largest
-managed array it covers the bounds and the disposal check of unmanaged storage, the allocator's
-threshold, the offsets of the synchronous and asynchronous reads, the loader owning what it reads,
-freeing a converted original and owning a converted result, the row offset of conversions and the
-chunk offset of the streaming stage. For `Llama3.Kv` this covers copy-on-write of registered blocks,
-the last prompt token never being covered by a prefix hit, namespaces and extra keys, the priority
-rule, the session budget, the parent registration checked by lookups, chain re-registration after
-eviction, orphan eviction, the order and credit rules of reclaim, trim tails passing blocks a live
-sequence holds, checkpoint release under pressure and the failure memo. For `Llama3.Storage` it
+the grid table of a GPU whose group weights are all streamed. For the KV bookkeeping it also covers
+the exclusive-tail fast path (disabled, or counting shared blocks), the chain check bounded by the
+last foreign entry (scanning the whole chain, or not recording foreign entries when sealing or
+repairing), and the engine's last resort over sessions of any priority. For Q4_1, Q5_1 and Q5_0 it
+covers Q5_1's fifth bit of the high half on the CPU and on the GPU, Q4_1's offsets on the CPU and
+its minimum on the GPU, and Q5_0's offset of 16 in the conversion to Q8_0. For tensors past the
+largest managed array it covers the bounds and the disposal check of unmanaged storage, the
+allocator's threshold, the offsets of the synchronous and asynchronous reads, the loader owning what
+it reads, freeing a converted original and owning a converted result, the row offset of conversions
+and the chunk offset of the streaming stage. For `Llama3.Kv` this covers copy-on-write of registered
+blocks, the last prompt token never being covered by a prefix hit, namespaces and extra keys, the
+priority rule, the session budget, the parent registration checked by lookups, chain re-registration
+after eviction, orphan eviction, the order and credit rules of reclaim, trim tails passing blocks a
+live sequence holds, checkpoint release under pressure and the failure memo. For `Llama3.Storage` it
 covers the record checksum on recovery, the validation of index offsets, the index tie to the last
 record, the writing of indexes by commits, healing through a walked table, visitor damage never
 healing, index write failures staying inside the index, the removal of leftovers, the last segment

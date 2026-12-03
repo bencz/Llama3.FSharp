@@ -24,7 +24,8 @@
 | `KvPoolTokens` (None) | tokens the KV pool holds for every sequence together, at least one context; None derives it from memory (section 4) |
 | `StateSlots` (None) | recurrent state slots of a model with recurrent state (Inkling 2): each sequence holds one for its live state and one per checkpoint it keeps; None means one per block of the KV pool (at least two); on the CPU a slot's memory is taken when it is first written, on the GPU every slot is allocated with the model |
 | `KvBlockSize` (16) | tokens per KV block (a power of two) |
-| `StepTokens` (128) | rows of a forward step: decoding sequences and chunks of prompts share them, and each may be sampled |
+| `StepTokens` (512) | rows of a forward step: decoding sequences and chunks of prompts share them |
+| `StepSequences` (128) | rows of a step whose logits are taken (decoding sequences, prompts' last tokens, scored rows; at most `StepTokens`): it sizes the logits buffers and, twice over, the step's block tables |
 | `QuantizedCpuActivations` (true) | integer dot products on the CPU |
 | `CpuOutliers` (`OutlierPolicy.Default`) | activation outliers kept in float on the integer path (see [05](05-cpu-backend.md)) |
 | `CpuIsa` (None) | force CPU kernels; None means autotuned |
@@ -93,13 +94,14 @@ StreamWeights plans, MoE attention); hybrid splits of dense models always fill b
 several GPUs a model that fits on the last one leaves the others unused.
 
 Components are placed with the KV of the pool the plan is made for (`plannedPoolTokens`:
-`KvPoolTokens` in whole blocks, at least the context, or one context when it is not given), then
-the pool is sized (`withPool`, `PoolTokens` of the plan): `KvPoolTokens` when given; else one
-context plus the whole blocks every GPU that holds keys and values can still take for its layers
-within its budget (the fewest over those GPUs: every pool has the same blocks), as long as no layer
-keeps its keys and values in host memory (the host has no budget in the plan, so the pool is one
-context there). `stepLimits` bounds a step: `StepTokens` rows, every one of them may be sampled,
-and the block tables of as many sequences of a whole context.
+`KvPoolTokens` in whole blocks, at least the context, or one context when it is not given), then the
+pool is sized (`withPool`, `PoolTokens` of the plan): `KvPoolTokens` when given; else one context
+plus the whole blocks every GPU that holds keys and values can still take for its layers within its
+budget (the fewest over those GPUs: every pool has the same blocks), as long as no layer keeps its
+keys and values in host memory (the host has no budget in the plan, so the pool is one context
+there). `stepLimits` bounds a step: `StepTokens` rows, `StepSequences` of them sampled (at most
+`StepTokens`), and the block tables of twice as many sequences of a whole context (at most
+`StepTokens`), so the sampled sequences and as many chunks of prompts fit at once.
 
 ## 5. Execution engine (`Execution/ExecutionEngine.fs`)
 

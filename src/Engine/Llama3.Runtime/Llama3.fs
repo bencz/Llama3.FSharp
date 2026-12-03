@@ -208,6 +208,7 @@ module Llama3 =
             if options.KvBlockSize <= 0 || options.KvBlockSize &&& (options.KvBlockSize - 1) <> 0 then
                 raise (ArgumentOutOfRangeException("KvBlockSize", options.KvBlockSize, "must be a positive power of two"))
             if options.StepTokens <= 0 then raise (ArgumentOutOfRangeException("StepTokens", options.StepTokens, "must be positive"))
+            if options.StepSequences <= 0 then raise (ArgumentOutOfRangeException("StepSequences", options.StepSequences, "must be positive"))
             let cpuOnlyRequest = not options.Devices.IsEmpty && options.Devices |> List.forall ((=) CPU)
             let options = if cpuOnlyRequest then { options with ExecutionMode = CpuOnly } else options
             let requested =
@@ -307,6 +308,7 @@ module Llama3 =
         if options.KvBlockSize <= 0 || options.KvBlockSize &&& (options.KvBlockSize - 1) <> 0 then
             raise (ArgumentOutOfRangeException("KvBlockSize", options.KvBlockSize, "must be a positive power of two"))
         if options.StepTokens <= 0 then raise (ArgumentOutOfRangeException("StepTokens", options.StepTokens, "must be positive"))
+        if options.StepSequences <= 0 then raise (ArgumentOutOfRangeException("StepSequences", options.StepSequences, "must be positive"))
         let capacity = Scheduler.capacityFor options model.Config.ContextLength
         let cpuPlan (notes: string list) =
             { Mode = CpuOnly

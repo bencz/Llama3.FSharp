@@ -717,18 +717,23 @@ let ``restores the pool cannot hold, that fail while they write, and that share 
         match log.Restore(engine, target) with
         | Ok r -> Assert.Equal(60, r.Tokens)
         | Error e -> failwith $"%A{e}"
-        // A shared prefix of 8 tokens: a sequence of the same salt and shared tokens continues the
-        // restored session; one that shares fewer keeps only the blocks of the namespace it shares.
+        // A shared prefix of 8 tokens: the restored keys and values stay the conversation's own (a
+        // file reaches no one else), so another sequence sharing those tokens computes them, while
+        // the session continues whatever it shares.
         use roomy = new SequenceEngineTests.Served(model, inner, 4, 64, 64, 8)
         let shared = { target with SharedOf = fun _ -> 8 }
         match log.Restore(roomy.Engine, shared) with
         | Ok r -> Assert.Equal(60, r.Tokens)
         | Error e -> failwith $"%A{e}"
+        let other = { SequenceEngineTests.jobOf (Array.append tokens.[.. 11] [| 7 |]) ValueNone (SequenceEngineTests.greedyOf 1) Llama3.Backend.Cpu.CpuPriority.Normal with SharedTokens = 8; Salt = 77UL }
+        Assert.Equal(0, (fst (SequenceEngineTests.finish (roomy.Engine.Submit other))).Cached)
         let continueWith (sharedTokens: int) =
             let job = { SequenceEngineTests.jobOf (Array.append tokens [| 7 |]) (ValueSome "s") (SequenceEngineTests.greedyOf 1) Llama3.Backend.Cpu.CpuPriority.Normal with SharedTokens = sharedTokens }
             fst (SequenceEngineTests.finish (roomy.Engine.Submit job))
         Assert.Equal(60, (continueWith 8).Cached)
-        Assert.Equal(4, (continueWith 4).Cached))
+        Assert.Equal(60, (continueWith 4).Cached)
+        // Salt 0 is the namespace every conversation shares: a restore into it is refused.
+        Assert.Throws<ArgumentException>(fun () -> log.Restore(roomy.Engine, { shared with Salt = 0UL }) |> ignore) |> ignore)
 
 /// A crash can leave a later save's segment followed by an earlier save's stale ones (the cut not
 /// on the device): positions follow and every hash holds, but the chain does not, and the restore

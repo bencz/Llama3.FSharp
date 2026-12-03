@@ -93,9 +93,14 @@ type ModelOptions =
       StateSlots: int option
       /// Tokens per KV block (a power of two).
       KvBlockSize: int
-      /// Rows of a forward step, shared by the sequences decoding (one each) and chunks of prompts;
-      /// each may be sampled (the CPU reads each weight row once per step, not once per row).
+      /// Rows of a forward step, shared by the sequences decoding (one each) and chunks of prompts
+      /// (the CPU reads each weight row once per step, not once per row).
       StepTokens: int
+      /// Rows of a step whose logits are taken (a sequence decoding, a prompt's last token, a
+      /// scored row): what sizes the logits buffers and the step's block tables. Above it, prompts
+      /// stop one token short and scoring continues in the next step; beyond StepTokens it is
+      /// StepTokens.
+      StepSequences: int
       /// CPU integer dot products for quantized weights (faster, slightly less precise).
       QuantizedCpuActivations: bool
       /// With quantized CPU activations, the outlier elements kept in float and multiplied by
@@ -125,7 +130,8 @@ type ModelOptions =
           KvPoolTokens = None
           StateSlots = None
           KvBlockSize = 16
-          StepTokens = 128
+          StepTokens = 512
+          StepSequences = 128
           QuantizedCpuActivations = true
           CpuOutliers = OutlierPolicy.Default
           CpuIsa = None

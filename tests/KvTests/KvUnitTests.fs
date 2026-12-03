@@ -318,6 +318,55 @@ let ``sessions yield blocks only to work at least as urgent`` () =
     let urgent = openSeq m { request [| 500 .. 531 |] with Priority = 0 }
     Assert.True(d.Compute(urgent, 32))
 
+/// Reclaiming from sessions that hold their tails alone visits only what it frees: 64 sessions of
+/// 8 blocks fill a pool, then 64 sequences of one block each take it back, one reservation at a
+/// time, and the planning visits a few blocks per block freed, not the pool's.
+[<Fact>]
+let ``reclaiming from exclusive tails costs what it frees, whatever the sessions hold`` () =
+    let sessions, blocksEach = 64, 8
+    let m = KvManager(config (sessions * blocksEach) 4 (sessions * blocksEach))
+    let d = SimulatedDevice m
+    for i in 0 .. sessions - 1 do
+        parkNew m d $"s%d{i}" 0 [| 1000 * (i + 1) .. 1000 * (i + 1) + 4 * blocksEach - 1 |]
+    Assert.Equal(0, m.Stats.FreeBlocks)
+    let before = m.PlanVisits
+    // Kept live: every reservation must take a block back from the sessions.
+    let live =
+        [ for i in 0 .. sessions - 1 ->
+              let s = openSeq m (request [| 900000 + 4 * i .. 900000 + 4 * i + 3 |])
+              Assert.True(d.Compute(s, 4))
+              Assert.Equal(0, m.Stats.FreeBlocks)
+              s ]
+    let visits = m.PlanVisits - before
+    for s in live do d.Verify s
+    // One block freed per reservation; a full plan would visit every parked block each time.
+    Assert.True(visits <= 4L * int64 sessions, $"%d{visits} blocks visited for %d{sessions} blocks freed")
+    // The least recently parked gave first, from its end.
+    Assert.True((m.TryGetSession "s0").IsNone || (m.TryGetSession "s0").Value.Computed < 4 * blocksEach)
+
+/// A long conversation keeps growing while other work evicts registrations at every step: checking
+/// that its chain is still current costs nothing past its last entry that stands for another
+/// sequence's block, so the checks do not grow with its length.
+[<Fact>]
+let ``chain checks do not grow with a conversation's length`` () =
+    let m = KvManager(config 220 4 0)
+    let d = SimulatedDevice m
+    let rng = Random 3
+    // 150 blocks of its own (no foreign entry).
+    let long = openSeq m (request (Array.init 600 (fun i -> 50000 + i)))
+    Assert.True(d.Compute(long, long.Length - 1))
+    let before = m.ChainChecks
+    for step in 0 .. 59 do
+        // A filler of 12 blocks, registered, then released into the LRU: the next one evicts it.
+        let filler = openSeq m (request (Array.init 48 (fun _ -> rng.Next(1, 40000))))
+        Assert.True(d.Compute(filler, 47))
+        m.Release filler
+        m.Append(long, ReadOnlySpan [| 70000 + step |], ReadOnlySpan [| Provenance.Sampled |])
+        Assert.True(d.Compute(long, long.Length - long.Computed))
+    d.Verify long
+    // A full rescan would check about 150 entries per sealed block (15 seals): over 2000.
+    Assert.True(m.ChainChecks - before < 60L, $"%d{m.ChainChecks - before} chain entries checked")
+
 [<Fact>]
 let ``nothing is trimmed when sessions cannot cover the shortfall`` () =
     let m = KvManager(config 6 4 6)
@@ -590,25 +639,35 @@ let ``blocks needed rejects counts beyond the uncomputed tokens`` () =
 let ``resuming with another salt or extra key starts fresh and drops the session`` () =
     let m = KvManager(config 16 4 16)
     let d = SimulatedDevice m
-    let s = openSeq m { request [| 1 .. 9 |] with Session = ValueSome "chat"; Salt = 1UL }
+    let s = openSeq m { request [| 1 .. 9 |] with Session = ValueSome "chat"; Salt = 1UL; SaltOffset = 4 }
     computeAll d s
     m.Park(s, "chat")
-    for change in [ (fun r -> { r with Salt = 2UL }); (fun r -> { r with SaltOffset = 4 }); (fun r -> { r with ExtraKey = 3UL }) ] do
-        let r = change { request [| 1 .. 12 |] with Session = ValueSome "chat"; Salt = 1UL }
+    // Less shared than the session (its first block is in namespace 0, which this request does not
+    // share), another salt, another key.
+    for change in [ (fun r -> { r with Salt = 2UL }); (fun r -> { r with SaltOffset = 0 }); (fun r -> { r with ExtraKey = 3UL }) ] do
+        let r = change { request [| 1 .. 12 |] with Session = ValueSome "chat"; Salt = 1UL; SaltOffset = 4 }
         let fresh = openSeq m r
         Assert.True((m.TryGetSession "chat").IsNone)
         Assert.Equal(0, m.Stats.ParkedBlocks)
         Assert.Equal(r.Salt, fresh.Salt)
         Assert.Equal(r.ExtraKey, fresh.ExtraKey)
-        // The salted blocks of the old sequence are not reused under another namespace or key.
-        Assert.Equal(0, fresh.Computed)
+        // The salted blocks of the old sequence are not reused under another namespace or key;
+        // its first block lies in namespace 0, shared whatever the salt, under the same key.
+        Assert.Equal((if r.ExtraKey = 0UL && r.SaltOffset = 4 then 4 else 0), fresh.Computed)
         computeAll d fresh
         d.Verify fresh
         m.Park(fresh, "chat")
         // Back to the original identity for the next round.
-        let again = openSeq m { request [| 1 .. 9 |] with Session = ValueSome "chat"; Salt = 1UL }
+        let again = openSeq m { request [| 1 .. 9 |] with Session = ValueSome "chat"; Salt = 1UL; SaltOffset = 4 }
         computeAll d again
         m.Park(again, "chat")
+    // A request that would share more than the session continues it, under the session's offset
+    // (its blocks stay as private as they were).
+    let resumed = openSeq m { request [| 1 .. 12 |] with Session = ValueSome "chat"; Salt = 1UL; SaltOffset = 8 }
+    Assert.Equal(9, resumed.Computed)
+    Assert.Equal(4, resumed.SaltOffset)
+    computeAll d resumed
+    d.Verify resumed
 
 [<Fact>]
 let ``state reclaim keeps checkpoints whose release frees nothing`` () =
@@ -665,6 +724,55 @@ let ``a remembered failure does not refuse a request with blocks to take back`` 
     // Nothing changed since, but child can take back its share of the block it writes into.
     Assert.True(m.Reserve(child, 1))
     Assert.Equal<string[]>([| "P"; "U" |], m.SessionNames)
+
+/// A repair can make later entries name another sequence's blocks: s names t's first block and its
+/// own after it; t's block is evicted, q registers the same three blocks of its own, and s's repair
+/// names q's three. When q's second and third blocks are evicted (its first is held), s's chain must
+/// be found ended past its first entry and registered again from its own blocks, so a later
+/// request still shares all of s's prefix.
+[<Fact>]
+let ``entries a repair points at another sequence's blocks are checked when those end`` () =
+    let m = KvManager(config 16 4 0)
+    let d = SimulatedDevice m
+    /// Allocates and computes every free block (reclaimable ones included), then lets them go: every
+    /// registration nothing holds is evicted.
+    let flush (seed: int) =
+        let n = m.Stats.FreeBlocks
+        let y = openSeq m (request (Array.init (4 * n) (fun i -> seed + i)))
+        computeAll d y
+        m.Release y
+    let t = openSeq m (request [| 1 .. 5 |])
+    let s = openSeq m (request [| 1 .. 13 |])
+    computeAll d t
+    computeAll d s
+    Assert.Equal(t.Blocks.[0], s.Chain.[0].Block)
+    Assert.Equal(s.Blocks.[1], s.Chain.[1].Block)
+    m.Release t
+    flush 1000
+    Assert.False(m.Pool.IsCurrent s.Chain.[0])
+    // q computes the same twelve tokens in blocks of its own; r holds q's first block.
+    let q = openSeq m (request [| 1 .. 13 |])
+    Assert.Equal(0, q.Computed)
+    computeAll d q
+    let r = openSeq m (request [| 1 .. 5 |])
+    Assert.Equal(4, r.Computed)
+    // s grows: its repair names q's blocks for its first three entries.
+    m.Append(s, ReadOnlySpan [| 14; 15; 16; 17 |], ReadOnlySpan(Array.create 4 Provenance.Sampled))
+    computeAll d s
+    for i in 0 .. 2 do Assert.Equal(q.Blocks.[i], s.Chain.[i].Block)
+    // q's second and third blocks are evicted; its first stays (r holds it).
+    m.Release q
+    flush 2000
+    Assert.True(m.Pool.IsCurrent s.Chain.[0])
+    Assert.False(m.Pool.IsCurrent s.Chain.[1])
+    m.Append(s, ReadOnlySpan [| 18; 19; 20; 21 |], ReadOnlySpan(Array.create 4 Provenance.Sampled))
+    computeAll d s
+    for i in 0 .. s.SealedBlocks - 1 do Assert.True(m.Pool.IsCurrent s.Chain.[i], $"entry %d{i}")
+    let u = openSeq m (request [| 1 .. 22 |])
+    Assert.Equal(20, u.Computed)
+    d.Verify u
+    d.Verify s
+    d.Verify r
 
 [<Fact>]
 let ``a chain whose earlier entry ended is registered again from there`` () =

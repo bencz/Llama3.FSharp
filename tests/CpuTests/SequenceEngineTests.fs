@@ -84,15 +84,20 @@ type FlakyBackend(inner: IComputeBackend) =
 /// An execution engine over <paramref name="model"/> on <paramref name="cpu"/> (every layer, key
 /// summaries kept) and the sequence engine over it: <paramref name="blocks"/> blocks of
 /// <paramref name="blockSize"/> tokens, sequences of up to <paramref name="capacity"/> positions,
-/// steps of <paramref name="stepRows"/> rows, no stop token.
-type Served(model: HostModel, cpu: IComputeBackend, blockSize: int, blocks: int, capacity: int, stepRows: int) =
-    let execution = Served.Bare(model, cpu, blockSize, blocks, capacity, stepRows)
+/// steps of <paramref name="stepRows"/> rows of which <paramref name="samples"/> may be sampled, no
+/// stop token.
+type Served(model: HostModel, cpu: IComputeBackend, blockSize: int, blocks: int, capacity: int, stepRows: int, samples: int) =
+    let execution = Served.Bare(model, cpu, blockSize, blocks, capacity, stepRows, samples)
     let engine = new SequenceEngine(execution, Array.empty)
+    new(model, cpu, blockSize, blocks, capacity, stepRows) = new Served(model, cpu, blockSize, blocks, capacity, stepRows, stepRows)
     new(model, cpu, blockSize, blocks) = new Served(model, cpu, blockSize, blocks, blocks * blockSize, 8)
     member _.Engine = engine
     member _.Execution = execution
     /// The execution engine alone (no sequence engine owns it).
     static member Bare(model: HostModel, cpu: IComputeBackend, blockSize: int, blocks: int, capacity: int, stepRows: int) =
+        Served.Bare(model, cpu, blockSize, blocks, capacity, stepRows, stepRows)
+    /// The execution engine alone, with <paramref name="samples"/> sampled rows per step.
+    static member Bare(model: HostModel, cpu: IComputeBackend, blockSize: int, blocks: int, capacity: int, stepRows: int, samples: int) =
       let plan =
         { Mode = CpuOnly
           Gpus = []
@@ -107,7 +112,8 @@ type Served(model: HostModel, cpu: IComputeBackend, blockSize: int, blocks: int,
       ExecutionEngine.Create(
           model, plan, cpu, Array.empty,
           { Blocks = blocks; BlockSize = blockSize; KeySummaries = true },
-          { MaxRows = stepRows; MaxTableEntries = stepRows * ((capacity + blockSize - 1) / blockSize); MaxSamples = stepRows })
+          // Tables as the planner sizes them: twice the sampled sequences, at most the rows.
+          { MaxRows = stepRows; MaxTableEntries = min stepRows (2 * samples) * ((capacity + blockSize - 1) / blockSize); MaxSamples = samples })
     interface IDisposable with
         member _.Dispose() =
             (engine :> IDisposable).Dispose()
@@ -277,7 +283,7 @@ let ``a more urgent sequence takes the blocks of a less urgent one, which contin
     Assert.Equal(ContextFull, slowOutcome.StopReason)
 
 [<Fact>]
-let ``a sequence nothing can make room for fails alone, and more urgent sessions keep their blocks`` () =
+let ``idle sessions of any priority give blocks before a sequence fails, least recently parked first`` () =
     let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
     use backend = new CpuBackend({ CpuOptions.Default with Threads = 2; QuantizedActivations = false })
     let rng = Random 8
@@ -291,25 +297,26 @@ let ``a sequence nothing can make room for fails alone, and more urgent sessions
     finish (engine.Submit(jobOf b (ValueSome "b") (greedyOf 1) CpuPriority.Interactive)) |> ignore
     Assert.Equal(40, engine.SessionLength "a")
     Assert.Equal(20, engine.SessionLength "b")
-    let failed = engine.Submit(jobOf (tokens 30) ValueNone (greedyOf 2) CpuPriority.Background)
-    Llama3.Tests.TestWaits.within "the run" (fun () -> failed.WaitBeyond(Int32.MaxValue, Int32.MaxValue))
-    Assert.Throws<KvPoolExhaustedException>(fun () -> failed.Outcome |> ignore) |> ignore
-    Assert.Equal(40, engine.SessionLength "a")
+    // Background work the urgent sessions would refuse is served once nothing else could run:
+    // they are caches of what they computed, and the least recently parked gives first.
+    let request = tokens 30
+    let expected =
+        use alone = new Served(model, backend, 4, 16, 64, 8)
+        snd (finish (alone.Engine.Submit(jobOf request ValueNone (greedyOf 2) CpuPriority.Background)))
+    let outcome, generated = finish (engine.Submit(jobOf request ValueNone (greedyOf 2) CpuPriority.Background))
+    Assert.Equal(TokenLimit, outcome.StopReason)
+    Assert.Equal<int[]>(expected, generated)
+    Assert.True(engine.SessionLength "a" < 40)
     Assert.Equal(20, engine.SessionLength "b")
-    // A background session that cannot grow keeps what it holds.
+    // A background session grows the same way, taking from a first.
     let c = Array.append b.[.. 1] (tokens 2)
     finish (engine.Submit(jobOf c (ValueSome "c") (greedyOf 1) CpuPriority.Background)) |> ignore
-    Assert.Equal(4, engine.SessionLength "c")
-    let grow = engine.Submit(jobOf (Array.append c (tokens 30)) (ValueSome "c") (greedyOf 2) CpuPriority.Background)
-    Llama3.Tests.TestWaits.within "the run" (fun () -> grow.WaitBeyond(Int32.MaxValue, Int32.MaxValue))
-    Assert.Throws<KvPoolExhaustedException>(fun () -> grow.Outcome |> ignore) |> ignore
-    Assert.Equal(4, engine.SessionLength "c")
+    let grow, _ = finish (engine.Submit(jobOf (Array.append c (tokens 30)) (ValueSome "c") (greedyOf 2) CpuPriority.Background))
+    Assert.Equal(TokenLimit, grow.StopReason)
+    Assert.True(engine.SessionLength "c" > 30)
     // Work as urgent as the sessions takes their blocks, least recently used first.
     let outcome, _ = finish (engine.Submit(jobOf (tokens 30) ValueNone (greedyOf 2) CpuPriority.Interactive))
     Assert.Equal(TokenLimit, outcome.StopReason)
-    // The least recently parked gives first: b keeps everything.
-    Assert.True(engine.SessionLength "a" < 40)
-    Assert.Equal(20, engine.SessionLength "b")
 
 [<Fact>]
 let ``a sequence that stopped gives its blocks back before anything has to give way`` () =
@@ -712,6 +719,34 @@ let ``the logits of a sequence are the forward pass's at every position`` () =
     let logits = served.Engine.Logits(tokens, CpuPriority.Normal)
     for p in 0 .. tokens.Length - 1 do
         TestSupport.assertSameBits $"position %d{p}" forward.[p] logits.[p]
+
+/// A step samples at most its sample rows (2 of 8 here): decoding sequences beyond them wait for
+/// the next step, a prompt whose last token would sample past them stops one token short, and
+/// scoring continues in the next step; every sequence still computes what it computes alone, and
+/// prompts keep getting rows while many sequences decode.
+[<Fact>]
+let ``a step samples at most its sample rows and every sequence computes what it computes alone`` () =
+    let model = ReferenceModel.synthetic 23 GgmlType.Q8_0 false
+    use backend = new CpuBackend({ CpuOptions.Default with Threads = 2; QuantizedActivations = false })
+    let rng = Random 5
+    let prompts = [| for i in 0 .. 5 -> Array.init (3 + 5 * i) (fun _ -> rng.Next(1, model.Config.VocabSize)) |]
+    let scored = Array.init 13 (fun _ -> rng.Next(1, model.Config.VocabSize))
+    let expected, expectedLogits =
+        use alone = new Served(model, backend, 4, 128, 128, 8)
+        prompts |> Array.map (fun p -> snd (finish (alone.Engine.Submit(jobOf p ValueNone (greedyOf 7) CpuPriority.Normal)))),
+        alone.Engine.Logits(scored, CpuPriority.Normal)
+    use served = new Served(model, backend, 4, 128, 128, 8, 2)
+    // Everything admitted at once while the engine is held.
+    let hold = HoldAt 1
+    let holder = served.Engine.Submit { jobOf [| 3 |] ValueNone (greedyOf 1) CpuPriority.Normal with Hook = ValueSome(hold :> ITokenHook) }
+    let runs = hold.While(fun () -> prompts |> Array.map (fun p -> served.Engine.Submit(jobOf p ValueNone (greedyOf 7) CpuPriority.Normal)))
+    let logits = Threading.Tasks.Task.Run(fun () -> served.Engine.Logits(scored, CpuPriority.Normal))
+    finish holder |> ignore
+    for i in 0 .. runs.Length - 1 do
+        Assert.Equal<int[]>(expected.[i], snd (finish runs.[i]))
+    let scoredLogits = logits.Result
+    for p in 0 .. scored.Length - 1 do
+        TestSupport.assertSameBits $"scored position %d{p}" expectedLogits.[p] scoredLogits.[p]
 
 [<Fact>]
 let ``a disposed engine fails what it has not completed and admits nothing`` () =

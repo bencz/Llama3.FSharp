@@ -190,14 +190,16 @@ module Scheduler =
             let most = (int64 Int32.MaxValue - int64 planned) / int64 bs
             { plan with PoolTokens = planned + int (min extra most) * bs }
 
-    /// What bounds a step: StepTokens rows, every one of them may be sampled (one row per sequence
-    /// decoding), and the block tables of as many sequences of a whole context.
+    /// What bounds a step: StepTokens rows, StepSequences of them sampled (at most StepTokens), and
+    /// the block tables of twice as many sequences of a whole context (at most StepTokens): every
+    /// sampled sequence and as many chunks of prompts fit at once, however long the contexts.
     let stepLimits (options: ModelOptions) (capacity: int) : Llama3.Core.StepLimits =
+        let samples = min options.StepSequences options.StepTokens
         let contextBlocks = (int64 capacity + int64 options.KvBlockSize - 1L) / int64 options.KvBlockSize
-        let entries = int64 options.StepTokens * contextBlocks
+        let entries = int64 (min options.StepTokens (2 * samples)) * contextBlocks
         if entries > int64 Array.MaxLength then
-            raise (ArgumentOutOfRangeException("StepTokens", options.StepTokens, "block tables of a step this large do not fit an array"))
-        { MaxRows = options.StepTokens; MaxTableEntries = int entries; MaxSamples = options.StepTokens }
+            raise (ArgumentOutOfRangeException("StepSequences", options.StepSequences, "block tables of a step this large do not fit an array"))
+        { MaxRows = options.StepTokens; MaxTableEntries = int entries; MaxSamples = samples }
 
     /// Places every component. <paramref name="gpus"/> pairs each usable GPU with its free memory;
     /// <paramref name="stagingBytes"/> returns the device memory needed to stream the given layers.

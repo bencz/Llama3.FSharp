@@ -20,14 +20,16 @@ open Llama3.Kv
 ///   whose last token is in the step is sampled. Steps that pool hidden states (embeddings) and
 ///   steps that return logits are not mixed: the most urgent level with work decides, and when it
 ///   holds both kinds they take turns. Each step's CPU kernels run at the priority of its most
-///   urgent sequence. The execution engine's steps must allow sampling every row (MaxSamples at
-///   least MaxRows).
+///   urgent sequence. A step samples at most MaxSamples rows: a prompt whose last token would
+///   sample past them stops one token short, decoding sequences beyond them wait until samples are
+///   free (the earlier admitted first), and scoring continues in the next step.
 /// - **The pool:** a sequence reuses registered blocks of its prefix and continues its session's
 ///   parked sequence; under pressure, parked sessions no more urgent than the requester give blocks
 ///   (Llama3.Kv). A sequence that still lacks blocks preempts running sequences less urgent than it
 ///   (they are parked, then continue from what is left of them); when nothing runs and equals hold
-///   the blocks, the most recently admitted give way to the oldest of the most urgent; a sequence
-///   that nothing can make room for fails with KvPoolExhaustedException. While a session restore
+///   the blocks, the most recently admitted give way to the oldest of the most urgent, and then
+///   parked sessions of any priority give blocks; a sequence that nothing can make room for fails
+///   with KvPoolExhaustedException. While a session restore
 ///   holds blocks, nothing gives way and nothing fails: the engine sleeps until its next call.
 /// - **Recurrent state:** on a decoder with state slots every open sequence holds one and the
 ///   checkpoints of the geometric retention, which the decoder writes during the step that computes
@@ -50,9 +52,6 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
     /// Recurrent state (Inkling 2's convolution histories): each sequence holds a slot, and its
     /// checkpoints are written by the decoder during the steps that compute their boundaries.
     let recurrent = decoder.StateSlots > 0
-    do
-        if limits.MaxSamples < limits.MaxRows then
-            invalidArg (nameof execution) $"The engine samples up to every row of a step: MaxSamples (%d{limits.MaxSamples}) must be at least MaxRows (%d{limits.MaxRows})"
     let capacity = min plan.Capacity (min (decoder.Blocks * bs) (limits.MaxTableEntries * bs))
     let manager =
         KvManager
@@ -351,7 +350,10 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
                         // A cancelled run stops whether or not the step has room for it.
                         if run.Stop.IsNone && not run.Included && (run.Cancellation.IsCancellationRequested || run.Abandoned) then
                             stop run Cancelled
+                        // With the step's samples taken, a run of the decoding pass (which samples)
+                        // is not even opened: opening could take a state slot from a run that fits.
                         if rows < limits.MaxRows && run.Stop.IsNone && not run.IsCompleted && not run.Included && run.PreemptedAt <> composition
+                           && (pass = 1 || samples < limits.MaxSamples || run.Pools)
                            && (match hidden with ValueSome h -> h = run.Pools | ValueNone -> true) then
                             if ensureOpen run then
                                 let s = run.Sequence.Value
@@ -362,7 +364,14 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
                                     else
                                         let room = if run.Generates then run.Limit - 1 - s.Computed else pending
                                         let wanted = min (min pending room) (limits.MaxRows - rows)
-                                        if tableUsed + blocksFor (s.Computed + wanted) <= limits.MaxTableEntries then
+                                        // The rows it samples fit the step's samples: scoring takes
+                                        // what is left, a prompt stops before its sampled last token.
+                                        let wanted =
+                                            match run.Mode with
+                                            | Scoring -> min wanted (limits.MaxSamples - samples)
+                                            | Generating when s.Computed + wanted = s.Length && samples >= limits.MaxSamples -> wanted - 1
+                                            | _ -> wanted
+                                        if wanted > 0 && tableUsed + blocksFor (s.Computed + wanted) <= limits.MaxTableEntries then
                                             let n = reserve run s wanted
                                             if n = 0 then
                                                 // The most urgent, then the oldest, keeps its blocks.
@@ -595,6 +604,9 @@ type SequenceEngine(execution: ExecutionEngine, stopMask: uint64[]) =
                             preempt v
                             reserved <- manager.Reserve(s, rows)
                             if not reserved then v <- victim blocked.Level true blocked
+                        // Last resort before failing: idle sessions of any priority give blocks
+                        // (nothing could run, and a session is a cache of what it computed).
+                        if not reserved then reserved <- manager.Reserve(s, rows, true)
                         if not reserved then
                             finish blocked (KvPoolExhaustedException $"The KV pool (%d{decoder.Blocks * bs} tokens) cannot make room for a sequence of %d{s.Length} tokens at priority %A{enum<CpuPriority> blocked.Level}") true
                 if entries = 0 && isNull blocked && not (anyRunning ()) then sleepUntilAdmission ()

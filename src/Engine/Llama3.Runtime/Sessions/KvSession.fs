@@ -158,39 +158,66 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
     /// <paramref name="previous"/>.
     static let chainOf (previous: uint64) (tokens: ReadOnlySpan<byte>) = XxHash64.HashToUInt64(tokens, int64 previous)
 
-    /// The segments of a mapped file that follow one another from position 0 with sound headers,
-    /// chains that follow and bodies inside the file, in order; their body hashes are not checked
-    /// yet.
-    static let walk (file: MappedFile) (runs: int) (headDim: int) =
+    /// Reads exactly <paramref name="destination"/>'s bytes of the file at <paramref name="offset"/>
+    /// (positional reads, no mapping: an I/O error or a file cut while it is read is IOException,
+    /// never a fault that ends the process).
+    static let readExactly (file: SafeFileHandle) (offset: int64) (destination: Span<byte>) =
+        let mutable read = 0
+        while read < destination.Length do
+            let n = RandomAccess.Read(file, destination.Slice read, offset + int64 read)
+            if n = 0 then raise (IOException "The session file ended while it was read")
+            read <- read + n
+
+    /// A segment's tokens (4 * count bytes at offset) into a pooled buffer the caller returns.
+    static let readTokens (file: SafeFileHandle) (offset: int64) (count: int) =
+        let bytes = ArrayPool<byte>.Shared.Rent(4 * count)
+        readExactly file offset (Span(bytes, 0, 4 * count))
+        bytes
+
+    /// The segments of the file (<paramref name="length"/> bytes) that follow one another from
+    /// position 0 with sound headers, chains that follow and bodies inside the file, in order; their
+    /// body hashes are not checked yet.
+    static let walk (file: SafeFileHandle) (length: int64) (runs: int) (headDim: int) =
         let found = List<struct (KvSegment * uint64)>()
+        let h = Array.zeroCreate<byte> HeaderSize
         let mutable offset = int64 HeaderSize
         let mutable next = 0
         let mutable chain = 0UL
         let mutable go = true
-        while go && offset + int64 HeaderSize <= file.Length do
-            let h = file.Slice(offset, HeaderSize)
-            let first = BinaryPrimitives.ReadInt32LittleEndian(h.Slice 8)
-            let count = BinaryPrimitives.ReadInt32LittleEndian(h.Slice 12)
-            if not (Llama3.Storage.SealedHeader.isSealed h segmentMagic)
+        while go && offset + int64 HeaderSize <= length do
+            readExactly file offset (Span h)
+            let header = ReadOnlySpan h
+            let first = BinaryPrimitives.ReadInt32LittleEndian(header.Slice 8)
+            let count = BinaryPrimitives.ReadInt32LittleEndian(header.Slice 12)
+            let expectedChain = BinaryPrimitives.ReadUInt64LittleEndian(header.Slice 24)
+            let followsChain () =
+                let bytes = readTokens file (offset + int64 HeaderSize) count
+                try chainOf chain (ReadOnlySpan(bytes, 0, 4 * count)) = expectedChain
+                finally ArrayPool<byte>.Shared.Return bytes
+            if not (Llama3.Storage.SealedHeader.isSealed header segmentMagic)
                || first <> next || count < 1 || int64 next + int64 count > int64 Int32.MaxValue
-               || offset + int64 HeaderSize + bodyBytes runs headDim count > file.Length
-               || chainOf chain (file.Slice(offset + int64 HeaderSize, 4 * count)) <> BinaryPrimitives.ReadUInt64LittleEndian(h.Slice 24) then
+               || offset + int64 HeaderSize + bodyBytes runs headDim count > length
+               || not (followsChain ()) then
                 go <- false
             else
-                chain <- BinaryPrimitives.ReadUInt64LittleEndian(h.Slice 24)
-                found.Add(struct ({ First = first; Count = count; Offset = offset; Chain = chain }, BinaryPrimitives.ReadUInt64LittleEndian(h.Slice 16)))
+                chain <- BinaryPrimitives.ReadUInt64LittleEndian(header.Slice 24)
+                found.Add(struct ({ First = first; Count = count; Offset = offset; Chain = chain }, BinaryPrimitives.ReadUInt64LittleEndian(header.Slice 16)))
                 offset <- offset + int64 HeaderSize + bodyBytes runs headDim count
                 next <- first + count
         found
 
-    /// XxHash64 of a segment body in the mapping, fed in chunks an int can count.
-    static let hashBody (file: MappedFile) (offset: int64) (length: int64) =
+    /// XxHash64 of a segment body, read in chunks of a pooled buffer.
+    static let hashBody (file: SafeFileHandle) (offset: int64) (length: int64) =
         let hash = XxHash64()
-        let mutable at = 0L
-        while at < length do
-            let n = int (min (1L <<< 30) (length - at))
-            hash.Append(file.Slice(offset + at, n))
-            at <- at + int64 n
+        let buffer = ArrayPool<byte>.Shared.Rent(1 <<< 20)
+        try
+            let mutable at = 0L
+            while at < length do
+                let n = int (min (int64 buffer.Length) (length - at))
+                readExactly file (offset + at) (Span(buffer, 0, n))
+                hash.Append(ReadOnlySpan(buffer, 0, n))
+                at <- at + int64 n
+        finally ArrayPool<byte>.Shared.Return buffer
         hash.GetCurrentHashAsUInt64()
 
     let ensureOpen () =
@@ -225,26 +252,33 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
     /// returns what it put back, or why it cannot. The header, the model, the numerics, the
     /// geometry, every segment kept and the capacity are verified (the hashes in parallel) before
     /// the engine is touched; a refusal changes nothing. Then the session's parked sequence, if any,
-    /// is replaced by one holding the file's tokens: blocks the prefix cache holds for them are
+    /// is replaced by one holding the file's tokens, all in the conversation's own namespace (salt
+    /// offset 0: nothing read from a file enters the namespace other conversations share; the
+    /// session continues under any shared offset): blocks the prefix cache holds for them there are
     /// reused, the KV pool makes room for the rest at the target's priority (as far as it can, in
     /// whole blocks; the tokens past what it holds are left out), and they are written from the
     /// file a group of blocks at a time. The log then knows the file's intact segments (even when
     /// the engine holds fewer of them), so the next Sync keeps what still matches.
     member _.Restore(engine: SequenceEngine, target: KvSessionTarget) : Result<KvRestored, KvSessionError> =
         if disposed then raise (ObjectDisposedException "KvSessionLog")
+        // Salt 0 is the namespace every conversation shares: what a file holds never goes there.
+        if target.Salt = 0UL then invalidArg (nameof target) "A restored session needs a salt of its own (not 0)"
         let struct (layers, kvHeads, headDim, blockSize) = geometry engine
         let runs = layers * 2 * kvHeads
         forget ()
-        // The file is mapped for reading: this log's writer handle is closed first (a save opens it
-        // again).
+        // The file is read through a handle of its own: this log's writer handle is closed first (a
+        // save opens it again).
         if not (isNull handle) then
             handle.Dispose()
             handle <- null
         if not (File.Exists path) then Error(Missing path)
         elif FileInfo(path).Length < int64 HeaderSize then Error(Damaged "shorter than a header")
         else
-            use file = new MappedFile(path)
-            let header = file.Slice(0L, HeaderSize)
+            use file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+            let fileLength = RandomAccess.GetLength file
+            let headerBytes = Array.zeroCreate<byte> HeaderSize
+            readExactly file 0L (Span headerBytes)
+            let header = ReadOnlySpan headerBytes
             if not (Llama3.Storage.SealedHeader.isSealed header fileMagic) then
                 Error(Damaged "not a session file, or a damaged header")
             elif BinaryPrimitives.ReadUInt32LittleEndian(header.Slice 8) <> 2u then
@@ -259,18 +293,23 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                 if fileLayers <> layers || fileHeads <> kvHeads || fileDim <> headDim then
                     Error(Foreign $"geometry %d{fileLayers}x%d{fileHeads}x%d{fileDim}, the engine has %d{layers}x%d{kvHeads}x%d{headDim}")
                 else
-                    file.Prefetch(0L, file.Length)
-                    let found = walk file runs headDim
+                    let found = walk file fileLength runs headDim
                     let sound = Array.zeroCreate<bool> found.Count
-                    Parallel.For(0, found.Count, fun i ->
-                        let struct (s, expected) = found.[i]
-                        sound.[i] <- hashBody file (s.Offset + int64 HeaderSize) (bodyBytes runs headDim s.Count) = expected) |> ignore
+                    // A read that fails is the IOException it raised, not the parallel loop's wrapper.
+                    try
+                        Parallel.For(0, found.Count, fun i ->
+                            let struct (s, expected) = found.[i]
+                            sound.[i] <- hashBody file (s.Offset + int64 HeaderSize) (bodyBytes runs headDim s.Count) = expected) |> ignore
+                    with :? AggregateException as e when e.InnerExceptions.Count > 0 ->
+                        Runtime.ExceptionServices.ExceptionDispatchInfo.Throw e.InnerExceptions.[0]
                     let kept = match Array.tryFindIndex not sound with Some k -> k | None -> found.Count
                     for i in 0 .. kept - 1 do
                         let struct (s, _) = found.[i]
                         segments.Add s
-                        let body = file.Slice(s.Offset + int64 HeaderSize, 4 * s.Count)
-                        for p in 0 .. s.Count - 1 do tokens.Add(BinaryPrimitives.ReadInt32LittleEndian(body.Slice(4 * p)))
+                        let body = readTokens file (s.Offset + int64 HeaderSize) s.Count
+                        try
+                            for p in 0 .. s.Count - 1 do tokens.Add(BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(body, 4 * p, 4)))
+                        finally ArrayPool<byte>.Shared.Return body
                     knownNumerics <- engine.Numerics
                     intactEnd <-
                         if kept = 0 then int64 HeaderSize
@@ -278,7 +317,7 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                             let s = segments.[kept - 1]
                             s.Offset + int64 HeaderSize + bodyBytes runs headDim s.Count
                     let n = tokens.Count
-                    let dropped = file.Length - intactEnd
+                    let dropped = fileLength - intactEnd
                     if n > engine.Capacity then Error(TooLong(n, engine.Capacity))
                     elif n = 0 then
                         engine.ReleaseSession target.Session
@@ -298,7 +337,10 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                                     { Tokens = held
                                       Provenance = Array.init n (fun i -> if i < shared then Provenance.System else Provenance.Prompt)
                                       Salt = target.Salt
-                                      SaltOffset = shared
+                                      // Keys and values read from a file are this conversation's
+                                      // alone: none enters the namespace every conversation
+                                      // shares (a damaged or planted file reaches no one else).
+                                      SaltOffset = 0
                                       ExtraKey = 0UL
                                       Session = ValueNone
                                       Priority = int target.Priority }
@@ -341,7 +383,7 @@ type KvSessionLog(path: string, fingerprint: Fingerprint, ?segmentBytes: int64) 
                                     let s = segments.[i]
                                     let take = min (position + count) (s.First + s.Count) - p
                                     let offset = s.Offset + int64 HeaderSize + rowOffset s.Count headDim run (p - s.First)
-                                    file.Slice(offset, 4 * take * headDim).CopyTo(MemoryMarshal.AsBytes(Span(destination, start + at * headDim, take * headDim)))
+                                    readExactly file offset (MemoryMarshal.AsBytes(Span(destination, start + at * headDim, take * headDim)))
                                     p <- p + take
                                     at <- at + take
                             let restoredEnd = start + count

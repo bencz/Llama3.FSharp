@@ -65,6 +65,8 @@ model
       --no-mmap             read the file into memory instead of mapping it
       --load-concurrency <n> tensor reads in flight with --no-mmap          [logical CPUs]
       --ctx <n>             positions one sequence may reach               [min(model, 4096)]
+      --step-tokens <n>     rows of a forward step (decoding and prompts)  [512]
+      --step-sequences <n>  rows of a step whose logits are taken          [128]
 
 execution
       --mode cpu|gpu|hybrid execution mode                                 [hybrid]
@@ -168,6 +170,8 @@ let parse (argv: string[]) : Result<Command, string> =
         | ("-m" | "--model") :: v :: rest -> go rest { a with Model = v }
         | ("-z" | "--tokenizer") :: v :: rest -> go rest { a with Options = { o with TokenizerPath = Some v } }
         | "--ctx" :: v :: rest -> next rest (Value.int "--ctx" 1 v) (fun n -> { a with Options = { o with ContextLength = Some n } })
+        | "--step-tokens" :: v :: rest -> next rest (Value.int "--step-tokens" 1 v) (fun n -> { a with Options = { o with StepTokens = n } })
+        | "--step-sequences" :: v :: rest -> next rest (Value.int "--step-sequences" 1 v) (fun n -> { a with Options = { o with StepSequences = n } })
         | "--mode" :: v :: rest ->
             match v.ToLowerInvariant() with
             | "cpu" -> go rest { a with Options = { o with ExecutionMode = CpuOnly } }

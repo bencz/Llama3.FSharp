@@ -44,18 +44,20 @@ pool holds for every sequence together.
 - **Steps:** each step carries, priority level by level (`CpuPriority`: `Interactive` first, then
   `Normal`, then `Background`) and in admission order within a level, first the sequences with one
   token to feed (decoding) and then chunks of the others (prefill), up to `StepTokens` rows; a
-  sequence whose last token is in the step is sampled from that row's logits (so the execution
-  engine's steps must allow sampling every row: `MaxSamples` at least `MaxRows`). A step either
-  returns logits or gives hidden states (embeddings): the most urgent level with work decides, and
-  when it holds both kinds they take turns. The step's CPU kernels run at the priority of its most
-  urgent sequence. The copies the bookkeeping lists (copy-on-write) are replayed on every pool, and
-  its recurrent state copies (resets, restores from checkpoints, forks) on the decoder, before
-  anything touches device blocks: before each step and before each engine call (a reservation
-  outside a step, such as the one that ends a wait for blocks, or a call of its own, lists them). A
-  copy that fails faults the engine, since the copy may belong to a sequence outside the step: the
-  runs going on and the call that met the copy fail with its error, work still queued fails with
-  ObjectDisposedException, and what is submitted later is refused with InvalidOperationException
-  holding the error.
+  sequence whose last token is in the step is sampled from that row's logits. A step samples at most
+  `MaxSamples` rows (`StepSequences`): past them decoding sequences wait until samples are free (the
+  earlier admitted first), a prompt stops one token short of its sampled last token, and scoring
+  continues in the next step; the block tables hold twice the sampled sequences of a whole context,
+  so prompts keep getting rows while many sequences decode. A step either returns logits or gives
+  hidden states (embeddings): the most urgent level with work decides, and when it holds both kinds
+  they take turns. The step's CPU kernels run at the priority of its most urgent sequence. The
+  copies the bookkeeping lists (copy-on-write) are replayed on every pool, and its recurrent state
+  copies (resets, restores from checkpoints, forks) on the decoder, before anything touches device
+  blocks: before each step and before each engine call (a reservation outside a step, such as the
+  one that ends a wait for blocks, or a call of its own, lists them). A copy that fails faults the
+  engine, since the copy may belong to a sequence outside the step: the runs going on and the call
+  that met the copy fail with its error, work still queued fails with ObjectDisposedException, and
+  what is submitted later is refused with InvalidOperationException holding the error.
 - **Recurrent state:** with a decoder that has state slots, every sequence holds one (each row of
   the step carries its slot) and the checkpoints of the geometric retention (block 09; at most
   log2 of a context's blocks + 2). For each chunk of the step the engine plans, after reserving it,
@@ -71,15 +73,18 @@ pool holds for every sequence together.
   its `Salt`) and continues its session's parked sequence (the longest common prefix keeps its keys
   and values). When blocks run short, parked sessions no more urgent than the sequence give blocks
   back (block 09); a sequence that still lacks them preempts running sequences less urgent than it
-  (they are parked, under their session or one of their own, and continue later from what is left
-  of them, recomputing the rest exactly); a composition looks for such runs from where its last
-  search stopped, so it scans every run once at most. Runs that stopped give their blocks back
-  first; then, when nothing can run and equals hold the blocks, the most recently admitted give way
-  until the oldest of the most urgent runs that could not get blocks reserves the rows to the end
-  of its block. A sequence nothing can make room for (the blocks are held by more urgent sessions)
-  fails alone with `KvPoolExhaustedException`; while a session restore holds blocks, nothing gives
-  way and nothing fails: the engine sleeps until the restore's next call. One that continues a
-  session is parked under it with what it holds.
+  (they are parked, under their session or one of their own, and continue later from what is left of
+  them, recomputing the rest exactly); a composition looks for such runs from where its last search
+  stopped, so it scans every run once at most. Runs that stopped give their blocks back first; then,
+  when nothing can run and equals hold the blocks, the most recently admitted give way until the
+  oldest of the most urgent runs that could not get blocks reserves the rows to the end of its
+  block. If it still lacks them, every parked session gives blocks whatever its priority (sessions
+  are caches of what they computed, restored or recomputed when they resume), so idle sessions never
+  make a request fail for want of blocks (a recurrent model's state slots still go only to work at
+  least as urgent); a sequence nothing can make room for even then fails alone with
+  `KvPoolExhaustedException`; while a session restore holds blocks, nothing gives way and nothing
+  fails: the engine sleeps until the restore's next call. One that continues a session is parked
+  under it with what it holds.
 - **The hook between two tokens** (`ITokenHook.After(tokens, sampled)`) runs on the engine's thread
   after a sequence samples a token that is not a stop token: `Proceed` (the token is fed), `Inject
   tokens` (fed after it, provenance `Injected`, before the next sample) or `Halt` (the sequence
@@ -237,12 +242,12 @@ reasoning) and the tokens its session held when the last turn ended or its file 
   token; a template that renders them unchanged costs only the new turn. The shared part of a
   rendering (its blocks shared with every conversation of the same system messages) is computed as
   for single prompts, from the leading system messages.
-- **Pressure:** under pressure the session gives blocks back to work at least as urgent (block 09);
-  the next turn feeds again what it lost, or, when the chat has a session file whose tokens extend
-  the session's (below), restores it from the file first (a file that cannot be read is skipped,
-  and a restore whose device writes fail leaves the session empty, fed again by the turn; a
-  session the pool could not give more than the last restore did is not restored again until the
-  session or the file changes).
+- **Pressure:** under pressure the session gives blocks back to work at least as urgent, and to any
+  work that nothing else can serve (block 09); the next turn feeds again what it lost, or, when the
+  chat has a session file whose tokens extend the session's (below), restores it from the file first
+  (a file that cannot be read is skipped, and a restore whose device writes fail leaves the session
+  empty, fed again by the turn; a session the pool could not give more than the last restore did is
+  not restored again until the session or the file changes).
 - **The session's clock:** the template's `strftime_now` reads the time the session started (or
   was reset), or the clock `Load` gives, so a header that shows the date does not change between
   turns unless the caller moves the clock.
@@ -292,13 +297,16 @@ caller's thread. A save reads the tokens the session holds, then their blocks th
 block table, as long as the session still parks that sequence with those positions computed (a
 session that gives blocks back while it is read ends the save at the last whole segment read); it
 never shortens a file that holds the session's tokens followed by more (a session that gave blocks
-back keeps the file that restores it; bytes past the file's intact segments are cut), and a log
-that knows nothing of its file writes it again from its header. A restore replaces the session's
-parked sequence by one holding the file's tokens: blocks the prefix cache holds for them are
-reused, the pool makes room for the rest at the target's priority, block by block, as far as it
-can (the tokens past that are left out), the blocks are written from the file, committed (full
-blocks are sealed for sharing: the file's keys and values are the ones the engine computes for
-those tokens under those numerics) and parked under the session.
+back keeps the file that restores it; bytes past the file's intact segments are cut), and a log that
+knows nothing of its file writes it again from its header. A restore replaces the session's parked
+sequence by one holding the file's tokens, all in the conversation's own namespace (salt offset 0:
+what a file holds never enters the namespace other conversations share, so a damaged or planted file
+reaches no one else, and a target of salt 0, the shared namespace itself, is refused; the session
+then continues under any shared offset, block 09, keeping its own private copy of the shared prompt
+until it is released): blocks the prefix cache holds for them in that namespace are reused, the pool
+makes room for the rest at the target's priority, block by block, as far as it can (the tokens past
+that are left out), the blocks are written from the file, committed (full blocks are sealed for the
+conversation's own reuse) and parked under the session.
 
 The file is a log of segments: a 64-byte header (magic `LLKVLOG1`, version, layers, KV heads, head
 dim, the model's content fingerprint, the engine's numerics, CRC-32 of the header), then segments,
@@ -318,20 +326,21 @@ crash left on the device.
 A save compares the tokens to save with the tokens the file holds, keeps the segments inside their
 common prefix, cuts the file after them and appends segments for the rest (blocks read from the
 devices in groups of up to 64 MiB and at most a segment's blocks, through buffers rented once per
-save), then forces the file to the device; a save with nothing new writes nothing. A save that
-fails forgets only the segments it appended (what precedes its cut was forced to the device by an
-earlier save), so the next save cuts the file there again; a save that started the file from its
-header and failed starts the next one from the header again. Restoring closes the log's own handle
-before it maps the file. A save therefore writes what changed plus at most one segment (when the
-tokens change inside the last segment kept), never the whole conversation; it reads the session's
-tokens (four bytes each) and compares them with the file's. A restore keeps the
-segments up to the first one that is torn, damaged or out of place (a header that fails its CRC, a
-position or a chain that does not follow, a body past the end of the file or failing its hash; the
-body hashes are checked in parallel) and leaves the rest out, so a crash during a save costs at
-most what that save was writing; it derives key summaries from the keys when the pool keeps them,
-exactly as the kernel computes them. Rows past the last token are left out of the file; a device
-pool is not cleared, so they hold whatever its memory held, and nothing attends to them. The file
-must not be changed by another process while it is restored (it is mapped).
+save), then forces the file to the device; a save with nothing new writes nothing. A save that fails
+forgets only the segments it appended (what precedes its cut was forced to the device by an earlier
+save), so the next save cuts the file there again; a save that started the file from its header and
+failed starts the next one from the header again. Restoring closes the log's own handle before it
+reads the file. A save therefore writes what changed plus at most one segment (when the tokens
+change inside the last segment kept), never the whole conversation; it reads the session's tokens
+(four bytes each) and compares them with the file's. A restore keeps the segments up to the first
+one that is torn, damaged or out of place (a header that fails its CRC, a position or a chain that
+does not follow, a body past the end of the file or failing its hash; the body hashes are checked in
+parallel) and leaves the rest out, so a crash during a save costs at most what that save was
+writing; it derives key summaries from the keys when the pool keeps them, exactly as the kernel
+computes them. Rows past the last token are left out of the file; a device pool is not cleared, so
+they hold whatever its memory held, and nothing attends to them. The file is read with positional
+reads (no mapping): an I/O error, or a file cut by another process while it is restored, raises
+`IOException` (the restore's sequence is released) instead of a fault that would end the process.
 
 ## 6. Sampler (`Sampler.fs`)
 
