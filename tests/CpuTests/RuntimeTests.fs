@@ -220,11 +220,11 @@ let ``the KV pool takes what the GPUs that hold keys and values leave`` () =
     Assert.Equal(1024, cpu.PoolTokens)
     // A small GPU holding the tail layers: the CPU holds the others' keys and values.
     Assert.Equal(1024, (plan ModelOptions.Default (free (mib 760))).PoolTokens)
-    /// What the blocks a GPU takes beyond one context cost it (whole blocks, each layer's pool
-    /// padded once).
+    /// What the blocks a GPU takes beyond one context cost it (whole blocks; the rounding of the
+    /// pool's allocation is in the estimate's workspace).
     let growth (p: ExecutionPlan) (g: int) (tokens: int) =
         let layers = p.Layers |> Array.filter (fun l -> l.KvCache = OnGpu g) |> Array.length |> int64
-        if layers = 0L then 0L else layers * int64 (tokens - 1024) * estimate.KvPerToken + layers * 512L
+        if layers = 0L then 0L else layers * int64 (tokens - 1024) * estimate.KvPerToken
     /// The pool fits every GPU's budget, and one block more would not fit one of them.
     let fitsExactly (p: ExecutionPlan) =
         let gpus = [ 0 .. p.GpuBudgets.Length - 1 ]
@@ -530,3 +530,48 @@ let ``steps that could touch another sequence's KV are rejected`` () =
     rejected (fun () -> batch.Tables.[1] <- 8)
     rejected (fun () -> batch.SampleRows.[0] <- 2)
     rejected (fun () -> batch.Rows <- 5)
+
+/// Packed allocations: tensors at multiples of the alignment in order, the total covering the last;
+/// nothing packs to nothing.
+[<Fact>]
+let ``weight packing aligns every tensor and covers the last`` () =
+    let struct (none, empty) = WeightPacking.layout [||]
+    Assert.Empty none
+    Assert.Equal(0L, empty)
+    let struct (single, one) = WeightPacking.layout [| 1L |]
+    Assert.Equal<int64[]>([| 0L |], single)
+    Assert.Equal(WeightPacking.Alignment, one)
+    let struct (offsets, total) = WeightPacking.layout [| 256L; 1L; 300L; 0L; 257L |]
+    Assert.Equal<int64[]>([| 0L; 256L; 512L; 1024L; 1024L |], offsets)
+    Assert.Equal(1536L, total)
+    Assert.Equal<int64[]>([| 24L; 4L; 8L |], WeightPacking.groupSizes [| struct (2, 3); struct (1, 1) |] [| 2 |])
+
+/// The estimate under a device's accounting: every part, the workspace and the output padded to
+/// the granularity (the packed part never less than its tensors, and less than one granularity
+/// more than them aligned); the int8 rows and the tables only when the device has them, each one
+/// padded allocation; the keys and values unpadded per layer; a granularity that is not positive
+/// refused.
+[<Fact>]
+let ``the memory estimate pads each allocation to the device's granularity`` () =
+    let model = ReferenceModel.synthetic 9 GgmlType.Q8_0 false
+    let limits = { MaxRows = 64; MaxTableEntries = 256; MaxSamples = 8 }
+    let g = 2L <<< 20
+    let device = { TensorBytes = Llama3.Backend.Cuda.GpuLayout.deviceBytes; Granularity = g; TableBytes = (fun _ -> 0L); Int8Rows = false }
+    let e = MemoryManager.estimate device model 1024 16 limits
+    for layer in 0 .. e.LayerCount - 1 do
+        for bytes, tensors in [ e.AttentionWeights.[layer], model.Layers.[layer].Attention.Tensors; e.FfnWeights.[layer], model.Layers.[layer].Ffn.Tensors ] do
+            let aligned = tensors |> List.sumBy (fun t -> (Llama3.Backend.Cuda.GpuLayout.deviceBytes t + 255L) / 256L * 256L)
+            Assert.Equal(0L, bytes % g)
+            Assert.True(bytes >= aligned && bytes < aligned + g, $"layer %d{layer}: %d{bytes} for %d{aligned}")
+    Assert.Equal(0L, e.Workspace % g)
+    Assert.Equal(0L, e.Output % g)
+    Assert.Equal(2L * 1024L * int64 model.Config.KvDim * 4L, e.KvPerLayer)
+    // Each extra a padded allocation of its own.
+    let withInt8 = MemoryManager.estimate { device with Int8Rows = true } model 1024 16 limits
+    Assert.True(withInt8.Workspace - e.Workspace >= g && (withInt8.Workspace - e.Workspace) % g = 0L)
+    let withTables = MemoryManager.estimate { device with TableBytes = (fun _ -> 4L) } model 1024 16 limits
+    Assert.Equal(g, withTables.Workspace - e.Workspace)
+    // A finer granularity never counts more.
+    let fine = MemoryManager.estimate { device with Granularity = 4096L } model 1024 16 limits
+    Assert.True(fine.Workspace <= e.Workspace && fine.TotalWeights <= e.TotalWeights)
+    Assert.Throws<ArgumentException>(fun () -> MemoryManager.estimate { device with Granularity = 0L } model 1024 16 limits |> ignore) |> ignore

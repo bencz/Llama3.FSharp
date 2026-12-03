@@ -99,9 +99,17 @@ and private build (b: IComputeBackend) (resources: ResizeArray<IDisposable>) : C
            "writing more blocks than listed", (fun () -> b.WriteBlocks(pool, [| 0 |], 2, Array.zeroCreate (2 * floats))), outOfRange
            "writing a negative count", (fun () -> b.WriteBlocks(pool, [| 0 |], -1, Array.zeroCreate floats)), outOfRange
            "writing from a short array", (fun () -> b.WriteBlocks(pool, [| 0; 1 |], 2, Array.zeroCreate (2 * floats - 1))), invalid
-           "writing a block outside the pool", (fun () -> b.WriteBlocks(pool, [| -1 |], 1, Array.zeroCreate floats)), outOfRange |]
+           "writing a block outside the pool", (fun () -> b.WriteBlocks(pool, [| -1 |], 1, Array.zeroCreate floats)), outOfRange
+           "a group with an empty buffer", (fun () -> b.AllocateMany([| struct (2, 3); struct (0, 4) |], [| 2 |]) |> ignore), invalid
+           "a group with a negative index length", (fun () -> b.AllocateMany([| struct (2, 3) |], [| 2; -1 |]) |> ignore), invalid |]
       Valid =
-        [| "summaries of every row listed, in the last layer", (fun () -> b.SummarizeKeys(pool, layers - 1, edges, two, 2))
+        [| "a group of buffers and indices of odd sizes",
+           (fun () ->
+               let struct (buffers, indexBuffers, owner) = b.AllocateMany([| struct (3, 5); struct (1, 1); struct (7, 33) |], [| 1; 9 |])
+               for x in buffers do x.Dispose()
+               for i in indexBuffers do i.Dispose()
+               owner.Dispose())
+           "summaries of every row listed, in the last layer", (fun () -> b.SummarizeKeys(pool, layers - 1, edges, two, 2))
            "no summary at all", (fun () -> b.SummarizeKeys(pool, 0, two, two, 0))
            "KV writes in the last layer, at the ends of the pool", (fun () -> b.WriteKv(pool, layers - 1, k, v, 2, edges))
            "attention of every row, in the last layer", (fun () -> b.Attention(output, q, 2, pool, layers - 1, rows, spec))
@@ -120,6 +128,6 @@ let refusedByContract (call: unit -> unit) (expected: Type) =
     let e = Xunit.Record.Exception(fun () -> call ())
     let operations =
         [ "SummarizeKeys:"; "Attention:"; "Rope:"; "WriteKv:"; "GatherRows:"; "ScatterRows:"; "AddWeightedRows:"; "CopyBlocks:"
-          "ReadBlocks:"; "WriteBlocks:" ]
+          "ReadBlocks:"; "WriteBlocks:"; "AllocateMany:" ]
     let ok = not (isNull e) && e.GetType() = expected && operations |> List.exists e.Message.Contains
     struct (ok, e)

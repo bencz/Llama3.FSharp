@@ -79,8 +79,34 @@ type AttentionSpec =
     member s.KvMul = s.NumHeads / s.NumKvHeads
     member s.KvDim = s.NumKvHeads * s.HeadDim
 
-/// Device memory status in bytes.
-type MemoryInfo = { Free: int64; Total: int64 }
+/// Packed weight allocations (IComputeBackend.LoadWeights).
+[<RequireQualifiedAccess>]
+module WeightPacking =
+    /// Byte alignment of each tensor inside a packed allocation.
+    [<Literal>]
+    let Alignment = 256L
+
+    /// Bytes of a group of float buffers (rows, columns) and int index buffers allocated together
+    /// (IComputeBackend.AllocateMany), the buffers first: the sizes WeightPacking.layout packs.
+    let groupSizes (shapes: struct (int * int)[]) (indexLengths: int[]) : int64[] =
+        [| for struct (rows, columns) in shapes -> 4L * int64 rows * int64 columns
+           for n in indexLengths -> 4L * int64 n |]
+
+    /// Offsets of tensors of <paramref name="sizes"/> bytes packed in order, and the total.
+    let layout (sizes: int64[]) : struct (int64[] * int64) =
+        let offsets = Array.zeroCreate<int64> sizes.Length
+        let mutable at = 0L
+        for i in 0 .. sizes.Length - 1 do
+            offsets.[i] <- at
+            at <- at + (sizes.[i] + Alignment - 1L) / Alignment * Alignment
+        struct (offsets, at)
+
+/// A device's memory: free and total bytes, and the granularity it rounds an allocation up to (a
+/// planner pads every allocation it counts to it).
+type MemoryInfo =
+    { Free: int64
+      Total: int64
+      AllocationGranularity: int64 }
 
 /// The operations a device must provide to run the decoder over the T tokens (rows) of a step.
 /// All calls are enqueued in order on the device's compute stream; only <c>Download</c> and
@@ -95,12 +121,23 @@ type IComputeBackend =
 
     abstract Allocate: rows: int * columns: int -> IBuffer
     abstract AllocateIndices: length: int -> IIndexBuffer
+    /// Buffers of <paramref name="shapes"/> (rows, columns) and index buffers of
+    /// <paramref name="indexLengths"/> allocated together: a device that rounds allocations up
+    /// places them in one allocation (in order, each at a multiple of WeightPacking.Alignment), every
+    /// buffer a view of it and the owner releasing it; others allocate each alone. All or nothing:
+    /// a failure releases what was obtained. Dispose the buffers and the owner.
+    abstract AllocateMany: shapes: struct (int * int)[] * indexLengths: int[] -> struct (IBuffer[] * IIndexBuffer[] * IDisposable)
     /// Copies the first rows x Columns values of <paramref name="source"/> into the buffer.
     abstract Upload: source: float32[] * destination: IBuffer * rows: int -> unit
     /// Copies the first rows of the buffer into <paramref name="destination"/> and waits for them.
     abstract Download: source: IBuffer * destination: float32[] * rows: int -> unit
     abstract UploadIndices: source: int[] * destination: IIndexBuffer * count: int -> unit
     abstract LoadWeight: tensor: HostTensor -> IWeight
+    /// Loads <paramref name="tensors"/> together: a device that rounds each allocation up (a GPU)
+    /// packs them into one allocation, each at a multiple of WeightPacking.Alignment, every weight
+    /// a view of it; others load each as LoadWeight does. Disposing the owner releases the packed
+    /// allocation, disposing a weight what it alone owns (nothing for a packed view): dispose both.
+    abstract LoadWeights: tensors: HostTensor[] -> struct (IWeight[] * IDisposable)
     /// Non-owning view of rows [firstRow, firstRow + rowCount) of a loaded weight (MoE experts are
     /// row ranges of one stacked tensor). Disposing the view does not release the parent.
     abstract SliceRows: weight: IWeight * firstRow: int * rowCount: int -> IWeight
@@ -257,23 +294,40 @@ type IWeightStreaming =
 [<Sealed>]
 type ResidentLayerSource(backend: IComputeBackend, parts: (int * HostLayer * LayerPart)[]) =
     let uploaded = Collections.Generic.List<IWeight>()
-    let load (t: HostTensor) =
-        let w = backend.LoadWeight t
-        uploaded.Add w
-        w
+    let owners = Collections.Generic.List<IDisposable>()
+    /// The part's tensors loaded together (LoadWeights: one allocation on a GPU), looked up by
+    /// identity; a tensor the part does not list is loaded alone.
+    let loaderOf (tensors: HostTensor list) =
+        let seen = Collections.Generic.HashSet<HostTensor>(HashIdentity.Reference)
+        let distinct = tensors |> List.filter seen.Add |> Array.ofList
+        let struct (weights, owner) = backend.LoadWeights distinct
+        owners.Add owner
+        uploaded.AddRange weights
+        let byTensor = Collections.Generic.Dictionary<HostTensor, IWeight>(HashIdentity.Reference)
+        for i in 0 .. distinct.Length - 1 do byTensor.[distinct.[i]] <- weights.[i]
+        fun (t: HostTensor) ->
+            match byTensor.TryGetValue t with
+            | true, w -> w
+            | _ ->
+                let w = backend.LoadWeight t
+                uploaded.Add w
+                w
     let attention, ffn =
         try
             let attention =
                 parts
-                |> Array.choose (fun (i, h, p) -> if p = AttentionPart then Some(i, DeviceWeights.attention h.Attention load) else None)
+                |> Array.choose (fun (i, h, p) ->
+                    if p = AttentionPart then Some(i, DeviceWeights.attention h.Attention (loaderOf h.Attention.Tensors)) else None)
                 |> dict
             let ffn =
                 parts
-                |> Array.choose (fun (i, h, p) -> if p = FfnPart then Some(i, DeviceWeights.ffn h.Ffn load backend.SliceRows) else None)
+                |> Array.choose (fun (i, h, p) ->
+                    if p = FfnPart then Some(i, DeviceWeights.ffn h.Ffn (loaderOf h.Ffn.Tensors) backend.SliceRows) else None)
                 |> dict
             attention, ffn
         with _ ->
             for w in uploaded do w.Dispose()
+            for o in owners do o.Dispose()
             reraise ()
     let partList = parts |> Array.map (fun (i, _, p) -> i, p)
     let mutable disposed = false
@@ -287,3 +341,4 @@ type ResidentLayerSource(backend: IComputeBackend, parts: (int * HostLayer * Lay
                 disposed <- true
                 attention.Values |> Seq.iter DeviceWeights.disposeAttention
                 ffn.Values |> Seq.iter DeviceWeights.disposeFfn
+                for o in owners do o.Dispose()

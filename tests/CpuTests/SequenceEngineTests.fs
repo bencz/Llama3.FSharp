@@ -24,6 +24,11 @@ type FlakyBackend(inner: IComputeBackend) =
     /// WriteBlocks calls allowed before they fail.
     member val FailWritesAfter = Int32.MaxValue with get, set
     member val FailProducts = false with get, set
+    /// LoadWeights calls allowed before they fail.
+    member val FailLoadWeightsAfter = Int32.MaxValue with get, set
+    /// LoadWeights calls so far, and the owners they returned that were disposed.
+    member val LoadWeightsCalls = 0 with get, set
+    member val OwnersDisposed = 0 with get, set
     /// Whether block copies fail.
     member val FailCopies = false with get, set
     /// Called on the engine's thread with the number of block reads before each one.
@@ -43,6 +48,12 @@ type FlakyBackend(inner: IComputeBackend) =
         member _.Download(source, destination, rows) = inner.Download(source, destination, rows)
         member _.UploadIndices(source, destination, count) = inner.UploadIndices(source, destination, count)
         member _.LoadWeight tensor = inner.LoadWeight tensor
+        member this.LoadWeights tensors =
+            this.LoadWeightsCalls <- this.LoadWeightsCalls + 1
+            if this.LoadWeightsCalls > this.FailLoadWeightsAfter then raise (OutOfMemoryException "LoadWeights failed on purpose")
+            let struct (weights, owner) = inner.LoadWeights tensors
+            struct (weights, { new IDisposable with member _.Dispose() = this.OwnersDisposed <- this.OwnersDisposed + 1; owner.Dispose() })
+        member _.AllocateMany(shapes, lengths) = inner.AllocateMany(shapes, lengths)
         member _.SliceRows(weight, first, count) = inner.SliceRows(weight, first, count)
         member _.CreateKvPool(blocks, blockSize, layers, kvHeads, headDim, summaries) = inner.CreateKvPool(blocks, blockSize, layers, kvHeads, headDim, summaries)
         member _.RmsNorm(output, x, rows, weight, eps) = inner.RmsNorm(output, x, rows, weight, eps)
@@ -822,3 +833,25 @@ let ``a session given back under pressure comes back from its file`` () =
         // Without a file the third turn feeds what the pressure took; with one, only its message.
         Assert.True(thirdFed None > expectedFed.[2])
         Assert.Equal(expectedFed.[2], thirdFed (Some(Path.Combine(dir, "chat.kvs")))))
+
+/// Resident layer parts load each part's tensors together; when a part fails to load, what the
+/// parts before it loaded is released (their owners) before the error propagates, and a source
+/// that loaded disposes every owner once.
+[<Fact>]
+let ``a resident layer source releases what it loaded when a part fails`` () =
+    let model = ReferenceModel.synthetic 3 GgmlType.Q8_0 false
+    use cpu = new CpuBackend({ CpuOptions.Default with Threads = 1 })
+    let flaky = new FlakyBackend(cpu)
+    let parts = [| (0, model.Layers.[0], AttentionPart); (0, model.Layers.[0], FfnPart); (1, model.Layers.[1], AttentionPart) |]
+    flaky.FailLoadWeightsAfter <- 2
+    Assert.Throws<OutOfMemoryException>(fun () -> new ResidentLayerSource(flaky, parts) |> ignore) |> ignore
+    Assert.Equal(3, flaky.LoadWeightsCalls)
+    Assert.Equal(2, flaky.OwnersDisposed)
+    // Loaded whole: one call per part, every owner disposed once with the source.
+    let whole = new FlakyBackend(cpu)
+    do
+        use source = new ResidentLayerSource(whole, parts)
+        Assert.Equal(3, whole.LoadWeightsCalls)
+        Assert.Equal(0, whole.OwnersDisposed)
+        Assert.NotNull((source :> ILayerSource).AcquireAttention 1)
+    Assert.Equal(3, whole.OwnersDisposed)

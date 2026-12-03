@@ -46,24 +46,21 @@ type internal InklingLayer =
 /// the normalized FFN input from <c>Input</c> and writing the weighted mixture to <c>Output</c>.
 /// The decoder's own device uses its stream's buffers; a host site has buffers of its own, which
 /// the decoder fills and reads back.
+/// Its buffers (Shapes: allocated by the caller, in one group) are released with that group.
 [<Sealed>]
 type internal ExpertSite
-    (backend: IComputeBackend, ops: IInklingOperations, input: IBuffer voption, output: IBuffer voption, rows: int, dim: int, hidden: int, k: int,
-     situBeta: float32, situLinearBeta: float32, track: IDisposable -> unit) =
-    let owned (d: 'T when 'T :> IDisposable) =
-        track d
-        d
-    let buffer columns = owned (backend.Allocate(rows, columns))
-    let input = match input with ValueSome b -> b | ValueNone -> buffer dim
-    let output = match output with ValueSome b -> b | ValueNone -> buffer dim
-    let expertOutputs = owned (backend.Allocate(rows * k, dim))
-    let expertWeights = buffer k
-    let inputs = Array.init k (fun _ -> buffer dim)
-    let gateUp = Array.init k (fun _ -> buffer (2 * hidden))
-    let activations = Array.init k (fun _ -> buffer hidden)
-    let results = Array.init k (fun _ -> buffer dim)
-    let gather = Array.init k (fun _ -> owned (backend.AllocateIndices rows))
-    let scatter = Array.init k (fun _ -> owned (backend.AllocateIndices rows))
+    (backend: IComputeBackend, ops: IInklingOperations, input: IBuffer voption, output: IBuffer voption, buffers: IBuffer[], indices: IIndexBuffer[],
+     k: int, hidden: int, situBeta: float32, situLinearBeta: float32) =
+    let expertOutputs = buffers.[0]
+    let expertWeights = buffers.[1]
+    let inputs = buffers.[2 .. 1 + k]
+    let gateUp = buffers.[2 + k .. 1 + 2 * k]
+    let activations = buffers.[2 + 2 * k .. 1 + 3 * k]
+    let results = buffers.[2 + 3 * k .. 1 + 4 * k]
+    let input = match input with ValueSome b -> b | ValueNone -> buffers.[2 + 4 * k]
+    let output = match output with ValueSome b -> b | ValueNone -> buffers.[3 + 4 * k]
+    let gather = indices.[0 .. k - 1]
+    let scatter = indices.[k .. 2 * k - 1]
     let gateUpRows = Array.zeroCreate<int> k
     let downRows = Array.zeroCreate<int> k
     let gateUpWeights = Array.zeroCreate<IWeight> k
@@ -96,6 +93,21 @@ type internal ExpertSite
                 downRows.[slot] <- n
             member _.Run used = run used }
 
+    /// The buffers of a site over <paramref name="rows"/> rows (the expert outputs of every rank,
+    /// their weights, per slot its input, fused gate/up, activation and result, then its own input
+    /// and output when <paramref name="ownInputOutput"/>) and its gather and scatter indices.
+    static member Shapes(rows: int, dim: int, hidden: int, k: int, ownInputOutput: bool) : struct (struct (int * int)[] * int[]) =
+        struct ([| yield struct (rows * k, dim)
+                   yield struct (rows, k)
+                   for _ in 1 .. k do yield struct (rows, dim)
+                   for _ in 1 .. k do yield struct (rows, 2 * hidden)
+                   for _ in 1 .. k do yield struct (rows, hidden)
+                   for _ in 1 .. k do yield struct (rows, dim)
+                   if ownInputOutput then
+                       yield struct (rows, dim)
+                       yield struct (rows, dim) |],
+                Array.create (2 * k) rows)
+
     member _.Backend = backend
     member _.Input = input
     member _.Output = output
@@ -126,6 +138,101 @@ type HostExperts =
       Ops: IInklingOperations
       /// Per physical layer: whether its experts run on the host.
       Layers: bool[] }
+
+/// Declares buffers in order and hands back their places in one group (AllocateMany).
+[<Sealed>]
+type internal GroupBuilder() =
+    let shapes = List<struct (int * int)>()
+    let lengths = List<int>()
+    member _.Buffer(rows: int, columns: int) =
+        shapes.Add(struct (rows, columns))
+        shapes.Count - 1
+    member _.Index(length: int) =
+        lengths.Add length
+        lengths.Count - 1
+    /// Appends a whole set of shapes and lengths; their first places.
+    member _.Append(struct (more: struct (int * int)[], moreLengths: int[])) =
+        let first = struct (shapes.Count, lengths.Count)
+        shapes.AddRange more
+        lengths.AddRange moreLengths
+        first
+    member _.Shapes = shapes.ToArray()
+    member _.Lengths = lengths.ToArray()
+
+/// The places of the decoder's device buffers in its group (DecoderLayout.Of).
+type internal DecoderLayout =
+    { X: int; Saved: int; Prelude: int; BankOutput: int; Mixed: int[]; Normed: int[]; Messages: int[]
+      Depth: int; Bank: int; Pushed: int; Q: int; KRaw: int; VRaw: int; Keys: int; Values: int; RelativeQ: int
+      Sinks: int; Gate: int; Attended: int; KTaps: int; VTaps: int; Projected: int; Convolved: int; Ffn: int
+      FfnNormed: int; RouterLogits: int; ControlNormed: int; MessageNormed: int; Joined: int; ControlGate: int
+      Gain: int; Forget: int; OutputMixed: int; OutputNormed: int; Samples: int; Logits: int; TauFactors: int
+      /// The device expert site's first buffer and first index (ExpertSite.Shapes, no own input/output).
+      SiteBuffers: int; SiteIndices: int
+      Positions: int; First: int; States: int; CheckpointRows: int; CheckpointSlots: int; Slots: int
+      Offsets: int; Lengths: int; Tables: int; SampleRows: int
+      Builder: GroupBuilder }
+
+    /// Every device buffer of the decoder of <paramref name="config"/> under
+    /// <paramref name="limits"/>, in one group: the decoder allocates it, a memory estimate counts it.
+    static member Of(config: ModelConfig, limits: StepLimits) : DecoderLayout =
+        let ic = config.Inkling.Value
+        let moe = config.Moe.Value
+        let rows = limits.MaxRows
+        let dim = config.Dim
+        let b = GroupBuilder()
+        let buffer columns = b.Buffer(rows, columns)
+        let visits = ic.Visits config.NumLayers
+        let pushes = visits |> Array.filter (fun ip -> ip % ic.ResidualBlock = 0) |> Array.length
+        let rank = match ic.Loop with Some l -> l.GateRank | None -> 1
+        let x = buffer dim
+        let saved = buffer dim
+        let prelude = buffer dim
+        let bankOutput = buffer dim
+        let mixed = Array.init 3 (fun _ -> buffer dim)
+        let normed = Array.init 3 (fun _ -> buffer dim)
+        let messages = Array.init 4 (fun _ -> buffer dim)
+        let depth = b.Buffer(pushes * rows, dim)
+        let bank = b.Buffer((if ic.Loop.IsSome then pushes else 1) * rows, dim)
+        let pushed = buffer dim
+        let q = buffer config.QDim
+        let kRaw = buffer config.KvDim
+        let vRaw = buffer config.KvDim
+        let keys = buffer config.KvDim
+        let values = buffer config.KvDim
+        let relativeQ = buffer (config.NumHeads * ic.RelativeLength)
+        let sinks = buffer config.NumHeads
+        let gate = buffer config.QDim
+        let attended = buffer config.QDim
+        let kTaps = buffer (config.NumKvHeads * ic.ConvLength)
+        let vTaps = buffer (config.NumKvHeads * ic.ConvLength)
+        let projected = buffer dim
+        let convolved = buffer dim
+        let ffn = buffer dim
+        let ffnNormed = buffer dim
+        let routerLogits = buffer moe.ExpertCount
+        let controlNormed = buffer dim
+        let messageNormed = buffer dim
+        let joined = buffer (2 * dim)
+        let controlGate = buffer rank
+        let gain = buffer dim
+        let forget = buffer dim
+        let outputMixed = buffer dim
+        let outputNormed = buffer dim
+        let samples = buffer dim
+        let logits = b.Buffer(limits.MaxSamples, config.VocabSize)
+        let tauFactors = b.Buffer(rows, 1)
+        let struct (siteBuffers, siteIndices) = b.Append(ExpertSite.Shapes(rows, dim, moe.ExpertHiddenDim, moe.ExpertsPerToken, false))
+        { X = x; Saved = saved; Prelude = prelude; BankOutput = bankOutput; Mixed = mixed; Normed = normed; Messages = messages
+          Depth = depth; Bank = bank; Pushed = pushed; Q = q; KRaw = kRaw; VRaw = vRaw; Keys = keys; Values = values
+          RelativeQ = relativeQ; Sinks = sinks; Gate = gate; Attended = attended; KTaps = kTaps; VTaps = vTaps
+          Projected = projected; Convolved = convolved; Ffn = ffn; FfnNormed = ffnNormed; RouterLogits = routerLogits
+          ControlNormed = controlNormed; MessageNormed = messageNormed; Joined = joined; ControlGate = controlGate
+          Gain = gain; Forget = forget; OutputMixed = outputMixed; OutputNormed = outputNormed; Samples = samples
+          Logits = logits; TauFactors = tauFactors; SiteBuffers = siteBuffers; SiteIndices = siteIndices
+          Positions = b.Index rows; First = b.Index rows; States = b.Index rows; CheckpointRows = b.Index rows
+          CheckpointSlots = b.Index rows; Slots = b.Index rows; Offsets = b.Index rows; Lengths = b.Index rows
+          Tables = b.Index limits.MaxTableEntries; SampleRows = b.Index limits.MaxSamples
+          Builder = b }
 
 /// Inkling 2's decoder on one backend and its IInklingOperations, its experts there or on the host
 /// (block 04): the embedding rows normalized; per layer visit the attention inputs mixed over the
@@ -184,7 +291,6 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
     let slotFloats = int historyFloats
     /// Per slot, the position its history ends before: the next position a sequence in it feeds.
     let nextPosition = Array.zeroCreate<int> stateSlots
-    let pushes = visits |> Array.filter (fun ip -> ip % ic.ResidualBlock = 0) |> Array.length
     let resources = List<IDisposable>()
     let track (d: #IDisposable) =
         resources.Add d
@@ -196,13 +302,24 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
     /// The histories of every visit, per slot, on the backend.
     let states = track (ops.CreateStates(stateSlots, slotFloats))
 
-    // ---- weights (zero-copy views of the host tensors) ----
-    let load (t: HostTensor) = track (backend.LoadWeight t)
-    let ones = track (backend.LoadWeight(HostTensor.OfSingles("ones", [| int64 headDim |], ReadOnlySpan(Array.create headDim 1.0f))))
-    let tokenNorm = load weights.TokenNorm
-    let outputQuery = load weights.OutputQuery
-    let outputNorm = load model.OutputNorm
-    let classifierStack = load model.Output
+    // ---- weights, loaded in groups (LoadWeights: one allocation each on a GPU) ----
+    /// Loads <paramref name="tensors"/> together on <paramref name="site"/>; a lookup by identity.
+    let loadGroup (site: IComputeBackend) (tensors: HostTensor[]) =
+        let seen = HashSet<HostTensor>(HashIdentity.Reference)
+        let distinct = tensors |> Array.filter seen.Add
+        let struct (loaded, owner) = site.LoadWeights distinct
+        for w in loaded do track w |> ignore
+        track owner |> ignore
+        let byTensor = Dictionary<HostTensor, IWeight>(HashIdentity.Reference)
+        for i in 0 .. distinct.Length - 1 do byTensor.[distinct.[i]] <- loaded.[i]
+        fun (t: HostTensor) -> byTensor.[t]
+    let onesTensor = HostTensor.OfSingles("ones", [| int64 headDim |], ReadOnlySpan(Array.create headDim 1.0f))
+    let global' = loadGroup backend (InklingDecoder.GlobalTensors(model, onesTensor))
+    let ones = global' onesTensor
+    let tokenNorm = global' weights.TokenNorm
+    let outputQuery = global' weights.OutputQuery
+    let outputNorm = global' model.OutputNorm
+    let classifierStack = global' model.Output
     /// The classifier without its padding rows.
     let classifier = track (backend.SliceRows(classifierStack, 0, config.VocabSize))
 
@@ -210,12 +327,14 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
         weights.Layers
         |> Array.mapi (fun index l ->
             let swa = ic.SlidingWindow.[index]
+            let load = loadGroup backend (InklingDecoder.LayerTensors l)
             let opt (t: HostTensor option) = match t with Some t -> ValueSome(load t) | None -> ValueNone
             // The experts on the device, or on the host for a layer the host serves.
             let onHost = match hostExperts with ValueSome h -> h.Layers.[index] | ValueNone -> false
             let site = match hostExperts with ValueSome h when onHost -> h.Backend | _ -> backend
-            let gateUp = track (site.LoadWeight l.GateUp)
-            let down = track (site.LoadWeight l.Down)
+            let expertsOf = loadGroup site [| l.GateUp; l.Down |]
+            let gateUp = expertsOf l.GateUp
+            let down = expertsOf l.Down
             { Swa = swa
               Norms = (if swa then [| load l.Norm.Value |] else [| load l.QNorm.Value; load l.KNorm.Value; load l.VNorm.Value |])
               Wq = load l.Wq
@@ -249,67 +368,75 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
               Products = (Array.empty, Array.empty, Array.empty)
               SteeredProducts = (Array.empty, Array.empty, Array.empty) })
 
-    // ---- activations (MaxRows rows each) ----
+    // ---- activations (MaxRows rows each) and step indices: one group ----
     let rows' = limits.MaxRows
-    let buffer columns = track (backend.Allocate(rows', columns))
-    let x = buffer dim
-    let saved = buffer dim
-    let prelude = buffer dim
-    let bankOutput = buffer dim
-    let mixed = Array.init 3 (fun _ -> buffer dim)
-    let normed = Array.init 3 (fun _ -> buffer dim)
-    let messages = Array.init 4 (fun _ -> buffer dim)
+    let layout = DecoderLayout.Of(config, limits)
+    let group = track (new BufferGroup(backend, layout.Builder.Shapes, layout.Builder.Lengths))
+    let at (i: int) = group.Buffers.[i]
+    let indexAt (i: int) = group.Indices.[i]
+    let x = at layout.X
+    let saved = at layout.Saved
+    let prelude = at layout.Prelude
+    let bankOutput = at layout.BankOutput
+    let mixed = layout.Mixed |> Array.map at
+    let normed = layout.Normed |> Array.map at
+    let messages = layout.Messages |> Array.map at
     /// The normalized outputs of the residual blocks the mixtures read, stacked: state s holds
     /// rows [s * MaxRows, s * MaxRows + rows); in the loop, the bank keeps the previous pass's.
-    let depth = track (backend.Allocate(pushes * rows', dim))
-    let bank = track (backend.Allocate((if ic.Loop.IsSome then pushes else 1) * rows', dim))
-    let pushed = buffer dim
-    let q = buffer qDim
-    let kRaw = buffer kvDim
-    let vRaw = buffer kvDim
-    let keys = buffer kvDim
-    let values = buffer kvDim
-    let relativeQ = buffer (heads * relative)
-    let sinks = buffer heads
-    let gate = buffer qDim
-    let attended = buffer qDim
-    let kTaps = buffer (kvHeads * taps)
-    let vTaps = buffer (kvHeads * taps)
-    let projected = buffer dim
-    let convolved = buffer dim
-    let ffn = buffer dim
-    let ffnNormed = buffer dim
-    let routerLogits = buffer experts
+    let depth = at layout.Depth
+    let bank = at layout.Bank
+    let pushed = at layout.Pushed
+    let q = at layout.Q
+    let kRaw = at layout.KRaw
+    let vRaw = at layout.VRaw
+    let keys = at layout.Keys
+    let values = at layout.Values
+    let relativeQ = at layout.RelativeQ
+    let sinks = at layout.Sinks
+    let gate = at layout.Gate
+    let attended = at layout.Attended
+    let kTaps = at layout.KTaps
+    let vTaps = at layout.VTaps
+    let projected = at layout.Projected
+    let convolved = at layout.Convolved
+    let ffn = at layout.Ffn
+    let ffnNormed = at layout.FfnNormed
+    let routerLogits = at layout.RouterLogits
+    let siteShape = ExpertSite.Shapes(rows', dim, hidden, k, false)
     let deviceExperts =
-        ExpertSite(backend, ops, ValueSome ffnNormed, ValueSome ffn, rows', dim, hidden, k, ic.SituBeta, ic.SituLinearBeta, fun d -> track d |> ignore)
+        let struct (siteShapes, siteLengths) = siteShape
+        ExpertSite(backend, ops, ValueSome ffnNormed, ValueSome ffn,
+                   group.Buffers.[layout.SiteBuffers .. layout.SiteBuffers + siteShapes.Length - 1],
+                   group.Indices.[layout.SiteIndices .. layout.SiteIndices + siteLengths.Length - 1],
+                   k, hidden, ic.SituBeta, ic.SituLinearBeta)
     let hostSite =
         hostExperts
         |> ValueOption.map (fun h ->
-            ExpertSite(h.Backend, h.Ops, ValueNone, ValueNone, rows', dim, hidden, k, ic.SituBeta, ic.SituLinearBeta, fun d -> track d |> ignore))
+            let hostGroup = track (WorkspaceShapes.allocate h.Backend (ExpertSite.Shapes(rows', dim, hidden, k, true)))
+            ExpertSite(h.Backend, h.Ops, ValueNone, ValueNone, hostGroup.Buffers, hostGroup.Indices, k, hidden, ic.SituBeta, ic.SituLinearBeta))
     /// The FFN rows on their way to and from the host's experts.
     let crossing = match hostExperts with ValueSome _ -> Array.zeroCreate<float32> (rows' * dim) | ValueNone -> Array.empty
-    let controlNormed = buffer dim
-    let messageNormed = buffer dim
-    let joined = buffer (2 * dim)
-    let rank = match ic.Loop with Some l -> l.GateRank | None -> 1
-    let controlGate = buffer rank
-    let gain = buffer dim
-    let forget = buffer dim
-    let outputMixed = buffer dim
-    let outputNormed = buffer dim
-    let samples = buffer dim
-    let logits = track (backend.Allocate(limits.MaxSamples, config.VocabSize))
-    let positionsIndex = track (backend.AllocateIndices rows')
-    let firstIndex = track (backend.AllocateIndices rows')
-    let statesIndex = track (backend.AllocateIndices rows')
-    let checkpointRowsIndex = track (backend.AllocateIndices rows')
-    let checkpointSlotsIndex = track (backend.AllocateIndices rows')
-    let tauFactors = track (backend.Allocate(rows', 1))
-    let slotsIndex = track (backend.AllocateIndices rows')
-    let offsetsIndex = track (backend.AllocateIndices rows')
-    let lengthsIndex = track (backend.AllocateIndices rows')
-    let tablesIndex = track (backend.AllocateIndices limits.MaxTableEntries)
-    let sampleIndex = track (backend.AllocateIndices limits.MaxSamples)
+    let controlNormed = at layout.ControlNormed
+    let messageNormed = at layout.MessageNormed
+    let joined = at layout.Joined
+    let controlGate = at layout.ControlGate
+    let gain = at layout.Gain
+    let forget = at layout.Forget
+    let outputMixed = at layout.OutputMixed
+    let outputNormed = at layout.OutputNormed
+    let samples = at layout.Samples
+    let logits = at layout.Logits
+    let positionsIndex = indexAt layout.Positions
+    let firstIndex = indexAt layout.First
+    let statesIndex = indexAt layout.States
+    let checkpointRowsIndex = indexAt layout.CheckpointRows
+    let checkpointSlotsIndex = indexAt layout.CheckpointSlots
+    let tauFactors = at layout.TauFactors
+    let slotsIndex = indexAt layout.Slots
+    let offsetsIndex = indexAt layout.Offsets
+    let lengthsIndex = indexAt layout.Lengths
+    let tablesIndex = indexAt layout.Tables
+    let sampleIndex = indexAt layout.SampleRows
     let attention = { TableOffsets = offsetsIndex; Lengths = lengthsIndex; Tables = tablesIndex }
     let pool = track (backend.CreateKvPool(kv.Blocks, kv.BlockSize, visits.Length, kvHeads, headDim, false))
 
@@ -589,6 +716,16 @@ type InklingDecoder(model: HostModel, backend: IComputeBackend, ops: IInklingOpe
     member _.Pool = pool
     /// Layer visits (the KV pool's layers).
     member _.Visits = visits.Length
+
+    /// The tensors loaded together for the whole model: the ones of the head norms, the token
+    /// norm, the output query and norm, the classifier.
+    static member internal GlobalTensors(model: HostModel, ones: HostTensor) =
+        let weights = model.Inkling.Value
+        [| ones; weights.TokenNorm; weights.OutputQuery; model.OutputNorm; model.Output |]
+
+    /// A layer's tensors loaded together: all but its experts (loaded on the site that runs them).
+    static member internal LayerTensors(l: HostInklingLayer) =
+        l.Tensors |> List.filter (fun t -> not (obj.ReferenceEquals(t, l.GateUp) || obj.ReferenceEquals(t, l.Down))) |> Array.ofList
 
     interface IStepDecoder with
         member _.Config = config

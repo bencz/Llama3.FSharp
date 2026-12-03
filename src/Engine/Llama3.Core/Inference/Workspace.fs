@@ -3,26 +3,56 @@ namespace Llama3.Core
 open System
 open System.Collections.Generic
 
-/// All-or-nothing device allocation: if any allocation fails (e.g. out of device memory), the
-/// buffers already obtained are released before the exception propagates.
-module Allocation =
-    let all (backend: IComputeBackend) (shapes: struct (int * int)[]) : IBuffer[] =
-        let owned = List<IBuffer>(shapes.Length)
-        try
-            for struct (rows, columns) in shapes do owned.Add(backend.Allocate(rows, columns))
-            owned.ToArray()
-        with _ ->
-            for b in owned do b.Dispose()
-            reraise ()
+/// A group of device buffers allocated together (IComputeBackend.AllocateMany): its float
+/// buffers, its index buffers and the owner of the allocation; disposing the group releases all.
+[<Sealed>]
+type BufferGroup(backend: IComputeBackend, shapes: struct (int * int)[], indexLengths: int[]) =
+    let struct (buffers, indices, owner) = backend.AllocateMany(shapes, indexLengths)
+    member _.Buffers = buffers
+    member _.Indices = indices
+    interface IDisposable with
+        member _.Dispose() =
+            for b in buffers do b.Dispose()
+            for i in indices do i.Dispose()
+            owner.Dispose()
 
-    let indices (backend: IComputeBackend) (lengths: int[]) : IIndexBuffer[] =
-        let owned = List<IIndexBuffer>(lengths.Length)
-        try
-            for n in lengths do owned.Add(backend.AllocateIndices n)
-            owned.ToArray()
-        with _ ->
-            for b in owned do b.Dispose()
-            reraise ()
+/// The device buffers of a workspace, group by group (float buffers as rows x columns, then index
+/// buffer lengths): what Workspace allocates and what a memory estimate counts.
+module WorkspaceShapes =
+    /// Activations and step indices: x, xb, xb2, q, k, v, attention output, the dense FFN's two
+    /// hidden buffers (one float each for a sparse model), then positions, slots, table offsets,
+    /// lengths, block tables and summary rows.
+    let activations (config: ModelConfig) (limits: StepLimits) : struct (struct (int * int)[] * int[]) =
+        let r = limits.MaxRows
+        let hiddenDim = if config.Moe.IsSome then 1 else config.HiddenDim
+        let hiddenRows = if config.Moe.IsSome then 1 else r
+        struct ([| struct (r, config.Dim); struct (r, config.Dim); struct (r, config.Dim)
+                   struct (r, config.QDim); struct (r, config.KvDim); struct (r, config.KvDim); struct (r, config.QDim)
+                   struct (hiddenRows, hiddenDim); struct (hiddenRows, hiddenDim) |],
+                [| r; r; r; r; limits.MaxTableEntries; r |])
+
+    /// The classifier's: logits and normed rows of the sampled rows, then their row indices.
+    let classifier (config: ModelConfig) (limits: StepLimits) : struct (struct (int * int)[] * int[]) =
+        struct ([| struct (limits.MaxSamples, config.VocabSize); struct (limits.MaxSamples, config.Dim) |], [| limits.MaxSamples |])
+
+    /// A MoE FFN's: router logits, rank outputs and weights, then per slot its input, gate, up and
+    /// output; then the gather and scatter indices of every slot.
+    let moe (config: ModelConfig) (moe: MoeConfig) (limits: StepLimits) : struct (struct (int * int)[] * int[]) =
+        let k = moe.ExpertsPerToken
+        let r = limits.MaxRows
+        struct ([| yield struct (r, moe.ExpertCount)
+                   yield struct (r * k, config.Dim)
+                   yield struct (r, k)
+                   for _ in 1 .. k do
+                       yield struct (r, config.Dim)
+                       yield struct (r, moe.ExpertHiddenDim)
+                       yield struct (r, moe.ExpertHiddenDim)
+                       yield struct (r, config.Dim) |],
+                Array.create (2 * k) r)
+
+    /// A group's group of buffers on a backend.
+    let allocate (backend: IComputeBackend) (struct (shapes, lengths): struct (struct (int * int)[] * int[])) =
+        new BufferGroup(backend, shapes, lengths)
 
 /// Scratch for one MoE FFN evaluation over the rows of a step on a device. Routing runs on the
 /// host; the rows routed to each expert are gathered, multiplied and scattered into a
@@ -33,21 +63,9 @@ module Allocation =
 type MoeScratch(backend: IComputeBackend, config: ModelConfig, moe: MoeConfig, limits: StepLimits) =
     let k = moe.ExpertsPerToken
     let r = limits.MaxRows
-    let buffers =
-        Allocation.all backend
-            [| yield struct (r, moe.ExpertCount)
-               yield struct (r * k, config.Dim)
-               yield struct (r, k)
-               for _ in 1 .. k do
-                   yield struct (r, config.Dim)
-                   yield struct (r, moe.ExpertHiddenDim)
-                   yield struct (r, moe.ExpertHiddenDim)
-                   yield struct (r, config.Dim) |]
-    let indices =
-        try Allocation.indices backend (Array.create (2 * k) r)
-        with _ ->
-            for b in buffers do b.Dispose()
-            reraise ()
+    let group = WorkspaceShapes.allocate backend (WorkspaceShapes.moe config moe limits)
+    let buffers = group.Buffers
+    let indices = group.Indices
     let slot (j: int) (i: int) = buffers.[3 + 4 * j + i]
     let inputs = Array.init k (fun j -> slot j 0)
     let gate = Array.init k (fun j -> slot j 1)
@@ -81,29 +99,18 @@ type MoeScratch(backend: IComputeBackend, config: ModelConfig, moe: MoeConfig, l
     member val DownWeights = Array.zeroCreate<IWeight> k
 
     interface IDisposable with
-        member _.Dispose() =
-            for b in buffers do b.Dispose()
-            for i in indices do i.Dispose()
+        member _.Dispose() = (group :> IDisposable).Dispose()
 
 /// Per-device activation buffers and step indices of the forward pass, sized for the step limits.
 /// One workspace exists for every backend that executes at least one stage (attention, FFN, KV
 /// attention or classifier).
 [<Sealed>]
 type Workspace(backend: IComputeBackend, config: ModelConfig, limits: StepLimits) =
-    let r = limits.MaxRows
-    // Dense FFN buffers are not needed by sparse models (experts use MoeScratch).
-    let hiddenDim = if config.Moe.IsSome then 1 else config.HiddenDim
-    let hiddenRows = if config.Moe.IsSome then 1 else r
-    let buffers =
-        Allocation.all backend
-            [| struct (r, config.Dim); struct (r, config.Dim); struct (r, config.Dim)
-               struct (r, config.QDim); struct (r, config.KvDim); struct (r, config.KvDim); struct (r, config.QDim)
-               struct (hiddenRows, hiddenDim); struct (hiddenRows, hiddenDim) |]
-    let indexBuffers =
-        try Allocation.indices backend [| r; r; r; r; limits.MaxTableEntries; r |]
-        with _ ->
-            for b in buffers do b.Dispose()
-            reraise ()
+    // One group: activations (dense FFN buffers of one float for sparse models, whose experts use
+    // MoeScratch) and step indices.
+    let group = WorkspaceShapes.allocate backend (WorkspaceShapes.activations config limits)
+    let buffers = group.Buffers
+    let indexBuffers = group.Indices
     let x = buffers.[0]
     let xb = buffers.[1]
     let xb2 = buffers.[2]
@@ -113,9 +120,15 @@ type Workspace(backend: IComputeBackend, config: ModelConfig, limits: StepLimits
     let attOut = buffers.[6]
     let hb = buffers.[7]
     let hb2 = buffers.[8]
-    let mutable logits: IBuffer voption = ValueNone
-    let mutable samples: IBuffer voption = ValueNone
-    let mutable sampleRows: IIndexBuffer voption = ValueNone
+    /// The classifier's group, created on first use by the output stage of this device.
+    let mutable classifier: BufferGroup voption = ValueNone
+    let classifierGroup () =
+        match classifier with
+        | ValueSome g -> g
+        | ValueNone ->
+            let g = WorkspaceShapes.allocate backend (WorkspaceShapes.classifier config limits)
+            classifier <- ValueSome g
+            g
     let moe = lazy (config.Moe |> Option.map (fun m -> new MoeScratch(backend, config, m, limits)))
 
     member _.Backend = backend
@@ -156,37 +169,14 @@ type Workspace(backend: IComputeBackend, config: ModelConfig, limits: StepLimits
         | None -> invalidOp "Model has no mixture-of-experts configuration"
 
     /// Classifier buffers, created on first use by the output stage of this device.
-    member _.Logits =
-        match logits with
-        | ValueSome l -> l
-        | ValueNone ->
-            let l = backend.Allocate(limits.MaxSamples, config.VocabSize)
-            logits <- ValueSome l
-            l
-
-    member _.Samples =
-        match samples with
-        | ValueSome s -> s
-        | ValueNone ->
-            let s = backend.Allocate(limits.MaxSamples, config.Dim)
-            samples <- ValueSome s
-            s
-
-    member _.SampleRows =
-        match sampleRows with
-        | ValueSome s -> s
-        | ValueNone ->
-            let s = backend.AllocateIndices limits.MaxSamples
-            sampleRows <- ValueSome s
-            s
+    member _.Logits = (classifierGroup ()).Buffers.[0]
+    member _.Samples = (classifierGroup ()).Buffers.[1]
+    member _.SampleRows = (classifierGroup ()).Indices.[0]
 
     interface IDisposable with
         member _.Dispose() =
-            for b in buffers do b.Dispose()
-            for i in indexBuffers do i.Dispose()
-            match logits with ValueSome l -> l.Dispose() | ValueNone -> ()
-            match samples with ValueSome s -> s.Dispose() | ValueNone -> ()
-            match sampleRows with ValueSome s -> s.Dispose() | ValueNone -> ()
+            (group :> IDisposable).Dispose()
+            match classifier with ValueSome g -> (g :> IDisposable).Dispose() | ValueNone -> ()
             if moe.IsValueCreated then
                 match moe.Value with
                 | Some m -> (m :> IDisposable).Dispose()

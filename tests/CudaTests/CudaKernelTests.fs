@@ -40,6 +40,32 @@ let private requireGpu (f: GpuFixture) =
 
 let private cpu = new CpuBackend({ CpuOptions.Default with Threads = 1; QuantizedActivations = false }) :> IComputeBackend
 
+/// GPU memory this process holds, as the driver reports it per process (nvidia-smi, MiB): unlike
+/// free memory, other processes using the GPU do not move it. None when the tool or this process's
+/// row is missing (a container, a partitioned GPU).
+let private processGpuBytes () : int64 option =
+    try
+        let info = Diagnostics.ProcessStartInfo("nvidia-smi", "--query-compute-apps=pid,used_memory --format=csv,noheader,nounits", RedirectStandardOutput = true)
+        use tool = Diagnostics.Process.Start info
+        let text = tool.StandardOutput.ReadToEnd()
+        tool.WaitForExit()
+        text.Split('\n')
+        |> Array.tryPick (fun line ->
+            match line.Split(',') with
+            | [| pid; mib |] when pid.Trim() = string Environment.ProcessId -> Some(int64 (mib.Trim()) <<< 20)
+            | _ -> None)
+    with :? ComponentModel.Win32Exception | :? InvalidOperationException | :? FormatException -> None
+
+/// What the device's driver took for this process since <paramref name="before"/> is what the
+/// backend counted, beyond it only the new context and kernel images the reserve keeps room for
+/// (one MiB more: the tool reports whole MiB).
+let private assertDriverAgrees (before: int64 option) (gpu: CudaBackend) =
+    match before, processGpuBytes () with
+    | Some b, Some a ->
+        let reserve = MemoryManager.gpuReserveBytes gpu.Device.TotalMemory None
+        Assert.True(a - b <= gpu.AllocatedBytes + reserve + (1L <<< 20), $"the process took %d{a - b} bytes, %d{gpu.AllocatedBytes} counted")
+    | _ -> ()
+
 /// The fixture's int8 backend under <paramref name="policy"/>; skipped on a device without dp4a.
 let private requireInt8 (f: GpuFixture) (policy: Llama3.Simd.OutlierPolicy) =
     requireGpu f |> ignore
@@ -349,17 +375,24 @@ type CudaKernelTests(fixture: GpuFixture) =
         for name, c, g in [ "rmsnorm", n1, n2; "headnorm", h1, h2; "swiglu", g1, g2; "add", a1, a2; "bias", b1, b2 ] do
             Assert.True(relativeError g c < 1e-5f, $"%s{name}: %g{relativeError g c}")
 
-    /// Q8_0 products with int8 activations on the GPU: close to the CPU's integer path (the same
+    /// Q8_0 and Q4_K products with int8 activations on the GPU: close to the CPU's integer path (the same
     /// quantizer and outlier rule) and to the exact float path, a row alone gives the bits it gives
     /// in a batch (every place of a pass of QuantizedKernels.RowsPerPass rows, and a short last
     /// pass), and dominant outliers (an attention sink) handled by the rule bring the result closer
     /// to the exact one than quantizing them in their blocks. Rows of 14336 columns are longer than
     /// four rows' staging in shared memory, so they take the global kernel.
-    [<Theory; InlineData(288); InlineData(4096); InlineData(14336)>]
-    member _.``int8 activation products match the CPU's integer path`` (cols: int) =
+    [<Theory>]
+    [<InlineData(GgmlType.Q8_0, 288); InlineData(GgmlType.Q8_0, 4096); InlineData(GgmlType.Q8_0, 14336)>]
+    [<InlineData(GgmlType.Q4_K, 256); InlineData(GgmlType.Q4_K, 4096); InlineData(GgmlType.Q4_K, 14336)>]
+    member _.``int8 activation products match the CPU's integer path`` (dtype: GgmlType, cols: int) =
         let gpu = requireInt8 fixture Llama3.Simd.OutlierPolicy.Default
         let rng = Random(cols)
-        let rows, outRows = 9, 300
+        // Odd: the second row of a Q4_K pair is missing at the end. The narrow rows take more
+        // weight rows than one sweep of the grid covers (its groups of eight warps, two rows each
+        // for Q4_K), so the grid-stride loop turns; the wide ones a fixed count (the loop is the
+        // same code in both kernels).
+        let sweep = 2 * (fixture.Int8 Llama3.Simd.OutlierPolicy.Default).StrideGroups * MatVecKernels.MatVecRowsPerGroup
+        let rows, outRows = 11, (if cols < 14336 then sweep + 3 else 301)
         let x = randomVector rng (rows * cols)
         // Dominant elements in every row but row 4, so each place of a pass sees outliers.
         let sink t = t % 5 <> 4
@@ -367,7 +400,7 @@ type CudaKernelTests(fixture: GpuFixture) =
             if sink t then
                 x.[t * cols + 5] <- 400.0f
                 x.[t * cols + cols / 2 + 7] <- -250.0f
-        let w = randomTensor rng GgmlType.Q8_0 outRows cols
+        let w = randomTensor rng dtype outRows cols
         let product (b: IComputeBackend) (n: int) (input: float32[]) =
             use xb = upload b n input
             use wb = b.LoadWeight w
@@ -381,10 +414,12 @@ type CudaKernelTests(fixture: GpuFixture) =
             let gpuQuantized = product gpu rows x
             Assert.True(relativeError gpuQuantized cpuQuantized < 1e-5f, $"against the CPU's integer path: %g{relativeError gpuQuantized cpuQuantized}")
             Assert.True(relativeError gpuQuantized exact < 2e-2f, $"against the exact path: %g{relativeError gpuQuantized exact}")
-            // A row alone gives the bits it gives in the batch.
+            // A row alone gives the bits it gives in the batch, and so does a batch of six (passes
+            // of four and two; the eleven are four, four and three).
             for t in 0 .. rows - 1 do
                 let alone = product gpu 1 x.[t * cols .. (t + 1) * cols - 1]
                 TestSupport.assertSameBits $"row %d{t}" gpuQuantized.[t * outRows .. (t + 1) * outRows - 1] alone
+            TestSupport.assertSameBits "six rows" gpuQuantized.[.. 6 * outRows - 1] (product gpu 6 x.[.. 6 * cols - 1])
             // A short pass writes only its own rows: rows past the product keep their contents.
             do
                 use xb = upload gpu 1 x.[0 .. cols - 1]
@@ -411,6 +446,36 @@ type CudaKernelTests(fixture: GpuFixture) =
             let sinkRows (v: float32[]) = [| for t in 0 .. rows - 1 do if sink t then yield! v.[t * outRows .. (t + 1) * outRows - 1] |]
             Assert.True(relativeError (sinkRows gpuQuantized) (sinkRows exact) < relativeError (sinkRows noRule) (sinkRows exact))
 
+    /// Row slices of Q8_0 and Q4_K weights (MoE experts are slices of a stacked tensor) with int8
+    /// activations: an odd first row and count give, bit for bit, the same rows of the whole
+    /// weight's product, within 1e-5 of the CPU's integer path.
+    [<Theory; InlineData(GgmlType.Q8_0); InlineData(GgmlType.Q4_K)>]
+    member _.``int8 products of weight slices match the whole weight's rows`` (dtype: GgmlType) =
+        let gpu = requireInt8 fixture Llama3.Simd.OutlierPolicy.Default
+        let rng = Random 63
+        let cols, rows = 512, 3
+        let w = randomTensor rng dtype 40 cols
+        let x = randomVector rng (rows * cols)
+        x.[17] <- 80.0f
+        use weight = gpu.LoadWeight w
+        use slice = gpu.SliceRows(weight, 13, 9)
+        use xb = upload gpu rows x
+        use whole = gpu.Allocate(rows, 40)
+        use part = gpu.Allocate(rows, 9)
+        gpu.MatMul(whole, xb, rows, weight)
+        gpu.MatMul(part, xb, rows, slice)
+        let all = download gpu whole
+        let got = download gpu part
+        let expected = [| for t in 0 .. rows - 1 do yield! all.[t * 40 + 13 .. t * 40 + 21] |]
+        TestSupport.assertSameBits "slice rows" expected got
+        use cpuInt8 = cpuInt8Of Llama3.Simd.OutlierPolicy.Default
+        use cx = upload cpuInt8 rows x
+        use cw = (cpuInt8 :> IComputeBackend).LoadWeight w
+        use cs = (cpuInt8 :> IComputeBackend).SliceRows(cw, 13, 9)
+        use co = (cpuInt8 :> IComputeBackend).Allocate(rows, 9)
+        (cpuInt8 :> IComputeBackend).MatMul(co, cx, rows, cs)
+        Assert.True(relativeError got (download cpuInt8 co) < 1e-5f)
+
     /// The policy is fixed at construction and needs dp4a: compute capability 6.1 and later only.
     [<Fact>]
     member _.``int8 activations need dp4a`` () =
@@ -428,7 +493,8 @@ type CudaKernelTests(fixture: GpuFixture) =
         Assert.Equal(fixture.Platform.Value.Devices.[0].Dp4a, int8.Int8Activations.IsSome)
         if int8.Int8Activations.IsSome then
             Assert.True(int8.UsesInt8 GgmlType.Q8_0)
-            for t in [ GgmlType.F32; GgmlType.F16; GgmlType.Q4_K; GgmlType.Q6_K; GgmlType.IQ4_NL ] do
+            Assert.True(int8.UsesInt8 GgmlType.Q4_K)
+            for t in [ GgmlType.F32; GgmlType.F16; GgmlType.Q6_K; GgmlType.IQ4_NL ] do
                 Assert.False(int8.UsesInt8 t)
 
     /// A row so wide that a pass's outlier lists exceed the device's shared memory per group is
@@ -448,7 +514,8 @@ type CudaKernelTests(fixture: GpuFixture) =
         Assert.Contains("outlier lists", e.Message)
 
     /// One MatMulBatch mixing products as a layer does: three Q8_0 weights and an F16 one over one
-    /// input (quantized once), a Q8_0 weight reading only the first half of that input's columns
+    /// input, and (after the larger input) a Q8_0 then a Q4_K one over it again, the Q4_K product
+    /// taking the rows the Q8_0 one quantized (sharing across formats), a Q8_0 weight reading only the first half of that input's columns
     /// (its own quantization: the column count is part of what is shared), an output wider than
     /// its weight's rows (columns past them untouched), and a later product over a larger input
     /// that grows the quantized buffer within the batch (on a backend of its own, at its first
@@ -469,11 +536,11 @@ type CudaKernelTests(fixture: GpuFixture) =
             [| randomTensor rng GgmlType.Q8_0 256 cols; randomTensor rng GgmlType.Q8_0 128 cols
                randomTensor rng GgmlType.F16 96 cols; randomTensor rng GgmlType.Q8_0 128 cols
                randomTensor rng GgmlType.Q8_0 160 (cols / 2); randomTensor rng GgmlType.Q8_0 200 wideCols
-               randomTensor rng GgmlType.Q8_0 64 cols |]
+               randomTensor rng GgmlType.Q8_0 64 cols; randomTensor rng GgmlType.Q4_K 97 cols |]
         use xb = upload gpu rows x
         use wb = upload gpu wideRows wide
-        let inputs = [| xb; xb; xb; xb; xb; wb; xb |]
-        let counts = [| rows; rows; rows; rows; rows; wideRows; rows |]
+        let inputs = [| xb; xb; xb; xb; xb; wb; xb; xb |]
+        let counts = [| rows; rows; rows; rows; rows; wideRows; rows; rows |]
         // Product 0 writes into rows of 256 + 37 columns, prefilled.
         let widths = weights |> Array.mapi (fun i w -> if i = 0 then w.Rows + 37 else w.Rows)
         let loaded = weights |> Array.map gpu.LoadWeight
@@ -512,8 +579,9 @@ type CudaKernelTests(fixture: GpuFixture) =
     /// their rows NaN on both devices and a zero row gives zeros; in a subnormal row the sum of
     /// squares underflows, the threshold is zero and every element leaves as an outlier, so both
     /// devices give the float product; every other row follows the CPU's integer path within 1e-5.
-    [<Theory; InlineData(2048); InlineData(14336)>]
-    member _.``int8 activations handle dense outliers and special values as the CPU does`` (cols: int) =
+    [<Theory>]
+    [<InlineData(GgmlType.Q8_0, 2048); InlineData(GgmlType.Q8_0, 14336); InlineData(GgmlType.Q4_K, 2048); InlineData(GgmlType.Q4_K, 14336)>]
+    member _.``int8 activations handle dense outliers and special values as the CPU does`` (dtype: GgmlType, cols: int) =
         let policy = { Llama3.Simd.OutlierPolicy.Default with Ratio = 2.0f }
         let gpu = requireInt8 fixture policy
         use cpuInt8 = cpuInt8Of policy
@@ -531,7 +599,7 @@ type CudaKernelTests(fixture: GpuFixture) =
         for e in 0 .. cols - 1 do x.[5 * cols + e] <- float32 (rng.NextDouble() - 0.5) * 1e-39f
         // Row 7: one dominant element in every block.
         for b in 0 .. cols / 32 - 1 do x.[7 * cols + b * 32 + (b * 7) % 32] <- (if b % 2 = 0 then 120.0f else -110.0f)
-        let w = randomTensor rng GgmlType.Q8_0 outRows cols
+        let w = randomTensor rng dtype outRows cols
         let product (b: IComputeBackend) =
             use xb = upload b rows x
             use wb = b.LoadWeight w
@@ -556,6 +624,151 @@ type CudaKernelTests(fixture: GpuFixture) =
         Assert.True(row expected 4 |> Array.forall (fun v -> v = 0.0f), "cpu zero row")
         let exact = product cpu
         Assert.True(relativeError (row got 5) (row exact 5) < 1e-5f, $"subnormal row against the float product: %g{relativeError (row got 5) (row exact 5)}")
+
+    /// The driver's allocation granularity of the device: a power of two of at least a page, the
+    /// same through the platform, the layer and MemoryInfo, and what measuring it finds.
+    [<Fact>]
+    member _.``the allocation granularity comes from the driver`` () =
+        requireGpu fixture |> ignore
+        for d in fixture.Platform.Value.Devices do
+            Assert.True(d.AllocationGranularity >= 4096L, $"%s{d.Name}: %d{d.AllocationGranularity}")
+            Assert.Equal(0L, d.AllocationGranularity &&& (d.AllocationGranularity - 1L))
+            if not d.GranularityMeasured then Assert.Equal(Ok d.AllocationGranularity, CudaDriver.allocationGranularity d.Ordinal)
+        Assert.Equal(fixture.Platform.Value.Devices.[0].AllocationGranularity, fixture.Backend.Value.MemoryInfo.Value.AllocationGranularity)
+        // The measurement a device whose driver cannot report it gets finds what this driver reports.
+        let d0 = fixture.Platform.Value.Devices.[0]
+        if not d0.GranularityMeasured then
+            Assert.Equal(d0.AllocationGranularity, fixture.Platform.Value.MeasureGranularity 0)
+
+    /// The accounting of a plan over several backends: the coarsest of their allocation
+    /// granularities, int8 rows when one of them multiplies with int8 activations.
+    [<Fact>]
+    member _.``a plan's accounting takes the coarsest granularity of its devices`` () =
+        let exact = requireGpu fixture
+        let gpuGranularity = exact.MemoryInfo.Value.AllocationGranularity
+        let hostGranularity = (cpu.MemoryInfo |> Option.map (fun m -> m.AllocationGranularity) |> Option.defaultValue 1L)
+        let both = MemoryManager.accountingOf [ cpu; exact ]
+        Assert.Equal(max gpuGranularity hostGranularity, both.Granularity)
+        Assert.False both.Int8Rows
+        Assert.Equal(1L, (MemoryManager.accountingOf []).Granularity)
+        let int8 = fixture.Int8 Llama3.Simd.OutlierPolicy.Default
+        Assert.Equal(int8.Int8Activations.IsSome, (MemoryManager.accountingOf [ exact; int8 ]).Int8Rows)
+
+    /// The tables a GPU uploads for a model's formats: the IQ grids when any tensor is in a group
+    /// format, an Inkling 2 model's own layers and globals included (its Layers are empty), none
+    /// otherwise.
+    [<Fact>]
+    member _.``format tables are counted for every model's tensors`` () =
+        let grids = 4L * int64 GroupKernels.GridWords
+        let inkling (dtype: GgmlType) = SyntheticInkling.model { Seed = 7; Looped = false; DType = dtype }
+        Assert.Equal(grids, GpuLayout.tableBytes (inkling GgmlType.IQ4_NL))
+        // Only its layers in a group format (the classifier Q8_0): still counted.
+        Assert.Equal(grids, GpuLayout.tableBytes { inkling GgmlType.IQ4_NL with Output = (inkling GgmlType.Q8_0).Output })
+        Assert.Equal(0L, GpuLayout.tableBytes (inkling GgmlType.Q8_0))
+        Assert.Equal(grids, GpuLayout.tableBytes (ReferenceModel.synthetic 4 GgmlType.IQ4_NL false))
+        Assert.Equal(0L, GpuLayout.tableBytes (ReferenceModel.synthetic 4 GgmlType.Q4_K false))
+
+    /// A group of buffers and indices (AllocateMany) on either backend: every buffer its own rows,
+    /// written and read back without touching its neighbours (odd sizes: the packing's alignment
+    /// between them), the group released whole.
+    [<Fact>]
+    member _.``grouped buffers are independent on every backend`` () =
+        let gpu = requireGpu fixture
+        let shapes = [| struct (3, 5); struct (1, 1); struct (7, 33); struct (2, 64) |]
+        let lengths = [| 1; 9; 70 |]
+        for b in [ cpu; gpu ] do
+            let struct (buffers, indices, owner) = b.AllocateMany(shapes, lengths)
+            try
+                let data = buffers |> Array.mapi (fun i x -> Array.init (x.Rows * x.Columns) (fun j -> float32 (1000 * i + j)))
+                for i in 0 .. buffers.Length - 1 do b.Upload(data.[i], buffers.[i], buffers.[i].Rows)
+                for i in 0 .. indices.Length - 1 do b.UploadIndices(Array.init lengths.[i] (fun j -> 100 * i + j), indices.[i], lengths.[i])
+                for i in 0 .. buffers.Length - 1 do
+                    Assert.Equal(shapes.[i], struct (buffers.[i].Rows, buffers.[i].Columns))
+                    Assert.Equal<float32[]>(data.[i], download b buffers.[i])
+                Assert.Equal<int[]>(lengths, indices |> Array.map (fun i -> i.Length))
+            finally
+                for x in buffers do x.Dispose()
+                for i in indices do i.Dispose()
+                owner.Dispose()
+
+    /// Tensors loaded together share one allocation (WeightPacking.layout: each at a multiple of
+    /// the alignment) and give, format by format, the products of the same tensors loaded alone,
+    /// bit for bit; the owner releases the allocation, the views own nothing.
+    [<Fact>]
+    member _.``packed weights give the products of weights loaded alone`` () =
+        let gpu = requireGpu fixture
+        let rng = Random 17
+        let cols = 512
+        let tensors =
+            [| randomTensor rng GgmlType.Q8_0 33 cols; randomTensor rng GgmlType.F32 7 cols; randomTensor rng GgmlType.Q4_K 65 cols
+               randomTensor rng GgmlType.Q6_K 3 cols; randomTensor rng GgmlType.F16 9 cols; randomTensor rng GgmlType.IQ4_NL 5 cols |]
+        let struct (offsets, total) = WeightPacking.layout (tensors |> Array.map GpuLayout.deviceBytes)
+        Assert.True(offsets |> Array.forall (fun o -> o % WeightPacking.Alignment = 0L))
+        Assert.True(total >= Array.sum (tensors |> Array.map GpuLayout.deviceBytes))
+        let x = randomVector rng (2 * cols)
+        use xb = upload gpu 2 x
+        let struct (packed, owner) = gpu.LoadWeights tensors
+        try
+            for i in 0 .. tensors.Length - 1 do
+                use alone = gpu.LoadWeight tensors.[i]
+                use a = gpu.Allocate(2, tensors.[i].Rows)
+                use b = gpu.Allocate(2, tensors.[i].Rows)
+                gpu.MatMul(a, xb, 2, alone)
+                gpu.MatMul(b, xb, 2, packed.[i])
+                TestSupport.assertSameBits $"tensor %d{i} (%A{tensors.[i].Type})" (download gpu a) (download gpu b)
+        finally
+            for w in packed do w.Dispose()
+            owner.Dispose()
+
+    /// Every device allocation of an engine on the GPU, each rounded up to the device's
+    /// granularity, fits the plan's budget, which the KV pool grows to fill: with 23 or 24 layers
+    /// of tensors far below the granularity, one allocation per tensor would exceed it (an odd
+    /// layer count leaves the pool's allocation a size the granularity rounds up).
+    [<Theory; InlineData(23); InlineData(24)>]
+    member _.``an engine's GPU allocations fit the plan's budget`` (layers: int) =
+        requireGpu fixture |> ignore
+        TestFiles.inTempDirectory "llama3-allocation" (fun dir ->
+            let spec = { ReferenceModel.SyntheticSpec.Create(5, GgmlType.Q8_0, false) with Layers = layers }
+            let host = ReferenceModel.syntheticWith spec
+            let path = GgufWriter.writeModel dir "layers" host 1
+            let options =
+                { Llama3.ModelOptions.Default with
+                    ExecutionMode = Llama3.GpuOnly; UseCpuFallback = false; ContextLength = Some 64; GpuMemoryLimitMB = Some 192 }
+            let before = processGpuBytes ()
+            use model = Llama3.Llama3.load options path
+            model.Logits [| 1; 2; 3 |] |> ignore
+            let gpu = model.Engine.Execution.Backends |> List.pick (function :? CudaBackend as c -> Some c | _ -> None)
+            let budget = model.Plan.GpuBudgets.[0]
+            Assert.True(model.Plan.PoolTokens > 64, $"the pool did not grow: %d{model.Plan.PoolTokens} tokens")
+            Assert.True(gpu.AllocatedBytes <= budget, $"%d{gpu.AllocatedBytes} bytes allocated, %d{budget} budgeted")
+            // The plan's own count: its GPU bytes (one context of keys and values included) and the
+            // blocks the pool grew by. The allocations stay within it, and below it by no more
+            // than the two granularities it keeps for the pool's allocations (rounded or not).
+            let granularity = fixture.Platform.Value.Devices.[0].AllocationGranularity
+            let kvPerToken = int64 layers * 2L * int64 host.Config.KvDim * 4L
+            let planned = model.Plan.GpuBytes.[0] + int64 (model.Plan.PoolTokens - 64) * kvPerToken
+            Assert.True(gpu.AllocatedBytes <= planned, $"%d{gpu.AllocatedBytes} bytes allocated, %d{planned} counted by the plan")
+            Assert.True(gpu.AllocatedBytes >= planned - 2L * granularity, $"%d{gpu.AllocatedBytes} bytes allocated, %d{planned} counted by the plan")
+            assertDriverAgrees before gpu)
+
+    /// Inkling 2 on the GPU (both synthetic models, the whole model on it): every allocation, rounded to the granularity, stays within the plan's count of the
+    /// GPU's bytes and below it by no more than the two granularities kept for the KV pool; the
+    /// driver takes for the process no more than that count and the reserve (assertDriverAgrees).
+    [<Theory; InlineData(false); InlineData(true)>]
+    member _.``Inkling's GPU allocations match the plan's count`` (looped: bool) =
+        requireGpu fixture |> ignore
+        TestFiles.inTempDirectory "llama3-inkling-allocation" (fun dir ->
+            let path = SyntheticInkling.write dir "inkling" { Seed = 2026; Looped = looped; DType = GgmlType.Q8_0 }
+            let before = processGpuBytes ()
+            let options = { Llama3.ModelOptions.Default with ExecutionMode = Llama3.GpuOnly; UseCpuFallback = false; ContextLength = Some 64 }
+            use model = Llama3.Llama3.load options path
+            model.Logits [| 1; 2; 3 |] |> ignore
+            let gpu = model.Engine.Execution.Backends |> List.pick (function :? CudaBackend as c -> Some c | _ -> None)
+            let planned = model.Plan.GpuBytes.[0]
+            let granularity = gpu.Device.AllocationGranularity
+            Assert.True(gpu.AllocatedBytes <= planned, $"%d{gpu.AllocatedBytes} bytes allocated, %d{planned} counted by the plan")
+            Assert.True(gpu.AllocatedBytes >= planned - 2L * granularity, $"%d{gpu.AllocatedBytes} bytes allocated, %d{planned} counted by the plan")
+            assertDriverAgrees before gpu)
 
     /// Uploads copy the host data before they return and queue the device copy without waiting:
     /// one host array rewritten after every upload leaves each queued copy its own values, kernels

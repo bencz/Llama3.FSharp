@@ -40,8 +40,10 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
 ## 3. Independent references
 
 - **Golden output:** `stories15M` must reproduce `llama3.cu`'s output byte for byte in seven
-  configurations: CPU, CPU portable kernels, GPU, hybrid 3+3, KV on the host, full streaming, mixed
-  streaming. CPU and GPU logits must agree at every position.
+  configurations: CPU, CPU portable kernels, GPU, hybrid 3+3, KV on the host, every layer streaming
+  on the GPU and a hybrid plan with the first layer resident beside streamed ones (the smallest
+  budgets giving each, found by bisection over the planner). CPU and GPU logits must agree at every
+  position.
 - **NumPy float64 reference** (`tools/reference/qwen3_reference.py`): a Qwen3 forward pass with its
   own GGUF reader (F32 and Q8_0 weights) and Hugging Face semantics (`rotate_half`), sharing no code
   with the engine. Its outputs are stored in `tests/NumericalParityTests/data` (with `--embed` it
@@ -156,8 +158,15 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
     observer are refused, and the model serves after.
 - **KV pool planning:** the pool is one context when some layer keeps its keys and values in host
   memory or a GPU has no room beyond the plan; on one GPU and on two, it fits every budget and one
-  block more would not fit one of them; a given size is kept in whole blocks and one smaller than
-  a context is refused; a step's limits sample every row and hold the tables of as many contexts.
+  block more would not fit one of them; a given size is kept in whole blocks and one smaller than a
+  context is refused; a step's limits sample every row and hold the tables of as many contexts. The
+  memory estimate pads every part, the workspace and the output to the device's granularity (a
+  packed part never below its tensors aligned nor a granularity above them), the int8 rows and the
+  format tables each one padded allocation only when the device has them, the keys and values
+  unpadded per layer, a finer granularity never counting more, a granularity that is not positive
+  refused; packed layouts align every tensor in order (none, one byte, sizes around the alignment,
+  an empty one); a resident layer source whose third part fails to load releases the two parts
+  loaded (their owners) before the error, and one loaded whole disposes each owner once.
 - **Loader:** the GGUF writer serializes synthetic models with a tokenizer and a ChatML-style
   template (generation prompt, reasoning, a thinking toggle) whose end of turn must be discovered,
   as single files and as three-way splits; mapped and buffered loading must give identical payloads
@@ -362,13 +371,14 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   CPU's top-1 token; the engines' numerics keys of the GPU on the float and integer paths, the
   integer CPU path and a split plan computing int8 on both differ, and the float GPU key equals the
   exact CPU's. Nine Qwen3-0.6B quantizations that together hold every group format (Q5_K_M, IQ4_XS,
-  IQ4_NL, Q3_K_M, Q2_K, IQ3_XXS, IQ2_M, IQ2_XS, UD-IQ1_S) go through the same three paths: the GPU
-  within 1e-3 of the exact path, the integer path within a bound per file of the exact one with a
-  least count of equal top-1 tokens, and the exact path's top-1 equal to the F32 reference's at a
-  least share of positions, each bound set per file and lower for fewer bits (a 1-bit model
-  amplifies the int8 rounding chaotically). The smallest GPU budget the planner accepts for the Q2_K
-  file streams every layer through the slots (no group-format weight resident, the grid table
-  uploaded by the first product) and matches the exact path within 1e-3.
+  IQ4_NL, Q3_K_M, Q2_K, IQ3_XXS, IQ2_M, IQ2_XS, UD-IQ1_S) go through the same paths: the GPU within
+  1e-3 of the exact path with float activations and within the integer path's bounds with its
+  default int8 ones, the integer path within a bound per file of the exact one with a least count of
+  equal top-1 tokens, and the exact path's top-1 equal to the F32 reference's at a least share of
+  positions, each bound set per file and lower for fewer bits (a 1-bit model amplifies the int8
+  rounding chaotically). The smallest GPU budget the planner accepts for the Q2_K file streams every
+  layer through the slots (no group-format weight resident, the grid table uploaded by the first
+  product) and matches the exact path within 1e-3 with float activations.
 - **Steady state:** on the CPU (exact and integer paths, dense and MoE), forward passes with and
   without logits and chat sampling with a repetition penalty allocate nothing: one thread runs every
   chunk on the calling thread and, after a warm-up past the repetition window and the first
@@ -380,35 +390,51 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   rows beyond shared memory; uploads that never read the host array after they return and never wait
   for the kernels ahead (one array rewritten after each of 1200 uploads queued behind 300 large
   kernels, on a backend whose ring wraps; an upload larger than the ring; one larger than the ring
-  ever grows; indices); Q8_0 products with int8 activations (rows of 288, 4096 and 14336 columns,
-  the last beyond four rows' shared staging; nine rows, dominant outliers at every place of a
-  four-row pass) within 1e-5 of the CPU's integer path and 2e-2 of the exact one, every row alone
-  equal bit for bit to the same row in the batch, a short pass leaving the output rows after it
-  untouched, an input written again between two products quantized again, and the outlier rule
-  bringing the outlier rows closer to the exact path than `OutlierPolicy.Off`; one `MatMulBatch` of
-  three Q8_0 and one F16 product over one input, a Q8_0 product over the first half of its columns,
-  an output wider than its weight's rows and a larger input growing the quantized buffer within the
-  batch, each product equal bit for bit to itself alone and within 1e-5 of the CPU's integer path;
-  rows of dense outliers at 2048 and 14336 columns (four in one lane's word, a block made only of
-  outliers, one in every block: outlier lists longer than one ballot; at 14336 columns the batch
-  read from global memory and each row alone staged, with the same bits), NaN and infinity (NaN rows
-  on both devices), zeros and subnormals (the threshold underflows and every element leaves as an
-  outlier: the float product) against the CPU; dp4a required from compute capability 6.1, the exact
-  backend never using int8; a row too wide for a pass's outlier lists in shared memory refused;
-  norms, bias, RoPE at per-row positions up to 200000 (both pairings, plain, with rope_freqs
-  factors, linear and YaRN) on the GPU and the CPU within 2e-6 of a float64 rotation written in the
-  test; paged attention over shuffled block tables with rows of different lengths, from 1 to 13002
-  positions, head sizes 48 to 256 (whole and partial warps of lanes), a row alone equal bit for bit
-  to the same row in a batch and over a copied block; KV writes; key summaries against a host
-  recount, and copied with their block; gather, scatter and rank-ordered weighted rows; in the slow
-  tier, a streamed layer of 2.4 GB staged in chunks of rows and copied whole, its products (one
-  across byte 2^31 of the staging memory) against float64; every Inkling 2 operation against the
-  CPU's over the same inputs (the elementwise ones, the clips with and without a scale and wider
-  than a warp, row copies and clears, the short convolution with dynamic taps, a resumed sequence
-  and checkpoints from the step's rows, across the old history and before position 0, and the
-  histories it leaves, the depth mixture over none and three stacked states, the relative attention
-  without a window and with windows of 6 and 40 over positions across blocks and two tiles of the
-  online softmax).
+  ever grows; indices); Q8_0 and Q4_K products with int8 activations (rows of 288 or 256, 4096 and
+  14336 columns, the last beyond four rows' shared staging; eleven activation rows and a batch of
+  six, passes of four, three and two, dominant outliers at every place of a pass; an odd count of
+  weight rows beyond one sweep of the grid) within 1e-5 of the CPU's integer path and 2e-2 of the
+  exact one, every row alone equal bit for bit to the same row in the batch, a short pass leaving
+  the output rows after it untouched, an input written again between two products quantized again,
+  and the outlier rule bringing the outlier rows closer to the exact path than `OutlierPolicy.Off`;
+  one `MatMulBatch` of three Q8_0, one F16 and one Q4_K product over one input, a Q8_0 product over
+  the first half of its columns, an output wider than its weight's rows and a larger input growing
+  the quantized buffer within the batch, each product equal bit for bit to itself alone and within
+  1e-5 of the CPU's integer path; Q8_0 and Q4_K rows of dense outliers at 2048 and 14336 columns
+  (four in one lane's word, a block made only of outliers, one in every block: outlier lists longer
+  than one ballot; at 14336 columns the batch read from global memory and each row alone staged,
+  with the same bits), NaN and infinity (NaN rows on both devices), zeros and subnormals (the
+  threshold underflows and every element leaves as an outlier: the float product) against the CPU;
+  dp4a required from compute capability 6.1, the exact backend never using int8, Q8_0 and Q4_K the
+  formats taking it; row slices of Q8_0 and Q4_K weights (an odd first row and count) giving the
+  whole weight's rows bit for bit and the CPU's integer path within 1e-5; the driver's allocation
+  granularity (a power of two of at least a page, the same through the platform, the layer and
+  MemoryInfo); weights loaded together (Q8_0, F32, Q4_K, Q6_K, F16, IQ4_NL in one allocation, at
+  aligned offsets) giving the products of the same weights loaded alone, bit for bit; an engine of
+  23 or 24 synthetic layers under a 192 MiB budget whose every allocation, rounded to the
+  granularity, stays within the budget and within the plan's own count less the two granularities it
+  keeps for the pool (one allocation per tensor or per workspace buffer, a planner padding to 512
+  bytes, padding each workspace buffer apart, missing the pool's rounding or, on a device with dp4a,
+  the int8 rows fail it), and both synthetic Inkling 2 models on the GPU held to their plan's count
+  the same way, the driver taking for the test process (nvidia-smi per process, which other
+  processes on the GPU do not move) no more than the count and the reserve in both; the format
+  tables counted for a model whose group-format tensors are only an Inkling 2 model's layers; a
+  plan's accounting taking the coarsest granularity of its devices and int8 rows when one quantizes;
+  grouped buffers of odd sizes written and read back independently on the CPU and the GPU; a row too
+  wide for a pass's outlier lists in shared memory refused; norms, bias, RoPE at per-row positions
+  up to 200000 (both pairings, plain, with rope_freqs factors, linear and YaRN) on the GPU and the
+  CPU within 2e-6 of a float64 rotation written in the test; paged attention over shuffled block
+  tables with rows of different lengths, from 1 to 13002 positions, head sizes 48 to 256 (whole and
+  partial warps of lanes), a row alone equal bit for bit to the same row in a batch and over a
+  copied block; KV writes; key summaries against a host recount, and copied with their block;
+  gather, scatter and rank-ordered weighted rows; in the slow tier, a streamed layer of 2.4 GB
+  staged in chunks of rows and copied whole, its products (one across byte 2^31 of the staging
+  memory) against float64; every Inkling 2 operation against the CPU's over the same inputs (the
+  elementwise ones, the clips with and without a scale and wider than a warp, row copies and clears,
+  the short convolution with dynamic taps, a resumed sequence and checkpoints from the step's rows,
+  across the old history and before position 0, and the histories it leaves, the depth mixture over
+  none and three stacked states, the relative attention without a window and with windows of 6 and
+  40 over positions across blocks and two tiles of the online softmax).
 - **Sequence engine:** conversations from many threads at once, at mixed priorities, give the
   replies and fed tokens of each alone (the shared system prompt's blocks registered first); six
   conversations alive together in a pool of one context give each one's replies and feed more than

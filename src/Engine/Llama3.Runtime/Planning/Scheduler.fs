@@ -182,8 +182,9 @@ module Scheduler =
                 |> Array.map (fun (placement, layers) ->
                     match placement with
                     | OnGpu g ->
-                        // Each layer's pool grows by whole blocks, allocation granularity included.
-                        let left = plan.GpuBudgets.[g] - plan.GpuBytes.[g] - int64 layers * 512L
+                        // The pool grows by whole blocks; its allocation's rounding is in the
+                        // estimate's workspace.
+                        let left = plan.GpuBudgets.[g] - plan.GpuBytes.[g]
                         max 0L (left / (int64 layers * estimate.KvPerToken * int64 bs))
                     | OnCpu -> 0L)
                 |> Array.min

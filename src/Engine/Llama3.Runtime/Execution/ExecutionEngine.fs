@@ -102,8 +102,11 @@ type ExecutionEngine private (plan: ExecutionPlan, decoder: IStepDecoder, transf
                       FfnBackend = backendOf l.Ffn
                       FfnWeights = sourceFor.[struct (l.Layer, FfnPart)] })
             let outputBackend = backendOf plan.Output
-            let norm = outputBackend.LoadWeight model.OutputNorm
-            let classifier = outputBackend.LoadWeight model.Output
+            // The final norm and the classifier together (one allocation on a GPU).
+            let struct (output, outputOwner) = outputBackend.LoadWeights [| model.OutputNorm; model.Output |]
+            let norm = output.[0]
+            let classifier = output.[1]
+            resources.Add outputOwner
             resources.Add norm
             resources.Add classifier
             let transformer =

@@ -5,21 +5,25 @@ open ILGPU
 open ILGPU.Runtime
 open Llama3.Core
 
-/// Row-major rows x columns activations in device memory.
+/// Row-major rows x columns activations in device memory: its own allocation (owner) or a view of a
+/// group's (IComputeBackend.AllocateMany: no owner, the group releases it).
 [<Sealed>]
-type CudaBuffer(rows: int, columns: int, buffer: MemoryBuffer1D<float32, Stride1D.Dense>) =
-    member _.View: ArrayView<float32> = buffer.View.AsContiguous()
+type CudaBuffer(rows: int, columns: int, view: ArrayView<float32>, owner: IDisposable option) =
+    new(rows, columns, buffer: MemoryBuffer1D<float32, Stride1D.Dense>) = new CudaBuffer(rows, columns, buffer.View.AsContiguous(), Some(buffer :> IDisposable))
+    member _.View: ArrayView<float32> = view
     interface IBuffer with
         member _.Rows = rows
         member _.Columns = columns
-        member _.Dispose() = buffer.Dispose()
+        member _.Dispose() = owner |> Option.iter (fun o -> o.Dispose())
 
+/// Int32 indices in device memory, owning its allocation or a view of a group's (see CudaBuffer).
 [<Sealed>]
-type CudaIndexBuffer(buffer: MemoryBuffer1D<int, Stride1D.Dense>) =
-    member _.View: ArrayView<int> = buffer.View.AsContiguous()
+type CudaIndexBuffer(view: ArrayView<int>, owner: IDisposable option) =
+    new(buffer: MemoryBuffer1D<int, Stride1D.Dense>) = new CudaIndexBuffer(buffer.View.AsContiguous(), Some(buffer :> IDisposable))
+    member _.View: ArrayView<int> = view
     interface IIndexBuffer with
-        member _.Length = int buffer.Length
-        member _.Dispose() = buffer.Dispose()
+        member _.Length = int view.Length
+        member _.Dispose() = owner |> Option.iter (fun o -> o.Dispose())
 
 /// A weight in device memory. Either owns its allocation (resident) or is a view into a
 /// streaming slot (owner = None).
@@ -67,6 +71,9 @@ type CudaKvPool(accelerator: Accelerator, blocks: int, blockSize: int, layers: i
             data.Dispose()
             reraise ()
     let mutable disposed = false
+    /// Bytes of the keys-and-values allocation and of the summaries' (one float when none kept).
+    member _.DataBytes = data.LengthInBytes
+    member _.SummaryBytes = summaries.LengthInBytes
     member _.Data: ArrayView<float32> = data.View.AsContiguous()
     member _.Summaries: ArrayView<float32> = summaries.View.AsContiguous()
     member _.BlockFloats = blockFloats

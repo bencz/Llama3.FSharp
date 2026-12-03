@@ -27,7 +27,7 @@
 | `StepTokens` (512) | rows of a forward step: decoding sequences and chunks of prompts share them |
 | `StepSequences` (128) | rows of a step whose logits are taken (decoding sequences, prompts' last tokens, scored rows; at most `StepTokens`): it sizes the logits buffers and, twice over, the step's block tables |
 | `QuantizedCpuActivations` (true) | integer dot products on the CPU |
-| `QuantizedGpuActivations` (true) | integer dot products on the GPU for the weights that have an integer kernel (Q8_0), on devices with dp4a (compute capability 6.1 and later; others keep the float path, see [06](06-cuda-backend.md)) |
+| `QuantizedGpuActivations` (true) | integer dot products on the GPU for the weights that have an integer kernel (Q8_0, Q4_K), on devices with dp4a (compute capability 6.1 and later; others keep the float path, see [06](06-cuda-backend.md)) |
 | `ActivationOutliers` (`OutlierPolicy.Default`) | activation outliers kept in float on the integer paths of the CPU and the GPU (see [05](05-cpu-backend.md)) |
 | `CpuIsa` (None) | force CPU kernels; None means autotuned |
 | `TokenizerPath` (None) | llama2.c tokenizer (default: `tokenizer.bin` next to the model) |
@@ -42,13 +42,22 @@ computing as the model options say (the activation modes of section 1).
 
 ## 3. Memory estimate (`Planning/MemoryManager.fs`)
 
-`MemoryManager.estimate deviceBytes model poolTokens blockSize limits` returns, in the accelerator's
-storage layout (allocation granularity included): attention weights and FFN weights per layer
-(separately, so MoE parts can be placed independently), KV bytes per layer for the whole blocks that
-hold the pool and per token (float32 keys and values), the output stage (final norm and classifier),
-one device workspace for a step within `limits` (activations, step indices and block tables, MoE
-scratch, the classifier output of its sampled rows) and the embedding (always on the host).
-`gpuBudget free total reserve limit` is free memory minus the reserve, capped by the limit.
+`MemoryManager.estimate device model poolTokens blockSize limits` returns, under the accelerator's
+`DeviceAccounting` (`accountingOf` the GPUs in use: their tensor layout, the coarsest of their
+`AllocationGranularity`, the tables they upload for the model's formats and whether their products
+take int8 activations), every allocation rounded up to that granularity (the driver gives whole
+large pages to allocations of a megabyte or more and sub-allocates smaller ones in its own
+undocumented steps, so the count is exact for the large allocations and an upper bound for the few
+small ones left): attention weights and FFN weights per layer (separately, so MoE parts can be
+placed independently; each part one packed allocation, its tensors at multiples of
+`WeightPacking.Alignment`), KV bytes per layer for the whole blocks that hold the pool and per token
+(float32 keys and values), the output stage (final norm and classifier, one packed allocation), one
+device workspace for a step within `limits` (its groups as `WorkspaceShapes` gives them and
+`AllocateMany` packs them: activations with step indices and block tables, the classifier output of
+its sampled rows, the MoE scratch; the RoPE table, the int8 activation rows of its widest product
+input when the GPUs take them, the format tables (the IQ grids), and the rounding of the KV pool's
+two allocations, whose summaries the engine's pools do not keep) and the embedding (always on the
+host). `gpuBudget free total reserve limit` is free memory minus the reserve, capped by the limit.
 
 ## 4. Placement plans (`Planning/Scheduler.fs`)
 
@@ -63,15 +72,19 @@ Policies:
 - **CpuOnly**, or no usable GPU with fallback: everything on the CPU.
 - **Inkling 2** (`inklingPlan` in `Llama3.fs`): unless the mode is CpuOnly (or only the CPU is
   requested), the whole model on the first resolved GPU whose budget holds what it needs
-  (`inklingGpuBytes`: its weights in the device layout, a KV pool of one layer per visit, the
-  convolution histories of every state slot and the activation buffers of a step), every layer
-  placed there; when only the experts do not fit and the mode is Hybrid or the CPU fallback is
-  allowed, the hybrid split on the GPU with the largest budget that holds the rest: everything else
-  there, and each layer in order whose experts still fit, the others on the CPU (`HostExperts`, a
-  note gives the count); else the CPU, with a note giving each GPU's need and budget (an error
-  without `UseCpuFallback`); on the GPU the KV pool and the states live there whatever `KvCache`
-  says, and the operations' kernels compile at load (`CudaInklingOperations.Warm`). The context and
-  pool as below (`KvPoolTokens`, else one context).
+  (`inklingGpuBytes`, under the opened GPUs' `DeviceAccounting`, every allocation padded to the
+  granularity: the global weights (`GlobalTensors`) and every layer's own (`LayerTensors`), each
+  group one packed allocation, and each layer's experts one, a KV pool of one layer per visit with
+  its two allocations, the convolution histories of every state slot, the ones of the plain norm,
+  the decoder's group of activations and indices (`DecoderLayout`, the device expert site's buffers
+  included), the int8 rows and the format tables as above; a measured granularity is noted as for
+  other models), every layer placed there; when only the experts do not fit and the mode is Hybrid
+  or the CPU fallback is allowed, the hybrid split on the GPU with the largest budget that holds the
+  rest: everything else there, and each layer in order whose experts still fit, the others on the
+  CPU (`HostExperts`, a note gives the count); else the CPU, with a note giving each GPU's need and
+  budget (an error without `UseCpuFallback`); on the GPU the KV pool and the states live there
+  whatever `KvCache` says, and the operations' kernels compile at load
+  (`CudaInklingOperations.Warm`). The context and pool as below (`KvPoolTokens`, else one context).
 - **Hybrid, CpuCompute**: the classifier goes to the last GPU when it fits; GPUs take the longest
   suffix of whole layers that fits (`fillBackward`: the last GPU fills first), so the activation
   crosses PCIe once per step; the CPU runs the prefix.
@@ -98,9 +111,10 @@ Components are placed with the KV of the pool the plan is made for (`plannedPool
 `KvPoolTokens` in whole blocks, at least the context, or one context when it is not given), then the
 pool is sized (`withPool`, `PoolTokens` of the plan): `KvPoolTokens` when given; else one context
 plus the whole blocks every GPU that holds keys and values can still take for its layers within its
-budget (the fewest over those GPUs: every pool has the same blocks), as long as no layer keeps its
-keys and values in host memory (the host has no budget in the plan, so the pool is one context
-there). `stepLimits` bounds a step: `StepTokens` rows, `StepSequences` of them sampled (at most
+budget (what its planned bytes leave: the rounding of the pool's allocation is in the workspace)
+(the fewest over those GPUs: every pool has the same blocks), as long as no layer keeps its keys and
+values in host memory (the host has no budget in the plan, so the pool is one context there).
+`stepLimits` bounds a step: `StepTokens` rows, `StepSequences` of them sampled (at most
 `StepTokens`), and the block tables of twice as many sequences of a whole context (at most
 `StepTokens`), so the sampled sequences and as many chunks of prompts fit at once.
 

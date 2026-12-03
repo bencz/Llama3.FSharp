@@ -119,6 +119,24 @@ module GpuLayout =
         wide GroupKernels.GridIq1s IqGridData.Iq1s
         words
 
+    /// Bytes of the tables a backend uploads for <paramref name="model"/>'s formats: the IQ grids
+    /// (gridWords) when any of its tensors is in a group format, else none.
+    let tableBytes (model: HostModel) : int64 =
+        let tensors =
+            seq {
+                yield model.Output
+                for l in model.Layers do
+                    yield! l.Attention.Tensors
+                    yield! l.Ffn.Tensors
+                // Inkling 2 keeps its layers apart (Layers is then empty).
+                match model.Inkling with
+                | Some inkling ->
+                    yield inkling.TokenNorm
+                    yield inkling.OutputQuery
+                    for l in inkling.Layers do yield! l.Tensors
+                | None -> () }
+        if tensors |> Seq.exists (fun t -> (GgmlTypes.groupFormat t.Type).IsSome) then 4L * int64 GroupKernels.GridWords else 0L
+
     /// Writes rows [firstRow, firstRow + rowCount) of <paramref name="t"/> in device layout. The
     /// source may be a memory-mapped file: pages are faulted in as the rows are read.
     let writeRows (t: HostTensor) (firstRow: int) (rowCount: int) (destination: Span<byte>) =

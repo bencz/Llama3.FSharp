@@ -13,7 +13,7 @@
 | `Kernels/DeviceMath.fs` | hardware binary16 conversion, warp and group reductions (rounds written out: ILGPU keeps a loop over the shuffle distances as a loop), byte extraction |
 | `Kernels/DeviceIntrinsics.fs` | PTX instructions ILGPU does not expose, as inline assembly: `dp4a` (sm_61), `ballot` (`vote.sync.ballot.b32`) |
 | `Kernels/MatVecKernels.fs` | matrix products per storage format, one activation row per grid row |
-| `Kernels/QuantizedKernels.fs` | int8 activations: the row quantizer with the CPU's outlier rule, the dp4a Q8_0 product over passes of four activation rows |
+| `Kernels/QuantizedKernels.fs` | int8 activations: the row quantizer with the CPU's outlier rule, the dp4a Q8_0 and Q4_K products over passes of four activation rows |
 | `Kernels/GroupKernels.fs` | matrix products of the group formats: per-format decoding of 8-element pieces, the IQ table offsets |
 | `Kernels/AttentionKernels.fs` | RMSNorm, per-head RMSNorm, paged grouped-query attention |
 | `Kernels/ElementwiseKernels.fs` | RoPE, SwiGLU, add, bias, KV writes, key summaries, gather, scatter, weighted rows |
@@ -24,16 +24,22 @@
 | `CudaOperations.fs` | `KernelSet`, `UploadRing` (the step's small uploads), `StagedUploader` (weights), `CudaBackend` |
 | `AssemblyInfo.fs` | the backend's internals visible to `Llama3.CudaTests` (the upload ring's size) |
 | `CudaInklingOperations.fs` | `CudaConvolutionStates`, `CudaInklingOperations` (Inkling 2's `IInklingOperations`) |
-| `CudaPlatform.fs` | `CudaPlatform`: the ILGPU context and device discovery |
+| `CudaPlatform.fs` | `CudaPlatform`: the ILGPU context and device discovery (each device's allocation granularity and dp4a) |
+| `Driver/CudaDriver.fs` | `CudaDriver`: the engine's own layer over the CUDA driver API for what ILGPU does not wrap (the driver library loaded once per platform, each entry point bound from it as a delegate with no process-wide import resolver, calls returning Result with the reason): `allocationGranularity` (a power of two) |
 
 ## 2. Platform and contexts
 
 `CudaPlatform.TryCreate` creates the ILGPU context (CUDA, algorithms library, optimization level O2)
 and enumerates devices; it returns `Error reason` instead of throwing when there is no driver or no
-device, and the runtime reports that reason. `CreateBackend index` opens one accelerator; the
-`CudaBackend` owns it and releases it if its own construction fails. Each backend runs on a
-non-blocking stream of its own (`CU_STREAM_NON_BLOCKING`, disposed before the accelerator): nothing
-else in the context orders it implicitly, as the legacy default stream would.
+device, and the runtime reports that reason. Each device's description (`CudaDeviceInfo`) holds the
+driver's ordinal and its allocation granularity: the driver's (`CudaDriver.allocationGranularity`),
+or, when the driver cannot report it (a query it lacks, a device without virtual memory management),
+measured on the device: three allocations just over a megabyte, the smallest drop of free memory
+each causes, up to a power of two, a probe that cannot run counting as no drop
+(`GranularityMeasured`; the plan notes it, `MemoryManager.granularityNotes`). `CreateBackend index`
+opens one accelerator; the `CudaBackend` owns it and releases it if its own construction fails. Each
+backend runs on a non-blocking stream of its own (`CU_STREAM_NON_BLOCKING`, disposed before the
+accelerator): nothing else in the context orders it implicitly, as the legacy default stream would.
 
 CUDA contexts are per thread, so every backend operation first binds its accelerator when another
 one is current. Any number of accelerators (several GPUs, or several contexts on one GPU) can be
@@ -62,41 +68,48 @@ longer rows read it from global memory.
 | F32 | plain per-warp kernel |
 | F16, BF16 | word kernel, two values per 32-bit word (BF16 widened by a shift or mask) |
 | Q8_0 | with int8 activations, the dp4a kernel (below); otherwise the word kernel: 9 words per block, lanes `8i..8i+7` cover one block, 4 blocks per warp step |
-| Q4_K, Q6_K | row-pair kernels when the row fits in shared memory (each warp computes two rows from one activation fragment), word kernels otherwise |
+| Q4_K, Q6_K | Q4_K with int8 activations: the dp4a kernel (below); otherwise row-pair kernels when the row fits in shared memory (each warp computes two rows from one activation fragment), word kernels otherwise |
 | group formats | group kernels (`GroupKernels`): the word kernels' launch and x staging; each lane decodes 8-element pieces (pieces lane, lane + 32, ...: one per lane of a 256-element unit, eight blocks of the 32-element formats IQ4_NL, Q4_1 and Q5_1 per 32 lanes) and adds scale x sum(q x) plus, for Q2_K, Q5_K, Q4_1 and Q5_1, offset x sum(x) |
 
 With int8 activations (`CudaBackend.Int8Activations`: an `OutlierPolicy` fixed when the backend is
 created, `CudaPlatform.CreateBackend(index, policy)`, on devices with `dp4a`, compute capability 6.1
 and later (`HasDp4a`, and `CudaDeviceInfo.Dp4a` per device); ValueNone, the exact float path,
 otherwise; the runtime asks for it from `QuantizedGpuActivations` and `ActivationOutliers`), a
-product of a Q8_0 weight (`UsesInt8`) first quantizes the activation rows by the CPU's rule (block
-05), the threshold summed in the GPU's own order (an element at the threshold itself may fall on the
-other side): the row's root mean square gives the outlier threshold, then one warp per 32-element
-block takes the block's largest magnitude as bit patterns, moves the dominant elements above the
-threshold out (their bits in a per-block mask from `ballot`; their values stay in the float row),
-scales the rest by max / 127 and rounds half away from zero (the conversion to int truncates in one
-instruction where `XMath.Truncate` is emulated bit by bit), and packs four lanes' bytes per word
-into the quantized row (`QuantizedKernels.rowWords`: the packed int8, then the scales, then the
-masks). A few rows (decoding) spread their blocks over several groups per row, up to the grid-stride
-count; every group computes the row's threshold by the same sum in the same order. The product takes
-up to four activation rows per pass (`RowsPerPass`, the grid's second dimension), staged in dynamic
-shared memory when they fit and read from global memory otherwise: one warp per weight row, lanes
-`8i..8i+7` over one block and four blocks per step as in the word kernel, each lane loading its
-weight word once for every row of the pass and adding float(`dp4a`) times both scales. Outliers stay
-off that loop: the group first lists, per row of the pass, the blocks whose mask is set (in block
-order, compacted by a `ballot` and a population count, in shared memory: `listWords`, after the
-staged rows, or alone when the rows are read from global memory; a row width whose lists exceed the
-shared memory per group is refused), and after its loop each weight row walks only those blocks,
-lane l taking element l when its bit is set (its weight byte from the lane's word, loads coalesced,
-no divergent loop per step) and adding the outlier times its single weight; real activations hold a
-few outliers spread over many blocks (an attention sink), so a correction inside the loop would run
-in most steps. A transposed reduction sums the four rows' accumulators in six shuffles, each row by
-the tree of a warp sum. Each row's accumulator goes through the same operations whatever the other
-rows of its pass, so a row gives the same bits alone or batched. The inner loop advances running
-indices and computes no row base or 64-bit product (Pascal emulates 64-bit multiplies). The
-quantized rows live in a buffer of the backend grown to the largest product (the stream is
-synchronized before they are replaced); the products of one `MatMulBatch` over the same input, rows
-and columns quantize it once.
+product of a Q8_0 or Q4_K weight (`UsesInt8`) first quantizes the activation rows by the CPU's rule
+(block 05), the threshold summed in the GPU's own order (an element at the threshold itself may fall
+on the other side): the row's root mean square gives the outlier threshold, then one warp per
+32-element block takes the block's largest magnitude as bit patterns, moves the dominant elements
+above the threshold out (their bits in a per-block mask from `ballot`; their values stay in the
+float row), scales the rest by max / 127 and rounds half away from zero (the conversion to int
+truncates in one instruction where `XMath.Truncate` is emulated bit by bit), and packs four lanes'
+bytes per word into the quantized row (`QuantizedKernels.rowWords`: the packed int8, then the
+scales, then the masks). A few rows (decoding) spread their blocks over several groups per row, up
+to the grid-stride count; every group computes the row's threshold by the same sum in the same
+order. The product takes up to four activation rows per pass (`RowsPerPass`, the grid's second
+dimension), staged in dynamic shared memory when they fit and read from global memory otherwise:
+Q8_0 takes one warp per weight row, lanes `8i..8i+7` over one block and four blocks per step as in
+the word kernel, each lane loading its weight word once for every row of the pass and adding
+float(`dp4a`) times both scales. Q4_K takes pairs of weight rows per warp and a super-block per
+step: lane l reads qs word l of both rows (the low nibbles of sub-block 2p and the high ones of 2p +
+1, p = l / 8, against activation words l mod 8 of blocks 2p and 2p + 1), each activation word and
+its byte sum (`dp4a` against ones, for the mins) loaded once for both, and adds d_x * (d * scale *
+dot - dmin * min * sum) per sub-block. Each format has its own kernels (`matVecQ8_0Shared`,
+`matVecQ8_0Global`, `matVecQ4_KShared`, `matVecQ4_KGlobal`), so each compiles only its product and
+takes its registers alone; a Q4_K launch sizes its grid by pairs of rows. Outliers stay off that
+loop: the group first lists, per row of the pass, the blocks whose mask is set (in block order,
+compacted by a `ballot` and a population count, in shared memory: `listWords`, after the staged
+rows, or alone when the rows are read from global memory; a row width whose lists exceed the shared
+memory per group is refused), and after its loop each weight row walks only those blocks, lane l
+taking element l when its bit is set and adding the outlier times its single weight (decoded from
+the format's layout: `elementQ8_0`, `elementQ4_K`); real activations hold a few outliers spread over
+many blocks (an attention sink), so a correction inside the loop would run in most steps. A
+transposed reduction sums the four rows' accumulators in six shuffles, each row by the tree of a
+warp sum. Each row's accumulator goes through the same operations whatever the other rows of its
+pass, so a row gives the same bits alone or batched. The inner loop advances running indices and
+computes no row base or 64-bit product (Pascal emulates 64-bit multiplies). The quantized rows live
+in a buffer of the backend grown to what the largest product needs, extended to what the
+allocation's rounding holds anyway, never more (the stream is synchronized before it is replaced);
+the products of one `MatMulBatch` over the same input, rows and columns quantize it once.
 
 The group kernels read the IQ lattices and the IQ4 values from one table of 8452 words
 (`GpuLayout.gridWords`: the 16 IQ4 values, then the IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1
@@ -172,11 +185,19 @@ byte range: `CudaWeight.Slice` is a view.
 
 ## 5. Uploads
 
-`LoadWeight` accepts the native compute formats only (others are converted at load time) and
-streams the tensor through `StagedUploader`: rows are converted into one of two page-locked staging
-buffers of 32 MiB (or one row, if larger) while the previous chunk is in flight, so reading a
-memory-mapped file (and faulting its pages) overlaps the DMA. Staging is released once every
-resident weight is uploaded (`ReleaseStaging`). A failed upload releases the device buffer.
+`LoadWeight` accepts the native compute formats only (others are converted at load time) and streams
+the tensor through `StagedUploader`; `LoadWeights` uploads several into one allocation (the driver
+gives an allocation of a megabyte or more whole pages of the device's granularity, typically 2 MiB,
+and sub-allocates smaller ones in its own steps, so one allocation per tensor would waste up to a
+page each; the backend counts what it allocates, rounded, after each allocation succeeds:
+`AllocatedBytes`, what it handed out until it is disposed and its own buffers while they live, which
+the tests hold to the plan; the operations built on it allocate through it, `AllocateFloats`), every
+weight a view and the allocation released by the owner it returns; `AllocateMany` does the same for
+a group of activation and index buffers (`CudaBuffer` and `CudaIndexBuffer` own their allocation or
+view a group's). Uploads go through the staged uploader: rows are converted into one of two
+page-locked staging buffers of 32 MiB (or one row, if larger) while the previous chunk is in flight,
+so reading a memory-mapped file (and faulting its pages) overlaps the DMA. Staging is released once
+every resident weight is uploaded (`ReleaseStaging`). A failed upload releases the device buffer.
 
 ## 6. Weight streaming (`Memory/WeightStreaming.fs`)
 
@@ -184,7 +205,8 @@ For layers placed as `Streamed`, each layer's tensors are packed (256-byte align
 buffer of unmanaged memory (`NativeStorage`, filled a chunk of rows of at most 1 GiB at a time,
 `Packing.stage`) that is then page-locked for DMA (`CreatePageLockFromPinned`), so a layer and a
 tensor may exceed 2 GiB (ILGPU's own page-locked arrays stop there); the device holds two slots (one
-when a single layer streams). Before a layer runs, its slot is loaded on a dedicated copy stream;
+when a single layer streams), each an allocation the planner counts rounded up to the device's
+granularity (`StagingBytes`). Before a layer runs, its slot is loaded on a dedicated copy stream;
 while layer `i` computes, layer `i + 1` is copied into the other slot (double buffering), so PCIe
 transfers overlap kernels. Construction releases everything already allocated if pinned or device
 memory runs out; disposal waits for both streams before freeing.

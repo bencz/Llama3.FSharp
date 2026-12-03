@@ -232,9 +232,10 @@ module Llama3 =
                         warnings.Add $"could not open %s{d.Name}: %s{ex.Message}"
                         None)
             let capacity = Scheduler.capacityFor options model.Config.ContextLength
+            warnings.AddRange(MemoryManager.granularityNotes (opened |> List.map snd))
             let estimate =
                 MemoryManager.estimate
-                    Llama3.Backend.Cuda.GpuLayout.deviceBytes
+                    (MemoryManager.accountingOf (opened |> List.map snd))
                     model
                     (Scheduler.plannedPoolTokens options capacity)
                     options.KvBlockSize
@@ -262,42 +263,38 @@ module Llama3 =
         | Some s -> raise (ArgumentOutOfRangeException("StateSlots", s, "must be positive"))
         | None -> max 2 (plan.PoolTokens / options.KvBlockSize)
 
-    /// Device bytes Inkling 2 needs on one GPU, as the fixed part and each layer's experts: its
-    /// other weights in the device layout, a KV pool of one layer per visit, the convolution
-    /// histories of every state slot and the step's activation buffers (bounded above: the
-    /// decoder's float buffers at the step's rows, its index buffers and block tables, the sampled
-    /// rows' logits).
-    let private inklingGpuBytes (model: HostModel) (poolTokens: int) (slots: int) (limits: StepLimits) =
+    /// Device bytes of Inkling 2 on a GPU of <paramref name="device"/>'s accounting, each allocation
+    /// padded to its granularity: the fixed part (the global weights and every layer's own, each
+    /// group one packed allocation; the KV pool and its summaries; the convolution states; the ones
+    /// of the plain norm; the decoder's group of activations and indices, DecoderLayout; the int8
+    /// rows of its widest product input when its products take them; the format tables) and the
+    /// experts of each layer (one packed allocation each).
+    let private inklingGpuBytes (device: DeviceAccounting) (model: HostModel) (poolTokens: int) (slots: int) (limits: StepLimits) =
         let c = model.Config
         let ic = c.Inkling.Value
         let moe = c.Moe.Value
-        let bytes (t: HostTensor) = Numerics.alignUp (Llama3.Backend.Cuda.GpuLayout.deviceBytes t) 512L
+        let g = device.Granularity
+        let padded (bytes: int64) = (max 1L bytes + g - 1L) / g * g
+        let packed (tensors: HostTensor[]) =
+            let struct (_, total) = WeightPacking.layout (tensors |> Array.map device.TensorBytes)
+            padded total
         let layers = model.Inkling.Value.Layers
-        let experts = layers |> Array.map (fun l -> bytes l.GateUp + bytes l.Down)
-        let weights =
-            [ for l in layers do
-                  for t in l.Tensors do
-                      if not (obj.ReferenceEquals(t, l.GateUp) || obj.ReferenceEquals(t, l.Down)) then yield t
-              yield model.Inkling.Value.TokenNorm
-              yield model.Inkling.Value.OutputQuery
-              yield model.OutputNorm
-              yield model.Output ]
-            |> List.sumBy bytes
+        let experts = layers |> Array.map (fun l -> packed [| l.GateUp; l.Down |])
+        let ones = HostTensor.OfSingles("ones", [| int64 c.HeadDim |], ReadOnlySpan(Array.create c.HeadDim 1.0f))
+        let weights = packed (InklingDecoder.GlobalTensors(model, ones)) + (layers |> Array.sumBy (fun l -> packed (InklingDecoder.LayerTensors l)))
         let visits = int64 (ic.Visits c.NumLayers).Length
         let lags = int64 (ic.ConvLength - 1)
         let channels = int64 (2 * c.KvDim + 2 * c.Dim)
-        let kv = visits * int64 poolTokens * 2L * int64 c.KvDim * 4L
-        let states = int64 slots * visits * lags * channels * 4L
-        let pushes = visits
-        let perRow =
-            40L * int64 c.Dim + 4L * int64 c.QDim + 6L * int64 c.KvDim + int64 c.NumHeads * int64 (ic.RelativeLength + 2)
-            + 2L * int64 c.NumKvHeads * int64 ic.ConvLength + int64 moe.ExpertCount
-            + int64 moe.ExpertsPerToken * (3L * int64 c.Dim + 3L * int64 moe.ExpertHiddenDim) + 2L * pushes * int64 c.Dim
-        let rank = int64 (match ic.Loop with Some l -> l.GateRank | None -> 1)
-        let indices = int64 limits.MaxRows * (11L + 2L * int64 moe.ExpertsPerToken) + int64 limits.MaxTableEntries + int64 limits.MaxSamples
-        let activations =
-            int64 limits.MaxRows * (perRow + rank) * 4L + int64 limits.MaxSamples * int64 c.VocabSize * 4L + indices * 4L
-        struct (weights + kv + states + activations, experts)
+        let kv = visits * int64 poolTokens * 2L * int64 c.KvDim * 4L + 2L * g
+        let states = padded (int64 slots * visits * lags * channels * 4L)
+        let plainOnes = padded (4L * int64 c.Dim)
+        let layout = DecoderLayout.Of(c, limits)
+        let struct (_, groupBytes) = WeightPacking.layout (WeightPacking.groupSizes layout.Builder.Shapes layout.Builder.Lengths)
+        let rank = match ic.Loop with Some l -> l.GateRank | None -> 1
+        let widest = List.max [ c.Dim * 2; c.QDim; moe.ExpertHiddenDim; rank ]
+        let int8 = if device.Int8Rows then padded (4L * int64 limits.MaxRows * (int64 widest / 4L + int64 widest / 16L)) else 0L
+        let tables = match device.TableBytes model with 0L -> 0L | bytes -> padded bytes
+        struct (weights + kv + states + plainOnes + padded groupBytes + int8 + tables, experts)
 
     /// Inkling 2's plan, when the mode allows a GPU: the whole model on the first resolved GPU whose
     /// budget holds it (inklingGpuBytes); else, in Hybrid mode or with the CPU fallback, the hybrid
@@ -334,12 +331,10 @@ module Llama3 =
                 | Error e -> invalidOp e
             let candidate = cpuPlan []
             let limits = Scheduler.stepLimits options capacity
-            let struct (fixedBytes, expertBytes) = inklingGpuBytes model candidate.PoolTokens (slots candidate) limits
-            let needed = fixedBytes + Array.sum expertBytes
             // The hybrid split: the experts of the layers in order on the GPU while the budget holds
             // them, the rest on the host (Hybrid mode, or GpuOnly with the CPU fallback).
             let hybridAllowed = options.ExecutionMode = Hybrid || options.UseCpuFallback
-            let split (budget: int64) =
+            let split (fixedBytes: int64) (expertBytes: int64[]) (budget: int64) =
                 let mutable left = budget - fixedBytes
                 let onGpu =
                     expertBytes |> Array.map (fun b ->
@@ -368,6 +363,10 @@ module Llama3 =
                 for _, b, _ in opened do b.Dispose()
                 reraise ()
             let opened = List.ofSeq opened
+            notes.AddRange(MemoryManager.granularityNotes (opened |> List.map (fun (_, b, _) -> b)))
+            let struct (fixedBytes, expertBytes) =
+                inklingGpuBytes (MemoryManager.accountingOf (opened |> List.map (fun (_, b, _) -> b))) model candidate.PoolTokens (slots candidate) limits
+            let needed = fixedBytes + Array.sum expertBytes
             // The first GPU that holds the whole model; else, when allowed, the one whose budget
             // keeps the most experts beside the fixed part.
             let chosen =
@@ -377,7 +376,7 @@ module Llama3 =
                     let fitting = opened |> List.filter (fun (_, _, budget) -> fixedBytes <= budget)
                     if hybridAllowed && not fitting.IsEmpty then
                         let d, b, budget = fitting |> List.maxBy (fun (_, _, budget) -> budget)
-                        let struct (onGpu, used) = split budget
+                        let struct (onGpu, used) = split fixedBytes expertBytes budget
                         let host = onGpu |> Array.filter not |> Array.length
                         notes.Add $"the experts of %d{host} of %d{onGpu.Length} layers run on the CPU (%s{d.Name} has %s{MemoryManager.formatBytes budget}, the whole model needs %s{MemoryManager.formatBytes needed})"
                         Some(d, b, budget, onGpu, used)

@@ -49,6 +49,32 @@ let storiesConfigurations () =
         data.Add name
     data
 
+/// stories15M on the GPU alone with steps of 128 rows under a budget of mb MiB.
+let private streamingOptions (mb: int) =
+    { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false; StepTokens = 128; GpuMemoryLimitMB = Some mb }
+
+/// The smallest budget in MiB whose plan for stories15M satisfies <paramref name="wanted"/>
+/// (monotone in the budget: a bisection, each step one plan), failing clearly when none up to
+/// 4 GiB does.
+let private smallestBudget (what: string) (wanted: Llama3.Runtime.ExecutionPlan -> bool) =
+    let fits mb =
+        try wanted (Llama3.plan (streamingOptions mb) storiesModel)
+        with :? InvalidOperationException -> false
+    if not (fits 4096) then failwith $"no budget up to 4 GiB gives stories15M %s{what}"
+    let mutable low, high = 1, 4096
+    while low < high do
+        let middle = (low + high) / 2
+        if fits middle then high <- middle else low <- middle + 1
+    low
+
+/// The smallest budget that keeps every layer on the GPU (classifier, workspace and KV fit, the
+/// layers stream through two slots), and the smallest that keeps the first layer resident (layers
+/// become resident in order as the budget grows, so the others still stream there; the test
+/// checks it), whatever the device's allocation granularity.
+let private streamingBudget = lazy (smallestBudget "a plan on the GPU" (fun _ -> true))
+let private mixedBudget =
+    lazy (smallestBudget "a resident first layer" (fun p -> p.Layers.[0].Weights = Llama3.Runtime.Resident))
+
 let private storiesOptions (name: string) =
     let o = ModelOptions.Default
     match name with
@@ -57,10 +83,11 @@ let private storiesOptions (name: string) =
     | "gpu" -> { o with ExecutionMode = GpuOnly; UseCpuFallback = false }
     | "hybrid-3-layers" -> { o with ExecutionMode = Hybrid; GpuLayers = Some 3; UseCpuFallback = false }
     | "gpu-kv-host" -> { o with ExecutionMode = GpuOnly; KvCache = HostMemory; UseCpuFallback = false }
-    // 66 MiB with steps of 128 rows: classifier, the workspace (logits of a step's sampled rows
-    // included) and KV fit, layers do not -> all six layers stream through two slots.
-    | "gpu-streamed" -> { o with ExecutionMode = GpuOnly; GpuMemoryLimitMB = Some 66; UseCpuFallback = false; StepTokens = 128 }
-    | "hybrid-streamed" -> { o with ExecutionMode = Hybrid; Offload = StreamWeights; GpuMemoryLimitMB = Some 69; UseCpuFallback = false; StepTokens = 128 }
+    // The smallest budgets that keep every layer on the GPU (all streaming through two slots) and
+    // the first one resident beside the streamed ones (streamingBudget, mixedBudget).
+    | "gpu-streamed" -> streamingOptions streamingBudget.Value
+    | "hybrid-streamed" ->
+        { o with ExecutionMode = Hybrid; Offload = StreamWeights; GpuMemoryLimitMB = Some mixedBudget.Value; UseCpuFallback = false; StepTokens = 128 }
     | other -> failwith other
 
 [<Theory; MemberData(nameof storiesConfigurations)>]
@@ -73,6 +100,8 @@ let ``stories15M reproduces llama3.cu output`` (configuration: string) =
     Assert.Equal(storiesGolden, printed.ToString())
     if configuration.EndsWith "streamed" then
         Assert.Contains(model.Plan.Layers, fun l -> l.Weights = Llama3.Runtime.Streamed)
+    if configuration = "hybrid-streamed" then
+        Assert.Contains(model.Plan.Layers, fun l -> l.Weights = Llama3.Runtime.Resident)
 
 [<Fact>]
 let ``stories15M logits agree between CPU and GPU at every position`` () =
@@ -220,8 +249,10 @@ let groupQuantizations () =
     data
 
 /// A model in group formats on every path: the GPU and the exact CPU path agree (same weights,
-/// float activations), the integer CPU path stays near the exact one, and the exact path's top-1
-/// agrees with the F32 reference at the share of positions the quantization's bits allow.
+/// float activations), the integer CPU path stays near the exact one, the GPU with its default
+/// int8 activations (its Q4_K and Q8_0 tensors) within the integer path's bounds, and the exact
+/// path's top-1 agrees with the F32 reference at the share of positions the quantization's bits
+/// allow.
 [<Theory; MemberData(nameof groupQuantizations)>]
 let ``Qwen3 in group formats: GPU, integer and exact CPU paths agree`` (file: string, quality: float, int8Error: float32, int8Agreement: int) =
     let path = requireModel (tryModel [ file ])
@@ -239,9 +270,14 @@ let ``Qwen3 in group formats: GPU, integer and exact CPU paths agree`` (file: st
     let measured = Array.map2 (fun (l: float32[]) top -> if argmax l = top then 1.0 else 0.0) exact referenceTop |> Array.average
     Assert.True(measured >= quality, $"%s{file}: top-1 equal to F32's at %.2f{measured} of positions, %.2f{quality} expected")
     if gpuAvailable.Value then
-        let gpu = run { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false }
+        let gpu = run { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false; QuantizedGpuActivations = false }
         for pos in 0 .. r.Tokens.Length - 1 do
             Assert.True(relativeError gpu.[pos] exact.[pos] < 1e-3f, $"%s{file}: gpu vs exact @%d{pos}: %g{relativeError gpu.[pos] exact.[pos]}")
+        let gpuInt8 = run { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false }
+        let gpuErrors = Array.map2 relativeError gpuInt8 exact
+        Assert.True(Array.forall (fun e -> e < int8Error) gpuErrors, $"%s{file}: gpu int8 vs exact per position: %A{gpuErrors}")
+        let gpuMatches = Array.map2 (fun a b -> if argmax a = argmax b then 1 else 0) gpuInt8 exact |> Array.sum
+        Assert.True(gpuMatches >= int8Agreement, $"%s{file}: gpu int8 top-1 agreement %d{gpuMatches}/%d{r.Tokens.Length}")
 
 /// A GPU that holds no group-format weight of its own (every layer streamed through the two slots,
 /// the classifier Q6_K) still computes group products: the smallest GPU budget the planner accepts
@@ -250,7 +286,9 @@ let ``Qwen3 in group formats: GPU, integer and exact CPU paths agree`` (file: st
 let ``Qwen3 in group formats streams every layer through the GPU slots`` () =
     let path = requireModel (tryModel [ "matrix/Qwen3-0.6B-Q2_K.gguf" ])
     requireGpu ()
-    let options mb = { ModelOptions.Default with ExecutionMode = GpuOnly; UseCpuFallback = false; ContextLength = Some 64; GpuMemoryLimitMB = Some mb }
+    let options mb =
+        { ModelOptions.Default with
+            ExecutionMode = GpuOnly; UseCpuFallback = false; ContextLength = Some 64; GpuMemoryLimitMB = Some mb; QuantizedGpuActivations = false }
     let fits mb = try Some(Llama3.plan (options mb) path) with :? InvalidOperationException -> None
     let mb = Seq.initInfinite id |> Seq.skip 64 |> Seq.find (fun mb -> (fits mb).IsSome || mb > 4096)
     let plan = (fits mb).Value

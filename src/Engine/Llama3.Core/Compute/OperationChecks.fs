@@ -17,6 +17,15 @@ module OperationChecks =
 
     let private invalid (name: string) (message: string) : unit = raise (ArgumentException(message, name))
 
+    /// A group of buffers (IComputeBackend.AllocateMany): every buffer of positive rows and columns
+    /// whose values fit one int32-indexed buffer, every index buffer of positive length.
+    let group (shapes: struct (int * int)[]) (indexLengths: int[]) =
+        for struct (rows, columns) in shapes do
+            if rows <= 0 || columns <= 0 then invalidArg (nameof shapes) $"AllocateMany: a buffer needs positive sizes, got %d{rows} x %d{columns}"
+            if int64 rows * int64 columns > int64 Int32.MaxValue then invalidArg (nameof shapes) $"AllocateMany: %d{rows} x %d{columns} values exceed one buffer"
+        for n in indexLengths do
+            if n <= 0 then invalidArg (nameof indexLengths) $"AllocateMany: an index buffer needs a positive length, got %d{n}"
+
     /// The first <paramref name="rows"/> rows of <paramref name="b"/> exist.
     let bufferRows (b: IBuffer) (rows: int) (what: string) =
         if rows < 0 || rows > b.Rows then outOfRange what rows $"%s{what}: %d{rows} rows of a buffer of %d{b.Rows}"

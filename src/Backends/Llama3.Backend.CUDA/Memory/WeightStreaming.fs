@@ -113,12 +113,14 @@ type CudaStreamedLayerSource(accelerator: Accelerator, computeStream: Accelerato
         s
 
 
-    /// Device bytes needed for the two slots.
-    static member RequiredDeviceBytes(layers: HostLayer[]) =
+    /// Device bytes needed for the two slots (each rounded up to the device's allocation
+    /// granularity).
+    static member RequiredDeviceBytes(layers: HostLayer[], granularity: int64) =
         if layers.Length = 0 then 0L
         else
             let slot = layers |> Array.map (fun h -> (Packing.layout h).Size) |> Array.max
-            (if layers.Length = 1 then 1L else 2L) * slot
+            // Each slot is an allocation of its own, rounded up by the device.
+            (if layers.Length = 1 then 1L else 2L) * ((slot + granularity - 1L) / granularity * granularity)
 
     interface ILayerSource with
         member _.Parts = [| for l in order do yield l, AttentionPart; yield l, FfnPart |]

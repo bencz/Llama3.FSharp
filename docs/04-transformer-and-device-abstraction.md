@@ -16,8 +16,8 @@ bits alone or in any batch.
 
 | Group | Members |
 |---|---|
-| Identity | `Name`, `Kind` (`Cpu`, `Cuda`; `OpenCL` is declared but has no backend), `DeviceIndex`, `MemoryInfo` (free and total bytes, when the device reports them) |
-| Memory | `Allocate(rows, columns)` (row-major float32 `IBuffer`), `AllocateIndices length` (int32 `IIndexBuffer`), `Upload` and `Download` of the first rows, `UploadIndices`, `LoadWeight HostTensor` (`IWeight` in the device's own layout), `SliceRows` (a row range of a weight: one MoE expert), `CreateKvPool` |
+| Identity | `Name`, `Kind` (`Cpu`, `Cuda`; `OpenCL` is declared but has no backend), `DeviceIndex`, `MemoryInfo` (free and total bytes and the granularity the device rounds an allocation up to, when the device reports them) |
+| Memory | `Allocate(rows, columns)` (row-major float32 `IBuffer`), `AllocateIndices length` (int32 `IIndexBuffer`), `AllocateMany` (buffers and index buffers of one group allocated together, all or nothing: one allocation of views and its owner on a device that rounds allocations up, each alone on the CPU), `Upload` and `Download` of the first rows, `UploadIndices`, `LoadWeight HostTensor` (`IWeight` in the device's own layout), `LoadWeights` (tensors loaded together: a device that rounds allocations up packs them into one, each at a multiple of `WeightPacking.Alignment` (`WeightPacking.layout`), the weights views of it and an owner that releases it; the CPU loads each alone), `SliceRows` (a row range of a weight: one MoE expert), `CreateKvPool` |
 | Math over rows | `RmsNorm`, `HeadRmsNorm` (Qwen3 per-head QK norm), `MatMul` (output row t = W x row t), `MatMulBatch` (several products in one call, each with its own row count; inputs may repeat, and a backend may schedule them as one job), `Add`, `AddBias`, `SwiGlu`, `Rope` (q and k in place at a position per row, `RopeSpec`: mode, head size, heads, the float64 angle per position of each pair and the magnitude of cos and sin; fewer frequencies than pairs or a magnitude that is not finite are refused) |
 | Paged KV | `WriteKv` (k and v of each row into the slot of that row), `SummarizeKeys`, `Attention` (grouped-query, `AttentionSpec`, rows described by `AttentionRows`), `CopyBlocks`, `ReadBlocks` and `WriteBlocks` (whole blocks to and from the host in the pool layout `[layer][K\|V][kv head][token][head dim]` float32, then the blocks' key summaries when the pool keeps them) |
 | Row movement | `GatherRows`, `ScatterRows`, `AddWeightedRows` (adds k weighted rows per target row, in rank order) |
@@ -59,11 +59,11 @@ A new kind of device is added by implementing `IComputeBackend` (and optionally
 change.
 
 Weights reach a stage through an `ILayerSource` (`Parts`, `AcquireAttention layer`, `AcquireFfn
-layer`). `ResidentLayerSource` uploads the parts placed on one backend once (releasing everything
-already uploaded if an upload fails); a streamed source pages layers in on demand
-([06](06-cuda-backend.md)). `DeviceWeights` builds the device view of a layer (`DeviceAttention`,
-`DeviceFfn` with a `DenseBlock` or a `MoeBlock` whose experts are row slices of the stacked
-tensors).
+layer`). `ResidentLayerSource` uploads the parts placed on one backend once, the tensors of each
+part together (`LoadWeights`: one allocation per part on a GPU), releasing everything already
+uploaded if an upload fails; a streamed source pages layers in on demand ([06](06-cuda-backend.md)).
+`DeviceWeights` builds the device view of a layer (`DeviceAttention`, `DeviceFfn` with a
+`DenseBlock` or a `MoeBlock` whose experts are row slices of the stacked tensors).
 
 ## 2. Steps and the pipeline (`Inference/Step.fs`, `Inference/Workspace.fs`, `Inference/Attention.fs`, `Inference/Transformer.fs`)
 
@@ -110,14 +110,15 @@ an embedding) and no pooling, and an empty token list. A step that fails leaves 
 logits again.
 
 `Step.fs` holds `KvLayout`, `StepLimits`, `StepBatch` and `StepValidation`; `Workspace.fs` the
-all-or-nothing allocation, the workspaces, the MoE scratch and the host staging; `Attention.fs` the
-attention of a stage. Each backend that executes any stage gets one `Workspace` (activation buffers
-for `MaxRows` rows and the step's index buffers); the workspaces are created up front (the RoPE
-frequency table, `RopeFrequencies.compute`, once per model on the host), and a failed allocation
-releases what was already allocated. The MoE scratch and the classifier buffers of a workspace are
-allocated on first use. Per-step descriptor arrays are reused, so a step allocates nothing in steady
-state unless an observer asks for copies (hidden states, expert routing). Observers are not added or
-removed from inside their callbacks.
+buffer groups (`BufferGroup`, `WorkspaceShapes`: the shapes of each group, which the memory estimate
+counts too), the workspaces, the MoE scratch and the host staging; `Attention.fs` the attention of a
+stage. Each backend that executes any stage gets one `Workspace` (activation buffers for `MaxRows`
+rows and the step's index buffers, one group: `AllocateMany`); the workspaces are created up front
+(the RoPE frequency table, `RopeFrequencies.compute`, once per model on the host), and a failed
+allocation releases what was already allocated. The MoE scratch and the classifier buffers of a
+workspace (a group each) are allocated on first use. Per-step descriptor arrays are reused, so a
+step allocates nothing in steady state unless an observer asks for copies (hidden states, expert
+routing). Observers are not added or removed from inside their callbacks.
 
 Attention whose KV lives on another device than the projections (`KvCache = HostMemory`) ships the
 q, k and v rows to the pool's device and only the attention output back (`Attention.step`,
@@ -181,7 +182,11 @@ convolution histories in an `IConvolutionStates` it creates. Every per-row input
 (positions, first rows of sequences, state slots, checkpoints, the log-position factors) reaches the
 operations as the backend's buffers. The CPU implements them (`InklingOperations`,
 `CpuConvolutionStates`) and so does the GPU (`CudaInklingOperations`, `CudaConvolutionStates`, block
-06); the runtime places the model whole on one GPU or on the CPU (block 07). It has no RoPE. A step:
+06); the runtime places the model whole on one GPU or on the CPU (block 07). Its weights load in
+groups (`LoadWeights`: the global ones, each layer's own, each layer's experts on the backend that
+runs them) and its activations and step indices in one (`DecoderLayout`, the device expert site's
+buffers included: `ExpertSite.Shapes`; a host site's in a group on the host). It has no RoPE. A
+step:
 
 1. The embedding rows are decoded on the host and RMS-normalized (`token_embd_norm`).
 2. Each layer visit (the physical layers in order; in the loop variant the core layers

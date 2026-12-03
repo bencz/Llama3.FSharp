@@ -10,10 +10,16 @@ open Llama3.Simd
 /// Static description of a CUDA device.
 type CudaDeviceInfo =
     { Index: int
+      /// The driver's ordinal of the device.
+      Ordinal: int
       Name: string
       TotalMemory: int64
       Architecture: string
       Multiprocessors: int
+      /// What the driver rounds a device allocation up to (CudaDriver.allocationGranularity, or
+      /// measured on the device when the driver cannot say: GranularityMeasured).
+      AllocationGranularity: int64
+      GranularityMeasured: bool
       /// Whether the device has dp4a (compute capability 6.1 and later): the integer products
       /// with int8 activations run only there.
       Dp4a: bool }
@@ -52,6 +58,12 @@ type internal KernelSet(accelerator: Accelerator) =
     member val MatVecQ8_0Global: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>> =
         lazy (accelerator.LoadKernel(
             Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ8_0Global)))
+    member val MatVecQ4_KShared: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ4_KShared)))
+    member val MatVecQ4_KGlobal: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>> =
+        lazy (accelerator.LoadKernel(
+            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ4_KGlobal)))
     member val RmsNorm: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>> =
         lazy (accelerator.LoadKernel(
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>(AttentionKernels.rmsNorm)))
@@ -221,6 +233,13 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
             stream.Dispose()
             accelerator.Dispose()
             reraise ()
+    /// Device bytes this backend has allocated, each allocation rounded up to the device's
+    /// granularity (what the planner counts): what it handed out (buffers, weights, pools, slots)
+    /// counts until the backend is disposed, its own buffers (the int8 rows) while they live.
+    let mutable allocated = 0L
+    /// Adds an allocation that succeeded (the backend's calls run on one thread at a time).
+    let counted (bytes: int64) =
+        allocated <- allocated + Numerics.alignUp (max 1L bytes) info.AllocationGranularity
     /// Waits for everything queued on the stream; the upload ring's regions are free again.
     let synchronize () =
         stream.Synchronize()
@@ -234,6 +253,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
         | Some table -> table.View
         | None ->
             let table = accelerator.Allocate1D<uint32>(int64 GroupKernels.GridWords)
+            counted (4L * int64 GroupKernels.GridWords)
             try
                 table.View.CopyFromCPU(stream, GpuLayout.gridWords ())
                 // The source array is a temporary: the copy completes before it can be collected.
@@ -339,6 +359,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
     let releaseQuantized () =
         match quantized with
         | ValueSome q ->
+            allocated <- allocated - Numerics.alignUp (max 1L q.LengthInBytes) info.AllocationGranularity
             q.Dispose()
             quantized <- ValueNone
             quantizedCapacity <- 0L
@@ -350,8 +371,14 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
         if elements > quantizedCapacity then
             synchronize ()
             releaseQuantized ()
-            let capacity = max elements (2L * quantizedCapacity)
-            quantized <- ValueSome(accelerator.Allocate1D<int>(capacity / 4L + capacity / 16L))
+            // What the request needs, extended to every activation the allocation's rounding holds
+            // anyway (whole 16-activation units of 5 words): never beyond the rounded size of the
+            // largest request, which is what the planner counts.
+            let rounded = Numerics.alignUp (5L * elements / 4L) info.AllocationGranularity
+            let capacity = rounded / 20L * 16L
+            let words = 5L * capacity / 16L
+            quantized <- ValueSome(accelerator.Allocate1D<int>(words))
+            counted (4L * words)
             quantizedCapacity <- capacity
         quantized.Value
 
@@ -372,6 +399,15 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
             let config = KernelConfig(Index2D(spread, rows), Index2D(QuantizedKernels.QuantizeGroupSize, 1))
             kernels.QuantizeRows.Value.Invoke(stream, config, q.View.AsContiguous(), view x, cols, x.Columns, policy.Ratio, policy.Dominance)
             quantizedAs x rows cols
+
+    /// Refuses a tensor this backend cannot hold.
+    let checkLoadable (t: HostTensor) =
+        match t.Type with
+        | GgmlType.F32 | GgmlType.F16 | GgmlType.BF16 | GgmlType.Q8_0 | GgmlType.Q4_K | GgmlType.Q6_K -> ()
+        | other when (GgmlTypes.groupFormat other).IsSome -> ()
+        | other -> raise (NotSupportedException $"CUDA cannot hold '%s{t.Name}' in %A{other}; convert it on load")
+        if (t.Type = GgmlType.F16 || t.Type = GgmlType.BF16) && t.Columns % 2 <> 0 then
+            raise (NotSupportedException $"'%s{t.Name}': half-precision rows need an even column count")
 
     /// output[t] = W x[t] for t below rows: Y of the grid is the activation row.
     let matMul (output: IBuffer) (x: IBuffer) (rows: int) (w: IWeight) =
@@ -394,9 +430,12 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
                 kernels.MatVecF32.Value.Invoke(stream, config, o, xv, cw.Singles, outRows, cols, xs, os)
             | GgmlType.F16 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatF16
             | GgmlType.BF16 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatBF16
-            | GgmlType.Q8_0 when int8Activations.IsSome ->
+            | GgmlType.Q8_0 | GgmlType.Q4_K when int8Activations.IsSome ->
                 let policy = int8Activations.Value
-                let groups = min (Numerics.divUp outRows MatVecKernels.MatVecRowsPerGroup) strideGroups
+                let q4k = w.Type = GgmlType.Q4_K
+                // A Q4_K warp takes two weight rows.
+                let rowUnits = if q4k then Numerics.divUp outRows 2 else outRows
+                let groups = min (Numerics.divUp rowUnits MatVecKernels.MatVecRowsPerGroup) strideGroups
                 let staged = min rows QuantizedKernels.RowsPerPass * QuantizedKernels.rowWords cols
                 let group = Index2D(MatVecKernels.MatVecGroupSize, 1)
                 quantize x rows cols policy
@@ -407,12 +446,14 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
                 let lists = QuantizedKernels.listWords cols
                 if staged + lists <= sharedColumns then
                     let config = KernelConfig(Index2D(groups, passes), group, SharedMemoryConfig.RequestDynamic<int>(staged + lists))
-                    kernels.MatVecQ8_0Shared.Value.Invoke(stream, config, o, q, xv, xs, cw.Words.Cast<int>(), outRows, cols, rows, os)
+                    let kernel = if q4k then kernels.MatVecQ4_KShared.Value else kernels.MatVecQ8_0Shared.Value
+                    kernel.Invoke(stream, config, o, q, xv, xs, cw.Words.Cast<int>(), outRows, cols, rows, os)
                 else
                     if lists > sharedColumns then
                         fail $"'%s{w.Name}': the outlier lists of rows of %d{cols} columns exceed this device's shared memory per group"
                     let config = KernelConfig(Index2D(groups, passes), group, SharedMemoryConfig.RequestDynamic<int>(lists))
-                    kernels.MatVecQ8_0Global.Value.Invoke(stream, config, o, q, xv, xs, cw.Words.Cast<int>(), outRows, cols, rows, os)
+                    let kernel = if q4k then kernels.MatVecQ4_KGlobal.Value else kernels.MatVecQ8_0Global.Value
+                    kernel.Invoke(stream, config, o, q, xv, xs, cw.Words.Cast<int>(), outRows, cols, rows, os)
             | GgmlType.Q8_0 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatQ8_0
             | GgmlType.Q4_K when cols <= sharedColumns -> matMulPairs kernels.MatVecQ4KPairs.Value o xv cw outRows cols rows xs os
             | GgmlType.Q6_K when cols <= sharedColumns -> matMulPairs kernels.MatVecQ6KPairs.Value o xv cw outRows cols rows xs os
@@ -430,6 +471,19 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
     member internal _.Stream = stream
     /// The page-locked ring of the step's uploads.
     member internal _.UploadRing = ring
+    /// The device this backend runs on.
+    member _.Device = info
+    /// A float32 buffer of <paramref name="length"/> values allocated and counted (AllocatedBytes)
+    /// as every allocation of this backend, for the operations built on it.
+    member internal _.AllocateFloats(length: int64) =
+        bind ()
+        let buffer = accelerator.Allocate1D<float32>(length)
+        counted (4L * length)
+        buffer
+    /// Groups of a matrix product's grid-stride sweep (8 per multiprocessor).
+    member internal _.StrideGroups = strideGroups
+    /// Device bytes allocated (see allocated), each allocation rounded up to the granularity.
+    member internal _.AllocatedBytes = allocated
     /// 32-bit words of shared memory a group may take on this device.
     member internal _.SharedColumns = sharedColumns
     /// Whether a device of compute capability major.minor has dp4a (sm_61 and later), which the
@@ -437,13 +491,13 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
     static member HasDp4a(major: int, minor: int) = major > 6 || (major = 6 && minor >= 1)
 
     /// Int8 activations (with this outlier policy) for the products of weights that have an integer
-    /// kernel (Q8_0): the policy requested at construction on a device with dp4a, ValueNone (the
+    /// kernel (Q8_0, Q4_K): the policy requested at construction on a device with dp4a, ValueNone (the
     /// exact float path) otherwise. Fixed for the backend's life, so an engine's numerics key
     /// stays true.
     member _.Int8Activations = int8Activations
 
     /// Whether products of a weight of <paramref name="t"/> take int8 activations on this backend.
-    member _.UsesInt8(t: GgmlType) = int8Activations.IsSome && t = GgmlType.Q8_0
+    member _.UsesInt8(t: GgmlType) = int8Activations.IsSome && (t = GgmlType.Q8_0 || t = GgmlType.Q4_K)
     member internal _.Bind() = bind ()
     /// Built once: the profiler reads it at every phase boundary.
     member val private DisplayName = $"CUDA:%d{info.Index} %s{info.Name} (%s{info.Architecture})"
@@ -454,8 +508,11 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
         uploader.Release()
 
     interface IWeightStreaming with
-        member _.StagingBytes(layers) = CudaStreamedLayerSource.RequiredDeviceBytes layers
-        member _.CreateStreamedSource(layers) = new CudaStreamedLayerSource(accelerator, stream, layers) :> ILayerSource
+        member _.StagingBytes(layers) = CudaStreamedLayerSource.RequiredDeviceBytes(layers, info.AllocationGranularity)
+        member _.CreateStreamedSource(layers) =
+            let source = new CudaStreamedLayerSource(accelerator, stream, layers) :> ILayerSource
+            allocated <- allocated + CudaStreamedLayerSource.RequiredDeviceBytes(layers |> Array.map snd, info.AllocationGranularity)
+            source
 
     interface IComputeBackend with
         member this.Name = this.DisplayName
@@ -463,18 +520,22 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
         member _.DeviceIndex = info.Index
         member _.MemoryInfo =
             bind ()
-            Some { Free = accelerator.GetFreeMemory(); Total = info.TotalMemory }
+            Some { Free = accelerator.GetFreeMemory(); Total = info.TotalMemory; AllocationGranularity = info.AllocationGranularity }
 
         member _.Allocate(rows, columns) =
             bind ()
             if rows <= 0 || columns <= 0 then invalidArg (nameof rows) $"A buffer needs positive sizes, got %d{rows} x %d{columns}"
             if int64 rows * int64 columns > int64 Int32.MaxValue then invalidArg (nameof rows) $"%d{rows} x %d{columns} values exceed one buffer"
-            new CudaBuffer(rows, columns, accelerator.Allocate1D<float32>(int64 rows * int64 columns)) :> IBuffer
+            let buffer = accelerator.Allocate1D<float32>(int64 rows * int64 columns)
+            counted (4L * int64 rows * int64 columns)
+            new CudaBuffer(rows, columns, buffer) :> IBuffer
 
         member _.AllocateIndices(length) =
             bind ()
             if length <= 0 then invalidArg (nameof length) "An index buffer needs a positive length"
-            new CudaIndexBuffer(accelerator.Allocate1D<int>(int64 length)) :> IIndexBuffer
+            let buffer = accelerator.Allocate1D<int>(int64 length)
+            counted (4L * int64 length)
+            new CudaIndexBuffer(buffer) :> IIndexBuffer
 
         member _.Upload(source, destination, rows) =
             bind ()
@@ -500,16 +561,44 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
 
         member _.LoadWeight(t) =
             bind ()
-            match t.Type with
-            | GgmlType.F32 | GgmlType.F16 | GgmlType.BF16 | GgmlType.Q8_0 | GgmlType.Q4_K | GgmlType.Q6_K -> ()
-            | other when (GgmlTypes.groupFormat other).IsSome -> ()
-            | other -> raise (NotSupportedException $"CUDA cannot hold '%s{t.Name}' in %A{other}; convert it on load")
-            if (t.Type = GgmlType.F16 || t.Type = GgmlType.BF16) && t.Columns % 2 <> 0 then
-                raise (NotSupportedException $"'%s{t.Name}': half-precision rows need an even column count")
+            checkLoadable t
             let buffer = accelerator.Allocate1D<byte>(GpuLayout.deviceBytes t)
+            counted (GpuLayout.deviceBytes t)
             try
                 uploader.Upload(t, buffer.View.AsContiguous())
                 new CudaWeight(t.Name, t.Type, t.Rows, t.Columns, buffer.View.AsContiguous(), Some(buffer :> IDisposable)) :> IWeight
+            with _ ->
+                buffer.Dispose()
+                reraise ()
+
+        member _.AllocateMany(shapes, indexLengths) =
+            bind ()
+            OperationChecks.group shapes indexLengths
+            let sizes = WeightPacking.groupSizes shapes indexLengths
+            let struct (offsets, total) = WeightPacking.layout sizes
+            let buffer = accelerator.Allocate1D<byte>(max 1L total)
+            counted total
+            let view (i: int) = buffer.View.SubView(offsets.[i], sizes.[i]).AsContiguous()
+            let buffers =
+                shapes |> Array.mapi (fun i (struct (rows, columns)) -> new CudaBuffer(rows, columns, (view i).Cast<float32>(), None) :> IBuffer)
+            let indices =
+                indexLengths |> Array.mapi (fun j _ -> new CudaIndexBuffer((view (shapes.Length + j)).Cast<int>(), None) :> IIndexBuffer)
+            struct (buffers, indices, buffer :> IDisposable)
+
+        member _.LoadWeights(tensors) =
+            bind ()
+            for t in tensors do checkLoadable t
+            let struct (offsets, total) = WeightPacking.layout (tensors |> Array.map GpuLayout.deviceBytes)
+            let buffer = accelerator.Allocate1D<byte>(max 1L total)
+            counted total
+            try
+                let weights =
+                    tensors
+                    |> Array.mapi (fun i t ->
+                        let view = buffer.View.SubView(offsets.[i], GpuLayout.deviceBytes t).AsContiguous()
+                        uploader.Upload(t, view)
+                        new CudaWeight(t.Name, t.Type, t.Rows, t.Columns, view, None) :> IWeight)
+                struct (weights, buffer :> IDisposable)
             with _ ->
                 buffer.Dispose()
                 reraise ()
@@ -520,7 +609,11 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
 
         member _.CreateKvPool(blocks, blockSize, layers, kvHeads, headDim, keySummaries) =
             bind ()
-            new CudaKvPool(accelerator, blocks, blockSize, layers, kvHeads, headDim, keySummaries) :> IKvPool
+            let pool = new CudaKvPool(accelerator, blocks, blockSize, layers, kvHeads, headDim, keySummaries)
+            // Its keys and values, then its summaries: two allocations.
+            counted pool.DataBytes
+            counted pool.SummaryBytes
+            pool :> IKvPool
 
         member _.RmsNorm(output, x, rows, w, eps) =
             bind ()
@@ -589,6 +682,7 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
                 | true, t -> t
                 | _ ->
                     let t = accelerator.Allocate1D<float>(int64 spec.Frequencies.Length)
+                    counted (8L * int64 spec.Frequencies.Length)
                     try t.CopyFromCPU(stream, spec.Frequencies)
                     with _ ->
                         t.Dispose()

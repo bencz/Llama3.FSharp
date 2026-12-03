@@ -173,6 +173,23 @@ type CpuBackend(options: CpuOptions) =
 
         member _.LoadWeight(t) = new CpuWeight(t) :> IWeight
 
+        // Host memory has no allocation rounding to save: each buffer on its own, no owner.
+        member this.AllocateMany(shapes, indexLengths) =
+            OperationChecks.group shapes indexLengths
+            let self = this :> IComputeBackend
+            let owned = Collections.Generic.List<IDisposable>()
+            try
+                let buffers = shapes |> Array.map (fun (struct (rows, columns)) -> let b = self.Allocate(rows, columns) in owned.Add b; b)
+                let indices = indexLengths |> Array.map (fun n -> let i = self.AllocateIndices n in owned.Add i; i)
+                struct (buffers, indices, { new IDisposable with member _.Dispose() = () })
+            with _ ->
+                for o in owned do o.Dispose()
+                reraise ()
+
+        // Host memory has no allocation rounding to save: each weight on its own, no owner.
+        member _.LoadWeights(tensors) =
+            struct (tensors |> Array.map (fun t -> new CpuWeight(t) :> IWeight), { new IDisposable with member _.Dispose() = () })
+
         member _.SliceRows(weight, firstRow, rowCount) =
             let w = CpuArgs.weight weight
             if firstRow + rowCount > w.RowCount then

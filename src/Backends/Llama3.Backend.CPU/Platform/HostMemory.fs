@@ -17,6 +17,6 @@ module internal HostMemory =
                         if parts.Length >= 2 then Some(parts.[0], int64 parts.[1] * 1024L) else None)
                     |> Map.ofSeq
                 match values.TryFind "MemAvailable", values.TryFind "MemTotal" with
-                | Some free, Some total -> Some { Free = free; Total = total }
+                | Some free, Some total -> Some { Free = free; Total = total; AllocationGranularity = int64 Environment.SystemPageSize }
                 | _ -> None
             with :? IOException | :? FormatException -> None

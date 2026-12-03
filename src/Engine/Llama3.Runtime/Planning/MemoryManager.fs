@@ -27,6 +27,17 @@ type MemoryEstimate =
     member e.LayerWeights(layer: int) = e.AttentionWeights.[layer] + e.FfnWeights.[layer]
     member e.TotalWeights = Array.sum e.AttentionWeights + Array.sum e.FfnWeights + e.Output
 
+/// How an accelerator stores and allocates, for a memory estimate.
+type DeviceAccounting =
+    { /// Bytes of a tensor in the accelerator's storage layout.
+      TensorBytes: HostTensor -> int64
+      /// What the accelerator rounds an allocation up to.
+      Granularity: int64
+      /// Bytes of the tables the accelerator uploads for the model's formats (0: none).
+      TableBytes: HostModel -> int64
+      /// Whether its products quantize activations (a buffer of int8 rows).
+      Int8Rows: bool }
+
 module MemoryManager =
 
     /// VRAM kept free for the CUDA context, kernel images, allocator slack and other processes:
@@ -38,44 +49,53 @@ module MemoryManager =
         | Some mb -> raise (ArgumentOutOfRangeException("GpuReserveMB", mb, "must not be negative"))
         | None -> max (256L <<< 20) (total / 64L)
 
-    /// Granularity of device allocations (ILGPU/CUDA round small buffers up).
-    let private allocationGranularity = 512L
-
-    let private padded (bytes: int64) = Numerics.alignUp bytes allocationGranularity
-
-    /// <paramref name="deviceBytes"/> gives the size of a tensor in the accelerator's storage
-    /// layout; <paramref name="poolTokens"/> is what the KV pool holds and <paramref name="limits"/>
-    /// bound a step (its rows, sampled rows and block-table entries).
-    let estimate (deviceBytes: HostTensor -> int64) (model: HostModel) (poolTokens: int) (blockSize: int) (limits: StepLimits) : MemoryEstimate =
+    /// <paramref name="device"/> says how the accelerator stores and allocates (DeviceAccounting);
+    /// every allocation counted is padded to its granularity: the resident weights of a layer part
+    /// are one packed allocation (WeightPacking.layout), each workspace group one (WorkspaceShapes,
+    /// as AllocateMany packs it), the KV pool one with its summaries another;
+    /// <paramref name="poolTokens"/> is what the KV pool holds and <paramref name="limits"/> bound
+    /// a step (its rows, sampled rows and block-table entries).
+    let estimate (device: DeviceAccounting) (model: HostModel) (poolTokens: int) (blockSize: int) (limits: StepLimits) : MemoryEstimate =
+        let granularity = device.Granularity
+        if granularity <= 0L then invalidArg (nameof device) "An allocation granularity must be positive"
+        let padded (bytes: int64) = (bytes + granularity - 1L) / granularity * granularity
+        let deviceBytes = device.TensorBytes
         let c = model.Config
         let r = int64 limits.MaxRows
-        let samples = int64 limits.MaxSamples
-        let floats (n: int64) = padded (n * 4L)
-        let size (tensors: HostTensor list) = tensors |> List.sumBy (fun t -> padded (deviceBytes t))
+        let size (tensors: HostTensor list) =
+            let struct (_, total) = WeightPacking.layout (tensors |> List.distinct |> List.map deviceBytes |> Array.ofList)
+            padded total
+        let widest =
+            [ c.Dim; c.QDim; c.HiddenDim; (match c.Moe with Some m -> m.ExpertHiddenDim | None -> 0) ] |> List.max
         let blocks = int64 (Numerics.divUp poolTokens blockSize)
+        /// One allocation of a workspace group (WorkspaceShapes), packed as AllocateMany packs it.
+        let group (struct (shapes, lengths): struct (struct (int * int)[] * int[])) =
+            let struct (_, total) = WeightPacking.layout (WeightPacking.groupSizes shapes lengths)
+            padded total
         let moeScratch =
             match c.Moe with
-            | Some m ->
-                let k = int64 m.ExpertsPerToken
-                floats (r * int64 m.ExpertCount) + floats (r * k * int64 c.Dim) + floats (r * k)
-                + k * (2L * floats (r * int64 c.Dim) + 2L * floats (r * int64 m.ExpertHiddenDim) + 2L * floats r)
+            | Some m -> group (WorkspaceShapes.moe c m limits)
             | None -> 0L
         { AttentionWeights = model.Layers |> Array.map (fun l -> size l.Attention.Tensors)
           FfnWeights = model.Layers |> Array.map (fun l -> size l.Ffn.Tensors)
           IsMoe = c.Moe.IsSome
-          KvPerLayer = 2L * padded (blocks * int64 blockSize * int64 c.KvDim * 4L)
+          KvPerLayer = 2L * blocks * int64 blockSize * int64 c.KvDim * 4L
           KvPerToken = 2L * int64 c.KvDim * 4L
-          Output = padded (deviceBytes model.OutputNorm) + padded (deviceBytes model.Output)
+          Output = size [ model.OutputNorm; model.Output ]
           Workspace =
-            3L * floats (r * int64 c.Dim)
-            + 2L * floats (r * int64 c.QDim)
-            + 2L * floats (r * int64 c.KvDim)
-            + (if c.Moe.IsSome then 2L * floats 1L else 2L * floats (r * int64 c.HiddenDim))
-            + 5L * floats r + floats (int64 limits.MaxTableEntries)
+            group (WorkspaceShapes.activations c limits)
+            + group (WorkspaceShapes.classifier c limits)
             + moeScratch
-            + floats (samples * int64 c.VocabSize) + floats (samples * int64 c.Dim) + floats samples
             // The RoPE frequency table: one float64 per pair.
             + padded (8L * int64 (c.HeadDim / 2))
+            // The KV pool's allocation and its summaries' (the layers' keys and values are counted
+            // unpadded in KvPerLayer).
+            + 2L * granularity
+            // The int8 activation rows of the widest product input, when its products take them (5
+            // words per 16 activations: packed int8, scales, outlier masks).
+            + (if device.Int8Rows then padded (4L * r * (int64 widest / 4L + int64 widest / 16L)) else 0L)
+            // The tables the device uploads for the model's formats (the IQ grids).
+            + (match device.TableBytes model with 0L -> 0L | bytes -> padded bytes)
           Embedding = model.TokenEmbedding.SizeInBytes }
 
     /// Usable GPU bytes: free memory minus the reserve, capped by the user limit.
@@ -85,9 +105,27 @@ module MemoryManager =
         | Some mb -> min available (int64 mb <<< 20)
         | None -> available
 
+    /// The accounting of a plan over <paramref name="gpus"/>: their device layout, the coarsest of
+    /// their allocation granularities (every GPU's allocations padded to it), their tables, and
+    /// int8 rows when any of them quantizes activations.
+    let accountingOf (gpus: IComputeBackend list) : DeviceAccounting =
+        { TensorBytes = Llama3.Backend.Cuda.GpuLayout.deviceBytes
+          Granularity = gpus |> List.choose (fun b -> b.MemoryInfo |> Option.map (fun m -> m.AllocationGranularity)) |> List.fold max 1L
+          TableBytes = Llama3.Backend.Cuda.GpuLayout.tableBytes
+          Int8Rows = gpus |> List.exists (function :? Llama3.Backend.Cuda.CudaBackend as c -> c.Int8Activations.IsSome | _ -> false) }
+
     let formatBytes (bytes: int64) =
         let b = float bytes
         if b >= 1073741824.0 then $"%.2f{b / 1073741824.0} GiB"
         elif b >= 1048576.0 then $"%.1f{b / 1048576.0} MiB"
         elif b >= 1024.0 then $"%.1f{b / 1024.0} KiB"
         else $"%d{bytes} B"
+
+    /// A plan note for each of <paramref name="gpus"/> whose allocation granularity was measured
+    /// (its driver cannot report it).
+    let granularityNotes (gpus: IComputeBackend list) =
+        [ for b in gpus do
+              match b with
+              | :? Llama3.Backend.Cuda.CudaBackend as c when c.Device.GranularityMeasured ->
+                  yield $"%s{c.Device.Name}: the driver does not report its allocation granularity; measured %s{formatBytes c.Device.AllocationGranularity}"
+              | _ -> () ]

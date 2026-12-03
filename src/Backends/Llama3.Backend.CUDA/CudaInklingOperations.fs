@@ -15,7 +15,7 @@ type CudaConvolutionStates(backend: CudaBackend, slots: int, floatsPerSlot: int)
         if floatsPerSlot < 0 then invalidArg (nameof floatsPerSlot) "A slot holds no negative count of floats"
     let buffer =
         backend.Bind()
-        let b = backend.Accelerator.Allocate1D<float32>(max 1L (int64 slots * int64 floatsPerSlot))
+        let b = backend.AllocateFloats(max 1L (int64 slots * int64 floatsPerSlot))
         b.View.MemSetToZero(backend.Stream)
         b
     let check (slot: int) =
@@ -119,7 +119,7 @@ type CudaInklingOperations(backend: CudaBackend) =
             match ones.TryGetValue n with
             | true, b -> b.View.AsContiguous()
             | _ ->
-                let b = accelerator.Allocate1D<float32>(int64 n)
+                let b = backend.AllocateFloats(int64 n)
                 b.View.CopyFromCPU(stream, Array.create n 1.0f)
                 stream.Synchronize()
                 ones.[n] <- b
