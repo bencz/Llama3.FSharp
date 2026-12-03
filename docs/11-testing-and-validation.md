@@ -767,24 +767,29 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   stopped (`length` only at the token limit) and every row has prompt tokens and cache bytes; rows
   lost with a torn last line, and transcript lines lost alone, are rebuilt from the mind's events
   equal to the originals; a directory of another script is refused.
-- **Model fingerprint cache and views:** a leftover temporary of a cache is swept by its next write
-  while another cache's stays; a model's fingerprint is computed once (a forged cached value proves
-  the files are not read again), kept for a file rewritten with the same size and time (documented),
-  and recomputed for another time, size, order or path; files changed since loading (another size,
-  or the same size with another time) are refused; every single-bit change of a cache file, every
-  cut, and a directory in its place still give the right fingerprint. Each tokenizer has its own
-  view, caught up exactly from the mind (uncommitted episodes excluded, more than one segment);
-  switching tokenizers leaves the first view byte for byte as it was and switching back reuses it;
-  the same metadata fingerprint with other merges gets another view; a deleted, damaged, commit-less
-  or garbage view, one ahead of its mind, and one derived from other text are rebuilt and read
-  right. A catch-up that fails midway (records committed before the failure, two pending at it)
-  drops what it did not commit and resumes to exact tokens; readers beside a catch-up get exact
-  tokens; a view stops a running catch-up when its mind closes and refuses to catch up once it is
-  closed and the reopened mind gives a new instance that goes on; the implementation and runtime
-  versions change the key; a view directory that cannot be read raises and is left as it was; a
-  record of a kind the format does not have stops a catch-up before it; one key gives one instance
-  per mind, closed with the mind; a damaged record in the middle of a sealed view segment is a cache
-  miss that still gives the right tokens.
+- **Model fingerprint cache and views:** paths are kept exactly (lone surrogates and every script
+  read back as themselves; two paths a lenient UTF-8 would merge stay apart, in the record and in
+  the file name, as do units that differ only in their high byte); cache files forged with a valid
+  CRC-32 (counts that overrun, fall short or are huge, another file count, a byte too many or too
+  few, a body too short, a path matching every byte past the end of the file) are misses, never an
+  exception; a leftover temporary of a cache is swept by its next write while another cache's stays;
+  a model's fingerprint is computed once (a forged cached value proves the files are not read
+  again), kept for a file rewritten with the same size and time (documented), and recomputed for
+  another time, size, order or path; files changed since loading (another size, or the same size
+  with another time) are refused; every single-bit change of a cache file, every cut, and a
+  directory in its place still give the right fingerprint. Each tokenizer has its own view, caught
+  up exactly from the mind (uncommitted episodes excluded, more than one segment); switching
+  tokenizers leaves the first view byte for byte as it was and switching back reuses it; the same
+  metadata fingerprint with other merges gets another view; a deleted, damaged, commit-less or
+  garbage view, one ahead of its mind, and one derived from other text are rebuilt and read right. A
+  catch-up that fails midway (records committed before the failure, two pending at it) drops what it
+  did not commit and resumes to exact tokens; readers beside a catch-up get exact tokens; a view
+  stops a running catch-up when its mind closes and refuses to catch up once it is closed and the
+  reopened mind gives a new instance that goes on; the implementation and runtime versions change
+  the key; a view directory that cannot be read raises and is left as it was; a record of a kind the
+  format does not have stops a catch-up before it; one key gives one instance per mind, closed with
+  the mind; a damaged record in the middle of a sealed view segment is a cache miss that still gives
+  the right tokens.
 - **KV bookkeeping:** a simulated device (`tests/KvTests/DeviceModel.fs`) stores in every KV slot
   and state slot the identity of what produced it (the whole token prefix, its namespace and extra
   key). Thousands of random operations (open, prefix hits, single and batched steps with one copy

@@ -5,24 +5,23 @@ open System.Buffers.Binary
 open System.IO
 open System.IO.Hashing
 open System.Security.Cryptography
-open System.Text
 open Llama3.Core
 
 /// Content fingerprints of models (Fingerprint.ofFiles over every file of the model), computed once
 /// and kept under the host root in <c>root/%models/</c>: reading a model's every byte happens again
 /// only when one of its files changes path, size or modification time.
 ///
-/// A file rewritten in place with the same size and modification time keeps its cached
-/// fingerprint: the cache trusts what the file system reports. One cache file per list of files,
-/// named by the SHA-256 of the list: magic u64 "LLMODFP1", file count u32, then per file its full
-/// path (u32 length, UTF-8), size i64 and modification time (UTC ticks) i64, then the fingerprint
-/// (16 bytes), then CRC-32 of everything before it. A cache file that is missing, damaged or
-/// describes other files is recomputed; one that cannot be written is not an error. The files must
-/// still be the ones the model was loaded from (LoadedModel.SourceStamps), before and after they
-/// are read.
+/// A file rewritten in place with the same size and modification time keeps its cached fingerprint:
+/// the cache trusts what the file system reports. One cache file per list of files, named by the
+/// SHA-256 of the list: magic u64 "LLMODFP2", file count u32, then per file its full path (u32
+/// count of UTF-16 code units, then the units, little-endian), size i64 and modification time (UTC
+/// ticks) i64, then the fingerprint (16 bytes), then CRC-32 of everything before it. A cache file
+/// that is missing, damaged or describes other files is recomputed; one that cannot be written is
+/// not an error. The files must still be the ones the model was loaded from
+/// (LoadedModel.SourceStamps), before and after they are read.
 module ModelFingerprints =
 
-    let private magic = BinaryPrimitives.ReadUInt64LittleEndian("LLMODFP1"B)
+    let private magic = BinaryPrimitives.ReadUInt64LittleEndian("LLMODFP2"B)
 
     /// What identifies the files on disk now: full path, size, modification time.
     let private describe (files: string[]) =
@@ -31,62 +30,78 @@ module ModelFingerprints =
             let info = FileInfo full
             struct (full, info.Length, info.LastWriteTimeUtc.Ticks))
 
+    /// The cache file's bytes for <paramref name="stamps"/> and <paramref name="fingerprint"/>.
+    /// Paths are their UTF-16 code units, so every path (a lone surrogate included) is kept
+    /// exactly.
     let internal encode (stamps: struct (string * int64 * int64)[]) (fingerprint: Fingerprint) =
-        use stream = new MemoryStream()
-        use w = new BinaryWriter(stream, UTF8Encoding(false, true), true)
-        w.Write magic
-        w.Write(uint32 stamps.Length)
-        for struct (path, size, ticks) in stamps do
-            let bytes = Encoding.UTF8.GetBytes path
-            w.Write(uint32 bytes.Length)
-            w.Write bytes
-            w.Write size
-            w.Write ticks
-        let fp = Array.zeroCreate<byte> 16
-        fingerprint.WriteTo(Span fp)
-        w.Write fp
-        w.Flush()
-        let body = stream.ToArray()
-        let crc = Array.zeroCreate<byte> 4
-        BinaryPrimitives.WriteUInt32LittleEndian(Span crc, Crc32.HashToUInt32(ReadOnlySpan body))
-        Array.append body crc
+        let mutable size = 8L + 4L + 16L + 4L
+        for struct (path, _, _) in stamps do size <- size + 4L + 2L * int64 path.Length + 16L
+        // A cache that cannot be written is not an error: get swallows IOException.
+        if size > int64 Array.MaxLength then raise (IOException "The paths are too long for one cache file")
+        let bytes = Array.zeroCreate<byte> (int size)
+        let out = Span bytes
+        BinaryPrimitives.WriteUInt64LittleEndian(out, magic)
+        BinaryPrimitives.WriteUInt32LittleEndian(out.Slice 8, uint32 stamps.Length)
+        let mutable at = 12
+        for struct (path, length, ticks) in stamps do
+            BinaryPrimitives.WriteUInt32LittleEndian(out.Slice at, uint32 path.Length)
+            at <- at + 4
+            for c in path do
+                BinaryPrimitives.WriteUInt16LittleEndian(out.Slice at, uint16 c)
+                at <- at + 2
+            BinaryPrimitives.WriteInt64LittleEndian(out.Slice at, length)
+            BinaryPrimitives.WriteInt64LittleEndian(out.Slice(at + 8), ticks)
+            at <- at + 16
+        fingerprint.WriteTo(out.Slice(at, 16))
+        BinaryPrimitives.WriteUInt32LittleEndian(out.Slice(at + 16), Crc32.HashToUInt32(ReadOnlySpan(bytes, 0, at + 16)))
+        bytes
 
-    /// The fingerprint a cache file holds, when it is intact and describes exactly these files.
+    /// The fingerprint a cache file holds, when it is intact and describes exactly these files:
+    /// every length is bounded by what is left, and every field is compared without decoding text.
     let internal tryDecode (bytes: byte[]) (stamps: struct (string * int64 * int64)[]) =
-        if bytes.Length < 8 + 4 + 16 + 4 then ValueNone
-        elif BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(bytes, bytes.Length - 4, 4)) <> Crc32.HashToUInt32(ReadOnlySpan(bytes, 0, bytes.Length - 4)) then ValueNone
+        let data = ReadOnlySpan bytes
+        if bytes.Length < 8 + 4 + 16 + 4
+           || BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(bytes.Length - 4)) <> Crc32.HashToUInt32(data.Slice(0, bytes.Length - 4))
+           || BinaryPrimitives.ReadUInt64LittleEndian data <> magic
+           || int64 (BinaryPrimitives.ReadUInt32LittleEndian(data.Slice 8)) <> int64 stamps.Length then ValueNone
         else
-            try
-                use r = new BinaryReader(new MemoryStream(bytes, 0, bytes.Length - 4), UTF8Encoding(false, true))
-                if r.ReadUInt64() <> magic || int64 (r.ReadUInt32()) <> int64 stamps.Length then ValueNone
+            let body = bytes.Length - 4 - 16
+            let mutable at = 12
+            let mutable same = true
+            let mutable i = 0
+            while same && i < stamps.Length do
+                let struct (path, length, ticks) = stamps.[i]
+                if at + 4 > body then same <- false
                 else
-                    let mutable same = true
-                    for struct (path, size, ticks) in stamps do
-                        // Every field is read whatever the comparison says, and lengths are bounded
-                        // by what is left.
-                        let length = int64 (r.ReadUInt32())
-                        if length > r.BaseStream.Length - r.BaseStream.Position then raise (EndOfStreamException())
-                        let stored = Encoding.UTF8.GetString(r.ReadBytes(int length))
-                        let storedSize = r.ReadInt64()
-                        let storedTicks = r.ReadInt64()
-                        same <- same && stored = path && storedSize = size && storedTicks = ticks
-                    let fp = r.ReadBytes 16
-                    if same && fp.Length = 16 && r.BaseStream.Position = r.BaseStream.Length then ValueSome(Fingerprint.Read(ReadOnlySpan fp))
-                    else ValueNone
-            with
-            | :? EndOfStreamException
-            | :? DecoderFallbackException -> ValueNone
+                    let units = int64 (BinaryPrimitives.ReadUInt32LittleEndian(data.Slice at))
+                    if units <> int64 path.Length || int64 at + 4L + 2L * units + 16L > int64 body then same <- false
+                    else
+                        at <- at + 4
+                        let mutable k = 0
+                        while same && k < path.Length do
+                            same <- BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(at + 2 * k)) = uint16 path.[k]
+                            k <- k + 1
+                        at <- at + 2 * path.Length
+                        same <- same && BinaryPrimitives.ReadInt64LittleEndian(data.Slice at) = length
+                                     && BinaryPrimitives.ReadInt64LittleEndian(data.Slice(at + 8)) = ticks
+                        at <- at + 16
+                i <- i + 1
+            if same && at = body then ValueSome(Fingerprint.Read(data.Slice(at, 16))) else ValueNone
 
-    /// The cache file of a list of files under <paramref name="root"/>.
+    /// The cache file of a list of files under <paramref name="root"/>: named by the SHA-256 of the
+    /// full paths' UTF-16 code units, separated by U+0000.
     let cachePath (root: string) (files: string[]) =
         let key = files |> Array.map Path.GetFullPath |> String.concat "\u0000"
-        MindLayout.modelFingerprint root (Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes key)))
+        let units = Array.zeroCreate<byte> (2 * key.Length)
+        for k in 0 .. key.Length - 1 do BinaryPrimitives.WriteUInt16LittleEndian(Span(units, 2 * k, 2), uint16 key.[k])
+        MindLayout.modelFingerprint root (Convert.ToHexStringLower(SHA256.HashData(ReadOnlySpan units)))
 
     /// The content fingerprint of the model made of <paramref name="files"/> (in order) as it was
-    /// loaded, when the files still are what <paramref name="loaded"/> recorded at loading: from the
-    /// cache under <paramref name="root"/>, else computed with up to <paramref name="parallelism"/>
-    /// leaves hashed at once and cached. Raises IOException when a file changed since loading or
-    /// while it was read: the fingerprint would not name the content in memory.
+    /// loaded, when the files still are what <paramref name="loaded"/> recorded at loading: from
+    /// the cache under <paramref name="root"/>, else computed with up to <paramref
+    /// name="parallelism"/> leaves hashed at once and cached. Raises IOException when a file
+    /// changed since loading or while it was read: the fingerprint would not name the content in
+    /// memory.
     let get (root: string) (files: string[]) (loaded: FileStamp[]) (parallelism: int) : Fingerprint =
         if loaded.Length <> files.Length then
             raise (ArgumentException("One stamp per file", nameof loaded))

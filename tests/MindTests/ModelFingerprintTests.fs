@@ -70,6 +70,77 @@ let ``a model's fingerprint is computed once and recomputed when its files chang
         Assert.Equal(get root [| a; b |] 2, get root [| copy; b |] 2)
         Assert.Empty(Directory.GetFiles(Path.GetDirectoryName cache, "*.tmp")))
 
+/// The cache keeps paths exactly, as UTF-16 code units: a path with a lone surrogate or any script
+/// reads back as itself, and a path that differs in one unit, a size or a time does not match.
+[<Fact>]
+let ``cached paths are kept exactly, lone surrogates and every script included`` () =
+    let fp: Fingerprint = { High = 0x0123456789abcdefUL; Low = 0xfedcba9876543210UL }
+    // Built at run time: the compiler turns a lone surrogate in a literal into U+FFFD.
+    let unit (code: int) = string (char code)
+    for path in [ "/m/model.gguf"; "/m/" + unit 0xD800 + "lone.gguf"; "/m/lone" + unit 0xDFFF; "/m/\u4f60\u597d\u00e9\U0001F600.gguf"; "" ] do
+        let stamps = [| struct (path, 123L, 456L); struct ("/m/other", 0L, -1L) |]
+        let bytes = ModelFingerprints.encode stamps fp
+        Assert.Equal(ValueSome fp, ModelFingerprints.tryDecode bytes stamps)
+        for other in [ path + "x"; (if path.Length > 0 then path.Substring(0, path.Length - 1) else "y") ] do
+            Assert.Equal(ValueNone, ModelFingerprints.tryDecode bytes [| struct (other, 123L, 456L); struct ("/m/other", 0L, -1L) |])
+        Assert.Equal(ValueNone, ModelFingerprints.tryDecode bytes [| struct (path, 124L, 456L); struct ("/m/other", 0L, -1L) |])
+        Assert.Equal(ValueNone, ModelFingerprints.tryDecode bytes [| struct (path, 123L, 456L) |])
+    // Two lone surrogates that a lenient UTF-8 would both turn into U+FFFD stay apart, in the
+    // record and in the cache file's name.
+    let a, b = "/m/" + unit 0xD800, "/m/" + unit 0xD801
+    Assert.NotEqual<string>(a, b)
+    let bytes = ModelFingerprints.encode [| struct (a, 1L, 1L) |] fp
+    Assert.Equal(ValueSome fp, ModelFingerprints.tryDecode bytes [| struct (a, 1L, 1L) |])
+    Assert.Equal(ValueNone, ModelFingerprints.tryDecode bytes [| struct (b, 1L, 1L) |])
+    Assert.NotEqual<string>(ModelFingerprints.cachePath "root" [| a |], ModelFingerprints.cachePath "root" [| b |])
+
+/// Cache files forged with a valid CRC-32 (damage the checksum cannot see): counts that overrun,
+/// fall short or are huge, another file count, a byte too many or too few, and a body too short
+/// for any field are misses, never an exception or a fingerprint.
+[<Fact>]
+let ``forged cache files with a valid checksum are misses`` () =
+    let fp: Fingerprint = { High = 1UL; Low = 2UL }
+    let path = "/m/model.gguf"
+    let stamps = [| struct (path, 10L, 20L) |]
+    let good = ModelFingerprints.encode stamps fp
+    Assert.Equal(ValueSome fp, ModelFingerprints.tryDecode good stamps)
+    /// The body edited, then sealed again with its CRC-32.
+    let reseal (edit: ResizeArray<byte> -> unit) =
+        let body = ResizeArray<byte>(good.[.. good.Length - 5])
+        edit body
+        let bytes = Array.append (body.ToArray()) (Array.zeroCreate 4)
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(
+            Span(bytes, bytes.Length - 4, 4), IO.Hashing.Crc32.HashToUInt32(ReadOnlySpan(bytes, 0, bytes.Length - 4)))
+        bytes
+    let setU32 (at: int) (value: uint32) (body: ResizeArray<byte>) =
+        let b = BitConverter.GetBytes value
+        if not BitConverter.IsLittleEndian then Array.Reverse b
+        for k in 0 .. 3 do body.[at + k] <- b.[k]
+    let cases =
+        [ "a huge unit count", reseal (setU32 12 UInt32.MaxValue)
+          "one unit more", reseal (setU32 12 (uint32 path.Length + 1u))
+          "one unit fewer", reseal (setU32 12 (uint32 path.Length - 1u))
+          "another file count", reseal (setU32 8 2u)
+          "a byte too many", reseal (fun b -> b.Insert(b.Count - 16, 0uy))
+          "a byte too few", reseal (fun b -> b.RemoveAt(b.Count - 17))
+          "a body too short", reseal (fun b -> b.RemoveRange(12, b.Count - 12)) ]
+    for name, bytes in cases do
+        let decoded = Record.Exception(fun () -> Assert.Equal(ValueNone, ModelFingerprints.tryDecode bytes stamps))
+        Assert.True(isNull decoded, $"%s{name}: %A{decoded}")
+    // The stamps' own count matched to the forged one: the bounds, not the count, refuse it.
+    let longer = [| struct (path + "x", 10L, 20L) |]
+    Assert.Equal(ValueNone, ModelFingerprints.tryDecode (reseal (setU32 12 (uint32 path.Length + 1u))) longer)
+    // A path forged to match every byte up to the end of the file and one unit past it: only the
+    // bounds stop the comparison from reading past the array.
+    let units = (good.Length - 16) / 2 + 1
+    let forged = reseal (setU32 12 (uint32 units))
+    let chars = Array.init units (fun k -> if 16 + 2 * k + 1 < forged.Length then char (int forged.[16 + 2 * k] ||| (int forged.[17 + 2 * k] <<< 8)) else 'x')
+    let overrun = Record.Exception(fun () -> Assert.Equal(ValueNone, ModelFingerprints.tryDecode forged [| struct (String chars, 10L, 20L) |]))
+    Assert.True(isNull overrun, $"%A{overrun}")
+    // Units that differ only in their high byte are other paths.
+    let wide = ModelFingerprints.encode [| struct ("/m/\u0141", 1L, 1L) |] fp
+    Assert.Equal(ValueNone, ModelFingerprints.tryDecode wide [| struct ("/m/A", 1L, 1L) |])
+
 [<Fact>]
 let ``damaged or unwritable cache files never give a wrong fingerprint`` () =
     inTempDirectory (fun dir ->

@@ -178,8 +178,9 @@ the files are unchanged, so a model's every byte is read again only when one of 
 path, size or modification time. A file rewritten in place with the same size and modification time
 keeps its cached fingerprint: the cache trusts what the file system reports.
 
-One cache file per list of files, named by the SHA-256 of the full paths: magic `LLMODFP1`, file
-count, then per file its path (length and UTF-8), size and modification time (UTC ticks), the
+One cache file per list of files, named by the SHA-256 of the full paths' UTF-16 code units: magic
+`LLMODFP2`, file count, then per file its path (the count of its UTF-16 code units and the units, so
+every path, a lone surrogate included, is kept exactly), size and modification time (UTC ticks), the
 fingerprint, and CRC-32 of everything before. A cache file that is missing, damaged or describes
 other files is recomputed; one that cannot be written is not an error. It is written through
 `Durable.writeThrough` without a flush to the device (its checksum refuses a torn file), and the
