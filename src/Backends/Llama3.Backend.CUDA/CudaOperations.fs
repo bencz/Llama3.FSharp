@@ -24,6 +24,15 @@ type CudaDeviceInfo =
       /// with int8 activations run only there.
       Dp4a: bool }
 
+/// A kernel loaded on the accelerator and its typed launcher: the kernel itself answers what the
+/// driver computes from its registers and shared memory (CudaBackend's waveGroups).
+[<Sealed>]
+type internal KernelLaunch<'Launcher when 'Launcher :> Delegate>(kernel: Kernel) =
+    /// Loads the kernel function behind <paramref name="source"/> (a delegate built straight from it).
+    new(accelerator: Accelerator, source: Delegate) = KernelLaunch<'Launcher>(accelerator.LoadKernel(source.Method))
+    member _.Kernel = kernel
+    member val Invoke: 'Launcher = kernel.CreateLauncherDelegate<'Launcher>()
+
 /// Kernel launchers, compiled on first use. Delegates are built straight from the kernel
 /// functions (F# 11 direct delegate construction): the compiler checks every signature and the
 /// delegate targets the static method itself, which is what ILGPU compiles.
@@ -31,39 +40,63 @@ type internal KernelSet(accelerator: Accelerator) =
     member val MatVecF32: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int>> =
         lazy (accelerator.LoadKernel(
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int>(MatVecKernels.matVecF32)))
-    member val MatVecWordsShared: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>> =
-        lazy (accelerator.LoadKernel(
+    member val MatVecWordsShared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>(MatVecKernels.matVecWordsShared)))
-    member val MatVecQ4KPairs: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>> =
-        lazy (accelerator.LoadKernel(
+    member val MatVecQ4KPairs: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>(MatVecKernels.matVecQ4KPairs)))
-    member val MatVecQ6KPairs: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>> =
-        lazy (accelerator.LoadKernel(
+    member val MatVecQ6KPairs: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>(MatVecKernels.matVecQ6KPairs)))
-    member val MatVecGroupsShared: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>> =
-        lazy (accelerator.LoadKernel(
+    member val MatVecGroupsShared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>(GroupKernels.matVecShared)))
-    member val MatVecGroupsGlobal: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>> =
-        lazy (accelerator.LoadKernel(
+    member val MatVecGroupsGlobal: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, ArrayView<uint32>, int, int, int, int, int>(GroupKernels.matVecGlobal)))
-    member val MatVecWordsGlobal: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>> =
-        lazy (accelerator.LoadKernel(
+    member val MatVecWordsGlobal: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int, int>(MatVecKernels.matVecWordsGlobal)))
     member val QuantizeRows: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<int>, ArrayView<float32>, int, int, float32, float32>> =
         lazy (accelerator.LoadKernel(
             Action<ArrayView<int>, ArrayView<float32>, int, int, float32, float32>(QuantizedKernels.quantizeRows)))
-    member val MatVecQ8_0Shared: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>> =
-        lazy (accelerator.LoadKernel(
+    member val MatVecQ8_0Shared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
             Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ8_0Shared)))
-    member val MatVecQ8_0Global: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>> =
-        lazy (accelerator.LoadKernel(
+    member val MatVecQ8_0Global: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
             Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ8_0Global)))
-    member val MatVecQ4_KShared: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>> =
-        lazy (accelerator.LoadKernel(
+    member val MatVecQ4_KShared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
             Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ4_KShared)))
-    member val MatVecQ4_KGlobal: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>> =
-        lazy (accelerator.LoadKernel(
+    member val MatVecQ4_KGlobal: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
             Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ4_KGlobal)))
+    member val MatVecQ8_0Shared1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ8_0Shared1)))
+    member val MatVecQ8_0Global1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ8_0Global1)))
+    member val MatVecQ4_KShared1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ4_KShared1)))
+    member val MatVecQ4_KGlobal1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ4_KGlobal1)))
+    member val MatVecQ6_KShared: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ6_KShared)))
+    member val MatVecQ6_KGlobal: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ6_KGlobal)))
+    member val MatVecQ6_KShared1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ6_KShared1)))
+    member val MatVecQ6_KGlobal1: Lazy<KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>>> =
+        lazy (KernelLaunch(accelerator,
+            Action<ArrayView<float32>, ArrayView<int>, ArrayView<float32>, int, ArrayView<int>, int, int, int, int>(QuantizedKernels.matVecQ6_KGlobal1)))
     member val RmsNorm: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>> =
         lazy (accelerator.LoadKernel(
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, float32, int, int>(AttentionKernels.rmsNorm)))
@@ -300,8 +333,29 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
         if w.Type <> GgmlType.F32 || int64 w.Rows * int64 w.Columns < int64 length then
             fail $"%s{what}: '%s{w.Name}' must be F32 with at least %d{length} values"
 
-    /// Groups for grid-stride matvec: enough to fill every SM a few times over.
-    let strideGroups = max 1 (info.Multiprocessors * 8)
+    /// The most groups of MatVecGroupSize threads the device can keep resident at once: its
+    /// multiprocessors times the groups each holds by thread count alone (what no kernel exceeds).
+    let strideGroups =
+        max 1 (info.Multiprocessors * max 1 (accelerator.MaxNumThreadsPerMultiprocessor / MatVecKernels.MatVecGroupSize))
+
+    /// Groups resident at once over the device running a kernel with this dynamic shared memory
+    /// (bytes): the driver's occupancy from the kernel's registers and shared memory, times the
+    /// multiprocessors; cached by kernel and size (a product's launch asks again for every call).
+    let resident = Collections.Generic.Dictionary<struct (Kernel * int), int>()
+    let waveGroups (kernel: Kernel) (sharedBytes: int) =
+        let key = struct (kernel, sharedBytes)
+        match resident.TryGetValue key with
+        | true, groups -> groups
+        | _ ->
+            let perUnit = accelerator.EstimateMaxActiveGroupsPerMultiprocessor(kernel, MatVecKernels.MatVecGroupSize, sharedBytes)
+            let groups = max 1 info.Multiprocessors * max 1 perUnit
+            resident.[key] <- groups
+            groups
+
+    /// Groups of a grid-stride product over units of work (weight rows or pairs, MatVecRowsPerGroup
+    /// per group): the device's resident wave of the kernel, fewer when the units do not fill it.
+    let productGroups (kernel: Kernel) (sharedBytes: int) (units: int) =
+        min (Numerics.divUp units MatVecKernels.MatVecRowsPerGroup) (waveGroups kernel sharedBytes)
 
     /// The rows of a step go to grid Y, which the device bounds.
     let maxGridRows = accelerator.MaxGridSize.Y
@@ -311,32 +365,34 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
 
     /// Word-format product (F16, BF16, Q8_0, K-quants with rows beyond shared memory).
     let matMulWords (o: ArrayView<float32>) (xv: ArrayView<float32>) (cw: CudaWeight) (outRows: int) (cols: int) (rows: int) (xs: int) (os: int) (format: int) =
-        let groups = min (Numerics.divUp outRows MatVecKernels.MatVecRowsPerGroup) strideGroups
         if cols <= sharedColumns then
-            let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(cols))
-            kernels.MatVecWordsShared.Value.Invoke(stream, config, o, xv, cw.Words, outRows, cols, format, xs, os)
+            let k = kernels.MatVecWordsShared.Value
+            let config = KernelConfig(Index2D(productGroups k.Kernel (4 * cols) outRows, rows), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(cols))
+            k.Invoke.Invoke(stream, config, o, xv, cw.Words, outRows, cols, format, xs, os)
         else
-            let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1))
-            kernels.MatVecWordsGlobal.Value.Invoke(stream, config, o, xv, cw.Words, outRows, cols, format, xs, os)
+            let k = kernels.MatVecWordsGlobal.Value
+            let config = KernelConfig(Index2D(productGroups k.Kernel 0 outRows, rows), Index2D(MatVecKernels.MatVecGroupSize, 1))
+            k.Invoke.Invoke(stream, config, o, xv, cw.Words, outRows, cols, format, xs, os)
 
     /// Group-format product (GroupKernels): format is the GroupFormat's code.
     let matMulGroups (o: ArrayView<float32>) (xv: ArrayView<float32>) (cw: CudaWeight) (outRows: int) (cols: int) (rows: int) (xs: int) (os: int) (format: GroupFormat) =
         let table = gridTable ()
-        let groups = min (Numerics.divUp outRows MatVecKernels.MatVecRowsPerGroup) strideGroups
         if cols <= sharedColumns then
-            let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(cols))
-            kernels.MatVecGroupsShared.Value.Invoke(stream, config, o, xv, cw.Words, table, outRows, cols, int format, xs, os)
+            let k = kernels.MatVecGroupsShared.Value
+            let config = KernelConfig(Index2D(productGroups k.Kernel (4 * cols) outRows, rows), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(cols))
+            k.Invoke.Invoke(stream, config, o, xv, cw.Words, table, outRows, cols, int format, xs, os)
         else
-            let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1))
-            kernels.MatVecGroupsGlobal.Value.Invoke(stream, config, o, xv, cw.Words, table, outRows, cols, int format, xs, os)
+            let k = kernels.MatVecGroupsGlobal.Value
+            let config = KernelConfig(Index2D(productGroups k.Kernel 0 outRows, rows), Index2D(MatVecKernels.MatVecGroupSize, 1))
+            k.Invoke.Invoke(stream, config, o, xv, cw.Words, table, outRows, cols, int format, xs, os)
 
     /// K-quant product with two weight rows per warp (rows that fit in shared memory).
     let matMulPairs
-        (kernel: Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>)
+        (kernel: KernelLaunch<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<uint32>, int, int, int, int>>)
         (o: ArrayView<float32>) (xv: ArrayView<float32>) (cw: CudaWeight) (outRows: int) (cols: int) (rows: int) (xs: int) (os: int) =
-        let pairGroups = Numerics.divUp (Numerics.divUp outRows 2) MatVecKernels.MatVecRowsPerGroup
-        let config = KernelConfig(Index2D(min pairGroups strideGroups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(cols))
-        kernel.Invoke(stream, config, o, xv, cw.Words, outRows, cols, xs, os)
+        let groups = productGroups kernel.Kernel (4 * cols) (Numerics.divUp outRows 2)
+        let config = KernelConfig(Index2D(groups, rows), Index2D(MatVecKernels.MatVecGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(cols))
+        kernel.Invoke.Invoke(stream, config, o, xv, cw.Words, outRows, cols, xs, os)
 
     /// Int8 activations for the integer products, with this outlier policy (ValueNone: the exact
     /// float path): the requested policy on a device with dp4a, fixed for the backend's life.
@@ -430,12 +486,10 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
                 kernels.MatVecF32.Value.Invoke(stream, config, o, xv, cw.Singles, outRows, cols, xs, os)
             | GgmlType.F16 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatF16
             | GgmlType.BF16 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatBF16
-            | GgmlType.Q8_0 | GgmlType.Q4_K when int8Activations.IsSome ->
+            | GgmlType.Q8_0 | GgmlType.Q4_K | GgmlType.Q6_K when int8Activations.IsSome ->
                 let policy = int8Activations.Value
-                let q4k = w.Type = GgmlType.Q4_K
-                // A Q4_K warp takes two weight rows.
-                let rowUnits = if q4k then Numerics.divUp outRows 2 else outRows
-                let groups = min (Numerics.divUp rowUnits MatVecKernels.MatVecRowsPerGroup) strideGroups
+                // A K-quant warp takes two weight rows.
+                let rowUnits = if w.Type = GgmlType.Q8_0 then outRows else Numerics.divUp outRows 2
                 let staged = min rows QuantizedKernels.RowsPerPass * QuantizedKernels.rowWords cols
                 let group = Index2D(MatVecKernels.MatVecGroupSize, 1)
                 quantize x rows cols policy
@@ -445,15 +499,31 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
                 // only the lists otherwise.
                 let lists = QuantizedKernels.listWords cols
                 if staged + lists <= sharedColumns then
+                    let kernel =
+                        match w.Type, rows with
+                        | GgmlType.Q4_K, 1 -> kernels.MatVecQ4_KShared1.Value
+                        | GgmlType.Q4_K, _ -> kernels.MatVecQ4_KShared.Value
+                        | GgmlType.Q6_K, 1 -> kernels.MatVecQ6_KShared1.Value
+                        | GgmlType.Q6_K, _ -> kernels.MatVecQ6_KShared.Value
+                        | _, 1 -> kernels.MatVecQ8_0Shared1.Value
+                        | _ -> kernels.MatVecQ8_0Shared.Value
+                    let groups = productGroups kernel.Kernel (4 * (staged + lists)) rowUnits
                     let config = KernelConfig(Index2D(groups, passes), group, SharedMemoryConfig.RequestDynamic<int>(staged + lists))
-                    let kernel = if q4k then kernels.MatVecQ4_KShared.Value else kernels.MatVecQ8_0Shared.Value
-                    kernel.Invoke(stream, config, o, q, xv, xs, cw.Words.Cast<int>(), outRows, cols, rows, os)
+                    kernel.Invoke.Invoke(stream, config, o, q, xv, xs, cw.Words.Cast<int>(), outRows, cols, rows, os)
                 else
                     if lists > sharedColumns then
                         fail $"'%s{w.Name}': the outlier lists of rows of %d{cols} columns exceed this device's shared memory per group"
+                    let kernel =
+                        match w.Type, rows with
+                        | GgmlType.Q4_K, 1 -> kernels.MatVecQ4_KGlobal1.Value
+                        | GgmlType.Q4_K, _ -> kernels.MatVecQ4_KGlobal.Value
+                        | GgmlType.Q6_K, 1 -> kernels.MatVecQ6_KGlobal1.Value
+                        | GgmlType.Q6_K, _ -> kernels.MatVecQ6_KGlobal.Value
+                        | _, 1 -> kernels.MatVecQ8_0Global1.Value
+                        | _ -> kernels.MatVecQ8_0Global.Value
+                    let groups = productGroups kernel.Kernel (4 * lists) rowUnits
                     let config = KernelConfig(Index2D(groups, passes), group, SharedMemoryConfig.RequestDynamic<int>(lists))
-                    let kernel = if q4k then kernels.MatVecQ4_KGlobal.Value else kernels.MatVecQ8_0Global.Value
-                    kernel.Invoke(stream, config, o, q, xv, xs, cw.Words.Cast<int>(), outRows, cols, rows, os)
+                    kernel.Invoke.Invoke(stream, config, o, q, xv, xs, cw.Words.Cast<int>(), outRows, cols, rows, os)
             | GgmlType.Q8_0 -> matMulWords o xv cw outRows cols rows xs os MatVecKernels.FormatQ8_0
             | GgmlType.Q4_K when cols <= sharedColumns -> matMulPairs kernels.MatVecQ4KPairs.Value o xv cw outRows cols rows xs os
             | GgmlType.Q6_K when cols <= sharedColumns -> matMulPairs kernels.MatVecQ6KPairs.Value o xv cw outRows cols rows xs os
@@ -480,7 +550,9 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
         let buffer = accelerator.Allocate1D<float32>(length)
         counted (4L * length)
         buffer
-    /// Groups of a matrix product's grid-stride sweep (8 per multiprocessor).
+    /// The most groups of MatVecGroupSize threads the device holds at once by thread count (its
+    /// multiprocessors times the groups each allows): the quantizer's spread; no product's resident
+    /// wave exceeds it.
     member internal _.StrideGroups = strideGroups
     /// Device bytes allocated (see allocated), each allocation rounded up to the granularity.
     member internal _.AllocatedBytes = allocated
@@ -491,13 +563,14 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
     static member HasDp4a(major: int, minor: int) = major > 6 || (major = 6 && minor >= 1)
 
     /// Int8 activations (with this outlier policy) for the products of weights that have an integer
-    /// kernel (Q8_0, Q4_K): the policy requested at construction on a device with dp4a, ValueNone (the
-    /// exact float path) otherwise. Fixed for the backend's life, so an engine's numerics key
-    /// stays true.
+    /// kernel (Q8_0, Q4_K, Q6_K): the policy requested at construction on a device with dp4a,
+    /// ValueNone (the exact float path) otherwise. Fixed for the backend's life, so an engine's
+    /// numerics key stays true.
     member _.Int8Activations = int8Activations
 
     /// Whether products of a weight of <paramref name="t"/> take int8 activations on this backend.
-    member _.UsesInt8(t: GgmlType) = int8Activations.IsSome && (t = GgmlType.Q8_0 || t = GgmlType.Q4_K)
+    member _.UsesInt8(t: GgmlType) =
+        int8Activations.IsSome && (t = GgmlType.Q8_0 || t = GgmlType.Q4_K || t = GgmlType.Q6_K)
     member internal _.Bind() = bind ()
     /// Built once: the profiler reads it at every phase boundary.
     member val private DisplayName = $"CUDA:%d{info.Index} %s{info.Name} (%s{info.Architecture})"

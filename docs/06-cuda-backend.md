@@ -13,7 +13,7 @@
 | `Kernels/DeviceMath.fs` | hardware binary16 conversion, warp and group reductions (rounds written out: ILGPU keeps a loop over the shuffle distances as a loop), byte extraction |
 | `Kernels/DeviceIntrinsics.fs` | PTX instructions ILGPU does not expose, as inline assembly: `dp4a` (sm_61), `ballot` (`vote.sync.ballot.b32`) |
 | `Kernels/MatVecKernels.fs` | matrix products per storage format, one activation row per grid row |
-| `Kernels/QuantizedKernels.fs` | int8 activations: the row quantizer with the CPU's outlier rule, the dp4a Q8_0 and Q4_K products over passes of four activation rows |
+| `Kernels/QuantizedKernels.fs` | int8 activations: the row quantizer with the CPU's outlier rule, the dp4a Q8_0, Q4_K and Q6_K products over passes of four activation rows |
 | `Kernels/GroupKernels.fs` | matrix products of the group formats: per-format decoding of 8-element pieces, the IQ table offsets |
 | `Kernels/AttentionKernels.fs` | RMSNorm, per-head RMSNorm, paged grouped-query attention |
 | `Kernels/ElementwiseKernels.fs` | RoPE, SwiGLU, add, bias, KV writes, key summaries, gather, scatter, weighted rows |
@@ -49,9 +49,11 @@ driven from one thread this way.
 
 Kernels are curried F# module functions bound with F# 11 direct delegates (`Action<...>(f)`), so the
 compiler checks every signature and the delegate targets the static method ILGPU compiles. They are
-loaded lazily (compiled on first use) by `KernelSet` with `LoadKernel` and `LoadAutoGroupedKernel`,
-so every launch names the backend's stream (each launcher's type is written out: F# cannot infer it
-through the loaders' overloads); the execution engine runs one warm-up token so compilation never
+loaded lazily (compiled on first use) by `KernelSet` with `LoadKernel` and `LoadAutoGroupedKernel`
+(the products' kernels as `KernelLaunch`: the loaded kernel and a launcher created from it), so
+every launch names the backend's stream (each launcher's type is written out: F# cannot infer it
+through the loaders' overloads); the execution engine warms up with one token and sampled steps of
+several rows (the multi-row kernels, the classifier's included; block 07), so compilation never
 happens during generation.
 
 ### Matrix products
@@ -59,25 +61,31 @@ happens during generation.
 The second grid dimension is the activation row of the step: each launch computes W x row t for
 every row t, with x and output rows a stride apart. Within a row, one warp per output row; lanes
 stride over the row so each load instruction of a warp is coalesced. Groups of 256 threads (8
-rows). Word kernels walk rows with a grid-stride loop over `8 x multiprocessors` groups and stage
-the input row in dynamic shared memory when it fits (`MaxSharedMemoryPerGroup` of the device);
-longer rows read it from global memory.
+rows). Word, row-pair, group and int8 kernels walk rows with a grid-stride loop and stage the input
+row in dynamic shared memory when it fits (`MaxSharedMemoryPerGroup` of the device); longer rows
+read it from global memory. The first dimension of their grid is one resident wave: the
+multiprocessors times the groups of that kernel the driver keeps resident at once with its registers
+and dynamic shared memory (`EstimateMaxActiveGroupsPerMultiprocessor`, cached per kernel and shared
+size; `KernelLaunch` keeps the loaded kernel beside its launcher), fewer when the rows do not fill
+it. A grid beyond the wave leaves a partial second wave and repeats each group's staging. No wave
+exceeds `StrideGroups` (the multiprocessors times the groups their thread count allows), which
+sizes the quantizer's spread.
 
 | Format | Kernel |
 |---|---|
 | F32 | plain per-warp kernel |
 | F16, BF16 | word kernel, two values per 32-bit word (BF16 widened by a shift or mask) |
 | Q8_0 | with int8 activations, the dp4a kernel (below); otherwise the word kernel: 9 words per block, lanes `8i..8i+7` cover one block, 4 blocks per warp step |
-| Q4_K, Q6_K | Q4_K with int8 activations: the dp4a kernel (below); otherwise row-pair kernels when the row fits in shared memory (each warp computes two rows from one activation fragment), word kernels otherwise |
+| Q4_K, Q6_K | with int8 activations, the dp4a kernels (below); otherwise row-pair kernels when the row fits in shared memory (each warp computes two rows from one activation fragment), word kernels otherwise |
 | group formats | group kernels (`GroupKernels`): the word kernels' launch and x staging; each lane decodes 8-element pieces (pieces lane, lane + 32, ...: one per lane of a 256-element unit, eight blocks of the 32-element formats IQ4_NL, Q4_1 and Q5_1 per 32 lanes) and adds scale x sum(q x) plus, for Q2_K, Q5_K, Q4_1 and Q5_1, offset x sum(x) |
 
 With int8 activations (`CudaBackend.Int8Activations`: an `OutlierPolicy` fixed when the backend is
 created, `CudaPlatform.CreateBackend(index, policy)`, on devices with `dp4a`, compute capability 6.1
 and later (`HasDp4a`, and `CudaDeviceInfo.Dp4a` per device); ValueNone, the exact float path,
 otherwise; the runtime asks for it from `QuantizedGpuActivations` and `ActivationOutliers`), a
-product of a Q8_0 or Q4_K weight (`UsesInt8`) first quantizes the activation rows by the CPU's rule
-(block 05), the threshold summed in the GPU's own order (an element at the threshold itself may fall
-on the other side): the row's root mean square gives the outlier threshold, then one warp per
+product of a Q8_0, Q4_K or Q6_K weight (`UsesInt8`) first quantizes the activation rows by the CPU's
+rule (block 05), the threshold summed in the GPU's own order (an element at the threshold itself may
+fall on the other side): the row's root mean square gives the outlier threshold, then one warp per
 32-element block takes the block's largest magnitude as bit patterns, moves the dominant elements
 above the threshold out (their bits in a per-block mask from `ballot`; their values stay in the
 float row), scales the rest by max / 127 and rounds half away from zero (the conversion to int
@@ -89,27 +97,37 @@ order. The product takes up to four activation rows per pass (`RowsPerPass`, the
 dimension), staged in dynamic shared memory when they fit and read from global memory otherwise:
 Q8_0 takes one warp per weight row, lanes `8i..8i+7` over one block and four blocks per step as in
 the word kernel, each lane loading its weight word once for every row of the pass and adding
-float(`dp4a`) times both scales. Q4_K takes pairs of weight rows per warp and a super-block per
-step: lane l reads qs word l of both rows (the low nibbles of sub-block 2p and the high ones of 2p +
-1, p = l / 8, against activation words l mod 8 of blocks 2p and 2p + 1), each activation word and
-its byte sum (`dp4a` against ones, for the mins) loaded once for both, and adds d_x * (d * scale *
-dot - dmin * min * sum) per sub-block. Each format has its own kernels (`matVecQ8_0Shared`,
-`matVecQ8_0Global`, `matVecQ4_KShared`, `matVecQ4_KGlobal`), so each compiles only its product and
-takes its registers alone; a Q4_K launch sizes its grid by pairs of rows. Outliers stay off that
-loop: the group first lists, per row of the pass, the blocks whose mask is set (in block order,
-compacted by a `ballot` and a population count, in shared memory: `listWords`, after the staged
-rows, or alone when the rows are read from global memory; a row width whose lists exceed the shared
-memory per group is refused), and after its loop each weight row walks only those blocks, lane l
-taking element l when its bit is set and adding the outlier times its single weight (decoded from
-the format's layout: `elementQ8_0`, `elementQ4_K`); real activations hold a few outliers spread over
-many blocks (an attention sink), so a correction inside the loop would run in most steps. A
-transposed reduction sums the four rows' accumulators in six shuffles, each row by the tree of a
-warp sum. Each row's accumulator goes through the same operations whatever the other rows of its
-pass, so a row gives the same bits alone or batched. The inner loop advances running indices and
-computes no row base or 64-bit product (Pascal emulates 64-bit multiplies). The quantized rows live
-in a buffer of the backend grown to what the largest product needs, extended to what the
-allocation's rounding holds anyway, never more (the stream is synchronized before it is replaced);
-the products of one `MatMulBatch` over the same input, rows and columns quantize it once.
+float(`dp4a`) times both scales. Q4_K and Q6_K (`productK`) take pairs of weight rows per warp and a
+super-block per step, each lane two activation blocks (`laneK`): for Q4_K, lane l reads qs word l of
+both rows (the low nibbles of sub-block 2p and the high ones of 2p + 1, p = l / 8, against
+activation words l mod 8 of blocks 2p and 2p + 1) and adds d_x * (d * scale * dot - dmin * min *
+sum) per sub-block; for Q6_K, lane l = 16h + 8g + j reads ql word l and qh word 32 + 8h + j, joins
+nibbles and high bits into four 6-bit quants per word for each block (4h + g and 4h + g + 2, word
+j), and adds d * (d_x * float(scale * (dot - 32 * sum))) per block, `dp4a` adding the offset (the
+integer part is exact). Each activation word and its byte sum (`dp4a` against ones) are loaded once
+for both rows; the last row of an odd count pairs with itself (computed twice, written once), so the
+loop has no branch on it. Each format has its own kernels (`matVecQ8_0Shared`, `matVecQ8_0Global`,
+`matVecQ4_KShared`, `matVecQ4_KGlobal`, `matVecQ6_KShared`, `matVecQ6_KGlobal`) and a single-row
+variant of each (`matVecQ8_0Shared1` and so on: the same code with one row per pass constant, which
+a product of one activation row launches), so each compiles only its product and takes its registers
+alone; a K-quant launch sizes its grid by pairs of rows. Outliers stay off that loop: the group
+first lists, per row of the pass, the blocks whose mask is set (in block order, compacted by a
+`ballot` and a population count, in shared memory: `listWords`, after the staged rows, or alone when
+the rows are read from global memory; a row width whose lists exceed the shared memory per group is
+refused), and after its loop the lanes share the lists (`outlierEntry`): lane l takes entries l, l +
+32, ... of every row of the pass, the rows' first elements loaded side by side (unconditional loads
+whose terms are added only for an entry within its row's count), and in each entry every element of
+the block's mask, lowest first, adding the outlier times its single weight (decoded from the
+format's layout: `elementQ8_0`, `elementQ4_K`, `elementQ6_K`; a K-quant entry serves both weight
+rows of the pair). Real activations hold a few outliers spread over many blocks (an attention sink),
+so a correction inside the loop would run in most steps. A transposed reduction sums the four rows'
+accumulators in six shuffles, each row by the tree of a warp sum. Each row's accumulator goes
+through the same operations whatever the other rows of its pass, so a row gives the same bits alone
+or batched, in the single-row kernel or a pass of four. The inner loop indexes a view of each weight
+row with 32-bit running indices: no row base or 64-bit product (Pascal emulates 64-bit multiplies).
+The quantized rows live in a buffer of the backend grown to what the largest product needs, extended
+to what the allocation's rounding holds anyway, never more (the stream is synchronized before it is
+replaced); the products of one `MatMulBatch` over the same input, rows and columns quantize it once.
 
 The group kernels read the IQ lattices and the IQ4 values from one table of 8452 words
 (`GpuLayout.gridWords`: the 16 IQ4 values, then the IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1

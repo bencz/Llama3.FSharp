@@ -27,7 +27,7 @@
 | `StepTokens` (512) | rows of a forward step: decoding sequences and chunks of prompts share them |
 | `StepSequences` (128) | rows of a step whose logits are taken (decoding sequences, prompts' last tokens, scored rows; at most `StepTokens`): it sizes the logits buffers and, twice over, the step's block tables |
 | `QuantizedCpuActivations` (true) | integer dot products on the CPU |
-| `QuantizedGpuActivations` (true) | integer dot products on the GPU for the weights that have an integer kernel (Q8_0, Q4_K), on devices with dp4a (compute capability 6.1 and later; others keep the float path, see [06](06-cuda-backend.md)) |
+| `QuantizedGpuActivations` (true) | integer dot products on the GPU for the weights that have an integer kernel (Q8_0, Q4_K, Q6_K), on devices with dp4a (compute capability 6.1 and later; others keep the float path, see [06](06-cuda-backend.md)) |
 | `ActivationOutliers` (`OutlierPolicy.Default`) | activation outliers kept in float on the integer paths of the CPU and the GPU (see [05](05-cpu-backend.md)) |
 | `CpuIsa` (None) | force CPU kernels; None means autotuned |
 | `TokenizerPath` (None) | llama2.c tokenizer (default: `tokenizer.bin` next to the model) |
@@ -128,9 +128,12 @@ values in host memory (the host has no budget in the plan, so the pool is one co
    layout and the step limits are parameters; without them, blocks for `plan.PoolTokens` tokens and
    the block size and step limits of `ModelOptions.Default`);
 4. the classifier and final norm on their device, then the `Transformer`;
-5. a warm-up token at position 0 (compiles every GPU kernel the plan uses and waits for all
-   uploads; the KV slot it writes, in block 0, is written again by the first sequence that holds
-   that slot, before anything attends to it).
+5. a warm-up token at position 0, then, on a plan with GPUs, `Transformer.WarmStep` steps of two
+   rows, of `QuantizedKernels.RowsPerPass` rows and of that many samples, each within the step
+   limits and the cache capacity, every row sampled up to `MaxSamples` (compiles every GPU kernel
+   the plan uses, the products' and the classifier's multi-row kernels included, and waits for all
+   uploads; the KV slots they write, in block 0 onward, are written again by the first sequence
+   that holds them, before anything attends to them).
 
 `ExecutionEngine.CreateInkling(model, plan, backend, ops, kv, limits, stateSlots, numerics)` builds
 Inkling 2's engine instead: its decoder (block 04) on one backend and its operations (which it

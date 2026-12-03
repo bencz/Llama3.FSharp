@@ -375,7 +375,7 @@ type CudaKernelTests(fixture: GpuFixture) =
         for name, c, g in [ "rmsnorm", n1, n2; "headnorm", h1, h2; "swiglu", g1, g2; "add", a1, a2; "bias", b1, b2 ] do
             Assert.True(relativeError g c < 1e-5f, $"%s{name}: %g{relativeError g c}")
 
-    /// Q8_0 and Q4_K products with int8 activations on the GPU: close to the CPU's integer path (the same
+    /// Q8_0, Q4_K and Q6_K products with int8 activations on the GPU: close to the CPU's integer path (the same
     /// quantizer and outlier rule) and to the exact float path, a row alone gives the bits it gives
     /// in a batch (every place of a pass of QuantizedKernels.RowsPerPass rows, and a short last
     /// pass), and dominant outliers (an attention sink) handled by the rule bring the result closer
@@ -384,12 +384,13 @@ type CudaKernelTests(fixture: GpuFixture) =
     [<Theory>]
     [<InlineData(GgmlType.Q8_0, 288); InlineData(GgmlType.Q8_0, 4096); InlineData(GgmlType.Q8_0, 14336)>]
     [<InlineData(GgmlType.Q4_K, 256); InlineData(GgmlType.Q4_K, 4096); InlineData(GgmlType.Q4_K, 14336)>]
+    [<InlineData(GgmlType.Q6_K, 256); InlineData(GgmlType.Q6_K, 4096); InlineData(GgmlType.Q6_K, 14336)>]
     member _.``int8 activation products match the CPU's integer path`` (dtype: GgmlType, cols: int) =
         let gpu = requireInt8 fixture Llama3.Simd.OutlierPolicy.Default
         let rng = Random(cols)
-        // Odd: the second row of a Q4_K pair is missing at the end. The narrow rows take more
+        // Odd: the second row of a K-quant pair is missing at the end. The narrow rows take more
         // weight rows than one sweep of the grid covers (its groups of eight warps, two rows each
-        // for Q4_K), so the grid-stride loop turns; the wide ones a fixed count (the loop is the
+        // for the K-quants), so the grid-stride loop turns; the wide ones a fixed count (the loop is the
         // same code in both kernels).
         let sweep = 2 * (fixture.Int8 Llama3.Simd.OutlierPolicy.Default).StrideGroups * MatVecKernels.MatVecRowsPerGroup
         let rows, outRows = 11, (if cols < 14336 then sweep + 3 else 301)
@@ -446,10 +447,10 @@ type CudaKernelTests(fixture: GpuFixture) =
             let sinkRows (v: float32[]) = [| for t in 0 .. rows - 1 do if sink t then yield! v.[t * outRows .. (t + 1) * outRows - 1] |]
             Assert.True(relativeError (sinkRows gpuQuantized) (sinkRows exact) < relativeError (sinkRows noRule) (sinkRows exact))
 
-    /// Row slices of Q8_0 and Q4_K weights (MoE experts are slices of a stacked tensor) with int8
+    /// Row slices of Q8_0, Q4_K and Q6_K weights (MoE experts are slices of a stacked tensor) with int8
     /// activations: an odd first row and count give, bit for bit, the same rows of the whole
     /// weight's product, within 1e-5 of the CPU's integer path.
-    [<Theory; InlineData(GgmlType.Q8_0); InlineData(GgmlType.Q4_K)>]
+    [<Theory; InlineData(GgmlType.Q8_0); InlineData(GgmlType.Q4_K); InlineData(GgmlType.Q6_K)>]
     member _.``int8 products of weight slices match the whole weight's rows`` (dtype: GgmlType) =
         let gpu = requireInt8 fixture Llama3.Simd.OutlierPolicy.Default
         let rng = Random 63
@@ -494,7 +495,8 @@ type CudaKernelTests(fixture: GpuFixture) =
         if int8.Int8Activations.IsSome then
             Assert.True(int8.UsesInt8 GgmlType.Q8_0)
             Assert.True(int8.UsesInt8 GgmlType.Q4_K)
-            for t in [ GgmlType.F32; GgmlType.F16; GgmlType.Q6_K; GgmlType.IQ4_NL ] do
+            Assert.True(int8.UsesInt8 GgmlType.Q6_K)
+            for t in [ GgmlType.F32; GgmlType.F16; GgmlType.BF16; GgmlType.Q2_K; GgmlType.Q5_K; GgmlType.IQ4_NL ] do
                 Assert.False(int8.UsesInt8 t)
 
     /// A row so wide that a pass's outlier lists exceed the device's shared memory per group is
@@ -581,6 +583,7 @@ type CudaKernelTests(fixture: GpuFixture) =
     /// devices give the float product; every other row follows the CPU's integer path within 1e-5.
     [<Theory>]
     [<InlineData(GgmlType.Q8_0, 2048); InlineData(GgmlType.Q8_0, 14336); InlineData(GgmlType.Q4_K, 2048); InlineData(GgmlType.Q4_K, 14336)>]
+    [<InlineData(GgmlType.Q6_K, 2048); InlineData(GgmlType.Q6_K, 14336)>]
     member _.``int8 activations handle dense outliers and special values as the CPU does`` (dtype: GgmlType, cols: int) =
         let policy = { Llama3.Simd.OutlierPolicy.Default with Ratio = 2.0f }
         let gpu = requireInt8 fixture policy
@@ -624,6 +627,48 @@ type CudaKernelTests(fixture: GpuFixture) =
         Assert.True(row expected 4 |> Array.forall (fun v -> v = 0.0f), "cpu zero row")
         let exact = product cpu
         Assert.True(relativeError (row got 5) (row exact 5) < 1e-5f, $"subnormal row against the float product: %g{relativeError (row got 5) (row exact 5)}")
+
+    /// A row too long for even one row's staging and outlier lists in the device's shared memory
+    /// (the narrowest such width the device allows, a multiple of 256) takes the single-row kernel
+    /// that reads it from global memory: the products follow the CPU's integer path, and each row
+    /// alone gives the bits it gives in a batch (the four-row global kernel), whose rows hold
+    /// outliers in several elements of one block, in more blocks than one sweep of the lanes
+    /// takes, in one block only, and none (an odd count of weight rows: the last K-quant row pairs
+    /// with itself); the single row writes no output row past its own.
+    [<Theory>]
+    [<InlineData(GgmlType.Q8_0); InlineData(GgmlType.Q4_K); InlineData(GgmlType.Q6_K)>]
+    member _.``a row beyond shared memory takes the global single-row kernel`` (dtype: GgmlType) =
+        let gpu = requireInt8 fixture Llama3.Simd.OutlierPolicy.Default
+        let shared = (fixture.Int8 Llama3.Simd.OutlierPolicy.Default).SharedColumns
+        let staged c = QuantizedKernels.rowWords c + QuantizedKernels.listWords c
+        let cols = Seq.initInfinite (fun k -> 256 * (k + 1)) |> Seq.find (fun c -> staged c > shared)
+        Assert.True(QuantizedKernels.listWords cols <= shared, $"%d{cols} columns: the lists alone exceed shared memory")
+        let rng = Random 17
+        let rows, outRows = 5, 37
+        let x = randomVector rng (rows * cols)
+        for e in 0 .. 3 do x.[e] <- 300.0f + float32 e
+        for b in 0 .. 39 do x.[cols + b * 61 * 32 % cols + b % 32] <- (if b % 2 = 0 then 150.0f else -140.0f)
+        x.[2 * cols + cols / 2 + 9] <- 220.0f
+        let w = randomTensor rng dtype outRows cols
+        let product (b: IComputeBackend) (n: int) (input: float32[]) =
+            use xb = upload b n input
+            use wb = b.LoadWeight w
+            use o = b.Allocate(n, outRows)
+            b.MatMul(o, xb, n, wb)
+            download b o
+        use cpuInt8 = cpuInt8Of Llama3.Simd.OutlierPolicy.Default
+        let got = product gpu rows x
+        let expected = product cpuInt8 rows x
+        Assert.True(relativeError got expected < 1e-5f, $"%d{cols} columns: %g{relativeError got expected}")
+        for t in 0 .. rows - 1 do
+            let alone = product gpu 1 x.[t * cols .. (t + 1) * cols - 1]
+            TestSupport.assertSameBits $"row %d{t} alone" got.[t * outRows .. (t + 1) * outRows - 1] alone
+        // The single row writes only its own output row.
+        use xb = upload gpu 1 x.[0 .. cols - 1]
+        use wb = gpu.LoadWeight w
+        use o = upload gpu 3 (Array.create (3 * outRows) 7.0f)
+        gpu.MatMul(o, xb, 1, wb)
+        Assert.True((download gpu o).[outRows ..] |> Array.forall (fun v -> v = 7.0f), "a single row wrote past its output row")
 
     /// The driver's allocation granularity of the device: a power of two of at least a page, the
     /// same through the platform, the layer and MemoryInfo, and what measuring it finds.
@@ -1040,6 +1085,45 @@ type CudaKernelTests(fixture: GpuFixture) =
             // A block copy on the device is seen by the next read.
             gpu.CopyBlocks(gpuPool, [| 7 |], [| 8 |], 1)
             TestSupport.assertSameBits "copied block" (readBack gpu gpuPool [| 7 |]) (readBack gpu gpuPool [| 8 |])
+
+    /// The warm-up's sampled multi-row steps (Transformer.WarmStep): an engine on a split plan is
+    /// created over a cache too small for them (two positions: the steps that do not fit are
+    /// skipped) and answers there; WarmStep refuses no rows, rows past the step limit and rows
+    /// past the cache; and a sequence fed after another WarmStep (which wrote its slots) gives,
+    /// bit for bit, the logits it gave before.
+    [<Fact>]
+    member _.``warm-up steps fit the cache and leave nothing a sequence reads``() =
+        let gpu = requireGpu fixture
+        let model = ReferenceModel.synthetic 37 Llama3.Core.GgmlType.Q6_K false
+        let plan =
+            { Mode = Llama3.Hybrid
+              Gpus = []
+              Capacity = 64
+              PoolTokens = 64
+              Layers = Array.init model.Config.NumLayers (fun i ->
+                  let at = if i % 2 = 0 then OnGpu 0 else OnCpu
+                  { Layer = i; Attention = at; Ffn = at; Weights = Resident; KvCache = at })
+              Output = OnGpu 0
+              GpuBudgets = Array.empty
+              GpuBytes = Array.empty
+              StagingBytes = 0L
+              Notes = [] }
+        let limits = { MaxRows = 8; MaxTableEntries = 8; MaxSamples = 4 }
+        do
+            use tiny = ExecutionEngine.Create(model, { plan with Capacity = 2; PoolTokens = 2 }, cpu, [| Some gpu |], { Blocks = 2; BlockSize = 1; KeySummaries = false }, limits)
+            Assert.Equal(2, tiny.Transformer.CacheCapacity)
+            Assert.True(tiny.Forward(3, 1, true).IsSome)
+            Assert.Throws<ArgumentOutOfRangeException>(fun () -> tiny.Transformer.WarmStep 3) |> ignore
+        use engine = ExecutionEngine.Create(model, plan, cpu, [| Some gpu |], { Blocks = 4; BlockSize = 16; KeySummaries = true }, limits)
+        let t = engine.Transformer
+        Assert.Throws<ArgumentOutOfRangeException>(fun () -> t.WarmStep 0) |> ignore
+        Assert.Throws<ArgumentOutOfRangeException>(fun () -> t.WarmStep(limits.MaxRows + 1)) |> ignore
+        let tokens = [| 5; 9; 2; 11; 7; 3 |]
+        let logits () = (t.Prefill(tokens, 0, tokens.Length, 0, true)).Value |> Array.copy
+        let before = logits ()
+        t.WarmStep 4
+        t.WarmStep 2
+        TestSupport.assertSameBits "after warm-up steps" before (logits ())
 
     /// A session saved from a plan whose KV is split between the GPU and the CPU (model layers 0
     /// and 2 on the GPU as its pool layers 0 and 1, layer 1 on the CPU) restores into a CPU-only plan

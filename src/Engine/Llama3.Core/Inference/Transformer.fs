@@ -478,6 +478,24 @@ type Transformer
         single.SampleCount <- (if computeLogits then 1 else 0)
         if runStep single > 0 then ValueSome rowLogits.[0] else ValueNone
 
+    /// One step of <paramref name="rows"/> rows of token 0 at positions 0 .. rows - 1 over the
+    /// identity block table, the first min(rows, MaxSamples) of them sampled (the classifier over
+    /// several rows): what an engine's warm-up runs so the kernels of multi-row steps are compiled
+    /// before any sequence exists. The KV slots it writes are written again by the first sequence
+    /// that holds them before anything attends to them.
+    member _.WarmStep(rows: int) =
+        if rows < 1 || rows > limits.MaxRows || rows > capacity then
+            raise (ArgumentOutOfRangeException(nameof rows, rows, "A warm-up step within the step limit and the cache"))
+        let samples = min rows limits.MaxSamples
+        for r in 0 .. rows - 1 do
+            singleRow r 0 r
+        for i in 0 .. samples - 1 do
+            single.SampleRows.[i] <- i
+        single.Rows <- rows
+        single.TableLength <- ((rows - 1) >>> blockShift) + 1
+        single.SampleCount <- samples
+        runStep single |> ignore
+
     /// Feeds <paramref name="count"/> tokens of a single sequence from <paramref name="startPosition"/>
     /// in steps of up to <c>MaxRows</c> rows. Returns the logits of the last token when
     /// <paramref name="lastLogits"/> is set, else ValueNone.

@@ -20,7 +20,7 @@ module EngineNumerics =
     /// computes for the same model, input, ISA family and device (a kernel, RoPE, attention, a
     /// quantization, an accumulation order), so caches of the old values are no longer taken.
     [<Literal>]
-    let Version = 4
+    let Version = 5
 
     /// The key of an engine whose CPU computes with int8 activations under policy
     /// <paramref name="cpu"/> and whose GPUs under <paramref name="gpu"/> (ValueNone: float
@@ -113,7 +113,7 @@ type ModelOptions =
       /// CPU integer dot products for quantized weights (faster, slightly less precise).
       QuantizedCpuActivations: bool
       /// GPU integer products with int8 activations for the weights that have an integer kernel
-      /// (Q8_0, Q4_K), on devices with dp4a (sm_61 and later; others keep the float path), under
+      /// (Q8_0, Q4_K, Q6_K), on devices with dp4a (sm_61 and later; others keep the float path), under
       /// ActivationOutliers; false keeps the exact float path.
       QuantizedGpuActivations: bool
       /// With quantized activations (CPU or GPU), the outlier elements kept in float and multiplied

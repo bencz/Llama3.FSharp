@@ -176,9 +176,10 @@ let ``Qwen3 Q8_0: the GPU and the exact CPU path agree`` () =
         Assert.True(relativeError gpu.[pos] exact.[pos] < 1e-3f, $"gpu vs exact @%d{pos}: %g{relativeError gpu.[pos] exact.[pos]}")
     // int8 activations on both: the same quantizer and outlier rule. At position 0 (no earlier
     // position to attend to) the inputs of each product differ only by the float rounding of norms
-    // and sums, so few values cross a rounding step; later positions carry attention differences
-    // that move more of them, so the GPU's int8 path is as far from the exact one as the CPU's and
-    // picks the CPU's token.
+    // and sums, so few values cross a rounding step: the two int8 paths are closer to each other
+    // than half the distance of the CPU's to the exact one. Later positions carry attention
+    // differences that move more of them, so the GPU's int8 path is as far from the exact one as
+    // the CPU's and picks the CPU's token.
     // Without dp4a the GPU keeps the float path: none of the int8 checks apply.
     if gpuDp4a.Value then
         let cpuInt8 = run { ModelOptions.Default with ExecutionMode = CpuOnly }
@@ -195,7 +196,9 @@ let ``Qwen3 Q8_0: the GPU and the exact CPU path agree`` () =
               numerics { ModelOptions.Default with GpuLayers = Some 14; UseCpuFallback = false } ]
         Assert.Equal(keys.Length, (List.distinct keys).Length)
         Assert.Equal(numerics cpuExact, keys.[0])
-        Assert.True(relativeError gpuInt8.[0] cpuInt8.[0] < 1e-3f, $"gpu int8 vs cpu int8 @0: %g{relativeError gpuInt8.[0] cpuInt8.[0]}")
+        let apart = relativeError gpuInt8.[0] cpuInt8.[0]
+        let quantization = relativeError cpuInt8.[0] exact.[0]
+        Assert.True(apart < 0.5f * quantization, $"gpu int8 vs cpu int8 @0: %g{apart}, cpu int8 vs exact: %g{quantization}")
         let mean (f: int -> float32) = Seq.averageBy f (seq { 0 .. r.Tokens.Length - 1 })
         let gpuError = mean (fun p -> relativeError gpuInt8.[p] exact.[p])
         let cpuError = mean (fun p -> relativeError cpuInt8.[p] exact.[p])

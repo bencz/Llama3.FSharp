@@ -121,9 +121,18 @@ type ExecutionEngine private (plan: ExecutionPlan, decoder: IStepDecoder, transf
             // ExecutionEngine.Dispose), including when the warm-up below fails.
             resources.Add transformer
             // Warm-up: JIT-compiles every kernel the plan uses (ILGPU compiles on first launch) and
-            // waits for all uploads. The KV slot written here is overwritten by the first real token
-            // (or holds nothing anyone reads: block tables decide what is attended).
+            // waits for all uploads: one token, then on a plan with GPUs steps of two rows, of a
+            // full int8 pass (QuantizedKernels.RowsPerPass) and of a pass of samples, within the
+            // step limits and the cache, every row sampled up to MaxSamples, so the products
+            // (classifier included) take their multi-row kernels (staged in shared memory or read
+            // from global memory as those row counts choose). The KV slots written here are
+            // overwritten by the first real tokens (or hold nothing anyone reads: block tables
+            // decide what is attended).
             transformer.Forward(0, 0, true) |> ignore
+            if not plan.UsedGpus.IsEmpty then
+                let pass = Llama3.Backend.Cuda.QuantizedKernels.RowsPerPass
+                for rows in List.distinct [ 2; min pass limits.MaxRows; min pass limits.MaxSamples ] do
+                    if rows >= 2 && rows <= limits.MaxRows && rows <= transformer.CacheCapacity then transformer.WarmStep rows
             let backends = cpu :: (plan.UsedGpus |> List.map (fun g -> backendOf (OnGpu g)))
             for b in backends do b.Synchronize()
             let kvLayers = stages |> Array.sortBy (fun s -> s.Layer) |> Array.map (fun s -> struct (s.KvBackend, s.Pool, s.PoolLayer))

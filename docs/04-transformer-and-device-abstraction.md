@@ -100,7 +100,8 @@ run a single sequence over the identity block table (block i holds positions i *
 covers min(Blocks, MaxTableEntries) blocks, `CacheCapacity` positions, and a position past it is
 refused at once), for a transformer no sequence engine (block 08) owns:
 `Prefill` feeds a token range in steps of up to `MaxRows` rows and returns the logits of the last
-token when asked. `Embed(tokens, pooling)` feeds a text from position 0 the same way, but the
+token when asked; `WarmStep(rows)` runs one step of token 0 at positions 0 .. rows - 1 with the
+first `min(rows, MaxSamples)` rows sampled (an engine's warm-up of multi-row kernels). `Embed(tokens, pooling)` feeds a text from position 0 the same way, but the
 steps whose rows it pools give the final normalized hidden state of every row instead of logits
 (the output stage normalizes the residual rows and downloads them; no gather, no classifier): the
 last token's for `LastPooling` (only the last step), or the mean of every token's for
