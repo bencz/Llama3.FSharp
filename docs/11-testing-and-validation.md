@@ -1162,11 +1162,12 @@ Before a `bench`, `large` or `EXTRA` file is downloaded its GGUF header is read 
 server that does not answer ranges is refused), and a file whose architecture or tensor types the
 loader does not accept is skipped with the reason. Files converted or quantized on the reference
 machine (the F32 Qwen3-0.6B and three of its `matrix2` quantizations) are listed with the `rsync`
-command that copies them. `TESTS=fast` or `TESTS=slow` then runs the suite, with
+command that copies them. `TESTS=fast` or `TESTS=slow` then runs the suite from the repository (its
+`global.json` selects Microsoft.Testing.Platform), the slow tier one test process at a time, with
 `LLAMA3_REQUIRE_ALL=1` when the pod has a GPU (`STRICT=0` turns it off), and writes its log under
-`/workspace/logs`. `MODELS_ONLY=1` only downloads (no SDK, repository, build or tests), for a
-cheap CPU pod on the same volume. A Hugging Face token is taken from `HF_TOKEN` and kept only in
-`/root` for the run.
+`/workspace/logs`. `MODELS_ONLY=1` only downloads (no SDK, repository, build or tests), for a cheap
+CPU pod on the same volume. A Hugging Face token is taken from `HF_TOKEN` and kept only in `/root`
+for the run.
 
 ## 8. Deviation of the integer CPU path
 

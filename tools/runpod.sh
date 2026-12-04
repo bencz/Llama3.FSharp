@@ -290,7 +290,8 @@ if [ "$TESTS" != none ]; then
     [ "${STRICT:-$([ "$GPUS" -gt 0 ] && echo 1 || echo 0)}" = 1 ] && vars+=(LLAMA3_REQUIRE_ALL=1)
     [ ${#missing[@]} -eq 0 ] || warn "missing ${missing[*]}: the tests that read them skip or fail"
     echo "${vars[*]}"
-    if env "${vars[@]}" dotnet test --solution "$SRC/Llama3.FSharp.slnx" -c Release --no-build "${serial[@]}" > "$LOG" 2>&1; then
+    # from the repository: its global.json selects Microsoft.Testing.Platform (--solution is its switch)
+    if (cd "$SRC" && env "${vars[@]}" dotnet test --solution Llama3.FSharp.slnx -c Release --no-build "${serial[@]}") > "$LOG" 2>&1; then
         echo "passed"
     else
         warn "the suite failed"
