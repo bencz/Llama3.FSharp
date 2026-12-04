@@ -314,35 +314,48 @@ type CudaKernelTests(fixture: GpuFixture) =
                        yield! download b o1
                        yield! download b o2 |])
         close "depth mixture" 1e-5f results
-        // The relative attention: 4 heads over 2 KV heads of 32, blocks of 4, relative queries of
-        // 6 against a bias of 5 distances; rows at positions 47 (A: two tiles of the online
-        // softmax) and 7 (B).
-        let kvHeads, headDim, attHeads, relative, extent, blockSize = 2, 32, 4, 6, 5, 4
-        let tableA, tableB = [| 3; 0; 5; 1; 6; 7; 8; 9; 10; 11; 12; 13 |], [| 2; 4 |]
-        let keys, values = data (48 * kvHeads * headDim), data (48 * kvHeads * headDim)
-        let q, r, sink, bias = data (2 * attHeads * headDim), data (2 * attHeads * relative), data (2 * attHeads), data (extent * relative)
-        let results =
-            backends |> Array.map (fun (b, ops) ->
-                use pool = b.CreateKvPool(14, blockSize, 1, kvHeads, headDim, false)
-                for table, count in [ tableA, 48; tableB, 8 ] do
-                    use kb = upload b count keys.[0 .. count * kvHeads * headDim - 1]
-                    use vb = upload b count values.[0 .. count * kvHeads * headDim - 1]
-                    use slot = uploadIndices b (Array.init count (fun p -> table.[p / blockSize] * blockSize + p % blockSize))
-                    b.WriteKv(pool, 0, kb, vb, count, slot)
-                use biasWeight = b.LoadWeight(HostTensor.OfSingles("bias", [| int64 relative; int64 extent |], ReadOnlySpan bias))
-                use qb = upload b 2 q
-                use rb = upload b 2 r
-                use sb = upload b 2 sink
-                use out = b.Allocate(2, attHeads * headDim)
-                use offsets = uploadIndices b [| 0; tableA.Length |]
-                use lengths = uploadIndices b [| 48; 8 |]
-                use tables = uploadIndices b (Array.append tableA tableB)
-                use pIdx = uploadIndices b [| 47; 7 |]
-                let rowsOf = { TableOffsets = offsets; Lengths = lengths; Tables = tables }
-                [| for window in [ 0; 6; 40 ] do
-                       ops.RelativeAttention(out, qb, rb, sb, 2, pool, 0, rowsOf, pIdx, attHeads, biasWeight, window)
-                       yield! download b out |])
-        close "relative attention" 1e-5f results
+        // The relative attention: blocks of 4, relative queries of 6 against a bias of 5 distances;
+        // rows at positions 47 (A: two tiles of the online softmax) and 7 (B); query heads per KV
+        // head that leave a group short (2, 3, 1), fill it (4) or take two (5), over heads of each
+        // kernel variant, at and past their bounds. Heads whose query, relative query and sink
+        // turn to NaN leave the others' bits.
+        for kvHeads, headDim, attHeads in [ 2, 32, 4; 2, 96, 6; 3, 64, 3; 1, 160, 5; 2, 128, 8; 1, 129, 4; 1, 256, 2 ] do
+            let relative, extent, blockSize = 6, 5, 4
+            let tableA, tableB = [| 3; 0; 5; 1; 6; 7; 8; 9; 10; 11; 12; 13 |], [| 2; 4 |]
+            let keys, values = data (48 * kvHeads * headDim), data (48 * kvHeads * headDim)
+            let q, r, sink, bias = data (2 * attHeads * headDim), data (2 * attHeads * relative), data (2 * attHeads), data (extent * relative)
+            let results =
+                backends |> Array.map (fun (b, ops) ->
+                    use pool = b.CreateKvPool(14, blockSize, 1, kvHeads, headDim, false)
+                    for table, count in [ tableA, 48; tableB, 8 ] do
+                        use kb = upload b count keys.[0 .. count * kvHeads * headDim - 1]
+                        use vb = upload b count values.[0 .. count * kvHeads * headDim - 1]
+                        use slot = uploadIndices b (Array.init count (fun p -> table.[p / blockSize] * blockSize + p % blockSize))
+                        b.WriteKv(pool, 0, kb, vb, count, slot)
+                    use biasWeight = b.LoadWeight(HostTensor.OfSingles("bias", [| int64 relative; int64 extent |], ReadOnlySpan bias))
+                    use qb = upload b 2 q
+                    use rb = upload b 2 r
+                    use sb = upload b 2 sink
+                    use out = b.Allocate(2, attHeads * headDim)
+                    use offsets = uploadIndices b [| 0; tableA.Length |]
+                    use lengths = uploadIndices b [| 48; 8 |]
+                    use tables = uploadIndices b (Array.append tableA tableB)
+                    use pIdx = uploadIndices b [| 47; 7 |]
+                    let rowsOf = { TableOffsets = offsets; Lengths = lengths; Tables = tables }
+                    let outputs =
+                        [| for window in [ 0; 6; 40 ] do
+                               ops.RelativeAttention(out, qb, rb, sb, 2, pool, 0, rowsOf, pIdx, attHeads, biasWeight, window)
+                               yield! download b out |]
+                    let keptHead (width: int) (i: int) = (i % (attHeads * width)) / width % 3 = 0
+                    let poison (width: int) (x: float32[]) = x |> Array.mapi (fun i v -> if keptHead width i then v else nanf)
+                    use qp = upload b 2 (poison headDim q)
+                    use rp = upload b 2 (poison relative r)
+                    use sp = upload b 2 (poison 1 sink)
+                    ops.RelativeAttention(out, qp, rp, sp, 2, pool, 0, rowsOf, pIdx, attHeads, biasWeight, 0)
+                    let keptOf (x: float32[]) = x |> Array.mapi (fun i v -> if keptHead headDim i then v else 0.0f)
+                    TestSupport.assertSameBits "relative attention beside poisoned heads" (keptOf outputs.[0 .. 2 * attHeads * headDim - 1]) (keptOf (download b out))
+                    outputs)
+            close $"relative attention (%d{attHeads} heads over %d{kvHeads} of %d{headDim})" 1e-5f results
 
     [<Fact>]
     member _.``row-wise norms, swiglu, add and bias match the CPU backend`` () =
@@ -989,15 +1002,19 @@ type CudaKernelTests(fixture: GpuFixture) =
 
     /// Three rows of two sequences over shuffled block tables (a prefill pair of one sequence and
     /// a decode row of another), with key summaries, block copies and every layer of the pool, over
-    /// head sizes that fill whole warps of lanes or leave lanes idle, short contexts and one longer
-    /// than any GPU's shared memory per group.
+    /// head sizes that fill whole warps of lanes or leave lanes idle (each kernel variant, at and
+    /// past its bound), short contexts and one longer than any GPU's shared memory per group, and
+    /// query heads per KV head that fill groups of AttentionKernels.HeadsPerGroup, fill several, or
+    /// leave the last group short (1, 2, 3, 4, 5, 6, 8).
     [<Theory>]
-    [<InlineData(0, 64); InlineData(1, 64); InlineData(77, 64); InlineData(300, 64); InlineData(13000, 64)>]
-    [<InlineData(300, 48); InlineData(300, 96); InlineData(300, 128); InlineData(300, 256); InlineData(40, 80)>]
-    member _.``paged attention, KV writes, summaries and block copies match the CPU backend`` (position: int, headDim: int) =
+    [<InlineData(0, 64, 8, 2); InlineData(1, 64, 8, 2); InlineData(77, 64, 8, 2); InlineData(300, 64, 8, 2); InlineData(13000, 64, 8, 2)>]
+    [<InlineData(300, 48, 8, 2); InlineData(300, 96, 8, 2); InlineData(300, 128, 8, 2); InlineData(300, 256, 8, 2); InlineData(40, 80, 8, 2)>]
+    [<InlineData(300, 32, 3, 1); InlineData(77, 65, 4, 4); InlineData(300, 64, 6, 3); InlineData(300, 128, 10, 2)>]
+    [<InlineData(40, 160, 12, 2); InlineData(300, 64, 16, 2); InlineData(13000, 128, 6, 2); InlineData(5, 129, 5, 1)>]
+    member _.``paged attention, KV writes, summaries and block copies match the CPU backend`` (position: int, headDim: int, heads: int, kvHeads: int) =
         let gpu = requireGpu fixture
-        let rng = Random(position * 7 + headDim)
-        let spec = { NumHeads = 8; NumKvHeads = 2; HeadDim = headDim }
+        let rng = Random(position * 7 + headDim + 1000 * heads + 100000 * kvHeads)
+        let spec = { NumHeads = heads; NumKvHeads = kvHeads; HeadDim = headDim }
         let blockSize = 16
         let blocks = 2 * ((position + 2 + blockSize - 1) / blockSize) + 2
         let layers = 2
@@ -1045,6 +1062,12 @@ type CudaKernelTests(fixture: GpuFixture) =
             use out = b.Allocate(3, width)
             b.Attention(out, qb, 3, pool, layer, { TableOffsets = offsets; Lengths = lengths; Tables = tableBuffer }, spec)
             let attended = download b out
+            // The same rows with every query head but those of index divisible by 3 turned to NaN:
+            // a head shares its group's key and value loads, never their values.
+            use poisonedQ =
+                upload b 3 (q |> Array.mapi (fun i v -> if (i % width) / headDim % 3 = 0 then v else nanf))
+            b.Attention(out, poisonedQ, 3, pool, layer, { TableOffsets = offsets; Lengths = lengths; Tables = tableBuffer }, spec)
+            let kept = download b out |> Array.mapi (fun i v -> if (i % width) / headDim % 3 = 0 then v else 0.0f)
             // B's row alone in its own launch.
             use bOffset = uploadIndices b [| used |]
             use bLength = uploadIndices b [| length |]
@@ -1065,14 +1088,18 @@ type CudaKernelTests(fixture: GpuFixture) =
             b.Attention(out1, q1, 1, pool, layer, { TableOffsets = oneOffset; Lengths = oneLength; Tables = copiedTables }, spec)
             b.Synchronize()
             let summaries = readSummaries pool
-            attended, alone, download b out1, summaries
-        let gpuOut, gpuAlone, gpuCopy, gpuSummaries = run gpu (fun p -> (p :?> CudaKvPool).Summaries.GetAsArray())
-        let cpuOut, cpuAlone, cpuCopy, cpuSummaries = run cpu (fun p -> Array.concat (p :?> CpuKvPool).Summaries)
+            attended, kept, alone, download b out1, summaries
+        let gpuOut, gpuKept, gpuAlone, gpuCopy, gpuSummaries = run gpu (fun p -> (p :?> CudaKvPool).Summaries.GetAsArray())
+        let cpuOut, cpuKept, cpuAlone, cpuCopy, cpuSummaries = run cpu (fun p -> Array.concat (p :?> CpuKvPool).Summaries)
         let err = relativeError gpuOut cpuOut
-        Assert.True(err < 1e-5f, $"attention @%d{position} head %d{headDim}: %g{err}")
+        Assert.True(err < 1e-5f, $"attention @%d{position} head %d{headDim}, %d{heads} heads over %d{kvHeads}: %g{err}")
         // A row computes the same bits alone or in a batch, and over a copied block.
         TestSupport.assertSameBits "CPU: B alone" (cpuOut.[2 * width .. 3 * width - 1]) cpuAlone
         TestSupport.assertSameBits "GPU: B alone" (gpuOut.[2 * width .. 3 * width - 1]) gpuAlone
+        // The heads kept beside poisoned ones give their bits.
+        let keptOf (out: float32[]) = out |> Array.mapi (fun i v -> if (i % width) / headDim % 3 = 0 then v else 0.0f)
+        TestSupport.assertSameBits "CPU: heads beside poisoned heads" (keptOf cpuOut) cpuKept
+        TestSupport.assertSameBits "GPU: heads beside poisoned heads" (keptOf gpuOut) gpuKept
         TestSupport.assertSameBits "CPU: through the copied block" (cpuOut.[width .. 2 * width - 1]) cpuCopy
         TestSupport.assertSameBits "GPU: through the copied block" (gpuOut.[width .. 2 * width - 1]) gpuCopy
         // Key summaries of the two listed blocks, and of the copy, against a host recount. A

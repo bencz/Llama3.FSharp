@@ -285,11 +285,12 @@ if [ "$TESTS" != none ]; then
     step "test suite ($TESTS)"
     LOG="$LOG_DIR/tests-$TESTS-$(date -u +%Y%m%dT%H%M%SZ).log"
     vars=(LLAMA3_MODELS_DIR="$MODEL_DIR")
-    [ "$TESTS" = slow ] && vars+=(LLAMA3_SLOW_TESTS=1)
+    serial=()
+    [ "$TESTS" = slow ] && vars+=(LLAMA3_SLOW_TESTS=1) && serial=(--max-parallel-test-modules 1)
     [ "${STRICT:-$([ "$GPUS" -gt 0 ] && echo 1 || echo 0)}" = 1 ] && vars+=(LLAMA3_REQUIRE_ALL=1)
     [ ${#missing[@]} -eq 0 ] || warn "missing ${missing[*]}: the tests that read them skip or fail"
     echo "${vars[*]}"
-    if env "${vars[@]}" dotnet test --solution "$SRC/Llama3.FSharp.slnx" -c Release --no-build > "$LOG" 2>&1; then
+    if env "${vars[@]}" dotnet test --solution "$SRC/Llama3.FSharp.slnx" -c Release --no-build "${serial[@]}" > "$LOG" 2>&1; then
         echo "passed"
     else
         warn "the suite failed"

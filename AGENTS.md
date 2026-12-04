@@ -193,7 +193,7 @@ PLAN, REVIEW REPORT OR RECORD OF USER/AGENT DECISIONS.**
 ```bash
 dotnet build Llama3.FSharp.slnx -c Release                 # zero warnings
 dotnet test --solution Llama3.FSharp.slnx -c Release        # fast tier, run on every change
-LLAMA3_SLOW_TESTS=1 dotnet test --solution Llama3.FSharp.slnx -c Release   # slow tier (large models)
+LLAMA3_SLOW_TESTS=1 dotnet test --solution Llama3.FSharp.slnx -c Release --max-parallel-test-modules 1   # slow tier (large models, one test process at a time)
 LLAMA3_REQUIRE_ALL=1 ...                                    # a missing GPU or model fails instead of skipping
 tools/test-arm64.sh                                         # after touching CPU kernels
 git diff --check

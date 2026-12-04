@@ -177,16 +177,20 @@ float64 at a fraction of the throughput) and binary16 through the hardware conve
 
 ### Attention
 
-Paged attention runs one group of 256 threads per (query head, row), over the row's positions
-through its block table, with grouped-query KV head sharing, and an online softmax over tiles of 32
-positions. Each lane keeps its dimensions of q in registers (d = lane + 32 j, any head size up to
-256); each warp scores positions of the tile (lanes over the head, then a warp reduction); warp 0
-turns the tile's scores into weights against the running maximum (one exponential per position),
-their sum and the rescaling factor; every warp rescales its partial value mix and adds its positions
-(lanes over dimensions, so each value row is one coalesced read). The warps' partials are summed in
-warp order at the end. No score buffer, so the context length is bounded only by the block table,
-and every value of a row depends only on that row, its length and its table: a row computes the
-same bits alone or in any batch.
+Paged attention runs one group of 256 threads per (KV head, up to 4 of its query heads, row), over
+the row's positions through its block table, with an online softmax over tiles of 32 positions:
+every key and value row is loaded once for all the query heads of the group (grid: KV heads times
+ceil(KvMul / 4), rows), so grouped-query models read the KV pool once per group instead of once
+per query head. Each lane keeps its dimensions of every head's q in registers (d = lane + 32 j); a
+variant per head size holds 2, 4 or 8 slots j (heads up to 64, 128 or 256 dimensions,
+`AttentionKernels.variant`), so a narrow head keeps no registers for slots it does not have. Each
+warp scores positions of the tile for every head (lanes over the head, then a warp reduction);
+warp h turns head h's scores into weights against its running maximum (one exponential per
+position), their sum and the rescaling factor; every warp rescales its partial value mixes and adds
+its positions (lanes over dimensions, so each value row is one coalesced read). The warps' partials
+are summed in warp order at the end. No score buffer, so the context length is bounded only by the
+block table. A head's values depend only on its row, the row's length and table, never on the other
+heads of its group: a row computes the same bits alone or in any batch.
 
 ### The rest
 
@@ -203,21 +207,22 @@ rank-ordered weighted adds move rows for the MoE path and the classifier.
 
 ### Inkling 2 (`CudaInklingOperations.fs`, `Kernels/InklingKernels.fs`)
 
-`CudaInklingOperations` implements Inkling 2's operations (block 04) with the CPU's definitions
-and argument checks, made before any launch. The elementwise ones (row scales, the sigmoid gate,
-SiTU, tanh, concatenation, steering) take one thread per value; `PlainNorm` is the RMSNorm kernel
-with a cached vector of ones per width; `ClipHeads` one warp per (head, row); `CopyRows` and
-`ClearRows` are device copies and fills on the stream. The short convolution is three launches:
-the output per (row, channel), the checkpoints per (checkpoint, channel), reading the live
-histories before they change, and the new histories per (channel, last row of each sequence),
-oldest slot first, so a history is read before it is rewritten. `MixDepth` is one group per row
-and query: the stream's norm and the scores over the stacked states (group reductions, the scores
-in shared memory), the softmax by one thread, then the weighted sum. `RelativeAttention` is the
-paged attention kernel with the online softmax starting from the sink (maximum 0, sum 1, no
-value), each position's logit adding the relative bias of its distance below the extent (a warp
-reduction of the bias row against the relative query) and subtracting the sink, over the
-positions of the window. `CudaConvolutionStates` holds every slot in one zeroed buffer, allocated
-up front; a copy or a clear is one device copy or fill.
+`CudaInklingOperations` implements Inkling 2's operations (block 04) with the CPU's definitions and
+argument checks, made before any launch. The elementwise ones (row scales, the sigmoid gate, SiTU,
+tanh, concatenation, steering) take one thread per value; `PlainNorm` is the RMSNorm kernel with a
+cached vector of ones per width; `ClipHeads` one warp per (head, row); `CopyRows` and `ClearRows`
+are device copies and fills on the stream. The short convolution is three launches: the output per
+(row, channel), the checkpoints per (checkpoint, channel), reading the live histories before they
+change, and the new histories per (channel, last row of each sequence), oldest slot first, so a
+history is read before it is rewritten. `MixDepth` is one group per row and query: the stream's norm
+and the scores over the stacked states (group reductions, the scores in shared memory), the softmax
+by one thread, then the weighted sum. `RelativeAttention` is the paged attention kernel (its groups
+of query heads and head-size variants) with the online softmax starting from the sink (maximum 0,
+sum 1, no value), each position's logit adding the relative bias of its distance below the extent (a
+warp reduction of the bias row against the head's relative query, each bias value loaded once for
+the group's heads) and subtracting the head's sink, over the positions of the window.
+`CudaConvolutionStates` holds every slot in one zeroed buffer, allocated up front; a copy or a clear
+is one device copy or fill.
 
 ## 4. Device layouts (`Memory/GpuLayout.fs`)
 

@@ -134,9 +134,11 @@ type internal KernelSet(accelerator: Accelerator) =
     member val HeadRmsNorm: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, int, float32, int>> =
         lazy (accelerator.LoadKernel(
             Action<ArrayView<float32>, ArrayView<float32>, int, float32, int>(AttentionKernels.headRmsNorm)))
-    member val Attention: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, AttentionArgs>> =
-        lazy (accelerator.LoadKernel(
-            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, AttentionArgs>(AttentionKernels.attention)))
+    /// The attention kernels by AttentionKernels.variant.
+    member val Attention: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, AttentionArgs>>[] =
+        [| lazy (accelerator.LoadKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, AttentionArgs>(AttentionKernels.attention64)))
+           lazy (accelerator.LoadKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, AttentionArgs>(AttentionKernels.attention128)))
+           lazy (accelerator.LoadKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, AttentionArgs>(AttentionKernels.attention256))) |]
     member val Rope: Lazy<Action<AcceleratorStream, Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<float>, RopeArgs>> =
         lazy (accelerator.LoadAutoGroupedKernel(
             Action<Index2D, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<float>, RopeArgs>(ElementwiseKernels.rope)))
@@ -946,9 +948,12 @@ type CudaBackend(accelerator: CudaAccelerator, info: CudaDeviceInfo, int8Request
             if spec.HeadDim > AttentionKernels.MaxHeadDim then fail $"Attention: head size %d{spec.HeadDim} above %d{AttentionKernels.MaxHeadDim}"
             if rows > 0 then
                 let args = AttentionArgs(p.Args layer, spec.KvMul, MathF.Sqrt(float32 spec.HeadDim), q.Columns, output.Columns)
-                let partials = (AttentionKernels.ReductionGroupSize / 32) * spec.HeadDim
-                kernels.Attention.Value.Invoke(stream,
-                    KernelConfig(Index2D(spec.NumHeads, rows), Index2D(AttentionKernels.ReductionGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(partials)),
+                // A group per KV head and up to HeadsPerGroup of its query heads, each key and value
+                // row loaded once for them.
+                let groups = AttentionKernels.groups spec.NumKvHeads spec.KvMul
+                kernels.Attention.[AttentionKernels.variant spec.HeadDim].Value.Invoke(stream,
+                    KernelConfig(Index2D(groups, rows), Index2D(AttentionKernels.ReductionGroupSize, 1),
+                                 SharedMemoryConfig.RequestDynamic<float32>(AttentionKernels.partialFloats spec.HeadDim spec.KvMul)),
                     view output, view q, p.Data, indices attention.TableOffsets, indices attention.Lengths, indices attention.Tables, args)
 
         member _.CopyBlocks(pool, sources, destinations, count) =

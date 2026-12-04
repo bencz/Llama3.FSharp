@@ -77,9 +77,11 @@ type internal InklingKernelSet(accelerator: Accelerator) =
     member val MixDepth: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int, int>> =
         lazy (accelerator.LoadKernel(
             Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, int, int, int, int, int>(InklingKernels.mixDepth)))
-    member val RelativeAttention: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, RelativeAttentionArgs>> =
-        lazy (accelerator.LoadKernel(
-            Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, RelativeAttentionArgs>(InklingKernels.relativeAttention)))
+    /// The relative attention kernels by AttentionKernels.variant.
+    member val RelativeAttention: Lazy<Action<AcceleratorStream, KernelConfig, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, RelativeAttentionArgs>>[] =
+        [| lazy (accelerator.LoadKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, RelativeAttentionArgs>(InklingKernels.relativeAttention64)))
+           lazy (accelerator.LoadKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, RelativeAttentionArgs>(InklingKernels.relativeAttention128)))
+           lazy (accelerator.LoadKernel(Action<ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<float32>, ArrayView<int>, ArrayView<int>, ArrayView<int>, RelativeAttentionArgs>(InklingKernels.relativeAttention256))) |]
 
 /// Inkling 2's operations on a CUDA device (IInklingOperations): the definitions of the CPU's
 /// InklingOperations as kernels (InklingKernels), every value of a row depending only on that row
@@ -285,9 +287,9 @@ type CudaInklingOperations(backend: CudaBackend) =
             let args =
                 RelativeAttentionArgs(p.Args layer, heads / pool.KvHeads, MathF.Sqrt(float32 headDim), q.Columns, output.Columns, r.Columns, sink.Columns,
                                       relative, relativeBias.Rows, window)
-            let partials = (AttentionKernels.ReductionGroupSize / 32) * headDim
-            kernels.RelativeAttention.Value.Invoke(stream,
-                KernelConfig(Index2D(heads, rows), Index2D(AttentionKernels.ReductionGroupSize, 1), SharedMemoryConfig.RequestDynamic<float32>(partials)),
+            kernels.RelativeAttention.[AttentionKernels.variant headDim].Value.Invoke(stream,
+                KernelConfig(Index2D(AttentionKernels.groups pool.KvHeads (heads / pool.KvHeads), rows), Index2D(AttentionKernels.ReductionGroupSize, 1),
+                             SharedMemoryConfig.RequestDynamic<float32>(AttentionKernels.partialFloats headDim (heads / pool.KvHeads))),
                 buffer output, buffer q, buffer r, buffer sink, bias, p.Data, indices positions, indices attention.TableOffsets, indices attention.Tables, args)
 
     /// Compiles every kernel now (at load), so a step never waits for one and a kernel the device
@@ -306,7 +308,7 @@ type CudaInklingOperations(backend: CudaBackend) =
         kernels.Checkpoint.Force() |> ignore
         kernels.Remember.Force() |> ignore
         kernels.MixDepth.Force() |> ignore
-        kernels.RelativeAttention.Force() |> ignore
+        for kernel in kernels.RelativeAttention do kernel.Force() |> ignore
 
     interface IInklingOperations with
         member this.PlainNorm(output, x, rows, eps) = this.PlainNorm(output, x, rows, eps)

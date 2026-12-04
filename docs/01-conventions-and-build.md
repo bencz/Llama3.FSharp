@@ -77,7 +77,7 @@ documented, tested and its gains measured. The specific rules:
 | Tier | Command | Content |
 |---|---|---|
 | Fast | `dotnet test --solution Llama3.FSharp.slnx -c Release` | everything except large models; runs on every change |
-| Slow | `LLAMA3_SLOW_TESTS=1` added | end to end on Qwen3-30B-A3B (about 19 GB) |
+| Slow | `LLAMA3_SLOW_TESTS=1` and `--max-parallel-test-modules 1` added | end to end on Qwen3-30B-A3B (about 19 GB), one test process at a time on the GPU |
 | Strict | `LLAMA3_REQUIRE_ALL=1` added | a missing GPU or model fails the test instead of skipping it |
 | ARM64 | `tools/test-arm64.sh` | the CPU suite and the golden run on linux-arm64 under qemu |
 | RunPod | `tools/runpod.sh` | prepares a pod (SDK, build, models) and runs the suite on its GPUs |

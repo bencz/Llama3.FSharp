@@ -27,7 +27,9 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   `Qwen3-0.6B-F32.gguf`, `Qwen3-0.6B-Q8_0.gguf`, the Qwen3-30B-A3B MoE).
 - A missing GPU or model skips the test (`skipUnavailable`); with `LLAMA3_REQUIRE_ALL=1` it fails.
 - `LLAMA3_SLOW_TESTS=1` enables the end-to-end MoE test and the Inkling-2-Mini test
-  (`Inkling-2-Mini-Q8_0.gguf`, 28 GB).
+  (`Inkling-2-Mini-Q8_0.gguf`, 28 GB). The slow tier's models and the streamed layer of 2.4 GB do
+  not share one GPU with another test process: the slow tier runs with
+  `--max-parallel-test-modules 1`.
 - "Bit for bit" below means float values compared by their bits (`TestSupport.assertSameBits` for
   arrays, `TestSupport.sameBits` where a thread cannot assert): -0 and +0 differ and NaNs match
   only with the same payload, where float equality (`=`, `SequenceEqual`, `Assert.Equal`) treats
@@ -426,9 +428,9 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   larger input growing the quantized buffer within the batch, each product equal bit for bit to
   itself alone and within 1e-5 of the CPU's integer path; Q8_0, Q4_K and Q6_K rows of dense outliers
   at 2048 and 14336 columns (four in one lane's word, a block made only of outliers, one in every
-  block: outlier lists longer than one ballot; at 14336 columns the batch's passes take fewer rows than
-  four, with the same bits as each row alone), NaN and infinity (NaN rows on both devices), zeros
-  and subnormals (the threshold underflows and every element leaves as an outlier: the float
+  block: outlier lists longer than one ballot; at 14336 columns the batch's passes take fewer rows
+  than four, with the same bits as each row alone), NaN and infinity (NaN rows on both devices),
+  zeros and subnormals (the threshold underflows and every element leaves as an outlier: the float
   product) against the CPU; Q8_0, Q4_K and Q6_K rows at the narrowest width whose single row and
   outlier lists exceed the device's shared memory (the single-row global kernel; outliers in several
   elements of one block, in more blocks than one sweep of the lanes, in one block and none, over an
@@ -457,20 +459,23 @@ Release`). `NumericalParityTests` disables test parallelization (large models, o
   bias, RoPE at per-row positions up to 200000 (both pairings, plain, with rope_freqs factors,
   linear and YaRN) on the GPU and the CPU within 2e-6 of a float64 rotation written in the test;
   paged attention over shuffled block tables with rows of different lengths, from 1 to 13002
-  positions, head sizes 48 to 256 (whole and partial warps of lanes), a row alone equal bit for bit
-  to the same row in a batch and over a copied block; KV writes; key summaries against a host
-  recount, and copied with their block; gather, scatter and rank-ordered weighted rows; in the slow
-  tier, a streamed layer of 2.4 GB staged in chunks of rows and copied whole, its products (one
-  across byte 2^31 of the staging memory) against float64; every Inkling 2 operation against the
-  CPU's over the same inputs (the elementwise ones, the clips with and without a scale and wider
-  than a warp, row copies and clears, the short convolution with dynamic taps, a resumed sequence
-  and checkpoints from the step's rows, across the old history and before position 0, and the
-  histories it leaves, the depth mixture over none and three stacked states, the relative attention
-  without a window and with windows of 6 and 40 over positions across blocks and two tiles of the
-  online softmax). The warm-up's sampled steps: an engine over a cache of two positions is created
-  (the steps that do not fit are skipped) and answers, `WarmStep` refuses no rows and rows past the
-  step limit or the cache, and a sequence fed after more warm-up steps gives the logits it gave
-  before, bit for bit.
+  positions, head sizes 32 to 256 (whole and partial warps of lanes, each kernel variant at and past
+  its bound), 1 to 8 query heads per KV head (groups filled, short, and several per KV head), a row
+  alone equal bit for bit to the same row in a batch and over a copied block, and the heads beside
+  query heads turned to NaN keeping their bits; KV writes; key summaries against a host recount, and
+  copied with their block; gather, scatter and rank-ordered weighted rows; in the slow tier, a
+  streamed layer of 2.4 GB staged in chunks of rows and copied whole, its products (one across byte
+  2^31 of the staging memory) against float64; every Inkling 2 operation against the CPU's over the
+  same inputs (the elementwise ones, the clips with and without a scale and wider than a warp, row
+  copies and clears, the short convolution with dynamic taps, a resumed sequence and checkpoints
+  from the step's rows, across the old history and before position 0, and the histories it leaves,
+  the depth mixture over none and three stacked states, the relative attention without a window and
+  with windows of 6 and 40 over positions across blocks and two tiles of the online softmax, with 1
+  to 5 query heads per KV head over heads of each kernel variant at and past its bound, and the
+  heads beside heads whose query, relative query and sink are NaN keeping their bits). The warm-up's
+  sampled steps: an engine over a cache of two positions is created (the steps that do not fit are
+  skipped) and answers, `WarmStep` refuses no rows and rows past the step limit or the cache, and a
+  sequence fed after more warm-up steps gives the logits it gave before, bit for bit.
 - **Sequence engine:** conversations from many threads at once, at mixed priorities, give the
   replies and fed tokens of each alone (the shared system prompt's blocks registered first); six
   conversations alive together in a pool of one context give each one's replies and feed more than
